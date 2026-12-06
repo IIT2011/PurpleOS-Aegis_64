@@ -235,42 +235,20 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
     // 2. Purple OS mark (macOS Apple logo equivalent) at x = 10, y = 3
     super::icons::render_purple_mark(target, 10, 3);
 
-    // 3. Active Application Title & Menus in System Font (Inter)
+    // 3. Active Application Title in System Font (Inter) — native top bar without fake global menus
     let app_name = match active_app {
         Some(title) if title.contains("VLC") || title.contains("vlc") => "VLC",
         Some(title) if title.contains("Terminal") => "Terminal",
-        Some(title) if title.contains("Files") => "Files",
+        Some(title) if title.contains("Files") => "Purple Files",
         Some(title) if title.contains("Monitor") || title.contains("Resources") => "Activity Monitor",
-        Some(title) if title.contains("Settings") => "Settings",
+        Some(title) if title.contains("Settings") => "Purple Settings",
         Some(title) if !title.is_empty() => title,
-        _ => "Finder",
-    };
-
-    let menus: &[&str] = match app_name {
-        "VLC" => &["Media", "Playback", "Audio", "Video", "Subtitle", "Tools", "View", "Help"],
-        "Terminal" => &["Shell", "Edit", "View", "Window", "Help"],
-        "Files" => &["File", "Edit", "View", "Go", "Window", "Help"],
-        "Activity Monitor" => &["File", "Edit", "View", "Window", "Help"],
-        _ => &["File", "Edit", "View", "Go", "Window", "Help"],
+        _ => "Purple OS",
     };
 
     let text_y = (BAR_HEIGHT.saturating_sub(font::DESKTOP_HEIGHT)) / 2; // (28 - 20) / 2 = 4
-    let mut cur_x = 42;
-
-    // Draw Active App Name in BOLD Inter
+    let cur_x = 42;
     target.draw_text_bold(cur_x, text_y, app_name, COLOR_TEXT_PRIMARY, 0, true);
-    cur_x += font::text_width(app_name, FontWeight::Bold) + 18;
-
-    // Draw Menu Items in REGULAR Inter
-    let max_menu_x = target.width.saturating_sub(240);
-    for &item in menus {
-        let item_w = font::text_width(item, FontWeight::Regular);
-        if cur_x + item_w > max_menu_x {
-            break;
-        }
-        target.draw_text(cur_x, text_y, item, 0xFFE2E8F0, 0, true);
-        cur_x += item_w + 16;
-    }
 
     // 4. Right Side macOS Status Items (Clock, Control Center, Battery, Volume, WiFi)
     let mut right_x = target.width as i32 - 12;
@@ -1066,6 +1044,7 @@ pub fn dock_app_id(index: usize) -> Option<&'static str> {
         0 => Some("terminal"),
         1 => Some("purple.files"),
         3 => Some("code.studio"),
+        4 => Some("purple.settings"),
         _ => None,
     }
 }
@@ -1073,7 +1052,6 @@ pub fn dock_app_id(index: usize) -> Option<&'static str> {
 pub fn app_panel(index: usize) -> Panel {
     match index {
         2 => Panel::Detail(QuickItem::Resources),
-        4 => Panel::Detail(QuickItem::Settings),
         _ => Panel::DockInfo(index),
     }
 }

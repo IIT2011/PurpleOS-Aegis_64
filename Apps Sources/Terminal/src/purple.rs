@@ -118,15 +118,37 @@ impl Transcript {
         end.saturating_sub(rows)..end
     }
 
+    fn max_scroll(&self, height: usize) -> usize {
+        let rows = body_rows(height).saturating_sub(1).max(1);
+        self.text_count().saturating_sub(rows)
+    }
+
+    fn scroll_lines(&mut self, delta: isize, height: usize) {
+        let max = self.max_scroll(height);
+        if delta >= 0 {
+            self.scroll = self.scroll.saturating_add(delta as usize).min(max);
+        } else {
+            self.scroll = self.scroll.saturating_sub((-delta) as usize);
+        }
+    }
+
+    fn set_scroll_from_y(&mut self, y: usize, height: usize) {
+        let track_top = TRANSCRIPT_TOP;
+        let track_h = body_rows(height).saturating_mul(ROW_HEIGHT).max(ROW_HEIGHT);
+        let max = self.max_scroll(height);
+        if max == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let rel = y.saturating_sub(track_top).min(track_h);
+        // Top of track = oldest (max scroll), bottom of track = newest (0)
+        self.scroll = ((track_h - rel) * max) / track_h;
+    }
+
     fn page(&mut self, older: bool, height: usize) {
         let rows = body_rows(height).saturating_sub(1).max(1);
-        self.scroll = if older {
-            self.scroll
-                .saturating_add(rows.max(2) - 1)
-                .min(self.text_count().saturating_sub(rows))
-        } else {
-            self.scroll.saturating_sub(rows.max(2) - 1)
-        };
+        let step = rows.max(2) - 1;
+        self.scroll_lines(if older { step as isize } else { -(step as isize) }, height);
     }
 
     fn position(
@@ -567,11 +589,24 @@ fn pane(
         };
         frame.text(left, y, text, color, edge);
     }
+    let max_scroll = transcript.max_scroll(frame.height);
+    if max_scroll > 0 && edge > left + 16 {
+        let track_x = edge.saturating_sub(7);
+        let track_h = body_rows(frame.height).saturating_mul(ROW_HEIGHT).max(24);
+        frame.rect_alpha(track_x, TRANSCRIPT_TOP, 5, track_h, 0x55221833);
+        let total = transcript.text_count().max(1);
+        let vis = body_rows(frame.height).max(1);
+        let thumb_h = ((vis * track_h) / total).clamp(18, track_h);
+        let thumb_y = TRANSCRIPT_TOP
+            + ((max_scroll - transcript.scroll.min(max_scroll)) * track_h.saturating_sub(thumb_h))
+                / max_scroll.max(1);
+        frame.rect_alpha(track_x, thumb_y, 5, thumb_h, 0xD0C084FC);
+    }
     if transcript.scroll != 0 {
         frame.text(
             left,
             frame.height.saturating_sub(ROW_HEIGHT + 5),
-            b"Scrollback  /  PgDn",
+            b"Scrollback  /  Wheel or PgDn",
             palette.muted,
             edge,
         );
@@ -765,6 +800,7 @@ pub extern "C" fn purple_terminal_main() -> ! {
     let mut clipboard = [0u8; CLIPBOARD];
     let mut clipboard_len = 0;
     let mut selecting = false;
+    let mut dragging_scroll = false;
     let mut dirty = true;
     let mut pressed = false;
     let mut width = 780;
@@ -788,6 +824,12 @@ pub extern "C" fn purple_terminal_main() -> ! {
             match event.kind {
                 1 => {
                     let down = event.detail & 1 != 0;
+                    let wheel = ((event.detail >> 8) as u8) as i8;
+                    if wheel != 0 {
+                        // Negative Z in IntelliMouse = wheel rolled UP (older history)
+                        tabs[terminal.tab].scroll_lines(-(wheel as isize) * 3, height);
+                        dirty = true;
+                    }
                     if event.x >= 0 && event.y >= 0 {
                         let (x, y) = (event.x as usize, event.y as usize);
                         if down && !pressed {
@@ -807,16 +849,26 @@ pub extern "C" fn purple_terminal_main() -> ! {
                                 }
                                 let (left, edge) = terminal.pane_bounds(width, terminal.tab);
                                 let tab = &mut tabs[terminal.tab];
-                                tab.selection = ((left..edge).contains(&x))
-                                    .then(|| tab.position(x, y, left, height, font))
-                                    .flatten()
-                                    .map(|point| Selection {
-                                        anchor: point,
-                                        end: point,
-                                    });
-                                selecting = tab.selection.is_some();
+                                if tab.max_scroll(height) > 0 && x >= edge.saturating_sub(14) && x <= edge {
+                                    tab.set_scroll_from_y(y, height);
+                                    dragging_scroll = true;
+                                    selecting = false;
+                                } else {
+                                    tab.selection = ((left..edge).contains(&x))
+                                        .then(|| tab.position(x, y, left, height, font))
+                                        .flatten()
+                                        .map(|point| Selection {
+                                            anchor: point,
+                                            end: point,
+                                        });
+                                    selecting = tab.selection.is_some();
+                                    dragging_scroll = false;
+                                }
                             }
-                            if y < TRANSCRIPT_TOP { selecting=false; }
+                            if y < TRANSCRIPT_TOP { selecting=false; dragging_scroll=false; }
+                            dirty = true;
+                        } else if pressed && dragging_scroll {
+                            tabs[terminal.tab].set_scroll_from_y(y, height);
                             dirty = true;
                         } else if pressed && selecting {
                             let (left, _) = terminal.pane_bounds(width, terminal.tab);
@@ -831,6 +883,7 @@ pub extern "C" fn purple_terminal_main() -> ! {
                     }
                     if !down {
                         selecting = false;
+                        dragging_scroll = false;
                     }
                     pressed = down;
                 }
@@ -935,6 +988,7 @@ pub extern "C" fn purple_terminal_main() -> ! {
                     terminal.focused = event.x != 0;
                     escape = Escape::None;
                     selecting = false;
+                    dragging_scroll = false;
                     pressed = false;
                     dirty = true;
                 }

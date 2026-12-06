@@ -1,32 +1,36 @@
-//! Purple Files UI state, layout, hit-testing, and Live Aero ARGB8888 renderer.
+//! Purple Files UI state, layout, hit-testing, system protection guards, and Live Aero ARGB8888 renderer.
 
 use crate::abi::{BTN_LEFT, BTN_RIGHT};
 use crate::font;
 use crate::fs::{
-    self, contains_ci, copy_item, create_file, delete_item, join_path, launch_app, list_dir,
-    mkdir, parent_path, read_preview, rename_or_move, EntryKind, FileEntry, StackStr, MAX_ENTRIES,
-    MAX_PATH,
+    self, classify_zone, contains_ci, copy_item, create_file, delete_item, join_path, launch_app,
+    list_dir, mkdir, parent_path, query_root_rw, read_preview, rename_or_move, write_file,
+    EntryKind, FileEntry, StackStr, ZonePolicy, MAX_ENTRIES, MAX_PATH,
 };
 use crate::gfx::{
-    argb, draw_arrow_left, draw_arrow_right, draw_arrow_up, draw_file_icon, draw_folder_icon,
-    draw_grid_glyph, draw_line_h, draw_line_v, draw_list_glyph, draw_mac_window_buttons_right,
-    draw_purple_files_logo, fill_rect, fill_rounded_rect, fill_rounded_rect_raw,
+    argb, draw_arrow_down, draw_arrow_left, draw_arrow_right, draw_arrow_up, draw_file_icon,
+    draw_folder_icon, draw_grid_glyph, draw_line_h, draw_line_v, draw_list_glyph,
+    draw_lock_glyph, draw_mac_window_buttons_right, draw_purple_files_logo, draw_refresh_glyph,
+    draw_shield_glyph, fill_rect, fill_rounded_rect, fill_rounded_rect_raw,
     fill_rounded_rect_vgrad, rgb, stroke_rounded_rect,
 };
 
 const TITLEBAR_H: i32 = 44;
-const TOOLBAR_H: i32 = 40;
+const TOOLBAR_H: i32 = 42;
+const BANNER_H: i32 = 26;
 const STATUSBAR_H: i32 = 26;
-const SIDEBAR_W: i32 = 186;
-const INSPECTOR_W: i32 = 236;
+const SIDEBAR_W: i32 = 192;
+const INSPECTOR_W: i32 = 246;
+const SCROLLBAR_W: i32 = 12;
 
 // Palette — Deep Obsidian-Plum Live Aero Glass + Royal Amethyst Accents
 const COL_BG_CANVAS: u32 = argb(0xEA, 0x16, 0x12, 0x24);
-const COL_BG_SIDEBAR: u32 = argb(0xD2, 0x11, 0x0D, 0x1C);
-const COL_BG_HEADER: u32 = argb(0xDE, 0x1B, 0x15, 0x2D);
-const COL_BG_TOOLBAR: u32 = argb(0xD8, 0x17, 0x13, 0x27);
-const COL_BG_STATUS: u32 = argb(0xE2, 0x12, 0x0E, 0x1E);
+const COL_BG_SIDEBAR: u32 = argb(0xD6, 0x11, 0x0D, 0x1C);
+const COL_BG_HEADER: u32 = argb(0xE2, 0x1B, 0x15, 0x2D);
+const COL_BG_TOOLBAR: u32 = argb(0xDC, 0x17, 0x13, 0x27);
+const COL_BG_STATUS: u32 = argb(0xE6, 0x12, 0x0E, 0x1E);
 const COL_BG_SURFACE: u32 = argb(0xCC, 0x25, 0x1F, 0x3D);
+const COL_BG_SURFACE_DIM: u32 = argb(0x70, 0x1B, 0x16, 0x2E);
 const COL_BG_SURFACE_HOVER: u32 = argb(0xE0, 0x32, 0x29, 0x52);
 const COL_BG_SELECTED: u32 = argb(0xEE, 0x6D, 0x28, 0xD9);
 const COL_BORDER_SUBTLE: u32 = argb(0x40, 0xA7, 0x8B, 0xFA);
@@ -36,6 +40,11 @@ const COL_TEXT_SECONDARY: u32 = rgb(0xB4, 0xA9, 0xD6);
 const COL_TEXT_MUTED: u32 = rgb(0x7E, 0x73, 0xA1);
 const COL_ACCENT: u32 = rgb(0x93, 0x33, 0xEA);
 const COL_ACCENT_LIGHT: u32 = rgb(0xC0, 0x84, 0xFC);
+
+const COL_PROTECT_AMBER: u32 = rgb(0xF5, 0x9E, 0x0B);
+const COL_PROTECT_RED: u32 = rgb(0xFB, 0x71, 0x85);
+const COL_WRITABLE_GREEN: u32 = rgb(0x34, 0xD3, 0x99);
+const COL_KERNEL_CYAN: u32 = rgb(0x38, 0xBD, 0xF8);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -64,6 +73,7 @@ enum ModalKind {
     NewFolder,
     NewFile,
     Rename,
+    EditNote,
     ConfirmDelete,
 }
 
@@ -74,19 +84,27 @@ enum ClipOp {
     Cut,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusTone {
+    Info,
+    Ok,
+    Warn,
+    Err,
+}
+
 #[derive(Clone, Copy)]
 struct SidebarPlace {
     label: &'static [u8],
     path: &'static [u8],
+    protected: bool,
 }
 
-const PLACES: [SidebarPlace; 6] = [
-    SidebarPlace { label: b"Home", path: b"/Home" },
-    SidebarPlace { label: b"Root (/)", path: b"/" },
-    SidebarPlace { label: b"Applications", path: b"/System/Applications" },
-    SidebarPlace { label: b"System", path: b"/System" },
-    SidebarPlace { label: b"Documents", path: b"/Documents" },
-    SidebarPlace { label: b"Downloads", path: b"/Downloads" },
+const PERSONAL_PLACES: [SidebarPlace; 5] = [
+    SidebarPlace { label: b"Home", path: b"/Users/aegis", protected: false },
+    SidebarPlace { label: b"Desktop", path: b"/Users/aegis/Desktop", protected: false },
+    SidebarPlace { label: b"Documents", path: b"/Users/aegis/Documents", protected: false },
+    SidebarPlace { label: b"Apps", path: b"/Users/aegis/Applications", protected: false },
+    SidebarPlace { label: b"Temp (/tmp)", path: b"/tmp", protected: false },
 ];
 
 pub struct AppState {
@@ -95,10 +113,10 @@ pub struct AppState {
     pub should_exit: bool,
     pub dirty: bool,
     pub is_maximized: bool,
-    pub is_minimized: bool,
 
-    // Navigation
+    // Navigation & policy
     pub cwd: StackStr<MAX_PATH>,
+    pub root_rw: bool,
     pub history: [StackStr<MAX_PATH>; 24],
     pub history_len: usize,
     pub history_idx: usize,
@@ -109,7 +127,7 @@ pub struct AppState {
     pub view_indices: [usize; MAX_ENTRIES],
     pub view_count: usize,
 
-    pub selected: Option<usize>, // index into view_indices
+    pub selected: Option<usize>,
     pub hovered_item: Option<usize>,
     pub scroll_y: i32,
     pub view_mode: ViewMode,
@@ -135,7 +153,7 @@ pub struct AppState {
 
     // Modal & Context menu
     modal: ModalKind,
-    modal_input: StackStr<64>,
+    modal_input: StackStr<180>,
     ctx_open: bool,
     ctx_x: i32,
     ctx_y: i32,
@@ -144,27 +162,32 @@ pub struct AppState {
     mouse_x: i32,
     mouse_y: i32,
     prev_buttons: u32,
-    hovered_win_btn: u8, // 0=none, 1=min, 2=max, 3=close
+    hovered_win_btn: u8,
     tick: u64,
     last_click_idx: Option<usize>,
     last_click_tick: u64,
 
     // Status message
-    status_msg: StackStr<64>,
+    status_msg: StackStr<96>,
+    status_tone: StatusTone,
 }
 
 impl AppState {
     pub fn new(w: u32, h: u32) -> Self {
-        let cwd = fs::get_initial_cwd();
+        let mut cwd = fs::get_initial_cwd();
+        if cwd.as_bytes() == b"/" {
+            cwd = StackStr::from_bytes(b"/Users/aegis");
+        }
+        let root_rw = query_root_rw();
         let mut st = Self {
             width: w as i32,
             height: h as i32,
             should_exit: false,
             dirty: true,
             is_maximized: false,
-            is_minimized: false,
 
             cwd,
+            root_rw,
             history: [StackStr::new(); 24],
             history_len: 1,
             history_idx: 0,
@@ -210,6 +233,7 @@ impl AppState {
             last_click_tick: 0,
 
             status_msg: StackStr::from_bytes(b"Ready"),
+            status_tone: StatusTone::Info,
         };
         st.history[0] = cwd;
         st.refresh();
@@ -219,7 +243,9 @@ impl AppState {
     pub fn resize(&mut self, w: u32, h: u32) {
         self.width = w as i32;
         self.height = h as i32;
+        self.is_maximized = self.width >= 1000;
         self.ctx_open = false;
+        self.clamp_scroll();
         self.dirty = true;
     }
 
@@ -227,23 +253,41 @@ impl AppState {
         self.tick = self.tick.wrapping_add(1);
     }
 
+    #[inline]
+    fn zone(&self) -> ZonePolicy {
+        classify_zone(self.cwd.as_bytes())
+    }
+
+    #[inline]
+    fn has_banner(&self) -> bool {
+        self.zone().is_read_only()
+    }
+
+    fn set_status(&mut self, msg: &[u8], tone: StatusTone) {
+        self.status_msg.set(msg);
+        self.status_tone = tone;
+        self.dirty = true;
+    }
+
     pub fn navigate_to(&mut self, path: &[u8]) {
         let mut norm = StackStr::<MAX_PATH>::new();
         fs::normalize_into(path, &mut norm);
 
-        if self.history_idx + 1 < self.history_len {
-            self.history_len = self.history_idx + 1;
-        }
-        if self.history_len < 24 {
-            self.history[self.history_len] = norm;
-            self.history_idx = self.history_len;
-            self.history_len += 1;
-        } else {
-            for i in 1..24 {
-                self.history[i - 1] = self.history[i];
+        if norm.as_bytes() != self.cwd.as_bytes() {
+            if self.history_idx + 1 < self.history_len {
+                self.history_len = self.history_idx + 1;
             }
-            self.history[23] = norm;
-            self.history_idx = 23;
+            if self.history_len < 24 {
+                self.history[self.history_len] = norm;
+                self.history_idx = self.history_len;
+                self.history_len += 1;
+            } else {
+                for i in 1..24 {
+                    self.history[i - 1] = self.history[i];
+                }
+                self.history[23] = norm;
+                self.history_idx = 23;
+            }
         }
 
         self.cwd = norm;
@@ -252,6 +296,7 @@ impl AppState {
         self.selected = None;
         self.search_input.clear();
         self.refresh();
+        self.set_status(self.zone().banner_text(self.root_rw), StatusTone::Info);
     }
 
     pub fn go_back(&mut self) {
@@ -284,8 +329,11 @@ impl AppState {
     }
 
     pub fn refresh(&mut self) {
+        self.root_rw = query_root_rw();
         self.entry_count = list_dir(self.cwd.as_bytes(), &mut self.entries);
+        self.preview_path.clear();
         self.rebuild_view();
+        self.clamp_scroll();
         self.dirty = true;
     }
 
@@ -298,7 +346,6 @@ impl AppState {
                 self.view_count += 1;
             }
         }
-        // Sort view_indices (folders first, then chosen SortBy)
         let n = self.view_count;
         for i in 0..n {
             for j in (i + 1)..n {
@@ -315,6 +362,7 @@ impl AppState {
             }
         }
         self.update_preview();
+        self.clamp_scroll();
         self.dirty = true;
     }
 
@@ -340,21 +388,36 @@ impl AppState {
             .map(|idx| &self.entries[idx])
     }
 
+    fn selected_is_protected(&self) -> bool {
+        self.selected_entry()
+            .is_none_or(|ent| ent.is_protected || self.zone().is_read_only())
+    }
+
+    fn selected_is_editable_text(&self) -> bool {
+        if let Some(ent) = self.selected_entry() {
+            !ent.is_dir
+                && !ent.is_protected
+                && self.zone().allows_file_write(self.root_rw)
+                && ent.is_text_previewable()
+        } else {
+            false
+        }
+    }
+
     fn update_preview(&mut self) {
         if !self.show_inspector {
             return;
         }
-        if let Some(ent) = self.selected_entry() {
+        if let Some(ent) = self.selected_entry().copied() {
             if ent.is_dir {
                 self.preview_path.clear();
                 self.preview_len = 0;
                 return;
             }
             let full = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-            let text_preview = matches!(ent.kind, EntryKind::Text | EntryKind::Code | EntryKind::Config);
             if full.as_bytes() != self.preview_path.as_bytes() {
                 self.preview_path = full;
-                if text_preview {
+                if ent.is_text_previewable() {
                     self.preview_len = read_preview(full.as_bytes(), &mut self.preview_buf);
                 } else {
                     self.preview_len = 0;
@@ -371,63 +434,143 @@ impl AppState {
             if ent.is_dir {
                 let next = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
                 self.navigate_to(next.as_bytes());
-            } else if ent.kind == EntryKind::App {
-                if launch_app(ent.name.as_bytes()) {
-                    self.status_msg.set(b"Launched app");
-                } else {
-                    self.status_msg.set(b"Failed to launch app");
+            } else if ent.kind == EntryKind::App && self.cwd.as_bytes() == b"/System/Applications" {
+                match launch_app(ent.name.as_bytes()) {
+                    Ok(()) => self.set_status(b"Launched verified Purple App", StatusTone::Ok),
+                    Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
                 }
-                self.dirty = true;
             } else {
                 self.show_inspector = true;
                 self.update_preview();
-                self.status_msg.set(b"Opened preview");
-                self.dirty = true;
+                if ent.is_text_previewable() {
+                    self.set_status(b"Preview opened in Inspector", StatusTone::Info);
+                } else {
+                    self.set_status(b"Binary/system asset inspected (execution outside /System/Applications blocked)", StatusTone::Warn);
+                }
             }
         }
     }
 
     fn do_copy(&mut self, cut: bool) {
         if let Some(ent) = self.selected_entry().copied() {
+            if cut && (ent.is_protected || !self.zone().allows_file_write(self.root_rw)) {
+                self.set_status(b"AegisDetect: Cannot cut protected or read-only system files", StatusTone::Warn);
+                return;
+            }
+            if !cut && (ent.is_dir || self.cwd.as_bytes().starts_with(b"/dev") || self.cwd.as_bytes().starts_with(b"/System/Kernel")) {
+                self.set_status(b"AegisDetect: Copying directories, devices, or kernel binaries is blocked", StatusTone::Warn);
+                return;
+            }
             self.clip_op = if cut { ClipOp::Cut } else { ClipOp::Copy };
             self.clip_path = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
             self.clip_name = ent.name;
             self.clip_is_dir = ent.is_dir;
-            self.status_msg
-                .set(if cut { b"Cut to clipboard" } else { b"Copied to clipboard" });
-            self.dirty = true;
+            self.set_status(
+                if cut { b"Cut to clipboard (select destination & Paste)" } else { b"Copied to clipboard" },
+                StatusTone::Info,
+            );
         }
     }
 
     fn do_paste(&mut self) {
         if self.clip_op == ClipOp::None || self.clip_name.is_empty() {
+            self.set_status(b"Clipboard is empty", StatusTone::Warn);
+            return;
+        }
+        if !self.zone().allows_file_write(self.root_rw) {
+            self.set_status(b"Protected or read-only folder: Paste denied", StatusTone::Err);
             return;
         }
         let dst = join_path(self.cwd.as_bytes(), self.clip_name.as_bytes());
-        let ok = match self.clip_op {
+        let res = match self.clip_op {
             ClipOp::Copy => copy_item(self.clip_path.as_bytes(), dst.as_bytes(), self.clip_is_dir),
             ClipOp::Cut => {
                 let r = rename_or_move(self.clip_path.as_bytes(), dst.as_bytes());
-                if r {
+                if r.is_ok() {
                     self.clip_op = ClipOp::None;
                     self.clip_name.clear();
                 }
                 r
             }
-            ClipOp::None => false,
+            ClipOp::None => Ok(()),
         };
-        self.status_msg
-            .set(if ok { b"Pasted item" } else { b"Paste failed" });
         self.refresh();
+        match res {
+            Ok(()) => self.set_status(b"Pasted item successfully", StatusTone::Ok),
+            Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+        }
     }
 
     fn open_modal(&mut self, kind: ModalKind) {
+        let z = self.zone();
+        match kind {
+            ModalKind::NewFolder => {
+                if !z.allows_dir_create() {
+                    self.set_status(b"AegisDetect: Folders can only be created under /Users/aegis", StatusTone::Warn);
+                    return;
+                }
+            }
+            ModalKind::NewFile => {
+                if !z.allows_file_write(self.root_rw) {
+                    let msg: &[u8] = if z.is_read_only() {
+                        b"AegisDetect: Cannot create files inside protected system directories"
+                    } else {
+                        b"Volume is mounted read-only: use /tmp or remount rw"
+                    };
+                    self.set_status(msg, StatusTone::Warn);
+                    return;
+                }
+            }
+            ModalKind::Rename => {
+                if self.selected_is_protected() {
+                    self.set_status(b"AegisDetect: Protected or read-only item cannot be renamed", StatusTone::Warn);
+                    return;
+                }
+                if !z.allows_file_write(self.root_rw) {
+                    self.set_status(b"Volume is mounted read-only: rename unavailable", StatusTone::Warn);
+                    return;
+                }
+            }
+            ModalKind::EditNote => {
+                if !self.selected_is_editable_text() {
+                    self.set_status(b"Only writable user/tmp text files can be edited", StatusTone::Warn);
+                    return;
+                }
+            }
+            ModalKind::ConfirmDelete => {
+                if self.selected_is_protected() {
+                    self.set_status(b"AegisDetect: Protected system items cannot be deleted", StatusTone::Err);
+                    return;
+                }
+                if let Some(ent) = self.selected_entry() {
+                    if !ent.is_dir && !z.allows_file_write(self.root_rw) {
+                        self.set_status(b"Volume is mounted read-only: delete files in /tmp or remount rw", StatusTone::Warn);
+                        return;
+                    }
+                }
+            }
+            ModalKind::None => {}
+        }
+
         self.modal = kind;
         self.ctx_open = false;
         self.modal_input.clear();
         if kind == ModalKind::Rename {
-            if let Some(ent) = self.selected_entry() {
-                self.modal_input = ent.name;
+            if let Some(ent) = self.selected_entry().copied() {
+                self.modal_input.set(ent.name.as_bytes());
+            }
+        } else if kind == ModalKind::EditNote {
+            let mut n = 0usize;
+            for &b in &self.preview_buf[..self.preview_len] {
+                if b == b'\n' || b == b'\r' {
+                    break;
+                }
+                if (0x20..=0x7E).contains(&b) && self.modal_input.push_byte(b) {
+                    n += 1;
+                    if n >= 160 {
+                        break;
+                    }
+                }
             }
         }
         self.focus = if kind == ModalKind::ConfirmDelete {
@@ -439,44 +582,67 @@ impl AppState {
     }
 
     fn confirm_modal(&mut self) {
-        let name = self.modal_input;
-        match self.modal {
-            ModalKind::NewFolder if !name.is_empty() => {
-                let ok = mkdir(self.cwd.as_bytes(), name.as_bytes());
-                self.status_msg
-                    .set(if ok { b"Folder created" } else { b"mkdir failed" });
+        let input = self.modal_input;
+        let kind = self.modal;
+        self.modal = ModalKind::None;
+        self.focus = FocusTarget::None;
+
+        match kind {
+            ModalKind::NewFolder if !input.is_empty() => {
+                let res = mkdir(self.cwd.as_bytes(), input.as_bytes());
                 self.refresh();
+                match res {
+                    Ok(()) => self.set_status(b"Created folder", StatusTone::Ok),
+                    Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                }
             }
-            ModalKind::NewFile if !name.is_empty() => {
-                let ok = create_file(self.cwd.as_bytes(), name.as_bytes());
-                self.status_msg
-                    .set(if ok { b"File created" } else { b"touch failed" });
+            ModalKind::NewFile if !input.is_empty() => {
+                let res = create_file(self.cwd.as_bytes(), input.as_bytes());
                 self.refresh();
+                match res {
+                    Ok(()) => self.set_status(b"Created file", StatusTone::Ok),
+                    Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                }
             }
-            ModalKind::Rename if !name.is_empty() => {
+            ModalKind::Rename if !input.is_empty() => {
                 if let Some(ent) = self.selected_entry().copied() {
                     let src = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-                    let dst = join_path(self.cwd.as_bytes(), name.as_bytes());
-                    let ok = rename_or_move(src.as_bytes(), dst.as_bytes());
-                    self.status_msg
-                        .set(if ok { b"Renamed item" } else { b"Rename failed" });
+                    let dst = join_path(self.cwd.as_bytes(), input.as_bytes());
+                    let res = rename_or_move(src.as_bytes(), dst.as_bytes());
                     self.refresh();
+                    match res {
+                        Ok(()) => self.set_status(b"Renamed item", StatusTone::Ok),
+                        Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                    }
+                }
+            }
+            ModalKind::EditNote => {
+                if let Some(ent) = self.selected_entry().copied() {
+                    let target = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
+                    let res = write_file(target.as_bytes(), input.as_bytes());
+                    self.refresh();
+                    match res {
+                        Ok(()) => self.set_status(b"Saved text note", StatusTone::Ok),
+                        Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                    }
                 }
             }
             ModalKind::ConfirmDelete => {
                 if let Some(ent) = self.selected_entry().copied() {
                     let target = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-                    let ok = delete_item(target.as_bytes(), ent.is_dir);
-                    self.status_msg
-                        .set(if ok { b"Deleted item" } else { b"Delete failed" });
-                    self.selected = None;
+                    let res = delete_item(target.as_bytes(), ent.is_dir);
+                    if res.is_ok() {
+                        self.selected = None;
+                    }
                     self.refresh();
+                    match res {
+                        Ok(()) => self.set_status(b"Deleted item", StatusTone::Ok),
+                        Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                    }
                 }
             }
             _ => {}
         }
-        self.modal = ModalKind::None;
-        self.focus = FocusTarget::None;
         self.dirty = true;
     }
 
@@ -488,7 +654,6 @@ impl AppState {
         self.mouse_x = x;
         self.mouse_y = y;
 
-        // Hover check for right-side macOS window buttons
         let cls_cx = self.width - 20;
         let max_cx = self.width - 42;
         let min_cx = self.width - 64;
@@ -516,7 +681,12 @@ impl AppState {
 
         let left_down = (buttons & BTN_LEFT) != 0 && (self.prev_buttons & BTN_LEFT) == 0;
         let right_down = (buttons & BTN_RIGHT) != 0 && (self.prev_buttons & BTN_RIGHT) == 0;
+        let wheel = ((buttons >> 8) & 0xFF) as u8 as i8;
         self.prev_buttons = buttons;
+
+        if wheel != 0 && self.modal == ModalKind::None && self.max_scroll() > 0 {
+            self.scroll_by((wheel as i32) * 36);
+        }
 
         if left_down {
             self.on_left_click(x, y, new_hover_btn);
@@ -526,46 +696,18 @@ impl AppState {
     }
 
     fn on_left_click(&mut self, x: i32, y: i32, win_btn: u8) {
-        // 1. Right-side macOS-style Window Controls
-        match win_btn {
-            3 => {
-                self.should_exit = true;
-                return;
-            }
-            2 => {
-                self.is_maximized = !self.is_maximized;
-                self.is_minimized = false;
-                self.status_msg.set(if self.is_maximized {
-                    b"Maximized view"
-                } else {
-                    b"Restored view"
-                });
-                self.dirty = true;
-                return;
-            }
-            1 => {
-                self.is_minimized = !self.is_minimized;
-                self.status_msg.set(if self.is_minimized {
-                    b"Minimized"
-                } else {
-                    b"Restored"
-                });
-                self.dirty = true;
-                return;
-            }
-            _ => {}
-        }
-
-        if self.is_minimized {
-            self.is_minimized = false;
-            self.dirty = true;
+        if win_btn == 3 {
+            self.should_exit = true;
             return;
         }
 
-        // 2. Modal dialog buttons
+        // 1. Modal dialog buttons
         if self.modal != ModalKind::None {
-            let mw = 360;
-            let mh = 154;
+            let (mw, mh) = if self.modal == ModalKind::EditNote {
+                (440, 178)
+            } else {
+                (380, 158)
+            };
             let mx = (self.width - mw) / 2;
             let my = (self.height - mh) / 2;
             if x >= mx + mw - 96 && x <= mx + mw - 16 && y >= my + mh - 42 && y <= my + mh - 14 {
@@ -581,7 +723,7 @@ impl AppState {
             return;
         }
 
-        // 3. Context Menu click
+        // 2. Context Menu click
         if self.ctx_open {
             if self.handle_context_menu_click(x, y) {
                 return;
@@ -590,28 +732,28 @@ impl AppState {
             self.dirty = true;
         }
 
-        // 4. Titlebar navigation & path bar
+        // 3. Titlebar navigation & path bar
         if y < TITLEBAR_H {
             self.focus = FocusTarget::None;
-            if x >= 164 && x < 192 {
+            if x >= 164 && x < 190 {
                 self.go_back();
                 return;
             }
-            if x >= 194 && x < 222 {
+            if x >= 194 && x < 220 {
                 self.go_forward();
                 return;
             }
-            if x >= 224 && x < 252 {
+            if x >= 224 && x < 250 {
                 self.go_up();
                 return;
             }
-            if x >= 254 && x < 282 {
+            if x >= 254 && x < 280 {
                 self.refresh();
-                self.status_msg.set(b"Refreshed");
+                self.set_status(b"Refreshed directory & volume status", StatusTone::Info);
                 return;
             }
-            let path_x = 294;
-            let path_w = (self.width - 84 - path_x).max(120);
+            let path_x = 288;
+            let path_w = (self.width - 82 - path_x).max(120);
             if x >= path_x && x < path_x + path_w {
                 self.focus = FocusTarget::PathBar;
                 self.path_input = self.cwd;
@@ -621,48 +763,64 @@ impl AppState {
             return;
         }
 
-        // 5. Toolbar actions
+        // 4. Toolbar actions
         if y >= TITLEBAR_H && y < TITLEBAR_H + TOOLBAR_H {
             self.focus = FocusTarget::None;
-            if x >= 14 && x < 104 {
+            if x >= 12 && x < 94 {
                 self.open_modal(ModalKind::NewFolder);
                 return;
             }
-            if x >= 112 && x < 192 {
+            if x >= 100 && x < 172 {
                 self.open_modal(ModalKind::NewFile);
                 return;
             }
-            if x >= 200 && x < 284 {
+            if x >= 178 && x < 244 {
+                self.do_paste();
+                return;
+            }
+            if x >= 250 && x < 324 {
                 self.show_inspector = !self.show_inspector;
                 self.update_preview();
                 self.dirty = true;
                 return;
             }
-            // View toggle (Grid / List) & Sort & Search on right
-            let search_w = 180;
+
+            let search_w = 156;
             let search_x = self.width - search_w - 14;
             if x >= search_x && x < search_x + search_w {
-                self.focus = FocusTarget::SearchBar;
-                self.dirty = true;
+                if !self.search_input.is_empty() && x >= search_x + search_w - 22 {
+                    self.search_input.clear();
+                    self.rebuild_view();
+                } else {
+                    self.focus = FocusTarget::SearchBar;
+                    self.dirty = true;
+                }
                 return;
             }
-            let sort_x = search_x - 92;
-            if x >= sort_x && x < sort_x + 84 {
-                self.sort_by = match self.sort_by {
-                    SortBy::Name => SortBy::Size,
-                    SortBy::Size => SortBy::Type,
-                    SortBy::Type => SortBy::Name,
-                };
+
+            let sort_x = search_x - 94;
+            if x >= sort_x && x < sort_x + 88 {
+                if x >= sort_x + 68 {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_by = match self.sort_by {
+                        SortBy::Name => SortBy::Size,
+                        SortBy::Size => SortBy::Type,
+                        SortBy::Type => SortBy::Name,
+                    };
+                }
                 self.rebuild_view();
                 return;
             }
-            let view_x = sort_x - 66;
+
+            let view_x = sort_x - 64;
             if x >= view_x && x < view_x + 58 {
                 self.view_mode = if x < view_x + 29 {
                     ViewMode::Grid
                 } else {
                     ViewMode::List
                 };
+                self.clamp_scroll();
                 self.dirty = true;
                 return;
             }
@@ -671,33 +829,55 @@ impl AppState {
 
         self.focus = FocusTarget::None;
 
-        // 6. Sidebar Quick Access
-        if x < SIDEBAR_W && y >= TITLEBAR_H + TOOLBAR_H && y < self.height - STATUSBAR_H {
-            let rel_y = y - (TITLEBAR_H + TOOLBAR_H + 34);
-            if rel_y >= 0 {
-                let idx = (rel_y / 34) as usize;
-                if idx < PLACES.len() {
-                    self.navigate_to(PLACES[idx].path);
+        // 5. Sidebar Quick Access (PERSONAL)
+        let body_top = TITLEBAR_H + TOOLBAR_H;
+        if x < SIDEBAR_W && y >= body_top && y < self.height - STATUSBAR_H {
+            let p_start = body_top + 28;
+            for (i, place) in PERSONAL_PLACES.iter().enumerate() {
+                let py = p_start + (i as i32) * 30;
+                if y >= py && y < py + 26 {
+                    self.navigate_to(place.path);
                     return;
                 }
             }
             return;
         }
 
-        // 7. Inspector quick actions
+        // 6. Inspector Quick Actions
         if self.show_inspector && x >= self.width - INSPECTOR_W {
             let ix = self.width - INSPECTOR_W;
-            let btn_y = TITLEBAR_H + TOOLBAR_H + 132;
-            if y >= btn_y && y <= btn_y + 26 && self.selected.is_some() {
-                if x >= ix + 14 && x < ix + 64 {
-                    self.open_modal(ModalKind::Rename);
-                } else if x >= ix + 70 && x < ix + 114 {
-                    self.do_copy(false);
-                } else if x >= ix + 120 && x < ix + 160 {
-                    self.do_copy(true);
-                } else if x >= ix + 166 && x < ix + 222 {
-                    self.open_modal(ModalKind::ConfirmDelete);
+            let iy = body_top;
+            let by1 = iy + 138;
+            let by2 = iy + 170;
+            if self.selected.is_some() {
+                if y >= by1 && y <= by1 + 26 {
+                    if x >= ix + 12 && x < ix + 86 {
+                        self.open_selected();
+                    } else if x >= ix + 92 && x < ix + 162 {
+                        self.open_modal(ModalKind::Rename);
+                    } else if x >= ix + 168 && x < ix + INSPECTOR_W - 12 {
+                        self.open_modal(ModalKind::ConfirmDelete);
+                    }
+                } else if y >= by2 && y <= by2 + 26 {
+                    if x >= ix + 12 && x < ix + 86 {
+                        self.do_copy(false);
+                    } else if x >= ix + 92 && x < ix + 162 {
+                        self.do_copy(true);
+                    } else if x >= ix + 168 && x < ix + INSPECTOR_W - 12 {
+                        self.open_modal(ModalKind::EditNote);
+                    }
                 }
+            }
+            return;
+        }
+
+        // 7. Canvas Scrollbar click
+        let (cx, cy, cw, ch) = self.content_rect();
+        if self.max_scroll() > 0 && x >= cx + cw - SCROLLBAR_W && x < cx + cw && y >= cy && y < cy + ch {
+            if y < cy + ch / 2 {
+                self.scroll_by(-84);
+            } else {
+                self.scroll_by(84);
             }
             return;
         }
@@ -721,7 +901,7 @@ impl AppState {
     }
 
     fn on_right_click(&mut self, x: i32, y: i32) {
-        if self.modal != ModalKind::None || self.is_minimized {
+        if self.modal != ModalKind::None {
             return;
         }
         if let Some(hit) = self.hit_test_item(x, y) {
@@ -729,15 +909,15 @@ impl AppState {
             self.update_preview();
         }
         self.ctx_open = true;
-        self.ctx_x = x.min(self.width - 166).max(8);
-        self.ctx_y = y.min(self.height - 236).max(TITLEBAR_H);
+        self.ctx_x = x.min(self.width - 178).max(8);
+        self.ctx_y = y.min(self.height - 252).max(TITLEBAR_H);
         self.dirty = true;
     }
 
     fn handle_context_menu_click(&mut self, x: i32, y: i32) -> bool {
-        let mw = 158;
+        let mw = 170;
         let item_h = 26;
-        let items = 8;
+        let items = 9;
         let mh = items * item_h + 12;
         if x < self.ctx_x || x > self.ctx_x + mw || y < self.ctx_y || y > self.ctx_y + mh {
             return false;
@@ -746,13 +926,14 @@ impl AppState {
         self.ctx_open = false;
         match idx {
             0 => self.open_selected(),
-            1 => self.open_modal(ModalKind::Rename),
-            2 => self.do_copy(false),
-            3 => self.do_copy(true),
-            4 => self.do_paste(),
-            5 => self.open_modal(ModalKind::ConfirmDelete),
-            6 => self.open_modal(ModalKind::NewFolder),
-            7 => self.open_modal(ModalKind::NewFile),
+            1 => self.open_modal(ModalKind::EditNote),
+            2 => self.open_modal(ModalKind::Rename),
+            3 => self.do_copy(false),
+            4 => self.do_copy(true),
+            5 => self.do_paste(),
+            6 => self.open_modal(ModalKind::ConfirmDelete),
+            7 => self.open_modal(ModalKind::NewFolder),
+            8 => self.open_modal(ModalKind::NewFile),
             _ => {}
         }
         self.dirty = true;
@@ -760,7 +941,6 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, key: u8) {
-        // Handle active text input targets first
         if self.focus == FocusTarget::ModalInput {
             match key {
                 0x1B => {
@@ -832,11 +1012,10 @@ impl AppState {
             return;
         }
 
-        // Global shortcuts (including Ctrl+key ASCII codes)
         match key {
-            0x03 => self.do_copy(false), // Ctrl+C
-            0x18 => self.do_copy(true),  // Ctrl+X
-            0x16 => self.do_paste(),     // Ctrl+V
+            0x03 => self.do_copy(false),
+            0x18 => self.do_copy(true),
+            0x16 => self.do_paste(),
             0x06 | b'/' => {
                 self.focus = FocusTarget::SearchBar;
                 self.dirty = true;
@@ -846,11 +1025,12 @@ impl AppState {
                 self.path_input = self.cwd;
                 self.dirty = true;
             }
-            0x0E => self.open_modal(ModalKind::NewFile),   // Ctrl+N
+            0x0E => self.open_modal(ModalKind::NewFile),
             b'n' | b'N' => self.open_modal(ModalKind::NewFolder),
+            b'e' | b'E' => self.open_modal(ModalKind::EditNote),
             b'r' | b'R' => self.open_modal(ModalKind::Rename),
-            0x7F => self.open_modal(ModalKind::ConfirmDelete), // Delete
-            0x08 => self.go_up(),                              // Backspace
+            0x7F => self.open_modal(ModalKind::ConfirmDelete),
+            0x08 => self.go_up(),
             b'\r' | b'\n' => self.open_selected(),
             0x1B => {
                 self.ctx_open = false;
@@ -868,33 +1048,102 @@ impl AppState {
             return;
         }
         let next = match self.selected {
-            Some(i) => {
-                let ni = (i as isize + delta).clamp(0, (self.view_count - 1) as isize);
-                ni as usize
-            }
+            Some(i) => (i as isize + delta).clamp(0, (self.view_count - 1) as isize) as usize,
             None => 0,
         };
         self.selected = Some(next);
+        self.ensure_selected_visible();
         self.update_preview();
         self.dirty = true;
     }
 
     // ========================================================================
-    // Layout & Hit-testing
+    // Layout, Scrolling & Hit-testing
     // ========================================================================
 
     fn content_rect(&self) -> (i32, i32, i32, i32) {
         let x = SIDEBAR_W;
-        let y = TITLEBAR_H + TOOLBAR_H;
+        let top_extra = if self.has_banner() { BANNER_H } else { 0 };
+        let y = TITLEBAR_H + TOOLBAR_H + top_extra;
         let right_pad = if self.show_inspector { INSPECTOR_W } else { 0 };
         let w = (self.width - x - right_pad).max(120);
         let h = (self.height - y - STATUSBAR_H).max(80);
         (x, y, w, h)
     }
 
+    fn content_total_height(&self, cw: i32) -> i32 {
+        match self.view_mode {
+            ViewMode::Grid => {
+                let pad = 14;
+                let cell_w = 114;
+                let cell_h = 108;
+                let gap = 10;
+                let usable = (cw - SCROLLBAR_W).max(120);
+                let cols = ((usable - pad * 2 + gap) / (cell_w + gap)).max(1);
+                let rows = ((self.view_count as i32) + cols - 1) / cols;
+                if rows == 0 {
+                    0
+                } else {
+                    pad * 2 + rows * cell_h + (rows - 1) * gap
+                }
+            }
+            ViewMode::List => 28 + (self.view_count as i32) * 30,
+        }
+    }
+
+    fn max_scroll(&self) -> i32 {
+        let (_, _, cw, ch) = self.content_rect();
+        (self.content_total_height(cw) - ch).max(0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll());
+    }
+
+    fn scroll_by(&mut self, dy: i32) {
+        self.scroll_y = (self.scroll_y + dy).clamp(0, self.max_scroll());
+        self.dirty = true;
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let Some(sel) = self.selected else {
+            return;
+        };
+        let (_, _, cw, ch) = self.content_rect();
+        match self.view_mode {
+            ViewMode::Grid => {
+                let pad = 14;
+                let cell_w = 114;
+                let cell_h = 108;
+                let gap = 10;
+                let cols = ((cw - SCROLLBAR_W - pad * 2 + gap) / (cell_w + gap)).max(1);
+                let row = (sel as i32) / cols;
+                let top = pad + row * (cell_h + gap);
+                let bot = top + cell_h;
+                if top < self.scroll_y {
+                    self.scroll_y = top;
+                } else if bot > self.scroll_y + ch {
+                    self.scroll_y = bot - ch;
+                }
+            }
+            ViewMode::List => {
+                let top = (sel as i32) * 30;
+                let bot = top + 30;
+                let vis_h = (ch - 28).max(30);
+                if top < self.scroll_y {
+                    self.scroll_y = top;
+                } else if bot > self.scroll_y + vis_h {
+                    self.scroll_y = bot - vis_h;
+                }
+            }
+        }
+        self.clamp_scroll();
+    }
+
     fn hit_test_item(&self, mx: i32, my: i32) -> Option<usize> {
         let (cx, cy, cw, ch) = self.content_rect();
-        if mx < cx || mx >= cx + cw || my < cy || my >= cy + ch {
+        let usable_w = cw - if self.max_scroll() > 0 { SCROLLBAR_W } else { 0 };
+        if mx < cx || mx >= cx + usable_w || my < cy || my >= cy + ch {
             return None;
         }
         match self.view_mode {
@@ -903,7 +1152,7 @@ impl AppState {
                 let cell_w = 114;
                 let cell_h = 108;
                 let gap = 10;
-                let cols = ((cw - pad * 2 + gap) / (cell_w + gap)).max(1);
+                let cols = ((usable_w - pad * 2 + gap) / (cell_w + gap)).max(1);
                 let rx = mx - (cx + pad);
                 let ry = my - (cy + pad) + self.scroll_y;
                 if rx < 0 || ry < 0 {
@@ -911,32 +1160,23 @@ impl AppState {
                 }
                 let col = rx / (cell_w + gap);
                 let row = ry / (cell_h + gap);
-                if col >= cols {
-                    return None;
-                }
-                if rx % (cell_w + gap) >= cell_w || ry % (cell_h + gap) >= cell_h {
+                if col >= cols || rx % (cell_w + gap) >= cell_w || ry % (cell_h + gap) >= cell_h {
                     return None;
                 }
                 let idx = (row * cols + col) as usize;
-                if idx < self.view_count {
-                    Some(idx)
-                } else {
-                    None
-                }
+                (idx < self.view_count).then_some(idx)
             }
             ViewMode::List => {
                 let header_h = 28;
-                let row_h = 30;
+                if my < cy + header_h {
+                    return None;
+                }
                 let ry = my - (cy + header_h) + self.scroll_y;
                 if ry < 0 {
                     return None;
                 }
-                let idx = (ry / row_h) as usize;
-                if idx < self.view_count {
-                    Some(idx)
-                } else {
-                    None
-                }
+                let idx = (ry / 30) as usize;
+                (idx < self.view_count).then_some(idx)
             }
         }
     }
@@ -949,30 +1189,9 @@ impl AppState {
         let bw = self.width;
         let bh = self.height;
 
-        if self.is_minimized {
-            // Compact shaded bar when minimized
-            for px in buf.iter_mut() {
-                *px = 0;
-            }
-            fill_rounded_rect_raw(buf, bw, bh, 0, 0, bw, TITLEBAR_H, 12, COL_BG_HEADER);
-            self.render_titlebar(buf, bw, bh);
-            self.dirty = false;
-            return;
-        }
-
-        // 1. Base Live Aero Glass Panels
+        // 1. Live Aero Glass Regions
         fill_rounded_rect_raw(buf, bw, bh, 0, 0, bw, TITLEBAR_H, 0, COL_BG_HEADER);
-        fill_rounded_rect_raw(
-            buf,
-            bw,
-            bh,
-            0,
-            TITLEBAR_H,
-            bw,
-            TOOLBAR_H,
-            0,
-            COL_BG_TOOLBAR,
-        );
+        fill_rounded_rect_raw(buf, bw, bh, 0, TITLEBAR_H, bw, TOOLBAR_H, 0, COL_BG_TOOLBAR);
         fill_rounded_rect_raw(
             buf,
             bw,
@@ -995,29 +1214,10 @@ impl AppState {
             0,
             COL_BG_CANVAS,
         );
-        fill_rounded_rect_raw(
-            buf,
-            bw,
-            bh,
-            0,
-            bh - STATUSBAR_H,
-            bw,
-            STATUSBAR_H,
-            0,
-            COL_BG_STATUS,
-        );
+        fill_rounded_rect_raw(buf, bw, bh, 0, bh - STATUSBAR_H, bw, STATUSBAR_H, 0, COL_BG_STATUS);
 
-        // Subtle glass dividers
         draw_line_h(buf, bw, bh, 0, TITLEBAR_H - 1, bw, COL_BORDER_SUBTLE);
-        draw_line_h(
-            buf,
-            bw,
-            bh,
-            0,
-            TITLEBAR_H + TOOLBAR_H - 1,
-            bw,
-            COL_BORDER_SUBTLE,
-        );
+        draw_line_h(buf, bw, bh, 0, TITLEBAR_H + TOOLBAR_H - 1, bw, COL_BORDER_SUBTLE);
         draw_line_v(
             buf,
             bw,
@@ -1032,6 +1232,9 @@ impl AppState {
         // 2. Render sections
         self.render_titlebar(buf, bw, bh);
         self.render_toolbar(buf, bw, bh);
+        if self.has_banner() {
+            self.render_protection_banner(buf, bw, bh);
+        }
         self.render_sidebar(buf, bw, bh);
         self.render_files(buf, bw, bh);
         if self.show_inspector {
@@ -1046,7 +1249,6 @@ impl AppState {
             self.render_modal(buf, bw, bh);
         }
 
-        // Subtle outer window rim
         stroke_rounded_rect(buf, bw, bh, 0, 0, bw, bh, 1, COL_BORDER_SUBTLE);
         self.dirty = false;
     }
@@ -1055,7 +1257,6 @@ impl AppState {
         draw_purple_files_logo(buf, bw, bh, 14, 13);
         font::draw_str(buf, bw, bh, 44, 15, b"Purple Files", COL_TEXT_PRIMARY);
 
-        // Navigation buttons (Back, Forward, Up, Refresh)
         let can_back = self.history_idx > 0;
         let can_fwd = self.history_idx + 1 < self.history_len;
         let can_up = self.cwd.as_bytes() != b"/";
@@ -1091,11 +1292,10 @@ impl AppState {
         );
 
         self.draw_nav_pill(buf, bw, bh, 254, 9, 26, 26, true);
-        font::draw_str(buf, bw, bh, 263, 15, b"R", COL_ACCENT_LIGHT);
+        draw_refresh_glyph(buf, bw, bh, 267, 22, COL_ACCENT_LIGHT);
 
-        // Path / Breadcrumb Bar
-        let path_x = 294;
-        let path_w = (bw - 88 - path_x).max(120);
+        let path_x = 288;
+        let path_w = (bw - 82 - path_x).max(120);
         let path_bg = if self.focus == FocusTarget::PathBar {
             argb(0xEE, 0x2B, 0x22, 0x47)
         } else {
@@ -1117,6 +1317,11 @@ impl AppState {
                 COL_BORDER_SUBTLE
             },
         );
+        let mut text_x = path_x + 10;
+        if self.zone().is_read_only() && self.focus != FocusTarget::PathBar {
+            draw_lock_glyph(buf, bw, bh, path_x + 8, 16, COL_PROTECT_AMBER);
+            text_x += 14;
+        }
         let display_path = if self.focus == FocusTarget::PathBar {
             self.path_input.as_bytes()
         } else {
@@ -1126,24 +1331,20 @@ impl AppState {
             buf,
             bw,
             bh,
-            path_x + 10,
+            text_x,
             15,
             display_path,
-            path_w - 20,
+            path_x + path_w - text_x - 8,
             COL_TEXT_PRIMARY,
         );
 
-        // Right-side macOS-style circular Close, Minimize, Maximize/Restore buttons
-        let cls_cx = bw - 20;
-        let max_cx = bw - 42;
-        let min_cx = bw - 64;
         draw_mac_window_buttons_right(
             buf,
             bw,
             bh,
-            min_cx,
-            max_cx,
-            cls_cx,
+            bw - 64,
+            bw - 42,
+            bw - 20,
             TITLEBAR_H / 2,
             self.hovered_win_btn,
             self.is_maximized,
@@ -1164,30 +1365,106 @@ impl AppState {
         let col = if enabled {
             COL_BG_SURFACE
         } else {
-            argb(0x70, 0x1E, 0x18, 0x33)
+            COL_BG_SURFACE_DIM
         };
         fill_rounded_rect(buf, bw, bh, x, y, w, h, 6, col);
         stroke_rounded_rect(buf, bw, bh, x, y, w, h, 6, COL_BORDER_SUBTLE);
     }
 
     fn render_toolbar(&self, buf: &mut [u32], bw: i32, bh: i32) {
-        let ty = TITLEBAR_H + 6;
-        self.draw_toolbar_btn(buf, bw, bh, 14, ty, 90, 28, b"+ Folder", false);
-        self.draw_toolbar_btn(buf, bw, bh, 112, ty, 80, 28, b"+ File", false);
-        self.draw_toolbar_btn(
+        let ty = TITLEBAR_H + 7;
+        let z = self.zone();
+        let can_mkdir = z.allows_dir_create();
+        let can_mkfile = z.allows_file_write(self.root_rw);
+        let can_paste = can_mkfile && self.clip_op != ClipOp::None;
+
+        self.draw_btn(buf, bw, bh, 12, ty, 82, 28, b"+ Folder", false, can_mkdir);
+        self.draw_btn(buf, bw, bh, 100, ty, 72, 28, b"+ File", false, can_mkfile);
+        self.draw_btn(
             buf,
             bw,
             bh,
-            200,
+            178,
             ty,
-            84,
+            66,
+            28,
+            b"Paste",
+            can_paste,
+            can_paste,
+        );
+        self.draw_btn(
+            buf,
+            bw,
+            bh,
+            250,
+            ty,
+            74,
             28,
             b"Inspect",
             self.show_inspector,
+            true,
         );
 
-        let search_w = 180;
+        let search_w = 156;
         let search_x = bw - search_w - 14;
+        let sort_x = search_x - 94;
+        let view_x = sort_x - 64;
+
+        // Zone policy pill if space permits
+        let pill_x = 332;
+        let pill_avail = view_x - pill_x - 8;
+        if pill_avail >= 112 {
+            let (badge_col, badge_bg) = match z {
+                ZonePolicy::SystemProtected => (COL_PROTECT_AMBER, argb(0x45, 0xF5, 0x9E, 0x0B)),
+                ZonePolicy::KernelVirtual => (COL_KERNEL_CYAN, argb(0x40, 0x38, 0xBD, 0xF8)),
+                ZonePolicy::RootImmutable => (COL_TEXT_SECONDARY, argb(0x40, 0x94, 0xA3, 0xB8)),
+                ZonePolicy::UserHome if !self.root_rw => (COL_PROTECT_AMBER, argb(0x35, 0xF5, 0x9E, 0x0B)),
+                _ => (COL_WRITABLE_GREEN, argb(0x38, 0x34, 0xD3, 0x99)),
+            };
+            let label = z.badge_text(self.root_rw);
+            let pill_w = (font::measure_str(label) + 30).min(pill_avail);
+            fill_rounded_rect(buf, bw, bh, pill_x, ty + 2, pill_w, 24, 6, badge_bg);
+            stroke_rounded_rect(buf, bw, bh, pill_x, ty + 2, pill_w, 24, 6, badge_col);
+            draw_shield_glyph(buf, bw, bh, pill_x + 7, ty + 10, badge_col);
+            font::draw_str_truncated(
+                buf,
+                bw,
+                bh,
+                pill_x + 21,
+                ty + 7,
+                label,
+                pill_w - 26,
+                badge_col,
+            );
+        }
+
+        // View toggle (Grid / List)
+        fill_rounded_rect(buf, bw, bh, view_x, ty, 58, 28, 6, COL_BG_SURFACE);
+        stroke_rounded_rect(buf, bw, bh, view_x, ty, 58, 28, 6, COL_BORDER_SUBTLE);
+        if self.view_mode == ViewMode::Grid {
+            fill_rounded_rect(buf, bw, bh, view_x + 2, ty + 2, 26, 24, 5, COL_ACCENT);
+        } else {
+            fill_rounded_rect(buf, bw, bh, view_x + 30, ty + 2, 26, 24, 5, COL_ACCENT);
+        }
+        draw_grid_glyph(buf, bw, bh, view_x + 15, ty + 14, COL_TEXT_PRIMARY);
+        draw_list_glyph(buf, bw, bh, view_x + 43, ty + 14, COL_TEXT_PRIMARY);
+
+        // Sort button + asc/desc arrow
+        let sort_label: &[u8] = match self.sort_by {
+            SortBy::Name => b"Name",
+            SortBy::Size => b"Size",
+            SortBy::Type => b"Type",
+        };
+        self.draw_btn(buf, bw, bh, sort_x, ty, 88, 28, b"", false, true);
+        font::draw_str(buf, bw, bh, sort_x + 12, ty + 7, sort_label, COL_TEXT_PRIMARY);
+        draw_line_v(buf, bw, bh, sort_x + 66, ty + 5, 18, COL_BORDER_SUBTLE);
+        if self.sort_asc {
+            draw_arrow_up(buf, bw, bh, sort_x + 77, ty + 14, COL_ACCENT_LIGHT);
+        } else {
+            draw_arrow_down(buf, bw, bh, sort_x + 77, ty + 14, COL_ACCENT_LIGHT);
+        }
+
+        // Search Box
         let s_bg = if self.focus == FocusTarget::SearchBar {
             argb(0xEE, 0x2B, 0x22, 0x47)
         } else {
@@ -1219,34 +1496,39 @@ impl AppState {
                 search_x + 10,
                 ty + 7,
                 self.search_input.as_bytes(),
-                search_w - 20,
+                search_w - 30,
                 COL_TEXT_PRIMARY,
             );
+            font::draw_str(buf, bw, bh, search_x + search_w - 16, ty + 7, b"x", COL_TEXT_MUTED);
         }
-
-        // Sort button
-        let sort_x = search_x - 92;
-        let sort_label: &[u8] = match self.sort_by {
-            SortBy::Name => b"Sort: Name",
-            SortBy::Size => b"Sort: Size",
-            SortBy::Type => b"Sort: Type",
-        };
-        self.draw_toolbar_btn(buf, bw, bh, sort_x, ty, 84, 28, sort_label, false);
-
-        // View toggle (Grid / List)
-        let view_x = sort_x - 66;
-        fill_rounded_rect(buf, bw, bh, view_x, ty, 58, 28, 6, COL_BG_SURFACE);
-        stroke_rounded_rect(buf, bw, bh, view_x, ty, 58, 28, 6, COL_BORDER_SUBTLE);
-        if self.view_mode == ViewMode::Grid {
-            fill_rounded_rect(buf, bw, bh, view_x + 2, ty + 2, 26, 24, 5, COL_ACCENT);
-        } else {
-            fill_rounded_rect(buf, bw, bh, view_x + 30, ty + 2, 26, 24, 5, COL_ACCENT);
-        }
-        draw_grid_glyph(buf, bw, bh, view_x + 15, ty + 14, COL_TEXT_PRIMARY);
-        draw_list_glyph(buf, bw, bh, view_x + 43, ty + 14, COL_TEXT_PRIMARY);
     }
 
-    fn draw_toolbar_btn(
+    fn render_protection_banner(&self, buf: &mut [u32], bw: i32, bh: i32) {
+        let by = TITLEBAR_H + TOOLBAR_H;
+        let bx = SIDEBAR_W;
+        let bwidth = bw - bx;
+        let z = self.zone();
+        let (accent, bg) = if z == ZonePolicy::KernelVirtual {
+            (COL_KERNEL_CYAN, argb(0x2A, 0x38, 0xBD, 0xF8))
+        } else {
+            (COL_PROTECT_AMBER, argb(0x2E, 0xF5, 0x9E, 0x0B))
+        };
+        fill_rect(buf, bw, bh, bx, by, bwidth, BANNER_H, bg);
+        draw_line_h(buf, bw, bh, bx, by + BANNER_H - 1, bwidth, COL_BORDER_SUBTLE);
+        draw_lock_glyph(buf, bw, bh, bx + 12, by + 8, accent);
+        font::draw_str_truncated(
+            buf,
+            bw,
+            bh,
+            bx + 28,
+            by + 6,
+            z.banner_text(self.root_rw),
+            bwidth - 40,
+            accent,
+        );
+    }
+
+    fn draw_btn(
         &self,
         buf: &mut [u32],
         bw: i32,
@@ -1257,89 +1539,122 @@ impl AppState {
         h: i32,
         label: &[u8],
         active: bool,
+        enabled: bool,
     ) {
-        let bg = if active { COL_BG_SELECTED } else { COL_BG_SURFACE };
+        let bg = if !enabled {
+            COL_BG_SURFACE_DIM
+        } else if active {
+            COL_BG_SELECTED
+        } else {
+            COL_BG_SURFACE
+        };
+        let border = if !enabled {
+            argb(0x22, 0xA7, 0x8B, 0xFA)
+        } else if active {
+            COL_BORDER_ACCENT
+        } else {
+            COL_BORDER_SUBTLE
+        };
         fill_rounded_rect(buf, bw, bh, x, y, w, h, 6, bg);
-        stroke_rounded_rect(
-            buf,
-            bw,
-            bh,
-            x,
-            y,
-            w,
-            h,
-            6,
-            if active { COL_BORDER_ACCENT } else { COL_BORDER_SUBTLE },
-        );
-        let tw = font::measure_str(label);
-        font::draw_str(
-            buf,
-            bw,
-            bh,
-            x + (w - tw) / 2,
-            y + 7,
-            label,
-            COL_TEXT_PRIMARY,
-        );
+        stroke_rounded_rect(buf, bw, bh, x, y, w, h, 6, border);
+        if !label.is_empty() {
+            let tw = font::measure_str(label);
+            let col = if enabled { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED };
+            font::draw_str(buf, bw, bh, x + (w - tw) / 2, y + 7, label, col);
+        }
     }
 
     fn render_sidebar(&self, buf: &mut [u32], bw: i32, bh: i32) {
         let top = TITLEBAR_H + TOOLBAR_H;
-        font::draw_str(buf, bw, bh, 16, top + 12, b"FAVORITES", COL_TEXT_MUTED);
+        font::draw_str(buf, bw, bh, 14, top + 10, b"PLACES", COL_TEXT_MUTED);
 
-        for (i, place) in PLACES.iter().enumerate() {
-            let py = top + 34 + (i as i32) * 34;
-            let active = self.cwd.as_bytes() == place.path;
-            if active {
-                fill_rounded_rect_vgrad(
-                    buf,
-                    bw,
-                    bh,
-                    10,
-                    py,
-                    SIDEBAR_W - 20,
-                    28,
-                    7,
-                    rgb(0x8B, 0x5C, 0xF6),
-                    rgb(0x6D, 0x28, 0xD9),
-                    false,
-                );
-            }
-            // Mini icon dot
-            fill_rounded_rect(
+        let p_start = top + 28;
+        for (i, place) in PERSONAL_PLACES.iter().enumerate() {
+            let py = p_start + (i as i32) * 30;
+            self.draw_sidebar_item(buf, bw, bh, py, place);
+        }
+
+        // Bottom Volume & AegisDetect Status Card
+        let card_y = bh - STATUSBAR_H - 50;
+        if card_y > p_start + 150 {
+            fill_rounded_rect(buf, bw, bh, 10, card_y, SIDEBAR_W - 20, 42, 8, COL_BG_SURFACE);
+            stroke_rounded_rect(buf, bw, bh, 10, card_y, SIDEBAR_W - 20, 42, 8, COL_BORDER_SUBTLE);
+            draw_shield_glyph(
                 buf,
                 bw,
                 bh,
-                20,
-                py + 9,
-                10,
-                10,
-                3,
-                if active { COL_TEXT_PRIMARY } else { COL_ACCENT_LIGHT },
+                18,
+                card_y + 9,
+                if self.root_rw { COL_WRITABLE_GREEN } else { COL_PROTECT_AMBER },
             );
             font::draw_str(
                 buf,
                 bw,
                 bh,
-                38,
-                py + 7,
-                place.label,
-                if active { COL_TEXT_PRIMARY } else { COL_TEXT_SECONDARY },
+                32,
+                card_y + 6,
+                if self.root_rw { b"PurpleFS: RW" } else { b"PurpleFS: RO" },
+                COL_TEXT_PRIMARY,
+            );
+            font::draw_str(buf, bw, bh, 18, card_y + 22, b"AegisDetect Active", COL_TEXT_MUTED);
+        }
+    }
+
+    fn draw_sidebar_item(&self, buf: &mut [u32], bw: i32, bh: i32, py: i32, place: &SidebarPlace) {
+        let active = self.cwd.as_bytes() == place.path;
+        if active {
+            fill_rounded_rect_vgrad(
+                buf,
+                bw,
+                bh,
+                10,
+                py,
+                SIDEBAR_W - 20,
+                24,
+                7,
+                rgb(0x8B, 0x5C, 0xF6),
+                rgb(0x6D, 0x28, 0xD9),
+                false,
             );
         }
-
-        // Bottom OS badge card
-        let card_y = bh - STATUSBAR_H - 58;
-        if card_y > top + 250 {
-            fill_rounded_rect(buf, bw, bh, 12, card_y, SIDEBAR_W - 24, 46, 8, COL_BG_SURFACE);
-            stroke_rounded_rect(buf, bw, bh, 12, card_y, SIDEBAR_W - 24, 46, 8, COL_BORDER_SUBTLE);
-            font::draw_str(buf, bw, bh, 22, card_y + 8, b"Purple OS VFS", COL_ACCENT_LIGHT);
-            font::draw_str(buf, bw, bh, 22, card_y + 24, b"AegisShell ABI", COL_TEXT_MUTED);
+        if place.protected {
+            draw_lock_glyph(
+                buf,
+                bw,
+                bh,
+                18,
+                py + 7,
+                if active { COL_TEXT_PRIMARY } else { COL_PROTECT_AMBER },
+            );
+        } else {
+            fill_rounded_rect(
+                buf,
+                bw,
+                bh,
+                19,
+                py + 8,
+                8,
+                8,
+                3,
+                if active { COL_TEXT_PRIMARY } else { COL_ACCENT_LIGHT },
+            );
         }
+        font::draw_str(
+            buf,
+            bw,
+            bh,
+            34,
+            py + 5,
+            place.label,
+            if active { COL_TEXT_PRIMARY } else { COL_TEXT_SECONDARY },
+        );
     }
 
     fn render_files(&self, buf: &mut [u32], bw: i32, bh: i32) {
         let (cx, cy, cw, ch) = self.content_rect();
+        let max_sc = self.max_scroll();
+        let usable_w = cw - if max_sc > 0 { SCROLLBAR_W } else { 0 };
+
         if self.view_count == 0 {
             let msg = if self.search_input.is_empty() {
                 b"This folder is empty" as &[u8]
@@ -1351,7 +1666,7 @@ impl AppState {
                 buf,
                 bw,
                 bh,
-                cx + (cw - tw) / 2,
+                cx + (usable_w - tw) / 2,
                 cy + ch / 2 - 8,
                 msg,
                 COL_TEXT_MUTED,
@@ -1365,19 +1680,22 @@ impl AppState {
                 let cell_w = 114;
                 let cell_h = 108;
                 let gap = 10;
-                let cols = ((cw - pad * 2 + gap) / (cell_w + gap)).max(1);
+                let cols = ((usable_w - pad * 2 + gap) / (cell_w + gap)).max(1);
 
                 for vi in 0..self.view_count {
                     let col = (vi as i32) % cols;
                     let row = (vi as i32) / cols;
                     let ix = cx + pad + col * (cell_w + gap);
                     let iy = cy + pad + row * (cell_h + gap) - self.scroll_y;
-                    if iy + cell_h < cy || iy >= cy + ch {
+                    if iy + cell_h <= cy || iy >= cy + ch {
                         continue;
                     }
                     let ent = &self.entries[self.view_indices[vi]];
                     let is_sel = self.selected == Some(vi);
                     let is_hov = self.hovered_item == Some(vi);
+                    let is_cut = self.clip_op == ClipOp::Cut
+                        && join_path(self.cwd.as_bytes(), ent.name.as_bytes()).as_bytes()
+                            == self.clip_path.as_bytes();
 
                     if is_sel {
                         fill_rounded_rect(buf, bw, bh, ix, iy, cell_w, cell_h, 10, COL_BG_SELECTED);
@@ -1414,6 +1732,17 @@ impl AppState {
                         );
                     }
 
+                    if ent.is_protected {
+                        draw_lock_glyph(
+                            buf,
+                            bw,
+                            bh,
+                            ix + cell_w - 16,
+                            iy + 8,
+                            if is_sel { COL_TEXT_PRIMARY } else { COL_PROTECT_AMBER },
+                        );
+                    }
+
                     let name = ent.name.as_bytes();
                     let tw = font::measure_str(name).min(cell_w - 12);
                     let tx = ix + (cell_w - tw) / 2;
@@ -1425,7 +1754,7 @@ impl AppState {
                         iy + 68,
                         name,
                         cell_w - 12,
-                        COL_TEXT_PRIMARY,
+                        if is_cut { COL_TEXT_MUTED } else { COL_TEXT_PRIMARY },
                     );
 
                     let sub = ent.size_label.as_bytes();
@@ -1442,17 +1771,17 @@ impl AppState {
                 }
             }
             ViewMode::List => {
-                // Column header
-                fill_rect(buf, bw, bh, cx, cy, cw, 26, argb(0xA0, 0x1E, 0x18, 0x33));
+                fill_rect(buf, bw, bh, cx, cy, usable_w, 26, argb(0xA0, 0x1E, 0x18, 0x33));
                 font::draw_str(buf, bw, bh, cx + 38, cy + 6, b"Name", COL_TEXT_MUTED);
-                font::draw_str(buf, bw, bh, cx + cw - 240, cy + 6, b"Type", COL_TEXT_MUTED);
-                font::draw_str(buf, bw, bh, cx + cw - 130, cy + 6, b"Size", COL_TEXT_MUTED);
-                draw_line_h(buf, bw, bh, cx, cy + 26, cw, COL_BORDER_SUBTLE);
+                font::draw_str(buf, bw, bh, cx + usable_w - 290, cy + 6, b"Perms", COL_TEXT_MUTED);
+                font::draw_str(buf, bw, bh, cx + usable_w - 195, cy + 6, b"Type", COL_TEXT_MUTED);
+                font::draw_str(buf, bw, bh, cx + usable_w - 92, cy + 6, b"Size", COL_TEXT_MUTED);
+                draw_line_h(buf, bw, bh, cx, cy + 26, usable_w, COL_BORDER_SUBTLE);
 
                 let row_h = 30;
                 for vi in 0..self.view_count {
                     let ry = cy + 28 + (vi as i32) * row_h - self.scroll_y;
-                    if ry + row_h < cy + 28 || ry >= cy + ch {
+                    if ry + row_h <= cy + 28 || ry >= cy + ch {
                         continue;
                     }
                     let ent = &self.entries[self.view_indices[vi]];
@@ -1460,7 +1789,7 @@ impl AppState {
                     let is_hov = self.hovered_item == Some(vi);
 
                     if is_sel {
-                        fill_rounded_rect(buf, bw, bh, cx + 6, ry + 1, cw - 12, row_h - 2, 6, COL_BG_SELECTED);
+                        fill_rounded_rect(buf, bw, bh, cx + 6, ry + 1, usable_w - 12, row_h - 2, 6, COL_BG_SELECTED);
                     } else if is_hov {
                         fill_rounded_rect(
                             buf,
@@ -1468,13 +1797,13 @@ impl AppState {
                             bh,
                             cx + 6,
                             ry + 1,
-                            cw - 12,
+                            usable_w - 12,
                             row_h - 2,
                             6,
                             COL_BG_SURFACE_HOVER,
                         );
                     } else if vi % 2 == 1 {
-                        fill_rect(buf, bw, bh, cx + 6, ry + 1, cw - 12, row_h - 2, argb(0x30, 0xFF, 0xFF, 0xFF));
+                        fill_rect(buf, bw, bh, cx + 6, ry + 1, usable_w - 12, row_h - 2, argb(0x28, 0xFF, 0xFF, 0xFF));
                     }
 
                     if ent.is_dir {
@@ -1483,6 +1812,7 @@ impl AppState {
                         draw_file_icon(buf, bw, bh, cx + 14, ry + 7, 16, ent.badge_color(), b"");
                     }
 
+                    let name_max = (usable_w - 340).max(80);
                     font::draw_str_truncated(
                         buf,
                         bw,
@@ -1490,14 +1820,26 @@ impl AppState {
                         cx + 38,
                         ry + 8,
                         ent.name.as_bytes(),
-                        cw - 290,
+                        name_max,
                         COL_TEXT_PRIMARY,
+                    );
+                    if ent.is_protected {
+                        draw_lock_glyph(buf, bw, bh, cx + usable_w - 306, ry + 9, COL_PROTECT_AMBER);
+                    }
+                    font::draw_str(
+                        buf,
+                        bw,
+                        bh,
+                        cx + usable_w - 290,
+                        ry + 8,
+                        ent.perms.as_bytes(),
+                        COL_TEXT_MUTED,
                     );
                     font::draw_str(
                         buf,
                         bw,
                         bh,
-                        cx + cw - 240,
+                        cx + usable_w - 195,
                         ry + 8,
                         ent.type_label(),
                         COL_TEXT_SECONDARY,
@@ -1506,7 +1848,7 @@ impl AppState {
                         buf,
                         bw,
                         bh,
-                        cx + cw - 130,
+                        cx + usable_w - 92,
                         ry + 8,
                         ent.size_label.as_bytes(),
                         COL_TEXT_SECONDARY,
@@ -1514,11 +1856,22 @@ impl AppState {
                 }
             }
         }
+
+        // Scrollbar track & thumb when content overflows
+        if max_sc > 0 {
+            let sx = cx + cw - SCROLLBAR_W + 2;
+            let track_h = (ch - 8).max(20);
+            let total_h = self.content_total_height(cw).max(ch);
+            let thumb_h = ((ch * track_h) / total_h).clamp(24, track_h);
+            let thumb_y = cy + 4 + ((self.scroll_y * (track_h - thumb_h)) / max_sc.max(1));
+            fill_rounded_rect(buf, bw, bh, sx, cy + 4, 6, track_h, 3, argb(0x40, 0x00, 0x00, 0x00));
+            fill_rounded_rect(buf, bw, bh, sx, thumb_y, 6, thumb_h, 3, COL_BORDER_ACCENT);
+        }
     }
 
     fn render_inspector(&self, buf: &mut [u32], bw: i32, bh: i32) {
         let ix = bw - INSPECTOR_W;
-        let iy = TITLEBAR_H + TOOLBAR_H;
+        let iy = TITLEBAR_H + TOOLBAR_H + if self.has_banner() { BANNER_H } else { 0 };
         let ih = bh - iy - STATUSBAR_H;
 
         fill_rect(buf, bw, bh, ix, iy, INSPECTOR_W, ih, COL_BG_SIDEBAR);
@@ -1526,14 +1879,14 @@ impl AppState {
 
         if let Some(ent) = self.selected_entry() {
             if ent.is_dir {
-                draw_folder_icon(buf, bw, bh, ix + (INSPECTOR_W - 48) / 2, iy + 18, 48, false);
+                draw_folder_icon(buf, bw, bh, ix + (INSPECTOR_W - 48) / 2, iy + 14, 48, false);
             } else {
                 draw_file_icon(
                     buf,
                     bw,
                     bh,
                     ix + (INSPECTOR_W - 48) / 2,
-                    iy + 18,
+                    iy + 14,
                     48,
                     ent.badge_color(),
                     ent.ext_bytes(),
@@ -1543,45 +1896,68 @@ impl AppState {
                 buf,
                 bw,
                 bh,
-                ix + 14,
-                iy + 76,
+                ix + 12,
+                iy + 70,
                 ent.name.as_bytes(),
-                INSPECTOR_W - 28,
+                INSPECTOR_W - 24,
                 COL_TEXT_PRIMARY,
             );
-            font::draw_str(buf, bw, bh, ix + 14, iy + 96, ent.type_label(), COL_ACCENT_LIGHT);
+            font::draw_str(buf, bw, bh, ix + 12, iy + 90, ent.type_label(), COL_ACCENT_LIGHT);
             font::draw_str(
                 buf,
                 bw,
                 bh,
-                ix + 120,
-                iy + 96,
+                ix + 130,
+                iy + 90,
                 ent.size_label.as_bytes(),
                 COL_TEXT_SECONDARY,
             );
-            font::draw_str(
-                buf,
-                bw,
-                bh,
-                ix + 14,
-                iy + 112,
-                ent.perms.as_bytes(),
-                COL_TEXT_MUTED,
-            );
 
-            // Quick action buttons
-            let by = iy + 132;
-            self.draw_toolbar_btn(buf, bw, bh, ix + 14, by, 50, 26, b"Ren", false);
-            self.draw_toolbar_btn(buf, bw, bh, ix + 70, by, 44, 26, b"Copy", false);
-            self.draw_toolbar_btn(buf, bw, bh, ix + 120, by, 40, 26, b"Cut", false);
-            self.draw_toolbar_btn(buf, bw, bh, ix + 166, by, 56, 26, b"Del", false);
+            let (policy_lbl, policy_col): (&[u8], u32) = if ent.is_protected {
+                (b"Protected (Immutable)", COL_PROTECT_AMBER)
+            } else if self.zone().allows_file_write(self.root_rw) {
+                (b"Writable User Item", COL_WRITABLE_GREEN)
+            } else {
+                (b"Read-Only Mount", COL_TEXT_SECONDARY)
+            };
+            if ent.is_protected {
+                draw_lock_glyph(buf, bw, bh, ix + 12, iy + 112, policy_col);
+                font::draw_str(buf, bw, bh, ix + 25, iy + 110, policy_lbl, policy_col);
+            } else {
+                font::draw_str(buf, bw, bh, ix + 12, iy + 110, policy_lbl, policy_col);
+            }
 
-            // Text preview box
-            if self.preview_len > 0 {
-                let py = by + 38;
-                let ph = ih - (py - iy) - 12;
-                if ph > 40 {
-                    fill_rounded_rect(buf, bw, bh, ix + 12, py, INSPECTOR_W - 24, ph, 8, COL_BG_SURFACE);
+            // Action Grid (2 clean rows of 3)
+            let can_mod = !ent.is_protected && self.zone().allows_file_write(self.root_rw);
+            let can_del = !ent.is_protected && (ent.is_dir || self.zone().allows_file_write(self.root_rw));
+            let can_copy = !ent.is_dir
+                && !self.cwd.as_bytes().starts_with(b"/dev")
+                && !self.cwd.as_bytes().starts_with(b"/System/Kernel");
+            let can_edit = self.selected_is_editable_text();
+            let open_lbl: &[u8] = if ent.is_dir {
+                b"Open"
+            } else if ent.kind == EntryKind::App && self.cwd.as_bytes() == b"/System/Applications" {
+                b"Launch"
+            } else {
+                b"Preview"
+            };
+
+            let by1 = iy + 138;
+            let by2 = iy + 170;
+            self.draw_btn(buf, bw, bh, ix + 12, by1, 74, 26, open_lbl, false, true);
+            self.draw_btn(buf, bw, bh, ix + 92, by1, 70, 26, b"Rename", false, can_mod);
+            self.draw_btn(buf, bw, bh, ix + 168, by1, 66, 26, b"Delete", false, can_del);
+
+            self.draw_btn(buf, bw, bh, ix + 12, by2, 74, 26, b"Copy", false, can_copy);
+            self.draw_btn(buf, bw, bh, ix + 92, by2, 70, 26, b"Cut", false, can_mod);
+            self.draw_btn(buf, bw, bh, ix + 168, by2, 66, 26, b"Edit", false, can_edit);
+
+            // Preview area
+            let py = by2 + 36;
+            let ph = ih - (py - iy) - 10;
+            if ph > 48 {
+                fill_rounded_rect(buf, bw, bh, ix + 10, py, INSPECTOR_W - 20, ph, 8, COL_BG_SURFACE);
+                if self.preview_len > 0 {
                     let mut line_y = py + 8;
                     let mut pos = 0;
                     let raw = &self.preview_buf[..self.preview_len];
@@ -1594,10 +1970,10 @@ impl AppState {
                             buf,
                             bw,
                             bh,
-                            ix + 20,
+                            ix + 18,
                             line_y,
                             &raw[start..pos],
-                            INSPECTOR_W - 40,
+                            INSPECTOR_W - 36,
                             COL_TEXT_SECONDARY,
                         );
                         line_y += 16;
@@ -1605,18 +1981,34 @@ impl AppState {
                             pos += 1;
                         }
                     }
+                } else {
+                    let hint: &[u8] = if ent.is_dir {
+                        b"Double-click to open"
+                    } else if ent.kind == EntryKind::App {
+                        b"Signed .apapplication bundle"
+                    } else if ent.kind == EntryKind::Driver {
+                        b"Signed .apdrv kernel driver"
+                    } else {
+                        b"No text preview available"
+                    };
+                    font::draw_str_truncated(
+                        buf,
+                        bw,
+                        bh,
+                        ix + 18,
+                        py + 14,
+                        hint,
+                        INSPECTOR_W - 36,
+                        COL_TEXT_MUTED,
+                    );
                 }
             }
         } else {
-            font::draw_str(
-                buf,
-                bw,
-                bh,
-                ix + 24,
-                iy + ih / 2 - 8,
-                b"Select an item",
-                COL_TEXT_MUTED,
-            );
+            font::draw_str(buf, bw, bh, ix + 24, iy + 24, b"Inspector", COL_TEXT_PRIMARY);
+            font::draw_str(buf, bw, bh, ix + 24, iy + 48, b"Select any file or", COL_TEXT_MUTED);
+            font::draw_str(buf, bw, bh, ix + 24, iy + 66, b"folder to view info,", COL_TEXT_MUTED);
+            font::draw_str(buf, bw, bh, ix + 24, iy + 84, b"security policy &", COL_TEXT_MUTED);
+            font::draw_str(buf, bw, bh, ix + 24, iy + 102, b"live text preview.", COL_TEXT_MUTED);
         }
     }
 
@@ -1625,8 +2017,9 @@ impl AppState {
         let mut count_str = StackStr::<24>::new();
         fs::push_u64(&mut count_str, self.view_count as u64);
         let _ = count_str.push_str(b" items");
-        font::draw_str(buf, bw, bh, 14, sy, count_str.as_bytes(), COL_TEXT_SECONDARY);
+        font::draw_str(buf, bw, bh, 12, sy, count_str.as_bytes(), COL_TEXT_SECONDARY);
 
+        let mut msg_x = 94;
         if self.clip_op != ClipOp::None {
             let mut clip = StackStr::<48>::new();
             let _ = clip.push_str(if self.clip_op == ClipOp::Copy {
@@ -1635,42 +2028,62 @@ impl AppState {
                 b"Cut: "
             });
             let _ = clip.push_str(self.clip_name.as_bytes());
-            font::draw_str_truncated(buf, bw, bh, 120, sy, clip.as_bytes(), 240, COL_ACCENT_LIGHT);
+            font::draw_str_truncated(buf, bw, bh, 92, sy, clip.as_bytes(), 160, COL_ACCENT_LIGHT);
+            msg_x = 260;
         }
 
+        let tone_col = match self.status_tone {
+            StatusTone::Info => COL_TEXT_MUTED,
+            StatusTone::Ok => COL_WRITABLE_GREEN,
+            StatusTone::Warn => COL_PROTECT_AMBER,
+            StatusTone::Err => COL_PROTECT_RED,
+        };
         let st = self.status_msg.as_bytes();
         let sw = font::measure_str(st);
-        font::draw_str(buf, bw, bh, (bw - sw - 14).max(120), sy, st, COL_TEXT_MUTED);
+        let max_w = (bw - msg_x - 14).max(80);
+        let draw_x = if sw <= max_w { bw - sw - 12 } else { msg_x };
+        font::draw_str_truncated(buf, bw, bh, draw_x, sy, st, max_w, tone_col);
     }
 
     fn render_context_menu(&self, buf: &mut [u32], bw: i32, bh: i32) {
-        let labels: [&[u8]; 8] = [
-            b"Open",
-            b"Rename",
-            b"Copy",
-            b"Cut",
-            b"Paste",
-            b"Delete",
-            b"New Folder",
-            b"New File",
+        let z = self.zone();
+        let can_write = z.allows_file_write(self.root_rw);
+        let can_mod_sel = !self.selected_is_protected() && can_write;
+        let can_del_sel = !self.selected_is_protected()
+            && self.selected_entry().is_some_and(|e| e.is_dir || can_write);
+
+        let items: [(&[u8], bool, bool); 9] = [
+            (b"Open / Launch", self.selected.is_some(), false),
+            (b"Edit Note", self.selected_is_editable_text(), false),
+            (b"Rename", can_mod_sel, false),
+            (b"Copy", self.selected.is_some() && !self.selected_entry().is_some_and(|e| e.is_dir), false),
+            (b"Cut", can_mod_sel, false),
+            (b"Paste", can_write && self.clip_op != ClipOp::None, false),
+            (b"Delete", can_del_sel, true),
+            (b"New Folder", z.allows_dir_create(), false),
+            (b"New File", can_write, false),
         ];
-        let mw = 158;
+
+        let mw = 170;
         let item_h = 26;
-        let mh = (labels.len() as i32) * item_h + 12;
-        fill_rounded_rect(buf, bw, bh, self.ctx_x, self.ctx_y, mw, mh, 8, argb(0xF2, 0x22, 0x1B, 0x38));
+        let mh = (items.len() as i32) * item_h + 12;
+        fill_rounded_rect(buf, bw, bh, self.ctx_x, self.ctx_y, mw, mh, 8, argb(0xF5, 0x22, 0x1B, 0x38));
         stroke_rounded_rect(buf, bw, bh, self.ctx_x, self.ctx_y, mw, mh, 8, COL_BORDER_ACCENT);
 
-        for (i, label) in labels.iter().enumerate() {
+        for (i, (label, enabled, danger)) in items.iter().enumerate() {
             let iy = self.ctx_y + 6 + (i as i32) * item_h;
-            if self.mouse_x >= self.ctx_x
+            if *enabled
+                && self.mouse_x >= self.ctx_x
                 && self.mouse_x <= self.ctx_x + mw
                 && self.mouse_y >= iy
                 && self.mouse_y < iy + item_h
             {
                 fill_rounded_rect(buf, bw, bh, self.ctx_x + 4, iy, mw - 8, item_h, 5, COL_BG_SELECTED);
             }
-            let col = if i == 5 {
-                rgb(0xFB, 0x71, 0x85)
+            let col = if !*enabled {
+                COL_TEXT_MUTED
+            } else if *danger {
+                COL_PROTECT_RED
             } else {
                 COL_TEXT_PRIMARY
             };
@@ -1679,19 +2092,23 @@ impl AppState {
     }
 
     fn render_modal(&self, buf: &mut [u32], bw: i32, bh: i32) {
-        fill_rect(buf, bw, bh, 0, 0, bw, bh, argb(0x88, 0x09, 0x06, 0x12));
-        let mw = 360;
-        let mh = 154;
+        fill_rect(buf, bw, bh, 0, 0, bw, bh, argb(0x90, 0x09, 0x06, 0x12));
+        let (mw, mh) = if self.modal == ModalKind::EditNote {
+            (440, 178)
+        } else {
+            (380, 158)
+        };
         let mx = (bw - mw) / 2;
         let my = (bh - mh) / 2;
 
-        fill_rounded_rect(buf, bw, bh, mx, my, mw, mh, 12, argb(0xF5, 0x22, 0x1B, 0x38));
+        fill_rounded_rect(buf, bw, bh, mx, my, mw, mh, 12, argb(0xF8, 0x22, 0x1B, 0x38));
         stroke_rounded_rect(buf, bw, bh, mx, my, mw, mh, 12, COL_BORDER_ACCENT);
 
         let title: &[u8] = match self.modal {
             ModalKind::NewFolder => b"Create New Folder",
             ModalKind::NewFile => b"Create New File",
             ModalKind::Rename => b"Rename Item",
+            ModalKind::EditNote => b"Edit Text Content",
             ModalKind::ConfirmDelete => b"Confirm Delete",
             ModalKind::None => b"",
         };
@@ -1715,28 +2132,43 @@ impl AppState {
                 bw,
                 bh,
                 mx + 18,
-                my + 74,
-                b"This action cannot be undone.",
+                my + 76,
+                b"This action permanently removes the item.",
                 COL_TEXT_SECONDARY,
             );
-            self.draw_toolbar_btn(buf, bw, bh, mx + mw - 184, my + mh - 42, 80, 28, b"Cancel", false);
+            self.draw_btn(buf, bw, bh, mx + mw - 184, my + mh - 42, 80, 28, b"Cancel", false, true);
             fill_rounded_rect(buf, bw, bh, mx + mw - 96, my + mh - 42, 80, 28, 6, rgb(0xE1, 0x1D, 0x48));
-            font::draw_str(buf, bw, bh, mx + mw - 80, my + mh - 35, b"Delete", COL_TEXT_PRIMARY);
+            font::draw_str(buf, bw, bh, mx + mw - 78, my + mh - 35, b"Delete", COL_TEXT_PRIMARY);
         } else {
-            fill_rounded_rect(buf, bw, bh, mx + 18, my + 52, mw - 36, 32, 7, COL_BG_CANVAS);
-            stroke_rounded_rect(buf, bw, bh, mx + 18, my + 52, mw - 36, 32, 7, COL_BORDER_ACCENT);
+            if self.modal == ModalKind::EditNote {
+                if let Some(ent) = self.selected_entry() {
+                    font::draw_str_truncated(
+                        buf,
+                        bw,
+                        bh,
+                        mx + 18,
+                        my + 40,
+                        ent.name.as_bytes(),
+                        mw - 36,
+                        COL_ACCENT_LIGHT,
+                    );
+                }
+            }
+            let box_y = if self.modal == ModalKind::EditNote { my + 64 } else { my + 52 };
+            fill_rounded_rect(buf, bw, bh, mx + 18, box_y, mw - 36, 34, 7, COL_BG_CANVAS);
+            stroke_rounded_rect(buf, bw, bh, mx + 18, box_y, mw - 36, 34, 7, COL_BORDER_ACCENT);
             font::draw_str_truncated(
                 buf,
                 bw,
                 bh,
                 mx + 28,
-                my + 61,
+                box_y + 10,
                 self.modal_input.as_bytes(),
                 mw - 56,
                 COL_TEXT_PRIMARY,
             );
-            self.draw_toolbar_btn(buf, bw, bh, mx + mw - 184, my + mh - 42, 80, 28, b"Cancel", false);
-            self.draw_toolbar_btn(buf, bw, bh, mx + mw - 96, my + mh - 42, 80, 28, b"Confirm", true);
+            self.draw_btn(buf, bw, bh, mx + mw - 184, my + mh - 42, 80, 28, b"Cancel", false, true);
+            self.draw_btn(buf, bw, bh, mx + mw - 96, my + mh - 42, 80, 28, b"Confirm", true, true);
         }
     }
 }

@@ -4,7 +4,7 @@
 - Repository: `IIT2011/PurpleOS-Aegis_64`
 - Branch: `Aegis_Purple`
 - Architecture: `x86_64-unknown-none` (`#![no_std]`, `#![no_main]`)
-- Verification Status: Kernel build, signed boot trust, dock/CSD desktop fixes, Inter font in Purple Files, and 15/15 positive + negative signature checks were verified on 2026-12-06. Older standalone scripts in Section 3 remain un-rerun or require disk attachments for `AegisDetect`.
+- Verification Status: Kernel build, xHCI USB HID keyboard (`usb-kbd`), IntelliMouse scroll wheel, native topbar without Finder/global menus, redesigned `Purple Files` with system-file guards, ported `purple-settings`, `scripts/test_gui_keyboard.py` (3/3), and `scripts/test_ring3_isolation.py` (17/17) verified on 2026-12-06. Older standalone scripts in Section 3 remain un-rerun or require disk attachments for `AegisDetect`.
 
 ---
 

@@ -1,0 +1,26 @@
+[package]
+name = "purple-settings"
+version = "1.0.0"
+edition = "2021"
+authors = ["Purple OS"]
+description = "Purple Settings — Native system settings with Live Aero glass and live telemetry"
+
+[[bin]]
+name = "purple-settings"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = false
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }

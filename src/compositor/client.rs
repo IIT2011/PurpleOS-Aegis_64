@@ -34,7 +34,7 @@ impl ClientEvents {
             self.close = true;
             return;
         }
-        if self.len > 0 && event[0] == EVENT_POINTER {
+        if self.len > 0 && event[0] == EVENT_POINTER && (event[3] >> 8) == 0 {
             let previous = (self.start + self.len - 1) % EVENTS;
             if self.buffer[previous][0] == EVENT_POINTER && self.buffer[previous][3] == event[3] {
                 self.buffer[previous] = event;
@@ -144,14 +144,14 @@ impl CompositorEngine {
         }
     }
 
-    pub(crate) fn client_pointer(&mut self, id: usize, x: i32, y: i32, buttons: u8) {
+    pub(crate) fn client_pointer(&mut self, id: usize, x: i32, y: i32, detail: u32) {
         if let Some(window) = self.get_window_mut(id) {
             let rect = window.client_rect();
             window.client_event([
                 EVENT_POINTER,
                 (x - rect.x) as u32,
                 (y - rect.y) as u32,
-                u32::from(buttons),
+                detail,
             ]);
         }
     }

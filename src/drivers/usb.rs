@@ -1,4 +1,4 @@
-//! Extensible Host Controller Interface (xHCI USB 3.0) & USB Subsystem for Aegis64.
+//! Extensible Host Controller Interface (xHCI USB 3.0) & USB HID Boot Keyboard driver for Aegis64.
 //!
 //! Derived from Linux Kernel reference implementation:
 //!   - `drivers/usb/host/xhci.h`
@@ -8,49 +8,56 @@
 //!   - eXtensible Host Controller Interface for Universal Serial Bus (xHCI) Rev 1.2
 
 use crate::drivers::dma::alloc_coherent;
+use crate::drivers::keyboard::{self, KBD_MOD_ALT, KBD_MOD_CTRL, KBD_MOD_SHIFT};
 use crate::sync::Spinlock;
 
 /* Capability Register Offsets */
-pub const XHCI_CAP_CAPLENGTH: usize = 0x00; /* Capability Register Length (8-bit) */
-pub const XHCI_CAP_HCIVERSION: usize = 0x02; /* Interface Version Number (16-bit) */
-pub const XHCI_CAP_HCSPARAMS1: usize = 0x04; /* Structural Parameters 1 (32-bit) */
-pub const XHCI_CAP_HCSPARAMS2: usize = 0x08; /* Structural Parameters 2 (32-bit) */
-pub const XHCI_CAP_HCSPARAMS3: usize = 0x0C; /* Structural Parameters 3 (32-bit) */
-pub const XHCI_CAP_HCCPARAMS1: usize = 0x10; /* Capability Parameters 1 (32-bit) */
-pub const XHCI_CAP_DBOFF: usize = 0x14; /* Doorbell Offset (32-bit) */
-pub const XHCI_CAP_RTSOFF: usize = 0x18; /* Runtime Register Space Offset (32-bit) */
+pub const XHCI_CAP_CAPLENGTH: usize = 0x00;
+pub const XHCI_CAP_HCIVERSION: usize = 0x02;
+pub const XHCI_CAP_HCSPARAMS1: usize = 0x04;
+pub const XHCI_CAP_HCSPARAMS2: usize = 0x08;
+pub const XHCI_CAP_HCSPARAMS3: usize = 0x0C;
+pub const XHCI_CAP_HCCPARAMS1: usize = 0x10;
+pub const XHCI_CAP_DBOFF: usize = 0x14;
+pub const XHCI_CAP_RTSOFF: usize = 0x18;
 
 /* Operational Register Offsets (relative to op_base) */
-pub const XHCI_OP_USBCMD: usize = 0x00; /* USB Command (32-bit) */
-pub const XHCI_OP_USBSTS: usize = 0x04; /* USB Status (32-bit) */
-pub const XHCI_OP_PAGESIZE: usize = 0x08; /* Page Size (32-bit) */
-pub const XHCI_OP_DNCTRL: usize = 0x14; /* Device Notification Control (32-bit) */
-pub const XHCI_OP_CRCR: usize = 0x18; /* Command Ring Control (64-bit) */
-pub const XHCI_OP_DCBAAP: usize = 0x30; /* Device Context Base Address Array Pointer (64-bit) */
-pub const XHCI_OP_CONFIG: usize = 0x38; /* Configure (32-bit) */
-pub const XHCI_OP_PORTS_BASE: usize = 0x400; /* Port Register Sets Base */
+pub const XHCI_OP_USBCMD: usize = 0x00;
+pub const XHCI_OP_USBSTS: usize = 0x04;
+pub const XHCI_OP_PAGESIZE: usize = 0x08;
+pub const XHCI_OP_DNCTRL: usize = 0x14;
+pub const XHCI_OP_CRCR: usize = 0x18;
+pub const XHCI_OP_DCBAAP: usize = 0x30;
+pub const XHCI_OP_CONFIG: usize = 0x38;
+pub const XHCI_OP_PORTS_BASE: usize = 0x400;
+
+/* Runtime Interrupter 0 Offsets (relative to rt_base + 0x20) */
+const XHCI_IR_IMAN: usize = 0x00;
+const XHCI_IR_ERSTSZ: usize = 0x08;
+const XHCI_IR_ERSTBA: usize = 0x10;
+const XHCI_IR_ERDP: usize = 0x18;
 
 /* USBCMD Register Bits */
-pub const XHCI_CMD_RS: u32 = 0x00000001; /* Run/Stop: 1=Run, 0=Stop */
-pub const XHCI_CMD_HCRST: u32 = 0x00000002; /* Host Controller Reset */
-pub const XHCI_CMD_INTE: u32 = 0x00000004; /* Interrupter Enable */
+pub const XHCI_CMD_RS: u32 = 0x00000001;
+pub const XHCI_CMD_HCRST: u32 = 0x00000002;
+pub const XHCI_CMD_INTE: u32 = 0x00000004;
 
 /* USBSTS Register Bits */
-pub const XHCI_STS_HCH: u32 = 0x00000001; /* HC Halted: 1=Halted, 0=Running */
-pub const XHCI_STS_HSE: u32 = 0x00000004; /* Host System Error */
-pub const XHCI_STS_EINT: u32 = 0x00000008; /* Event Interrupt */
-pub const XHCI_STS_PCD: u32 = 0x00000010; /* Port Change Detect */
-pub const XHCI_STS_CNR: u32 = 0x00000800; /* Controller Not Ready: 1=Not Ready, 0=Ready */
+pub const XHCI_STS_HCH: u32 = 0x00000001;
+pub const XHCI_STS_HSE: u32 = 0x00000004;
+pub const XHCI_STS_EINT: u32 = 0x00000008;
+pub const XHCI_STS_PCD: u32 = 0x00000010;
+pub const XHCI_STS_CNR: u32 = 0x00000800;
 
 /* PORTSC Register Bits */
-pub const XHCI_PORT_CCS: u32 = 0x00000001; /* Current Connect Status: 1=Connected */
-pub const XHCI_PORT_PED: u32 = 0x00000002; /* Port Enabled/Disabled */
-pub const XHCI_PORT_PR: u32 = 0x00000010; /* Port Reset */
-pub const XHCI_PORT_PLS_MASK: u32 = 0x000001E0; /* Port Link State */
-pub const XHCI_PORT_PP: u32 = 0x00000200; /* Port Power */
-pub const XHCI_PORT_SPEED_MASK: u32 = 0x00003C00; /* Port Speed */
+pub const XHCI_PORT_CCS: u32 = 0x00000001;
+pub const XHCI_PORT_PED: u32 = 0x00000002;
+pub const XHCI_PORT_PR: u32 = 0x00000010;
+pub const XHCI_PORT_PLS_MASK: u32 = 0x000001E0;
+pub const XHCI_PORT_PP: u32 = 0x00000200;
+pub const XHCI_PORT_SPEED_MASK: u32 = 0x00003C00;
 
-/* TRB (Transfer Request Block) Types */
+/* TRB Types */
 pub const TRB_TYPE_NORMAL: u32 = 1;
 pub const TRB_TYPE_SETUP_STAGE: u32 = 2;
 pub const TRB_TYPE_DATA_STAGE: u32 = 3;
@@ -60,8 +67,13 @@ pub const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 pub const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 pub const TRB_TYPE_ADDRESS_DEV: u32 = 11;
 pub const TRB_TYPE_CONFIG_EP: u32 = 12;
+pub const TRB_TYPE_EVAL_CTX: u32 = 13;
+pub const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
+pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 
 pub const COMMAND_RING_TRBS: usize = 64;
+const EVENT_RING_TRBS: usize = 64;
+const XFER_RING_TRBS: usize = 32;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Default)]
@@ -69,6 +81,96 @@ pub struct XhciTrb {
     pub param: u64,
     pub status: u32,
     pub control: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Copy, Clone, Default)]
+struct ErstEntry {
+    base: u64,
+    size: u32,
+    rsvd: u32,
+}
+
+#[derive(Copy, Clone)]
+struct TrbRing {
+    ptr: *mut XhciTrb,
+    phys: u64,
+    len: usize,
+    index: usize,
+    cycle: u8,
+}
+
+impl TrbRing {
+    const fn empty() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            phys: 0,
+            len: 0,
+            index: 0,
+            cycle: 1,
+        }
+    }
+
+    unsafe fn alloc(trbs: usize) -> Result<Self, &'static str> {
+        let bytes = trbs * core::mem::size_of::<XhciTrb>();
+        let (ptr, phys) = alloc_coherent(bytes).ok_or("Failed to alloc TRB ring")?;
+        let ptr = ptr as *mut XhciTrb;
+        let link = ptr.add(trbs - 1);
+        (*link).param = phys;
+        (*link).status = 0;
+        (*link).control = (TRB_TYPE_LINK << 10) | (1 << 1);
+        Ok(Self {
+            ptr,
+            phys,
+            len: trbs,
+            index: 0,
+            cycle: 1,
+        })
+    }
+
+    unsafe fn push(&mut self, param: u64, status: u32, control_no_cycle: u32) {
+        let trb = self.ptr.add(self.index);
+        (*trb).param = param;
+        (*trb).status = status;
+        (*trb).control = control_no_cycle | u32::from(self.cycle);
+        self.index += 1;
+        if self.index == self.len - 1 {
+            let link = self.ptr.add(self.index);
+            (*link).control = (TRB_TYPE_LINK << 10) | (1 << 1) | u32::from(self.cycle);
+            self.cycle ^= 1;
+            self.index = 0;
+        }
+    }
+}
+
+struct UsbKbdDevice {
+    active: bool,
+    slot_id: u8,
+    dci: u8,
+    mps: u16,
+    int_ring: TrbRing,
+    report_buf: *mut u8,
+    report_phys: u64,
+    prev_keys: [u8; 6],
+    repeat_key: u8,
+    repeat_tick: u64,
+}
+
+impl UsbKbdDevice {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            slot_id: 0,
+            dci: 0,
+            mps: 8,
+            int_ring: TrbRing::empty(),
+            report_buf: core::ptr::null_mut(),
+            report_phys: 0,
+            prev_keys: [0; 6],
+            repeat_key: 0,
+            repeat_tick: 0,
+        }
+    }
 }
 
 pub struct XhciController {
@@ -80,12 +182,15 @@ pub struct XhciController {
     pub max_slots: u8,
     pub max_ports: u8,
     pub active_ports: u8,
+    ctx_size: usize,
     dcbaa: *mut u64,
     dcbaa_phys: u64,
-    cmd_ring: *mut XhciTrb,
-    cmd_ring_phys: u64,
-    cmd_cycle: u8,
-    cmd_index: usize,
+    cmd_ring: TrbRing,
+    evt_ring: *mut XhciTrb,
+    evt_ring_phys: u64,
+    evt_index: usize,
+    evt_cycle: u8,
+    kbd: UsbKbdDevice,
 }
 
 unsafe impl Send for XhciController {}
@@ -102,31 +207,37 @@ impl XhciController {
             max_slots: 0,
             max_ports: 0,
             active_ports: 0,
+            ctx_size: 32,
             dcbaa: core::ptr::null_mut(),
             dcbaa_phys: 0,
-            cmd_ring: core::ptr::null_mut(),
-            cmd_ring_phys: 0,
-            cmd_cycle: 1,
-            cmd_index: 0,
+            cmd_ring: TrbRing::empty(),
+            evt_ring: core::ptr::null_mut(),
+            evt_ring_phys: 0,
+            evt_index: 0,
+            evt_cycle: 1,
+            kbd: UsbKbdDevice::empty(),
         }
     }
 
     #[inline(always)]
     unsafe fn read_op32(&self, reg: usize) -> u32 {
-        let ptr = (self.op_base + reg) as *const u32;
-        core::ptr::read_volatile(ptr)
+        core::ptr::read_volatile((self.op_base + reg) as *const u32)
     }
 
     #[inline(always)]
     unsafe fn write_op32(&self, reg: usize, val: u32) {
-        let ptr = (self.op_base + reg) as *mut u32;
-        core::ptr::write_volatile(ptr, val);
+        core::ptr::write_volatile((self.op_base + reg) as *mut u32, val);
     }
 
     #[inline(always)]
     unsafe fn write_op64(&self, reg: usize, val: u64) {
-        let ptr = (self.op_base + reg) as *mut u64;
-        core::ptr::write_volatile(ptr, val);
+        core::ptr::write_volatile((self.op_base + reg) as *mut u64, val);
+    }
+
+    #[inline(always)]
+    unsafe fn ring_doorbell(&self, slot: u8, target: u32) {
+        let ptr = (self.db_base + (slot as usize) * 4) as *mut u32;
+        core::ptr::write_volatile(ptr, target);
     }
 
     pub fn init_hw(&mut self, bar0: u64) -> Result<(), &'static str> {
@@ -144,14 +255,17 @@ impl XhciController {
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_RTSOFF) as *const u32) as usize;
             self.rt_base = self.cap_base + rtsoff;
 
-            // Read structural parameters
             let hcsparams1 =
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_HCSPARAMS1) as *const u32);
-            self.max_slots = (hcsparams1 & 0xFF) as u8;
+            self.max_slots = ((hcsparams1 & 0xFF) as u8).min(64);
             self.max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
 
+            let hccparams1 =
+                core::ptr::read_volatile((self.cap_base + XHCI_CAP_HCCPARAMS1) as *const u32);
+            self.ctx_size = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
+
             // 1. Wait until Controller is Ready (CNR == 0)
-            let mut timeout = 20000;
+            let mut timeout = 50_000;
             while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0 && timeout > 0 {
                 core::hint::spin_loop();
                 timeout -= 1;
@@ -160,7 +274,7 @@ impl XhciController {
             // 2. Halt the controller (RS = 0)
             let cmd = self.read_op32(XHCI_OP_USBCMD);
             self.write_op32(XHCI_OP_USBCMD, cmd & !XHCI_CMD_RS);
-            timeout = 20000;
+            timeout = 50_000;
             while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0 && timeout > 0 {
                 core::hint::spin_loop();
                 timeout -= 1;
@@ -168,7 +282,7 @@ impl XhciController {
 
             // 3. Reset the controller (HCRST = 1)
             self.write_op32(XHCI_OP_USBCMD, XHCI_CMD_HCRST);
-            timeout = 50000;
+            timeout = 100_000;
             while ((self.read_op32(XHCI_OP_USBCMD) & XHCI_CMD_HCRST) != 0
                 || (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0)
                 && timeout > 0
@@ -178,99 +292,590 @@ impl XhciController {
             }
 
             // 4. Configure Max Slots Enabled
-            self.write_op32(XHCI_OP_CONFIG, self.max_slots as u32);
+            self.write_op32(XHCI_OP_CONFIG, u32::from(self.max_slots));
 
-            // 5. Allocate DCBAA (Device Context Base Address Array, (max_slots + 1) * 8 bytes)
+            // 5. Allocate DCBAA
             let dcbaa_size = ((self.max_slots as usize + 1) * 8 + 4095) & !4095;
             let (dcbaa_ptr, dcbaa_phys) =
                 alloc_coherent(dcbaa_size).ok_or("Failed to alloc DCBAA")?;
             self.dcbaa = dcbaa_ptr as *mut u64;
             self.dcbaa_phys = dcbaa_phys;
-            core::ptr::write_bytes(dcbaa_ptr, 0, dcbaa_size);
             self.write_op64(XHCI_OP_DCBAAP, dcbaa_phys);
 
-            // 6. Allocate Command Ring TRBs
-            let cmd_size = COMMAND_RING_TRBS * core::mem::size_of::<XhciTrb>();
-            let (cmd_ptr, cmd_phys) = alloc_coherent(cmd_size).ok_or("Failed to alloc Cmd Ring")?;
-            self.cmd_ring = cmd_ptr as *mut XhciTrb;
-            self.cmd_ring_phys = cmd_phys;
-            core::ptr::write_bytes(cmd_ptr, 0, cmd_size);
+            // 6. Allocate Command Ring
+            self.cmd_ring = TrbRing::alloc(COMMAND_RING_TRBS)?;
+            self.write_op64(XHCI_OP_CRCR, self.cmd_ring.phys | u64::from(self.cmd_ring.cycle));
 
-            // Setup Link TRB at the end of command ring to loop back to start
-            let link_trb = self.cmd_ring.add(COMMAND_RING_TRBS - 1);
-            (*link_trb).param = cmd_phys;
-            // Type = LINK (6), Toggle Cycle (TC) = bit 1
-            (*link_trb).control = (TRB_TYPE_LINK << 10) | (1 << 1);
+            // 7. Allocate Event Ring & ERST for Interrupter 0
+            let evt_bytes = EVENT_RING_TRBS * core::mem::size_of::<XhciTrb>();
+            let (evt_ptr, evt_phys) =
+                alloc_coherent(evt_bytes).ok_or("Failed to alloc Event Ring")?;
+            self.evt_ring = evt_ptr as *mut XhciTrb;
+            self.evt_ring_phys = evt_phys;
+            self.evt_index = 0;
+            self.evt_cycle = 1;
 
-            // Write Command Ring Control Register (Base + Cycle Bit = 1)
-            self.cmd_cycle = 1;
-            self.cmd_index = 0;
-            self.write_op64(XHCI_OP_CRCR, cmd_phys | (self.cmd_cycle as u64));
+            let (erst_ptr, erst_phys) =
+                alloc_coherent(core::mem::size_of::<ErstEntry>()).ok_or("Failed to alloc ERST")?;
+            let erst = erst_ptr as *mut ErstEntry;
+            (*erst).base = evt_phys;
+            (*erst).size = EVENT_RING_TRBS as u32;
+            (*erst).rsvd = 0;
 
-            // 7. Start the Host Controller (RS = 1)
+            let ir0 = self.rt_base + 0x20;
+            core::ptr::write_volatile((ir0 + XHCI_IR_IMAN) as *mut u32, 0x3);
+            core::ptr::write_volatile((ir0 + XHCI_IR_ERSTSZ) as *mut u32, 1);
+            core::ptr::write_volatile((ir0 + XHCI_IR_ERDP) as *mut u64, evt_phys | (1 << 3));
+            core::ptr::write_volatile((ir0 + XHCI_IR_ERSTBA) as *mut u64, erst_phys);
+
+            // 8. Start the Host Controller (RS = 1)
             let current_cmd = self.read_op32(XHCI_OP_USBCMD);
             self.write_op32(XHCI_OP_USBCMD, current_cmd | XHCI_CMD_RS);
-            timeout = 20000;
+            timeout = 50_000;
             while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0 && timeout > 0 {
                 core::hint::spin_loop();
                 timeout -= 1;
             }
 
-            // 8. Poll Ports for Connected Devices
+            self.is_ready = true;
+
+            // 9. Count active ports and enumerate any connected USB HID Boot Keyboard
             self.active_ports = 0;
             for p in 0..self.max_ports {
                 let port_reg = self.op_base + XHCI_OP_PORTS_BASE + (p as usize * 0x10);
                 let portsc = core::ptr::read_volatile(port_reg as *const u32);
                 if (portsc & XHCI_PORT_CCS) != 0 {
                     self.active_ports += 1;
+                    if !self.kbd.active {
+                        let _ = self.probe_port_for_keyboard(p);
+                    }
                 }
             }
         }
 
-        self.is_ready = true;
         Ok(())
     }
 
-    /// Enqueue a command TRB and ring doorbell 0
+    unsafe fn pop_event(&mut self) -> Option<XhciTrb> {
+        if self.evt_ring.is_null() {
+            return None;
+        }
+        let trb = core::ptr::read_volatile(self.evt_ring.add(self.evt_index));
+        if (trb.control & 1) as u8 != self.evt_cycle {
+            return None;
+        }
+        self.evt_index += 1;
+        if self.evt_index == EVENT_RING_TRBS {
+            self.evt_index = 0;
+            self.evt_cycle ^= 1;
+        }
+        let next_erdp = self.evt_ring_phys + (self.evt_index * core::mem::size_of::<XhciTrb>()) as u64;
+        let ir0 = self.rt_base + 0x20;
+        core::ptr::write_volatile((ir0 + XHCI_IR_ERDP) as *mut u64, next_erdp | (1 << 3));
+        Some(trb)
+    }
+
+    unsafe fn wait_for_event(&mut self, expected_type: u32) -> Result<XhciTrb, &'static str> {
+        for _ in 0..400_000 {
+            if let Some(ev) = self.pop_event() {
+                let ev_type = (ev.control >> 10) & 0x3F;
+                if ev_type == expected_type {
+                    let cc = (ev.status >> 24) & 0xFF;
+                    if cc == 1 || cc == 13 {
+                        return Ok(ev);
+                    }
+                    return Err("xHCI completion error");
+                }
+            }
+            core::hint::spin_loop();
+        }
+        Err("xHCI event timeout")
+    }
+
+    /// Enqueue a command TRB and ring doorbell 0.
     pub fn send_command(
         &mut self,
         param: u64,
         status: u32,
         control: u32,
     ) -> Result<(), &'static str> {
-        if !self.is_ready || self.cmd_ring.is_null() {
+        if !self.is_ready || self.cmd_ring.ptr.is_null() {
             return Err("xHCI not ready");
         }
-
         unsafe {
-            let trb = self.cmd_ring.add(self.cmd_index);
-            (*trb).param = param;
-            (*trb).status = status;
-            // Insert cycle bit
-            (*trb).control = control | (self.cmd_cycle as u32);
+            self.cmd_ring.push(param, status, control);
+            self.ring_doorbell(0, 0);
+        }
+        Ok(())
+    }
 
-            self.cmd_index += 1;
-            if self.cmd_index == (COMMAND_RING_TRBS - 1) {
-                // Link TRB hit
-                let link_trb = self.cmd_ring.add(self.cmd_index);
-                (*link_trb).control ^= 1; // Toggle cycle
-                self.cmd_cycle ^= 1;
-                self.cmd_index = 0;
-            }
+    unsafe fn exec_command(&mut self, param: u64, status: u32, control: u32) -> Result<XhciTrb, &'static str> {
+        self.cmd_ring.push(param, status, control);
+        self.ring_doorbell(0, 0);
+        self.wait_for_event(TRB_TYPE_CMD_COMPLETION)
+    }
 
-            // Ring Doorbell 0 (Host Controller Command)
-            let db0 = self.db_base as *mut u32;
-            core::ptr::write_volatile(db0, 0);
+    unsafe fn control_transfer(
+        &mut self,
+        slot_id: u8,
+        ep0: &mut TrbRing,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        w_length: u16,
+        data_phys: u64,
+    ) -> Result<(), &'static str> {
+        let setup_packet: u64 = u64::from(bm_request_type)
+            | (u64::from(b_request) << 8)
+            | (u64::from(w_value) << 16)
+            | (u64::from(w_index) << 32)
+            | (u64::from(w_length) << 48);
+
+        let dir_in = (bm_request_type & 0x80) != 0;
+        let trt = if w_length == 0 {
+            0u32
+        } else if dir_in {
+            3u32
+        } else {
+            2u32
+        };
+
+        ep0.push(
+            setup_packet,
+            8,
+            (trt << 16) | (TRB_TYPE_SETUP_STAGE << 10) | (1 << 6),
+        );
+
+        if w_length > 0 {
+            let data_dir = if dir_in { 1u32 << 16 } else { 0u32 };
+            ep0.push(
+                data_phys,
+                u32::from(w_length),
+                data_dir | (TRB_TYPE_DATA_STAGE << 10),
+            );
         }
 
+        let status_dir = if w_length == 0 || !dir_in { 1u32 << 16 } else { 0u32 };
+        ep0.push(
+            0,
+            0,
+            status_dir | (TRB_TYPE_STATUS_STAGE << 10) | (1 << 5),
+        );
+
+        self.ring_doorbell(slot_id, 1);
+        let ev = self.wait_for_event(TRB_TYPE_TRANSFER_EVENT)?;
+        if ((ev.control >> 24) & 0xFF) as u8 != slot_id {
+            return Err("Unexpected slot transfer completion");
+        }
         Ok(())
+    }
+
+    unsafe fn probe_port_for_keyboard(&mut self, port_idx: u8) -> Result<(), &'static str> {
+        let port_reg = self.op_base + XHCI_OP_PORTS_BASE + (port_idx as usize * 0x10);
+        let mut portsc = core::ptr::read_volatile(port_reg as *const u32);
+        if (portsc & XHCI_PORT_CCS) == 0 {
+            return Err("No device");
+        }
+
+        // Reset port if not already enabled
+        if (portsc & XHCI_PORT_PED) == 0 {
+            let reset_val = (portsc & XHCI_PORT_PP) | XHCI_PORT_PR;
+            core::ptr::write_volatile(port_reg as *mut u32, reset_val);
+            for _ in 0..200_000 {
+                portsc = core::ptr::read_volatile(port_reg as *const u32);
+                if (portsc & XHCI_PORT_PR) == 0 && (portsc & XHCI_PORT_PED) != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        portsc = core::ptr::read_volatile(port_reg as *const u32);
+        if (portsc & XHCI_PORT_PED) == 0 {
+            return Err("Port failed to enable");
+        }
+
+        let speed = (portsc & XHCI_PORT_SPEED_MASK) >> 10;
+        let port_num = u32::from(port_idx) + 1;
+
+        // 1. Enable Slot
+        let slot_ev = self.exec_command(0, 0, TRB_TYPE_ENABLE_SLOT << 10)?;
+        let slot_id = ((slot_ev.control >> 24) & 0xFF) as u8;
+        if slot_id == 0 || slot_id > self.max_slots {
+            return Err("Invalid slot ID");
+        }
+
+        // 2. Allocate Output & Input Device Contexts + EP0 Ring
+        let (out_ctx_ptr, out_ctx_phys) =
+            alloc_coherent(32 * self.ctx_size).ok_or("Failed to alloc out ctx")?;
+        core::ptr::write_volatile(self.dcbaa.add(slot_id as usize), out_ctx_phys);
+
+        let (in_ctx_ptr, in_ctx_phys) =
+            alloc_coherent(33 * self.ctx_size).ok_or("Failed to alloc in ctx")?;
+        let mut ep0 = TrbRing::alloc(XFER_RING_TRBS)?;
+
+        let ep0_mps: u16 = match speed {
+            1 | 2 => 8, // Low/Full-Speed: safe 8-byte initial MPS before DevDesc read
+            3 => 64,    // High-Speed
+            _ => 512,   // SuperSpeed
+        };
+
+        let icc = in_ctx_ptr as *mut u32;
+        *icc.add(1) = (1 << 0) | (1 << 1); // Add Slot + EP0
+
+        let slot_ctx = in_ctx_ptr.add(self.ctx_size) as *mut u32;
+        *slot_ctx.add(0) = (1 << 27) | (speed << 20); // Context Entries = 1, Speed
+        *slot_ctx.add(1) = port_num << 16; // Root Hub Port Number
+
+        let ep0_ctx = in_ctx_ptr.add(2 * self.ctx_size) as *mut u32;
+        *ep0_ctx.add(1) = (u32::from(ep0_mps) << 16) | (4 << 3) | (3 << 1); // Control EP, CErr=3
+        core::ptr::write_unaligned(ep0_ctx.add(2) as *mut u64, ep0.phys | 1);
+        *ep0_ctx.add(4) = 8; // Average TRB length
+
+        // 3. Address Device
+        self.exec_command(
+            in_ctx_phys,
+            0,
+            (u32::from(slot_id) << 24) | (TRB_TYPE_ADDRESS_DEV << 10),
+        )?;
+
+        // 4. Read Device Descriptor (first 8 bytes) to refine EP0 MPS if Full-Speed uses 64
+        let (dma_ptr, dma_phys) = alloc_coherent(512).ok_or("Failed to alloc USB desc buf")?;
+        self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0100, 0, 8, dma_phys)?;
+        let dev_mps = u16::from(*dma_ptr.add(7));
+        if dev_mps != 0 && dev_mps != ep0_mps {
+            core::ptr::write_bytes(in_ctx_ptr, 0, 33 * self.ctx_size);
+            *icc.add(1) = 1 << 1;
+            let ep0_eval = in_ctx_ptr.add(2 * self.ctx_size) as *mut u32;
+            *ep0_eval.add(1) = (u32::from(dev_mps) << 16) | (4 << 3) | (3 << 1);
+            core::ptr::write_unaligned(ep0_eval.add(2) as *mut u64, ep0.phys | 1);
+            *ep0_eval.add(4) = 8;
+            let _ = self.exec_command(
+                in_ctx_phys,
+                0,
+                (u32::from(slot_id) << 24) | (TRB_TYPE_EVAL_CTX << 10),
+            );
+        }
+
+        // 5. Read Configuration Descriptor header + full payload
+        self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0200, 0, 9, dma_phys)?;
+        let total_len = u16::from_le_bytes([*dma_ptr.add(2), *dma_ptr.add(3)]).clamp(9, 256);
+        self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0200, 0, total_len, dma_phys)?;
+        let cfg = core::slice::from_raw_parts(dma_ptr, usize::from(total_len));
+        let config_val = u16::from(*cfg.get(5).unwrap_or(&1));
+
+        // Locate HID Boot Keyboard interface + Interrupt IN endpoint
+        let mut off = usize::from(*cfg.first().unwrap_or(&9));
+        let mut matched_iface: Option<u8> = None;
+        let mut found_ep: Option<(u8, u8, u16)> = None;
+        while off + 2 <= cfg.len() {
+            let dlen = usize::from(cfg[off]);
+            if dlen < 2 || off + dlen > cfg.len() {
+                break;
+            }
+            let dtype = cfg[off + 1];
+            if dtype == 4 && dlen >= 9 {
+                let is_boot_kbd = cfg[off + 5] == 3 && cfg[off + 6] == 1 && cfg[off + 7] == 1;
+                matched_iface = if is_boot_kbd { Some(cfg[off + 2]) } else { None };
+            } else if dtype == 5 && dlen >= 7 {
+                if let Some(iface_num) = matched_iface {
+                    let ep_addr = cfg[off + 2];
+                    let ep_attr = cfg[off + 3];
+                    if (ep_addr & 0x80) != 0 && (ep_attr & 0x03) == 3 {
+                        let mps = u16::from_le_bytes([cfg[off + 4], cfg[off + 5]]) & 0x07FF;
+                        found_ep = Some((iface_num, ep_addr, mps.max(8)));
+                        break;
+                    }
+                }
+            }
+            off += dlen;
+        }
+
+        let Some((iface_num, ep_addr, ep_mps)) = found_ep else {
+            return Err("Not a USB HID Boot Keyboard");
+        };
+
+        // 6. Set Configuration, Boot Protocol (0), and Idle (0)
+        self.control_transfer(slot_id, &mut ep0, 0x00, 9, config_val, 0, 0, 0)?;
+        self.control_transfer(
+            slot_id,
+            &mut ep0,
+            0x21,
+            0x0B,
+            0,
+            u16::from(iface_num),
+            0,
+            0,
+        )?;
+        let _ = self.control_transfer(
+            slot_id,
+            &mut ep0,
+            0x21,
+            0x0A,
+            0,
+            u16::from(iface_num),
+            0,
+            0,
+        );
+
+        // 7. Configure Interrupt IN endpoint
+        let ep_num = ep_addr & 0x0F;
+        if ep_num == 0 || ep_num > 15 {
+            return Err("Invalid endpoint number");
+        }
+        let dci = ep_num * 2 + 1;
+        let int_ring = TrbRing::alloc(XFER_RING_TRBS)?;
+        let (report_buf, report_phys) =
+            alloc_coherent(64).ok_or("Failed to alloc HID report buf")?;
+
+        core::ptr::write_bytes(in_ctx_ptr, 0, 33 * self.ctx_size);
+        *icc.add(1) = (1 << 0) | (1 << u32::from(dci));
+
+        // Copy Slot Context from Output Context and update Context Entries
+        core::ptr::copy_nonoverlapping(out_ctx_ptr, in_ctx_ptr.add(self.ctx_size), self.ctx_size);
+        let new_slot = in_ctx_ptr.add(self.ctx_size) as *mut u32;
+        *new_slot.add(0) = (*new_slot.add(0) & !(0x1F << 27)) | (u32::from(dci) << 27);
+
+        let ep_ctx = in_ctx_ptr.add((usize::from(dci) + 1) * self.ctx_size) as *mut u32;
+        *ep_ctx.add(0) = 6 << 16; // Interval = 6 (8ms FS / 4ms HS)
+        *ep_ctx.add(1) = (u32::from(ep_mps) << 16) | (7 << 3) | (3 << 1); // Interrupt IN, CErr=3
+        core::ptr::write_unaligned(ep_ctx.add(2) as *mut u64, int_ring.phys | 1);
+        *ep_ctx.add(4) = 8 | (u32::from(ep_mps) << 16);
+
+        self.exec_command(
+            in_ctx_phys,
+            0,
+            (u32::from(slot_id) << 24) | (TRB_TYPE_CONFIG_EP << 10),
+        )?;
+
+        self.kbd = UsbKbdDevice {
+            active: true,
+            slot_id,
+            dci,
+            mps: ep_mps,
+            int_ring,
+            report_buf,
+            report_phys,
+            prev_keys: [0; 6],
+            repeat_key: 0,
+            repeat_tick: 0,
+        };
+        self.queue_kbd_transfer();
+
+        crate::drivers::serial::print("USB: HID Boot Keyboard ready on xHCI Slot ");
+        crate::drivers::serial::print_u64(u64::from(slot_id));
+        crate::drivers::serial::print(" (Port ");
+        crate::drivers::serial::print_u64(u64::from(port_num));
+        crate::drivers::serial::println(")");
+        Ok(())
+    }
+
+    unsafe fn queue_kbd_transfer(&mut self) {
+        if !self.kbd.active {
+            return;
+        }
+        let phys = self.kbd.report_phys;
+        let len = u32::from(self.kbd.mps.min(8));
+        self.kbd.int_ring.push(
+            phys,
+            len,
+            (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+        );
+        self.ring_doorbell(self.kbd.slot_id, u32::from(self.kbd.dci));
+    }
+
+    fn poll_keyboard_events(&mut self) {
+        if !self.is_ready || !self.kbd.active {
+            return;
+        }
+        unsafe {
+            let mut processed = 0usize;
+            while processed < 16 {
+                let Some(ev) = self.pop_event() else {
+                    break;
+                };
+                processed += 1;
+                let ev_type = (ev.control >> 10) & 0x3F;
+                if ev_type != TRB_TYPE_TRANSFER_EVENT {
+                    continue;
+                }
+                let slot = ((ev.control >> 24) & 0xFF) as u8;
+                let ep = ((ev.control >> 16) & 0x1F) as u8;
+                if slot != self.kbd.slot_id || ep != self.kbd.dci {
+                    continue;
+                }
+                let cc = (ev.status >> 24) & 0xFF;
+                if cc == 1 || cc == 13 {
+                    let report = core::slice::from_raw_parts(self.kbd.report_buf, 8);
+                    self.process_hid_report(report);
+                }
+                self.queue_kbd_transfer();
+            }
+        }
+    }
+
+    fn process_hid_report(&mut self, report: &[u8]) {
+        if report.len() < 8 {
+            return;
+        }
+        let mod_byte = report[0];
+        let mut modifiers = 0u8;
+        if (mod_byte & 0x22) != 0 {
+            modifiers |= KBD_MOD_SHIFT;
+        }
+        if (mod_byte & 0x11) != 0 {
+            modifiers |= KBD_MOD_CTRL;
+        }
+        if (mod_byte & 0x44) != 0 {
+            modifiers |= KBD_MOD_ALT;
+        }
+
+        let keys: [u8; 6] = report[2..8].try_into().unwrap_or([0; 6]);
+        let caps_pressed = keys.contains(&0x39) && !self.kbd.prev_keys.contains(&0x39);
+        if caps_pressed {
+            keyboard::toggle_usb_caps();
+        }
+        let caps = keyboard::caps_lock_active();
+        let now = crate::drivers::pit::get_ticks();
+
+        // Sync modifier state even if no printable key is held
+        keyboard::inject_usb_input(&[], modifiers);
+
+        for &kc in &keys {
+            if kc < 4 || kc == 0x39 {
+                continue;
+            }
+            let is_new = !self.kbd.prev_keys.contains(&kc);
+            let should_emit = if is_new {
+                self.kbd.repeat_key = kc;
+                self.kbd.repeat_tick = now;
+                true
+            } else if kc == self.kbd.repeat_key && now.saturating_sub(self.kbd.repeat_tick) >= 40 {
+                self.kbd.repeat_tick = now.saturating_sub(34);
+                true
+            } else {
+                false
+            };
+            if should_emit {
+                let seq = hid_usage_to_bytes(kc, modifiers, caps);
+                if !seq.is_empty() {
+                    keyboard::inject_usb_input(seq, modifiers);
+                }
+            }
+        }
+
+        if !keys.contains(&self.kbd.repeat_key) {
+            self.kbd.repeat_key = 0;
+        }
+        self.kbd.prev_keys = keys;
+    }
+}
+
+fn hid_usage_to_bytes(usage: u8, modifiers: u8, caps: bool) -> &'static [u8] {
+    let shift = (modifiers & KBD_MOD_SHIFT) != 0;
+    let ctrl = (modifiers & KBD_MOD_CTRL) != 0;
+
+    if (0x04..=0x1D).contains(&usage) {
+        let idx = usize::from(usage - 0x04);
+        if ctrl {
+            const CTRL_LETTERS: [&[u8]; 26] = [
+                b"\x01", b"\x02", b"\x03", b"\x04", b"\x05", b"\x06", b"\x07", b"\x08", b"\x09",
+                b"\x0a", b"\x0b", b"\x0c", b"\x0d", b"\x0e", b"\x0f", b"\x10", b"\x11", b"\x12",
+                b"\x13", b"\x14", b"\x15", b"\x16", b"\x17", b"\x18", b"\x19", b"\x1a",
+            ];
+            return CTRL_LETTERS[idx];
+        }
+        let upper = shift ^ caps;
+        const LOWER: [&[u8]; 26] = [
+            b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j", b"k", b"l", b"m",
+            b"n", b"o", b"p", b"q", b"r", b"s", b"t", b"u", b"v", b"w", b"x", b"y", b"z",
+        ];
+        const UPPER: [&[u8]; 26] = [
+            b"A", b"B", b"C", b"D", b"E", b"F", b"G", b"H", b"I", b"J", b"K", b"L", b"M",
+            b"N", b"O", b"P", b"Q", b"R", b"S", b"T", b"U", b"V", b"W", b"X", b"Y", b"Z",
+        ];
+        return if upper { UPPER[idx] } else { LOWER[idx] };
+    }
+
+    match (usage, shift) {
+        (0x1E, false) => b"1",
+        (0x1E, true) => b"!",
+        (0x1F, false) => b"2",
+        (0x1F, true) => b"@",
+        (0x20, false) => b"3",
+        (0x20, true) => b"#",
+        (0x21, false) => b"4",
+        (0x21, true) => b"$",
+        (0x22, false) => b"5",
+        (0x22, true) => b"%",
+        (0x23, false) => b"6",
+        (0x23, true) => b"^",
+        (0x24, false) => b"7",
+        (0x24, true) => b"&",
+        (0x25, false) => b"8",
+        (0x25, true) => b"*",
+        (0x26, false) => b"9",
+        (0x26, true) => b"(",
+        (0x27, false) => b"0",
+        (0x27, true) => b")",
+        (0x28, _) | (0x58, _) => b"\n",
+        (0x29, _) => b"\x1b",
+        (0x2A, _) => b"\x08",
+        (0x2B, _) => b"\t",
+        (0x2C, _) => b" ",
+        (0x2D, false) => b"-",
+        (0x2D, true) => b"_",
+        (0x2E, false) => b"=",
+        (0x2E, true) => b"+",
+        (0x2F, false) => b"[",
+        (0x2F, true) => b"{",
+        (0x30, false) => b"]",
+        (0x30, true) => b"}",
+        (0x31, false) | (0x32, false) => b"\\",
+        (0x31, true) | (0x32, true) => b"|",
+        (0x33, false) => b";",
+        (0x33, true) => b":",
+        (0x34, false) => b"'",
+        (0x34, true) => b"\"",
+        (0x35, false) => b"`",
+        (0x35, true) => b"~",
+        (0x36, false) => b",",
+        (0x36, true) => b"<",
+        (0x37, false) => b".",
+        (0x37, true) => b">",
+        (0x38, false) => b"/",
+        (0x38, true) => b"?",
+        (0x4A, _) => b"\x1b[H",  // Home
+        (0x4B, _) => b"\x1b[5~", // Page Up
+        (0x4C, _) => b"\x1b[3~", // Delete
+        (0x4D, _) => b"\x1b[F",  // End
+        (0x4E, _) => b"\x1b[6~", // Page Down
+        (0x4F, _) => b"\x1b[C",  // Right
+        (0x50, _) => b"\x1b[D",  // Left
+        (0x51, _) => b"\x1b[B",  // Down
+        (0x52, _) => b"\x1b[A",  // Up
+        (0x54, _) => b"/",
+        (0x55, _) => b"*",
+        (0x56, _) => b"-",
+        (0x57, _) => b"+",
+        (0x59, _) => b"1",
+        (0x5A, _) => b"2",
+        (0x5B, _) => b"3",
+        (0x5C, _) => b"4",
+        (0x5D, _) => b"5",
+        (0x5E, _) => b"6",
+        (0x5F, _) => b"7",
+        (0x60, _) => b"8",
+        (0x61, _) => b"9",
+        (0x62, _) => b"0",
+        (0x63, _) => b".",
+        _ => b"",
     }
 }
 
 pub static XHCI: Spinlock<XhciController> = Spinlock::new(XhciController::new());
 
 pub fn init() {
-    // Search PCI for xHCI USB 3.0 Controller (Class 0x0C, Subclass 0x03, ProgIF 0x30)
     let mut xhci_pci = None;
     crate::drivers::pci::for_each_device(|dev| {
         if dev.class_id == 0x0C && dev.subclass_id == 0x03 && dev.prog_if == 0x30 {
@@ -279,22 +884,33 @@ pub fn init() {
     });
 
     if let Some(dev) = xhci_pci {
-        let bar0 = (dev.bar0 & !0xF) as u64;
+        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
+        let bar0 = if (dev.bar0 & 0x6) == 0x4 {
+            ((dev.bar1 as u64) << 32) | ((dev.bar0 & !0xF) as u64)
+        } else {
+            (dev.bar0 & !0xF) as u64
+        };
         let _ = crate::mm::vmm::map_mmio_range(bar0, 65536);
         let mut xhci = XHCI.lock();
         if xhci.init_hw(bar0).is_ok() {
             crate::drivers::serial::print("USB: xHCI USB 3.0 Host Controller online (Slots: ");
-            crate::drivers::serial::print_u64(xhci.max_slots as u64);
+            crate::drivers::serial::print_u64(u64::from(xhci.max_slots));
             crate::drivers::serial::print(", Root Ports: ");
-            crate::drivers::serial::print_u64(xhci.max_ports as u64);
+            crate::drivers::serial::print_u64(u64::from(xhci.max_ports));
             crate::drivers::serial::print(", Active Devices: ");
-            crate::drivers::serial::print_u64(xhci.active_ports as u64);
+            crate::drivers::serial::print_u64(u64::from(xhci.active_ports));
             crate::drivers::serial::println(", Command Ring Online)");
         }
     } else {
         crate::drivers::serial::println(
             "USB: Host Controller Subsystem initialized (UHCI/EHCI legacy fallback)",
         );
+    }
+}
+
+pub fn poll_keyboard() {
+    if let Some(mut xhci) = XHCI.try_lock() {
+        xhci.poll_keyboard_events();
     }
 }
 
