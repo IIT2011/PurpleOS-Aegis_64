@@ -243,22 +243,35 @@ impl CompositorEngine {
         width: usize,
         height: usize,
     ) -> Option<usize> {
+        self.create_window_with_mode(title, x, y, width, height, false)
+    }
+
+    pub(crate) fn create_window_with_mode(
+        &mut self,
+        title: &str,
+        x: i32,
+        y: i32,
+        width: usize,
+        height: usize,
+        is_csd: bool,
+    ) -> Option<usize> {
         let slot = self.windows.iter().position(|w| w.is_none())?;
         let id = self.next_window_id;
         self.next_window_id = id
             .checked_add(1)
             .filter(|next| *next <= i64::MAX as usize)?;
 
+        let titlebar = if is_csd { 0 } else { window::TITLEBAR_HEIGHT };
         let (ax, ay, aw, ah) = self.work_area();
         if width < window::MIN_CLIENT_WIDTH
             || height < window::MIN_CLIENT_HEIGHT
             || width.saturating_add(2) > aw
-            || height.saturating_add(window::TITLEBAR_HEIGHT + 2) > ah
+            || height.saturating_add(titlebar + 2) > ah
         {
             return None;
         }
         let max_x = (ax + aw as i32 - width as i32 - 2).max(ax);
-        let max_y = (ay + ah as i32 - height as i32 - window::TITLEBAR_HEIGHT as i32 - 2).max(ay);
+        let max_y = (ay + ah as i32 - height as i32 - titlebar as i32 - 2).max(ay);
         let mut win = Window::new(
             id,
             title,
@@ -267,6 +280,7 @@ impl CompositorEngine {
             width,
             height,
         )?;
+        win.is_csd = is_csd;
         self.bump_z();
         self.highest_z = self.highest_z.saturating_add(1);
         win.z_order = self.highest_z;
@@ -397,6 +411,7 @@ impl CompositorEngine {
     fn toggle_maximize(&mut self, id: usize) {
         let (ax, ay, aw, ah) = self.work_area();
         if let Some(w) = self.get_window_mut(id) {
+            let titlebar = w.titlebar_height();
             if w.is_maximized {
                 let (x, y, cw, ch) = (w.prev_x, w.prev_y, w.prev_w, w.prev_h);
                 if w.resize_surface(cw, ch) {
@@ -406,13 +421,13 @@ impl CompositorEngine {
                     w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
                 }
             } else if aw > window::MIN_CLIENT_WIDTH + 2
-                && ah > window::MIN_CLIENT_HEIGHT + window::TITLEBAR_HEIGHT + 2
+                && ah > window::MIN_CLIENT_HEIGHT + titlebar + 2
             {
                 w.prev_x = w.x;
                 w.prev_y = w.y;
                 w.prev_w = w.client_w;
                 w.prev_h = w.client_h;
-                let (cw, ch) = (aw - 2, ah - window::TITLEBAR_HEIGHT - 2);
+                let (cw, ch) = (aw - 2, ah - titlebar - 2);
                 if w.resize_surface(cw, ch) {
                     w.x = ax;
                     w.y = ay;
@@ -579,10 +594,16 @@ impl CompositorEngine {
                     }
                     nh = minh
                 }
+                let titlebar = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == g.id)
+                    .map_or(window::TITLEBAR_HEIGHT, Window::titlebar_height);
                 nx = nx.clamp(0, (self.width as i32 - nw - 2).max(0));
                 ny = ny.clamp(
                     0,
-                    (self.height as i32 - nh - window::TITLEBAR_HEIGHT as i32 - 2).max(0),
+                    (self.height as i32 - nh - titlebar as i32 - 2).max(0),
                 );
                 if let Some(w) = self.get_window_mut(g.id) {
                     if w.resize_surface(nw as usize, nh as usize) {
@@ -657,7 +678,25 @@ impl CompositorEngine {
                     Panel::QuickSettings | Panel::Detail(_) => Panel::Closed,
                     _ => Panel::QuickSettings,
                 }),
-                DesktopAction::DockIconClick(index) => Some(desktop::app_panel(index)),
+                DesktopAction::DockIconClick(index) => {
+                    if let Some(app_id) = desktop::dock_app_id(index).and_then(crate::kernel::app_runtime::launcher_for_id) {
+                        if let Some(existing_id) = self
+                            .windows
+                            .iter()
+                            .flatten()
+                            .filter(|w| w.owner.is_some() && w.is_visible && desktop::window_matches_dock(w, index))
+                            .max_by_key(|w| w.z_order)
+                            .map(|w| w.id)
+                        {
+                            self.focus_window(existing_id);
+                        } else {
+                            self.pending_launch = Some(app_id);
+                        }
+                        Some(Panel::Closed)
+                    } else {
+                        Some(desktop::app_panel(index))
+                    }
+                }
                 DesktopAction::ShowPanel(panel) => Some(panel),
                 DesktopAction::LaunchApp(id) => {
                     self.pending_launch = Some(id);

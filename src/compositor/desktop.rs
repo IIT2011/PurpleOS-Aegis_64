@@ -444,21 +444,28 @@ fn render_purple_dock(
     }
 }
 
+const DOCK_KEYS: [&[u8]; DOCK_NUM_ICONS] = [b"terminal", b"files", b"monitor", b"code", b"settings"];
+
+pub fn window_matches_dock(window: &Window, index: usize) -> bool {
+    let Some(key) = DOCK_KEYS.get(index) else {
+        return false;
+    };
+    let title = window.title_str().as_bytes();
+    title
+        .windows(key.len())
+        .any(|part| part.eq_ignore_ascii_case(key))
+}
+
 /// Render the complete desktop shell overlay in correct scene pass order
 pub fn dock_open_state(windows: &[Option<Window>]) -> [bool; DOCK_NUM_ICONS] {
-    const KEYS: [&[u8]; DOCK_NUM_ICONS] = [b"terminal", b"files", b"monitor", b"code", b"settings"];
     let mut open = [false; DOCK_NUM_ICONS];
     for window in windows
         .iter()
         .flatten()
         .filter(|window| window.owner.is_some())
     {
-        let title = window.title_str().as_bytes();
-        for (index, key) in KEYS.iter().enumerate() {
-            if title
-                .windows(key.len())
-                .any(|part| part.eq_ignore_ascii_case(key))
-            {
+        for index in 0..DOCK_NUM_ICONS {
+            if window_matches_dock(window, index) {
                 open[index] = true;
             }
         }
@@ -1051,6 +1058,15 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
             );
         }
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {}
+    }
+}
+
+pub fn dock_app_id(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some("terminal"),
+        1 => Some("purple.files"),
+        3 => Some("code.studio"),
+        _ => None,
     }
 }
 

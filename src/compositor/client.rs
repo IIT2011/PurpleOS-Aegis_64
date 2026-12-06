@@ -82,13 +82,17 @@ impl CompositorEngine {
         title: &str,
         width: usize,
         height: usize,
+        is_csd: bool,
     ) -> Option<usize> {
         const FRAME: usize = super::window::BORDER_WIDTH * 2;
+        let titlebar = if is_csd {
+            0
+        } else {
+            super::window::TITLEBAR_HEIGHT
+        };
         let top = super::desktop::BAR_HEIGHT + 16;
         let bottom = super::desktop::DOCK_HEIGHT + 24;
-        let available_h = self
-            .height
-            .saturating_sub(top + bottom + super::window::TITLEBAR_HEIGHT + FRAME);
+        let available_h = self.height.saturating_sub(top + bottom + titlebar + FRAME);
         if !self.running
             || width < 80
             || height == 0
@@ -118,8 +122,8 @@ impl CompositorEngine {
         let offset = (existing % 8) * 24;
         let x = ((self.width - width - FRAME) / 2 + offset).min(self.width - width - FRAME);
         let y = (top + (available_h - height) / 2 + offset)
-            .min(self.height - height - super::window::TITLEBAR_HEIGHT - FRAME - 24);
-        let id = self.create_window(title, x as i32, y as i32, width, height)?;
+            .min(self.height - height - titlebar - FRAME - 24);
+        let id = self.create_window_with_mode(title, x as i32, y as i32, width, height, is_csd)?;
         let window = self.get_window_mut(id)?;
         window.owner = owner;
         window.client_event([EVENT_FOCUS, 1, 0, 0]);
@@ -202,7 +206,7 @@ pub fn create(owner: u32, name: u64, width: u64, height: u64) -> Result<i64, i64
     let height = usize::try_from(height).map_err(|_| -posix::EINVAL)?;
     let id = super::COMPOSITOR
         .lock()
-        .create_client_window(Some(owner), title, width, height)
+        .create_client_window(Some(owner), title, width, height, false)
         .ok_or(-posix::ENOSPC)?;
     Ok(id as i64)
 }

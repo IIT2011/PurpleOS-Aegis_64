@@ -106,6 +106,8 @@ pub struct Window {
     pub is_maximized: bool,
     /// Native clients can opt into backdrop blur and per-pixel alpha.
     pub is_glass: bool,
+    /// Client draws its own titlebar and window controls.
+    pub is_csd: bool,
     pub is_visible: bool,
     pub surface: Surface,
     pub(crate) owner: Option<u32>,
@@ -143,6 +145,7 @@ impl Window {
             is_minimized: false,
             is_maximized: false,
             is_glass: false,
+            is_csd: false,
             is_visible: true,
             surface,
             owner: None,
@@ -200,13 +203,22 @@ impl Window {
     }
 
     #[inline(always)]
+    pub fn titlebar_height(&self) -> usize {
+        if self.is_csd {
+            0
+        } else {
+            TITLEBAR_HEIGHT
+        }
+    }
+
+    #[inline(always)]
     pub fn total_w(&self) -> usize {
         self.client_w + (BORDER_WIDTH * 2)
     }
 
     #[inline(always)]
     pub fn total_h(&self) -> usize {
-        self.client_h + TITLEBAR_HEIGHT + (BORDER_WIDTH * 2)
+        self.client_h + self.titlebar_height() + (BORDER_WIDTH * 2)
     }
 
     pub fn total_rect(&self) -> Rect {
@@ -216,7 +228,7 @@ impl Window {
     pub fn client_rect(&self) -> Rect {
         Rect::new(
             self.x + BORDER_WIDTH as i32,
-            self.y + (TITLEBAR_HEIGHT + BORDER_WIDTH) as i32,
+            self.y + (self.titlebar_height() + BORDER_WIDTH) as i32,
             self.client_w,
             self.client_h,
         )
@@ -285,8 +297,8 @@ impl Window {
             return WindowHitArea::ResizeBorder(ResizeEdge::South);
         }
 
-        let title_bottom = self.y + (TITLEBAR_HEIGHT + BORDER_WIDTH) as i32;
-        if my < title_bottom {
+        let title_bottom = self.y + (self.titlebar_height() + BORDER_WIDTH) as i32;
+        if !self.is_csd && my < title_bottom {
             for (index, (action, _)) in CONTROLS.iter().enumerate() {
                 let bounds = self.control_bounds(index);
                 if bounds.contains(mx, my) {
@@ -302,7 +314,29 @@ impl Window {
 
         let client = self.client_rect();
         if client.contains(mx, my) {
-            return WindowHitArea::Client((mx - client.x) as usize, (my - client.y) as usize);
+            let cx = (mx - client.x) as usize;
+            let cy = (my - client.y) as usize;
+            if self.is_csd && cy < 44 {
+                let w = self.client_w as i32;
+                let lx = cx as i32;
+                let ly = cy as i32;
+                let csd_controls = [
+                    (w - 20, WindowHitArea::CloseButton),
+                    (w - 42, WindowHitArea::MaximizeButton),
+                    (w - 64, WindowHitArea::MinimizeButton),
+                ];
+                for (btn_x, action) in csd_controls {
+                    let dx = lx - btn_x;
+                    let dy = ly - 22;
+                    if dx * dx + dy * dy <= 100 {
+                        return action;
+                    }
+                }
+                if lx < 160 {
+                    return WindowHitArea::Titlebar;
+                }
+            }
+            return WindowHitArea::Client(cx, cy);
         }
         WindowHitArea::None
     }
@@ -341,6 +375,10 @@ impl Window {
             ),
         ] {
             dst.fill_rect(edge, border_color);
+        }
+
+        if self.is_csd {
+            return;
         }
 
         // 3. Titlebar Gradient
@@ -403,7 +441,7 @@ impl Window {
         }
 
         let dst_x = self.x + BORDER_WIDTH as i32;
-        let dst_y = self.y + (TITLEBAR_HEIGHT + BORDER_WIDTH) as i32;
+        let dst_y = self.y + (self.titlebar_height() + BORDER_WIDTH) as i32;
         let src_rect = Rect::new(0, 0, self.client_w, self.client_h);
         if self.is_glass {
             let area = Rect::new(dst_x, dst_y, self.client_w, self.client_h);

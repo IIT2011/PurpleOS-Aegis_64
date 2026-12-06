@@ -56,6 +56,15 @@ impl AppId {
     }
 }
 
+pub fn launcher_for_id(id: &str) -> Option<AppId> {
+    LAUNCHERS
+        .lock()
+        .iter()
+        .flatten()
+        .copied()
+        .find(|entry| entry.as_str() == id)
+}
+
 pub fn launcher_page<const N: usize>(page: usize) -> ([Option<AppId>; N], bool) {
     let entries = LAUNCHERS.lock();
     let start = page.saturating_mul(N);
@@ -259,6 +268,7 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
     let (resources, resources_len) = map_section(app.bundle.resources)?;
     let (metadata, metadata_len) = map_section(app.bundle.metadata)?;
 
+    let is_csd = app.bundle.id == "purple.files";
     let mut compositor = COMPOSITOR.lock();
     let window = compositor
         .create_client_window(
@@ -266,6 +276,7 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
             app.bundle.name,
             app.bundle.width as usize,
             app.bundle.height as usize,
+            is_csd,
         )
         .ok_or("Unable to allocate initial window")?;
     let committed = (|| {

@@ -1798,15 +1798,19 @@ impl Shell {
             // Linux: ls
             "ls" => {
                 let mut long_fmt = false;
+                let mut machine_la = false;
                 let mut arg = "";
                 while let Some(part) = parts.next() {
-                    if part == "-l" || part == "-la" || part == "-al" {
+                    if part == "-l" {
                         long_fmt = true;
+                    } else if part == "-la" || part == "-al" {
+                        long_fmt = true;
+                        machine_la = true;
                     } else if !part.is_empty() {
                         arg = part;
                     }
                 }
-                self.show_list(arg, long_fmt);
+                self.show_list(arg, long_fmt, machine_la);
             }
 
             // Tree command
@@ -1954,7 +1958,7 @@ impl Shell {
                     "video" | "display" => self.show_video(None),
                     "3d" | "gpu3d" => self.show_gpu3d(),
                     "mouse" => self.show_mouse(),
-                    "files" | "directory" => self.show_list("", false),
+                    "files" | "directory" => self.show_list("", false, false),
                     _ => {
                         serial::println("Usage: show <disks|filesystem|memory|cpu|system|uptime|time|tasks|devices|pci|network|modules|files>");
                     }
@@ -2242,7 +2246,7 @@ impl Shell {
             "list" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "files" || sub == "all" {
-                    self.show_list("", false);
+                    self.show_list("", false, false);
                 } else {
                     serial::println("Usage: list files");
                 }
@@ -4930,13 +4934,27 @@ impl Shell {
         }
     }
 
-    fn show_list(&self, target: &str, _long_fmt: bool) {
+    fn show_list(&self, target: &str, _long_fmt: bool, machine_la: bool) {
         let mut path_buf = [0u8; 128];
         let path = if target.is_empty() {
             core::str::from_utf8(&self.cwd[..self.cwd_len]).unwrap_or("/")
         } else {
             self.resolve_path(target, &mut path_buf)
         };
+
+        if machine_la {
+            let _ = crate::fs::vfs::list_directory(path, |name, size, is_dir| {
+                if is_dir {
+                    serial::print("drwxr-xr-x 1 root root ");
+                } else {
+                    serial::print("-rw-r--r-- 1 root root ");
+                }
+                serial::print_u64(size as u64);
+                serial::print(" ");
+                serial::println(name);
+            });
+            return;
+        }
 
         if path == "/" {
             serial::println("\nDirectory Listing of / (PurpleFS Root):");

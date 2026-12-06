@@ -5,6 +5,7 @@ mod abi;
 mod font;
 mod fs;
 mod gfx;
+mod inter;
 mod ui;
 
 use core::panic::PanicInfo;
@@ -28,6 +29,8 @@ pub extern "C" fn _start() -> ! {
         Some(i) => i,
         None => exit(1),
     };
+
+    let _ = font::init_from_resources(info.resource_addr, info.resource_size);
 
     let handle = info.window_handle;
     let init_w = (info.width as u32).max(320);
