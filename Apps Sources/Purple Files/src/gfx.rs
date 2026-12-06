@@ -663,3 +663,46 @@ pub fn draw_list_glyph(buf: &mut [u32], bw: i32, bh: i32, cx: i32, cy: i32, col:
     fill_rect(buf, bw, bh, cx - 5, cy - 1, 10, 2, col);
     fill_rect(buf, bw, bh, cx - 5, cy + 2, 10, 2, col);
 }
+
+pub fn draw_arrow_down(buf: &mut [u32], bw: i32, bh: i32, cx: i32, cy: i32, col: u32) {
+    draw_line_v(buf, bw, bh, cx, cy - 4, 9, col);
+    for d in 1..=4 {
+        blend_pixel(buf, bw, cx - d, cy + 4 - d, col);
+        blend_pixel(buf, bw, cx + d, cy + 4 - d, col);
+    }
+}
+
+/// Compact circular refresh arrow glyph centered at (cx, cy).
+pub fn draw_refresh_glyph(buf: &mut [u32], bw: i32, bh: i32, cx: i32, cy: i32, col: u32) {
+    // Upper and lower arcs approximation
+    draw_line_h(buf, bw, bh, cx - 3, cy - 4, 6, col);
+    draw_line_h(buf, bw, bh, cx - 3, cy + 4, 6, col);
+    draw_line_v(buf, bw, bh, cx - 4, cy - 3, 6, col);
+    draw_line_v(buf, bw, bh, cx + 4, cy + 1, 3, col);
+    // Arrowhead at top-right
+    blend_pixel(buf, bw, cx + 3, cy - 3, col);
+    blend_pixel(buf, bw, cx + 4, cy - 4, col);
+    blend_pixel(buf, bw, cx + 2, cy - 5, col);
+    blend_pixel(buf, bw, cx + 4, cy - 2, col);
+}
+
+/// Crisp padlock glyph (top-left x, y, ~9x10 px) for protected system items.
+pub fn draw_lock_glyph(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, col: u32) {
+    // Shackle arch
+    draw_line_h(buf, bw, bh, x + 2, y, 5, col);
+    draw_line_v(buf, bw, bh, x + 2, y + 1, 3, col);
+    draw_line_v(buf, bw, bh, x + 6, y + 1, 3, col);
+    // Body
+    fill_rounded_rect(buf, bw, bh, x + 1, y + 4, 7, 6, 1, col);
+}
+
+/// Compact AegisDetect security shield glyph (x, y, ~10x12 px).
+pub fn draw_shield_glyph(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, col: u32) {
+    draw_line_h(buf, bw, bh, x + 1, y + 1, 8, col);
+    draw_line_h(buf, bw, bh, x + 1, y + 2, 8, col);
+    draw_line_h(buf, bw, bh, x + 1, y + 3, 8, col);
+    draw_line_h(buf, bw, bh, x + 2, y + 4, 6, col);
+    draw_line_h(buf, bw, bh, x + 2, y + 5, 6, col);
+    draw_line_h(buf, bw, bh, x + 3, y + 6, 4, col);
+    draw_line_h(buf, bw, bh, x + 4, y + 7, 2, col);
+}

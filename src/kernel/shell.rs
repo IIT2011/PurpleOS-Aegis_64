@@ -522,10 +522,262 @@ fn gui_builtin(target: &str) -> Option<&'static str> {
         "cpuinfo", "smp", "tasks", "disks", "df", "mount", "devices", "pci", "mouse", "gpu3d",
         "modules", "calc", "seq", "fortune", "which", "peek", "view", "top", "bench",
         "aegisdetect", "video", "compositor", "window", "ifconfig", "posix", "native",
-        "cmd", "path", "mkdir",
+        "cmd", "path", "mkdir", "rmdir", "touch", "write", "copy", "move", "del",
     ];
     let name = target.strip_prefix("ring0:")?;
     BUILTINS.iter().copied().find(|builtin| *builtin == name)
+}
+
+fn is_gui_writable_path(path: &str) -> bool {
+    super::posix::normal_home_child(path)
+        || path
+            .strip_prefix("/tmp/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.split('/').any(|p| p.is_empty() || matches!(p, "." | "..")))
+}
+
+fn is_gui_copy_blocked_source(path: &str) -> bool {
+    crate::fs::vfs::is_storage_path(path)
+        || path == "/dev"
+        || path.starts_with("/dev/")
+        || path == "/Boot"
+        || path.starts_with("/Boot/")
+        || path == "/Recovery"
+        || path.starts_with("/Recovery/")
+        || path == "/System/Kernel"
+        || path.starts_with("/System/Kernel/")
+}
+
+fn next_gui_arg(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some((&rest[..end], &rest[end + 1..]));
+    }
+    match trimmed.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => Some((&trimmed[..idx], &trimmed[idx..])),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn ensure_gui_parent(path: &str) -> Result<(), &'static str> {
+    if path.len() > 55 {
+        return Err("Path exceeds the 55-byte PurpleFS limit.");
+    }
+    let parent = path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+    if !crate::fs::vfs::is_directory(parent) {
+        return Err("Parent directory does not exist.");
+    }
+    Ok(())
+}
+
+fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, &'static str> {
+    match builtin {
+        "mkdir" => {
+            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: mkdir <directory>")?;
+            if !rem.trim().is_empty() || path.len() > 63 {
+                return Err("Expected one directory path of at most 63 bytes.");
+            }
+            let mut buffer = [0; 128];
+            let resolved = shell.resolve_path(path, &mut buffer);
+            if resolved.len() > 55 {
+                return Err("Directory path exceeds the PurpleFS limit.");
+            }
+            if !super::posix::normal_home_child(resolved) {
+                return Err("You can create directories only inside your home.");
+            }
+            ensure_gui_parent(resolved)?;
+            let account = super::accounts::local();
+            crate::fs::vfs::mkdir_owned(resolved, account.uid, account.gid)?;
+            Ok(true)
+        }
+        "rmdir" => {
+            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: rmdir <directory>")?;
+            if !rem.trim().is_empty() {
+                return Err("Expected one directory path.");
+            }
+            let mut buffer = [0; 128];
+            let resolved = shell.resolve_path(path, &mut buffer);
+            if !super::posix::normal_home_child(resolved) {
+                return Err("Protected system path: cannot remove system directory.");
+            }
+            crate::fs::vfs::rmdir(resolved)?;
+            Ok(true)
+        }
+        "touch" => {
+            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: touch <file>")?;
+            if !rem.trim().is_empty() {
+                return Err("Expected one file path.");
+            }
+            let mut buffer = [0; 128];
+            let resolved = shell.resolve_path(path, &mut buffer);
+            if !is_gui_writable_path(resolved) {
+                return Err("Protected system path: file creation denied by AegisDetect.");
+            }
+            ensure_gui_parent(resolved)?;
+            if resolved.starts_with("/tmp/") {
+                crate::fs::vfs::write(resolved, b"")?;
+                return Ok(true);
+            }
+            if !crate::kernel::storage::is_read_write() {
+                return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
+            }
+            let clean = resolved.trim_start_matches('/');
+            crate::kernel::storage::with_fs(|fs| fs.touch(clean))
+                .ok_or("No persistent filesystem mounted.")??;
+            Ok(true)
+        }
+        "write" => {
+            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: write <file> <text>")?;
+            let content = rem.strip_prefix(' ').unwrap_or(rem.trim_start());
+            let mut buffer = [0; 128];
+            let resolved = shell.resolve_path(path, &mut buffer);
+            if !is_gui_writable_path(resolved) {
+                return Err("Protected system path: write denied by AegisDetect.");
+            }
+            ensure_gui_parent(resolved)?;
+            if resolved.starts_with("/tmp/") {
+                crate::fs::vfs::write(resolved, content.as_bytes())?;
+                return Ok(true);
+            }
+            if !crate::kernel::storage::is_read_write() {
+                return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
+            }
+            let clean = resolved.trim_start_matches('/');
+            crate::kernel::storage::with_fs(|fs| fs.write_file(clean, content.as_bytes()))
+                .ok_or("No persistent filesystem mounted.")??;
+            Ok(true)
+        }
+        "del" => {
+            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: rm <path>")?;
+            if !rem.trim().is_empty() {
+                return Err("Expected one path.");
+            }
+            let mut buffer = [0; 128];
+            let resolved = shell.resolve_path(path, &mut buffer);
+            if !is_gui_writable_path(resolved) {
+                return Err("Protected system path: deletion denied by AegisDetect.");
+            }
+            if resolved.starts_with("/tmp/") {
+                crate::fs::vfs::delete(resolved)?;
+                return Ok(true);
+            }
+            if crate::fs::vfs::is_directory(resolved) {
+                crate::fs::vfs::rmdir(resolved)?;
+                return Ok(true);
+            }
+            if !crate::kernel::storage::is_read_write() {
+                return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
+            }
+            let clean = resolved.trim_start_matches('/');
+            crate::kernel::storage::with_fs(|fs| fs.delete_file(clean))
+                .ok_or("No persistent filesystem mounted.")??;
+            Ok(true)
+        }
+        "copy" => {
+            let (src, rem) = next_gui_arg(arguments).ok_or("Usage: cp <src> <dst>")?;
+            let (dst, rem2) = next_gui_arg(rem).ok_or("Usage: cp <src> <dst>")?;
+            if !rem2.trim().is_empty() {
+                return Err("Expected source and destination paths.");
+            }
+            let mut src_buf = [0; 128];
+            let mut dst_buf = [0; 128];
+            let resolved_src = shell.resolve_path(src, &mut src_buf);
+            let resolved_dst = shell.resolve_path(dst, &mut dst_buf);
+            if is_gui_copy_blocked_source(resolved_src) {
+                return Err("Protected system source: copy denied by AegisDetect.");
+            }
+            if !is_gui_writable_path(resolved_dst) {
+                return Err("Protected system destination: copy denied by AegisDetect.");
+            }
+            if crate::fs::vfs::is_directory(resolved_src) {
+                return Err("Directory copy is unsupported; copy files individually.");
+            }
+            ensure_gui_parent(resolved_dst)?;
+            if !resolved_src.starts_with("/tmp/")
+                && !resolved_src.starts_with("/proc/")
+                && !resolved_dst.starts_with("/tmp/")
+            {
+                if !crate::kernel::storage::is_read_write() {
+                    return Err("Filesystem is mounted read-only (remount rw or copy to /tmp).");
+                }
+                let clean_src = resolved_src.trim_start_matches('/');
+                let clean_dst = resolved_dst.trim_start_matches('/');
+                crate::kernel::storage::with_fs(|fs| fs.copy_file(clean_src, clean_dst))
+                    .ok_or("No persistent filesystem mounted.")??;
+                return Ok(true);
+            }
+            let mut data = alloc::vec::Vec::new();
+            data.try_reserve_exact(65536).map_err(|_| "Out of memory.")?;
+            data.resize(65536, 0);
+            let n = crate::fs::vfs::read(resolved_src, &mut data)?;
+            if !resolved_dst.starts_with("/tmp/") && !crate::kernel::storage::is_read_write() {
+                return Err("Filesystem is mounted read-only (remount rw or copy to /tmp).");
+            }
+            crate::fs::vfs::write(resolved_dst, &data[..n])?;
+            Ok(true)
+        }
+        "move" => {
+            let (src, rem) = next_gui_arg(arguments).ok_or("Usage: mv <src> <dst>")?;
+            let (dst, rem2) = next_gui_arg(rem).ok_or("Usage: mv <src> <dst>")?;
+            if !rem2.trim().is_empty() {
+                return Err("Expected source and destination paths.");
+            }
+            let mut src_buf = [0; 128];
+            let mut dst_buf = [0; 128];
+            let resolved_src = shell.resolve_path(src, &mut src_buf);
+            let resolved_dst = shell.resolve_path(dst, &mut dst_buf);
+            if !is_gui_writable_path(resolved_src) || !is_gui_writable_path(resolved_dst) {
+                return Err("Protected system path: move/rename denied by AegisDetect.");
+            }
+            if crate::fs::vfs::is_directory(resolved_src) {
+                return Err("Directory move/rename is unsupported.");
+            }
+            ensure_gui_parent(resolved_dst)?;
+            if resolved_src.starts_with("/tmp/") && resolved_dst.starts_with("/tmp/") {
+                let mut data = alloc::vec::Vec::new();
+                data.try_reserve_exact(4096).map_err(|_| "Out of memory.")?;
+                data.resize(4096, 0);
+                let n = crate::fs::vfs::read(resolved_src, &mut data)?;
+                crate::fs::vfs::write(resolved_dst, &data[..n])?;
+                crate::fs::vfs::delete(resolved_src)?;
+                return Ok(true);
+            }
+            if !resolved_src.starts_with("/tmp/") && !resolved_dst.starts_with("/tmp/") {
+                if !crate::kernel::storage::is_read_write() {
+                    return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
+                }
+                let clean_src = resolved_src.trim_start_matches('/');
+                let clean_dst = resolved_dst.trim_start_matches('/');
+                let res = crate::kernel::storage::with_fs(|fs| {
+                    match fs.move_file(clean_src, clean_dst) {
+                        Ok(()) => Ok(()),
+                        Err("New name does not fit the existing directory entry") => {
+                            fs.copy_file(clean_src, clean_dst)?;
+                            fs.delete_file(clean_src)
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+                .ok_or("No persistent filesystem mounted.")?;
+                res?;
+                return Ok(true);
+            }
+            if !crate::kernel::storage::is_read_write() {
+                return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
+            }
+            let mut data = alloc::vec::Vec::new();
+            data.try_reserve_exact(65536).map_err(|_| "Out of memory.")?;
+            data.resize(65536, 0);
+            let n = crate::fs::vfs::read(resolved_src, &mut data)?;
+            crate::fs::vfs::write(resolved_dst, &data[..n])?;
+            crate::fs::vfs::delete(resolved_src)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn gui_subcommand_allowed(builtin: &str, arguments: &str) -> bool {
@@ -588,6 +840,15 @@ fn gui_pipeline(
         (command, None)
     };
 
+    let trimmed_cmd = command.trim();
+    if let Some(app_id) = trimmed_cmd.strip_prefix("launch ") {
+        let app_id = app_id.trim();
+        let launcher = crate::kernel::app_runtime::launcher_for_id(app_id)
+            .ok_or("Application is not in the trusted policy.")?;
+        crate::kernel::app_runtime::launch(launcher.as_str())?;
+        return Ok(0);
+    }
+
     let mut stages = [("", ""); MAX_STAGES];
     let mut count = 0;
     for stage in commands.split('|') {
@@ -604,7 +865,9 @@ fn gui_pipeline(
             return Err("This subcommand is unavailable in Purple Terminal.");
         }
         let builtin = match (count, builtin) {
-            (0, "cd" | "mkdir") if commands.contains('|') || redirection.is_some() => {
+            (0, "cd" | "mkdir" | "rmdir" | "touch" | "write" | "copy" | "move" | "del")
+                if commands.contains('|') || redirection.is_some() =>
+            {
                 return Err("Use this command on its own.");
             }
             (0, "grep") if name == "find" => "find",
@@ -621,26 +884,7 @@ fn gui_pipeline(
     }
 
     let (builtin, arguments) = stages[0];
-    if builtin == "mkdir" {
-        let mut words = arguments.split_ascii_whitespace();
-        let path = words.next().ok_or("Usage: mkdir <directory>")?;
-        if words.next().is_some() || path.len() > 63 {
-            return Err("Expected one directory path of at most 63 bytes.");
-        }
-        let mut buffer = [0; 128];
-        let resolved = shell.resolve_path(path, &mut buffer);
-        let parent = resolved.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-        if resolved.len() > 55 {
-            return Err("Directory path exceeds the PurpleFS limit.");
-        }
-        if !super::posix::normal_home_child(resolved) {
-            return Err("You can create directories only inside your home.");
-        }
-        if !crate::fs::vfs::is_directory(parent) {
-            return Err("Parent directory does not exist.");
-        }
-        let account = super::accounts::local();
-        crate::fs::vfs::mkdir_owned(resolved, account.uid, account.gid)?;
+    if gui_fs_op(shell, builtin, arguments)? {
         return Ok(0);
     }
     if let Some(argument) = gui_file_argument(builtin, arguments) {
@@ -1200,13 +1444,18 @@ impl Shell {
         let mut got_char = false;
         let mut c: u8 = 0;
 
-        if let Some((ch, modifiers)) = keyboard::try_getchar_with_modifiers() {
-            if crate::compositor::client::keyboard(ch, modifiers) {
-                return;
+        for _ in 0..16 {
+            if let Some((ch, modifiers)) = keyboard::try_getchar_with_modifiers() {
+                if crate::compositor::client::keyboard(ch, modifiers) {
+                    continue;
+                }
+                c = ch;
+                got_char = true;
+                break;
             }
-            c = ch;
-            got_char = true;
-        } else if crate::drivers::serial::has_char() {
+            break;
+        }
+        if !got_char && crate::drivers::serial::has_char() {
             c = crate::drivers::serial::getchar();
             got_char = true;
         }

@@ -10,7 +10,7 @@ path = "../src/purple.rs"
 [profile.release]
 panic = "abort"
 opt-level = "s"
-lto = true
+lto = false
 codegen-units = 1
 
 [dependencies]

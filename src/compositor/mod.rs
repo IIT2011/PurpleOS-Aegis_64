@@ -35,7 +35,7 @@ pub static COMPOSITOR_RUNNING: AtomicBool = AtomicBool::new(false);
 
 // Retain button transitions while coalescing high-rate motion between frames.
 const POINTER_QUEUE_CAPACITY: usize = 32;
-type PointerEvent = (i32, i32, u8);
+type PointerEvent = (i32, i32, u32);
 
 #[derive(Copy, Clone)]
 struct ResizeGesture {
@@ -75,6 +75,8 @@ pub struct CompositorEngine {
     animation_start: u64,
     rendered_tick: u64,
     client_frame_pending: bool,
+    scene_dirty: bool,
+    last_cursor: (i32, i32, bool, bool),
     panel: desktop::Panel,
     painted_panel: desktop::Panel,
     pending_power: Option<crate::kernel::power::Action>,
@@ -113,6 +115,8 @@ impl CompositorEngine {
             animation_start: 0,
             rendered_tick: 0,
             client_frame_pending: false,
+            scene_dirty: true,
+            last_cursor: (0, 0, false, false),
             panel: desktop::Panel::Closed,
             painted_panel: desktop::Panel::Closed,
             pending_power: None,
@@ -201,6 +205,7 @@ impl CompositorEngine {
         self.pending_launch = None;
         self.dock_lift.fill(0);
         self.animation_start = crate::drivers::pit::get_ticks();
+        self.scene_dirty = true;
         self.running = true;
         COMPOSITOR_RUNNING.store(true, Ordering::SeqCst);
         self.render_frame();
@@ -521,8 +526,9 @@ impl CompositorEngine {
         false
     }
 
-    /// Process mouse coordinates and button events
-    pub fn handle_mouse_event(&mut self, x: i32, y: i32, buttons: u8) {
+    /// Process mouse coordinates, button flags, and optional scroll wheel delta (`detail >> 8`).
+    pub fn handle_mouse_event(&mut self, x: i32, y: i32, detail: u32) {
+        let buttons = (detail & 0xFF) as u8;
         self.mouse_x = x;
         self.mouse_y = y;
         self.cursor.x = x;
@@ -539,7 +545,7 @@ impl CompositorEngine {
                         && win.owner.is_some()
                         && (!left_clicked && (win.client_rect().contains(x, y) || left_released))
                 }) {
-                    self.client_pointer(id, x, y, buttons);
+                    self.client_pointer(id, x, y, detail);
                 }
             }
         }
@@ -754,7 +760,7 @@ impl CompositorEngine {
                             self.close_window(win_id);
                         }
                     }
-                    WindowHitArea::Client(_, _) => self.client_pointer(win_id, x, y, buttons),
+                    WindowHitArea::Client(_, _) => self.client_pointer(win_id, x, y, detail),
                     WindowHitArea::MaximizeButton => self.toggle_maximize(win_id),
                     WindowHitArea::MinimizeButton => {
                         for win in self.windows.iter_mut().flatten() {
@@ -763,6 +769,7 @@ impl CompositorEngine {
                                 break;
                             }
                         }
+                        self.scene_dirty = true;
                         self.focus_highest_window();
                     }
                     WindowHitArea::Titlebar => {
@@ -801,9 +808,11 @@ impl CompositorEngine {
         }
 
         let tick = self.animation_tick();
+        let prev_tick = self.rendered_tick;
         let elapsed = tick
-            .saturating_sub(self.rendered_tick)
+            .saturating_sub(prev_tick)
             .min(desktop::DOCK_LIFT as u64) as u8;
+        let prev_lift = self.dock_lift;
         self.cursor.grabbing = self.dragging_window_id.is_some();
         self.cursor.monochrome = self.panel.is_power();
         desktop::update_dock_lift(
@@ -814,15 +823,50 @@ impl CompositorEngine {
             elapsed,
         );
         self.rendered_tick = tick;
+
+        let cursor_state = (
+            self.cursor.x,
+            self.cursor.y,
+            self.cursor.grabbing,
+            self.cursor.monochrome,
+        );
+        let cursor_moved = cursor_state != self.last_cursor;
+        let lift_changed = self.dock_lift != prev_lift;
+        let blink_changed =
+            (tick / (desktop::ANIMATION_HZ / 2)) != (prev_tick / (desktop::ANIMATION_HZ / 2));
+        let panel_changed = self.panel != self.painted_panel;
+        let force_scene = !desktop_only
+            || self.scene_dirty
+            || self.client_frame_pending
+            || panel_changed
+            || self.panel.is_power()
+            || self.painted_panel.is_power();
+
+        if !force_scene && !cursor_moved && !lift_changed && !blink_changed {
+            return;
+        }
+
         self.client_frame_pending = false;
         self.frame_count = self.frame_count.saturating_add(1);
+        self.last_cursor = cursor_state;
 
-        if desktop_only
-            && self.window_count() == 0
-            && !self.panel.is_power()
-            && !self.painted_panel.is_power()
-        {
-            let [bar, dock] = desktop::animated_regions(self.width, self.height);
+        if !force_scene && cursor_moved && !lift_changed && !blink_changed {
+            let previous_pointer = self.cursor.saved_bounds();
+            self.cursor.restore(&mut self.back_buffer);
+            self.cursor.draw(&mut self.back_buffer);
+            self.present_frame(&[previous_pointer, self.cursor.bounds()]);
+            return;
+        }
+
+        let [bar, dock] = desktop::animated_regions(self.width, self.height);
+        let windows_overlap_chrome = self.windows.iter().flatten().any(|w| {
+            w.is_visible && !w.is_minimized && {
+                let d = w.damage_rect();
+                d.intersection(&bar).is_some() || d.intersection(&dock).is_some()
+            }
+        });
+
+        if desktop_only && !force_scene && !windows_overlap_chrome {
             let old_panel = desktop::panel_region(self.width, self.height, self.painted_panel);
             let panel = desktop::panel_region(self.width, self.height, self.panel);
             let previous_pointer = self.cursor.saved_bounds();
@@ -864,6 +908,7 @@ impl CompositorEngine {
             );
             self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
         }
+        self.scene_dirty = false;
         self.painted_panel = self.panel;
     }
 
@@ -1033,14 +1078,14 @@ pub fn is_running() -> bool {
     COMPOSITOR_RUNNING.load(Ordering::Relaxed)
 }
 
-pub fn handle_mouse_event(x: i32, y: i32, buttons: u8) {
+pub fn handle_mouse_event(x: i32, y: i32, detail: u32) {
     if !is_running() {
         return;
     }
     let mut queue = POINTER_EVENTS.lock();
     let (events, count) = &mut *queue;
-    let event = (x, y, buttons);
-    if *count > 0 && events[*count - 1].2 == buttons {
+    let event = (x, y, detail);
+    if *count > 0 && events[*count - 1].2 == detail && (detail >> 8) == 0 {
         events[*count - 1] = event;
     } else if *count < events.len() {
         events[*count] = event;

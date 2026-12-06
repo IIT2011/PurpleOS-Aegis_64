@@ -115,29 +115,61 @@ pub fn init() {
 pub fn poll_hardware() {
     // Both IRQs and shell polling consume the same controller output buffer.
     static CONTROLLER_READ: Spinlock<()> = Spinlock::new(());
-    let _controller = CONTROLLER_READ.lock();
-    unsafe {
-        let mut limit = 64;
-        while limit > 0 {
-            let status = inb(KBD_STATUS_PORT);
-            if (status & 1) == 0 {
-                break;
-            }
-            let data = inb(KBD_DATA_PORT);
-            if status & 0xC0 != 0 {
-                if status & 0x20 != 0 {
-                    crate::drivers::mouse::reset_packet();
+    {
+        let _controller = CONTROLLER_READ.lock();
+        unsafe {
+            let mut limit = 64;
+            while limit > 0 {
+                let status = inb(KBD_STATUS_PORT);
+                if (status & 1) == 0 {
+                    break;
                 }
-            } else if (status & 0x20) == 0 {
-                // First PS/2 port (Keyboard)
-                process_scancode(data);
-            } else {
-                // Second PS/2 port (Mouse)
-                crate::drivers::mouse::handle_byte(data);
+                let data = inb(KBD_DATA_PORT);
+                if status & 0xC0 != 0 {
+                    if status & 0x20 != 0 {
+                        crate::drivers::mouse::reset_packet();
+                    }
+                } else if (status & 0x20) == 0 {
+                    // First PS/2 port (Keyboard)
+                    process_scancode(data);
+                } else {
+                    // Second PS/2 port (Mouse)
+                    crate::drivers::mouse::handle_byte(data);
+                }
+                limit -= 1;
             }
-            limit -= 1;
         }
     }
+    crate::drivers::usb::poll_keyboard();
+}
+
+/// Inject translated key bytes and modifier flags from USB HID boot keyboards.
+pub fn inject_usb_input(bytes: &[u8], modifiers: u8) {
+    let mut k = KBD.lock();
+    k.modifiers = (k.modifiers & KBD_MOD_CAPS) | (modifiers & !KBD_MOD_CAPS);
+    for &byte in bytes {
+        if byte == 0 {
+            continue;
+        }
+        let next = (k.head + 1) % k.buf.len();
+        if next != k.tail {
+            let head = k.head;
+            k.buf[head] = byte;
+            k.buf_modifiers[head] = modifiers | (k.modifiers & KBD_MOD_CAPS);
+            k.head = next;
+        }
+    }
+}
+
+/// Toggle Caps Lock state from a USB HID keyboard.
+pub fn toggle_usb_caps() {
+    let mut k = KBD.lock();
+    k.modifiers ^= KBD_MOD_CAPS;
+}
+
+/// Return current Caps Lock state so USB HID translation matches.
+pub fn caps_lock_active() -> bool {
+    (KBD.lock().modifiers & KBD_MOD_CAPS) != 0
 }
 
 fn on_interrupt(_frame: &mut crate::arch::x86_64::idt::InterruptFrame) {
