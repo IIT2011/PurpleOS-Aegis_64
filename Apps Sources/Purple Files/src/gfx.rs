@@ -617,9 +617,11 @@ pub fn draw_file_icon(
         let badge_h = 15;
         let badge_y = fy + h - badge_h - 4;
         fill_rounded_rect(buf, bw, bh, fx + 4, badge_y, w - 8, badge_h, 3, accent);
-        let max_c = ((w - 10) / font::FONT_W).max(1) as usize;
-        let show = ext.len().min(max_c).min(4);
-        let tw = (show as i32) * font::FONT_W;
+        let mut show = ext.len().min(4);
+        while show > 1 && font::measure_str(&ext[..show]) > w - 10 {
+            show -= 1;
+        }
+        let tw = font::measure_str(&ext[..show]);
         let tx = fx + (w - tw) / 2;
         font::draw_str(buf, bw, bh, tx, badge_y + 1, &ext[..show], rgb(0xFF, 0xFF, 0xFF));
     }

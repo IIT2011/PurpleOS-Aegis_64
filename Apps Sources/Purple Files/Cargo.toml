@@ -21,3 +21,6 @@ opt-level = "z"
 lto = false
 codegen-units = 1
 strip = "symbols"
+
+[dependencies]
+ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }

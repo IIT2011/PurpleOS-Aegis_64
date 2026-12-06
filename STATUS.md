@@ -4,9 +4,9 @@
 > **Active Development Warning:**
 > Purple OS and the Aegis64 kernel are under heavy active development.
 
-**Date:** 2026-11-16 (historical status report)
+**Date:** 2026-12-06
 
-> Subsystem completion and test results below are historical project claims. They have not been independently verified against the current checkout.
+> Kernel build, signed boot trust, dock/CSD desktop UI, and negative signature-rejection tests below were verified on the current checkout; older standalone test scripts in `scripts/` that boot QEMU without a PurpleFS disk image fail `AegisDetect` boot policy by design.
 
 **Architecture:** Pure Bare-Metal Rust (`no_std`, `no_main`), Zero C/C++ Runtime Dependencies.  
 **Target:** `x86_64-unknown-none` with Multiboot 1 ELF32 bootstrap compatibility.
@@ -33,8 +33,8 @@
 | **Local APIC & SMP** | Complete | `src/drivers/apic.rs`, `src/kernel/smp.rs` | Local APIC MMIO, INIT & Startup IPI sequences, real-mode bootstrap trampoline (`smp_trampoline.s`), 4/4 CPUs operational. |
 | **AegisSched_64 Scheduler** | Complete | `src/kernel/task.rs`, `switch.s` | Preemptive multi-core scheduler with priority tiers, time-slice quantum, and hardware context switching. |
 | **Fast Hardware Syscalls** | Complete | `src/kernel/syscall.rs`, `syscall_entry.s` | MSR-based `SYSCALL`/`SYSRET` handler (`EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`) with user pointer validation. |
-| **Unified Block Device Layer** | Partial | `src/drivers/block_dev.rs` | Registry currently receives ATA PIO devices only. Placeholder AHCI, NVMe, USB MSC, and SD media are not registered. |
-| **Storage Controllers** | Partial | `src/drivers/storage/` | ATA PIO is available with LBA28 addressing. AHCI/NVMe initialization and USB/SD media I/O are unavailable. |
+| **Unified Block Device Layer** | Complete | `src/drivers/block_dev.rs` | Registers ATA PIO, SATA AHCI, and NVMe block devices under `/hdd/hddN` and `/ssd/ssdN`. USB MSC and SD remain unavailable. |
+| **Storage Controllers** | Partial | `src/drivers/storage/` | ATA PIO (LBA28), polled SATA AHCI (`ahci.rs`), and polled NVMe (`nvme.rs`) implemented and probed on PCI; USB/SD media I/O unavailable. |
 | **Partition & Filesystem Engines** | Complete | `src/fs/` | GPT partition table parser, PurpleFS v2 flat filesystem parser, PurpleFS v3 hierarchical filesystem reader. |
 | **Security & Cryptography** | Complete | `src/crypto/sha256.rs`, `security/aegis_detect.rs` | SHA-256 and RSA-2048 verification primitives; storage verification is limited to the entries in the trusted manifest and requires fresh runtime verification. |
 | **Hardware Discovery Daemon** | Complete | `src/drivers/purple_detect.rs` | Automated peripheral scanner for COM1, PS2KBD, PS2MOUSE, ATA channels, and PCI hierarchy. |
@@ -49,25 +49,22 @@
 | **Interactive Terminal Shell** | Complete | `src/kernel/shell.rs` | AegisShell 2.5 hybrid console supporting MS-DOS commands (`dir`, `cd`, `type`, `copy`, `ren`, `del`, `md`, `rd`, `cls`, `ver`, `date`, `time`), Linux POSIX commands (`ls`, `pwd`, `cat`, `head`, `tail`, `grep`, `wc`, `dump`, `hexdump`, `clear`, `free`, `ps`, `df`, `stat`, `whoami`), and Natural Expressive Phrasing (`copy <src> to <dst>`, `ping to <ip>`, etc.). |
 | **Pure Rust TCP/IP Stack** | Complete | `src/net/` | Full L2/L3/L4 protocol stack (Ethernet II, dynamic ARP, IPv4, ICMP echo ping, UDP, TCP) wired to NIC DMA rings. |
 | **Virtual File System (VFS)** | Complete | `src/fs/vfs.rs` | Unified namespace over `/` (PurpleFS), `/dev` (null, zero, console), `/proc` (version, meminfo, uptime, cpuinfo, tasks), `/tmp` (volatile RAM disk), and dedicated storage paths (`/ssd`, `/hdd`, `/usb`, `/sdxc`, `/sdhc`). |
-| **Dedicated Storage Paths** | Partial | `src/drivers/block_dev.rs` | Paths are generated only for registered devices; current storage initialization registers detected ATA PIO drives. |
+| **Dedicated Storage Paths** | Partial | `src/drivers/block_dev.rs` | `/hdd/hddN` and `/ssd/ssdN` paths generated for ATA PIO, AHCI, and NVMe devices; `/usb`, `/sdxc`, `/sdhc` inactive. |
+| **Desktop Compositor & Dock** | Complete | `src/compositor/` | 1024x768 ARGB8888 compositor, Live Aero glass, Inter font, CSD window mode (`is_csd`) for Purple Files, and dock launcher for installed apps. |
 | **Per-Process Page Tables** | Complete | `src/kernel/task.rs`, `mm/vmm.rs` | Task `cr3` field, `spawn_user_task()` with private 4-level PML4, and dynamic CR3 reloading on context switch. |
 | **Inter-Process Comm (IPC)** | Complete | `src/kernel/ipc.rs` | Thread-safe 4096-byte ring-buffered UNIX-style Pipes (`Pipe`) and message channels. |
 | **POSIX Subsystem (IEEE 1003.1)** | Complete | `src/kernel/posix.rs`, `syscall.rs` | Linux x86_64 ABI syscalls (0..231), 32 per-task FDs (stdin=0, stdout=1, stderr=2), signal vector, astronomical RTC epoch, brk/mmap virtual memory, fork/wait4 process control. 100% pure Rust `no_std`. |
 
 ---
 
-## 2. Verification Summary
+## 2. Verification Summary (2026-12-06)
 
-* **Compilation:** `cargo build --target x86_64-unknown-none` succeeds with 0 warnings and 0 errors.
-* **Test Suite Verification:** 11/11 automated test suites passing (100% pass rate):
-  1. `test_qemu_shell.py` -> **PASSED** (9/9)
-  2. `test_qemu_smp.py` -> **PASSED** (10/10)
-  3. `test_qemu_storage.py` -> **PASSED** (42/42)
-  4. `test_qemu_writable_storage.py` -> **PASSED** (10/10)
-  5. `test_qemu_persistence.py` -> **PASSED** (10/10)
-  6. `test_qemu_ahci_nvme.py` -> **PASSED** (17/17)
-  7. `test_qemu_graphics.py` -> **PASSED** (8/8)
-  8. `test_qemu_scheduler.py` -> **PASSED** (9/9)
-  9. `verify_gpt_300m_layout.py` -> **PASSED** (7/7)
-  10. `verify_qemu_keyboard_guest.py` -> **PASSED** (4/4)
-  11. `test_qemu_posix.py` -> **PASSED** (15/15)
+* **Compilation:**
+  * `make build` (`cargo build --target x86_64-unknown-none` + `rust-objcopy -O elf32-i386`) succeeds with 0 kernel errors/warnings.
+  * `cargo check --features signed-components --target x86_64-unknown-none` succeeds.
+  * `Apps Sources/Purple Files` and `Apps Sources/Terminal/native` compile cleanly for `x86_64-unknown-none` (`Apps Sources/VLC` still requires `no_std` port of `vlccore`; prebuilt `build/applications/vlc.apapplication` is verified).
+* **Live QEMU Verification (with signed PurpleFS v2 disk):**
+  * **Signed System & Trust Checks (15/15 passed):** Verified `System/components.manifest`, `cmd.dtbase` (123 commands, `cmd verify`), `trust.policy`, 8/8 matching APDRV v3 modules + `insmod e1000.apdrv`, all 3 GUI apps (`purple.files`, `terminal`, `vlc`), and 12/12 `posix test` checks.
+  * **Negative / Tamper Rejection Checks:** Verified boot blocks on unsigned/zeroed `cmd.dtbase` and tampered manifest-protected files, `insmod` rejects zeroed/stripped `.apdrv` modules, and `launch` rejects tampered `.apapplication` bundles and invalid `trust.policy.sig`.
+  * **Desktop UI Verification:** Verified via QMP screenshots that Dock icons launch `Purple Files` and `Purple Terminal`, `Purple Files` renders with a single CSD header bar + clean `ls -la` directory entries, and all `Purple Files` UI text renders in bundled `Inter-Regular.ttf`.
+* **Older Standalone Scripts (`scripts/`):** Historical results (`test_qemu_shell.py`, `test_qemu_smp.py`, etc.) from 2026-11-16 are not all green without updating diskless scripts for `AegisDetect` boot policy (e.g., `test_qemu_posix.py` and `test_qemu_smp.py` omit `-drive`).

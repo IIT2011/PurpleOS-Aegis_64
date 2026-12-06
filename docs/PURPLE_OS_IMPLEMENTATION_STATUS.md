@@ -4,7 +4,7 @@
 - Repository: `IIT2011/PurpleOS-Aegis_64`
 - Branch: `Aegis_Purple`
 - Architecture: `x86_64-unknown-none` (`#![no_std]`, `#![no_main]`)
-- Verification Status: The passing test results below are historical claims from the prior report. They were not rerun or independently verified during the current source review. Treat each subsystem state as requiring fresh implementation and runtime verification.
+- Verification Status: Kernel build, signed boot trust, dock/CSD desktop fixes, Inter font in Purple Files, and 15/15 positive + negative signature checks were verified on 2026-12-06. Older standalone scripts in Section 3 remain un-rerun or require disk attachments for `AegisDetect`.
 
 ---
 
@@ -20,8 +20,8 @@
 
 ### B. Dedicated Storage Hierarchy & Virtual File System (VFS) (`src/fs/vfs.rs` & `src/drivers/block_dev.rs`)
 - **Root Filesystem (`/`):** Backed by PurpleFS v2 persistent journaled storage.
-- **ATA PIO:** Detected ATA devices are registered under generated `/hdd/hddN` paths with LBA28 address limits.
-- **AHCI, NVMe, USB MSC, and SD:** Not registered; their capacity discovery and real media I/O are not implemented.
+- **ATA PIO, AHCI SATA, and NVMe:** Detected ATA PIO devices (`ata_pio.rs`), polled AHCI SATA ports (`ahci.rs`), and polled NVMe controllers (`nvme.rs`) are registered under `/hdd/hddN` and `/ssd/ssdN`.
+- **USB MSC and SD:** Not implemented; their block I/O remains unavailable.
 - **Raw storage paths:** Sector-zero reads are available for inspection; writes are rejected to protect disk metadata.
 - **Character Device Filesystem (`/dev`):** Nodes for `null`, `zero`, and `console` (strictly non-storage devices).
 - **Process Information Filesystem (`/proc`):** Live kernel telemetry nodes (`version`, `meminfo`, `uptime`, `cpuinfo`, `tasks`).
