@@ -1,4 +1,4 @@
-//! Purple OS AegisShell-backed filesystem & command layer (`0x110A` / `0x110B`).
+//! Purple OS AegisShell-backed filesystem, protection policy & command layer (`0x110A` / `0x110B`).
 //! Uses fixed-capacity no_std buffers so no heap allocator is required.
 
 use crate::abi;
@@ -11,12 +11,83 @@ pub const MAX_PATH: usize = 220;
 pub enum EntryKind {
     Dir,
     App,
+    Driver,
     Code,
     Text,
     Image,
     Archive,
     Config,
     File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ZonePolicy {
+    SystemProtected,
+    KernelVirtual,
+    RootImmutable,
+    UserHome,
+    TempRam,
+}
+
+impl ZonePolicy {
+    pub fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::SystemProtected | Self::KernelVirtual | Self::RootImmutable
+        )
+    }
+
+    pub fn allows_file_write(self, root_rw: bool) -> bool {
+        match self {
+            Self::TempRam => true,
+            Self::UserHome => root_rw,
+            _ => false,
+        }
+    }
+
+    pub fn allows_dir_create(self) -> bool {
+        matches!(self, Self::UserHome)
+    }
+
+    pub fn badge_text(self, root_rw: bool) -> &'static [u8] {
+        match self {
+            Self::SystemProtected => b"SYSTEM RO",
+            Self::KernelVirtual => b"KERNEL RO",
+            Self::RootImmutable => b"ROOT RO",
+            Self::UserHome => {
+                if root_rw {
+                    b"HOME (RW)"
+                } else {
+                    b"HOME (RO)"
+                }
+            }
+            Self::TempRam => b"TMPFS RW",
+        }
+    }
+
+    pub fn banner_text(self, root_rw: bool) -> &'static [u8] {
+        match self {
+            Self::SystemProtected => {
+                b"AegisDetect: Protected OS files are read-only."
+            }
+            Self::KernelVirtual => {
+                b"Kernel VFS: Live introspection / devices are read-only."
+            }
+            Self::RootImmutable => {
+                b"System Root: Top-level OS directories are protected."
+            }
+            Self::UserHome => {
+                if root_rw {
+                    b"User Home (RW): Full file & folder operations enabled."
+                } else {
+                    b"Root is read-only: 'mkdir' works here; use /tmp for files."
+                }
+            }
+            Self::TempRam => {
+                b"Temp Storage (/tmp): Full read-write file operations enabled."
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +168,7 @@ pub struct FileEntry {
     pub perms: StackStr<12>,
     pub kind: EntryKind,
     pub is_dir: bool,
+    pub is_protected: bool,
 }
 
 impl FileEntry {
@@ -108,6 +180,7 @@ impl FileEntry {
             perms: StackStr::new(),
             kind: EntryKind::File,
             is_dir: false,
+            is_protected: false,
         }
     }
 
@@ -127,6 +200,7 @@ impl FileEntry {
         match self.kind {
             EntryKind::Dir => rgb(0x8B, 0x5C, 0xF6),
             EntryKind::App => rgb(0xA8, 0x55, 0xF7),
+            EntryKind::Driver => rgb(0xF5, 0x9E, 0x0B),
             EntryKind::Code => rgb(0x38, 0xBD, 0xF8),
             EntryKind::Text => rgb(0x34, 0xD3, 0x99),
             EntryKind::Image => rgb(0xF4, 0x72, 0xB6),
@@ -140,6 +214,7 @@ impl FileEntry {
         match self.kind {
             EntryKind::Dir => b"Folder",
             EntryKind::App => b"Purple App",
+            EntryKind::Driver => b"System Driver",
             EntryKind::Code => b"Source Code",
             EntryKind::Text => b"Document",
             EntryKind::Image => b"Image",
@@ -148,14 +223,66 @@ impl FileEntry {
             EntryKind::File => b"File",
         }
     }
+
+    pub fn is_text_previewable(&self) -> bool {
+        !self.is_dir
+            && matches!(
+                self.kind,
+                EntryKind::Text | EntryKind::Code | EntryKind::Config
+            )
+            || eq_ci(self.name.as_bytes(), b"motd")
+            || eq_ci(self.name.as_bytes(), b"license.txt")
+            || eq_ci(self.name.as_bytes(), b"version")
+            || eq_ci(self.name.as_bytes(), b"meminfo")
+            || eq_ci(self.name.as_bytes(), b"uptime")
+            || eq_ci(self.name.as_bytes(), b"cpuinfo")
+            || eq_ci(self.name.as_bytes(), b"tasks")
+    }
+}
+
+pub fn classify_zone(path: &[u8]) -> ZonePolicy {
+    if path == b"/System"
+        || path.starts_with(b"/System/")
+        || path == b"/Boot"
+        || path.starts_with(b"/Boot/")
+        || path == b"/Recovery"
+        || path.starts_with(b"/Recovery/")
+    {
+        ZonePolicy::SystemProtected
+    } else if path == b"/proc"
+        || path.starts_with(b"/proc/")
+        || path == b"/dev"
+        || path.starts_with(b"/dev/")
+    {
+        ZonePolicy::KernelVirtual
+    } else if path == b"/tmp" || path.starts_with(b"/tmp/") {
+        ZonePolicy::TempRam
+    } else if path == b"/Users/aegis" || path.starts_with(b"/Users/aegis/") {
+        ZonePolicy::UserHome
+    } else {
+        ZonePolicy::RootImmutable
+    }
+}
+
+pub fn is_entry_protected(cwd: &[u8], name: &[u8]) -> bool {
+    let full = join_path(cwd, name);
+    let zone = classify_zone(full.as_bytes());
+    if zone.is_read_only() {
+        return true;
+    }
+    // User's own home dir /Users/aegis itself cannot be deleted or renamed
+    full.as_bytes() == b"/Users/aegis" || full.as_bytes() == b"/tmp"
 }
 
 pub fn classify_name(name: &[u8], is_dir: bool) -> EntryKind {
     if is_dir {
         return EntryKind::Dir;
     }
-    if ends_with_ci(name, b".apapplication") || ends_with_ci(name, b".elf") {
+    if ends_with_ci(name, b".apapplication") || ends_with_ci(name, b".elf") || ends_with_ci(name, b".efi") {
         return EntryKind::App;
+    }
+    if ends_with_ci(name, b".apdrv") {
+        return EntryKind::Driver;
     }
     if ends_with_ci(name, b".rs")
         || ends_with_ci(name, b".c")
@@ -170,6 +297,8 @@ pub fn classify_name(name: &[u8], is_dir: bool) -> EntryKind {
         || ends_with_ci(name, b".md")
         || ends_with_ci(name, b".log")
         || ends_with_ci(name, b".doc")
+        || ends_with_ci(name, b".manifest")
+        || eq_ci(name, b"motd")
     {
         return EntryKind::Text;
     }
@@ -177,6 +306,7 @@ pub fn classify_name(name: &[u8], is_dir: bool) -> EntryKind {
         || ends_with_ci(name, b".jpg")
         || ends_with_ci(name, b".bmp")
         || ends_with_ci(name, b".tga")
+        || ends_with_ci(name, b".svg")
     {
         return EntryKind::Image;
     }
@@ -191,24 +321,14 @@ pub fn classify_name(name: &[u8], is_dir: bool) -> EntryKind {
         || ends_with_ci(name, b".policy")
         || ends_with_ci(name, b".sig")
         || ends_with_ci(name, b".cfg")
+        || ends_with_ci(name, b".conf")
         || ends_with_ci(name, b".json")
+        || ends_with_ci(name, b".dtbase")
+        || ends_with_ci(name, b".pem")
     {
         return EntryKind::Config;
     }
     EntryKind::File
-}
-
-pub fn ends_with_ci(hay: &[u8], suf: &[u8]) -> bool {
-    if hay.len() < suf.len() {
-        return false;
-    }
-    let off = hay.len() - suf.len();
-    for i in 0..suf.len() {
-        if to_lower(hay[off + i]) != to_lower(suf[i]) {
-            return false;
-        }
-    }
-    true
 }
 
 #[inline]
@@ -218,6 +338,26 @@ pub const fn to_lower(b: u8) -> u8 {
     } else {
         b
     }
+}
+
+pub fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn ends_with_ci(hay: &[u8], suf: &[u8]) -> bool {
+    if hay.len() < suf.len() {
+        return false;
+    }
+    let off = hay.len() - suf.len();
+    eq_ci(&hay[off..], suf)
 }
 
 pub fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
@@ -371,26 +511,21 @@ pub fn normalize_into(raw: &[u8], out: &mut StackStr<MAX_PATH>) {
     }
 }
 
-/// Appends a shell-safe quoted argument (using double quotes if needed, stripping control chars).
 fn push_shell_arg(cmd: &mut StackStr<240>, arg: &[u8]) -> bool {
     let needs_quote = arg.iter().any(|&b| b == b' ' || b == b'\t');
-    if needs_quote {
-        if !cmd.push_byte(b'"') {
-            return false;
-        }
+    if needs_quote && !cmd.push_byte(b'"') {
+        return false;
     }
     for &b in arg {
-        if b < 0x20 || b > 0x7E || b == b'"' || b == b';' || b == b'|' || b == b'&' {
+        if b < 0x20 || b > 0x7E || b == b'"' || b == b';' || b == b'|' || b == b'&' || b == b'<' {
             continue;
         }
         if !cmd.push_byte(b) {
             return false;
         }
     }
-    if needs_quote {
-        if !cmd.push_byte(b'"') {
-            return false;
-        }
+    if needs_quote && !cmd.push_byte(b'"') {
+        return false;
     }
     true
 }
@@ -407,12 +542,50 @@ pub fn run_shell(cmd: &[u8], out_buf: &mut [u8; 4096]) -> Option<usize> {
     }
 }
 
+fn first_line_msg(bytes: &[u8]) -> StackStr<96> {
+    let trimmed = trim_ws(bytes);
+    let mut end = 0;
+    while end < trimmed.len() && trimmed[end] != b'\n' && trimmed[end] != b'\r' {
+        end += 1;
+    }
+    StackStr::from_bytes(&trimmed[..end])
+}
+
+/// Runs a filesystem/launch command that prints nothing on success (`Ok(0)`) or prints an error string.
+fn run_checked_op(cmd: &[u8]) -> Result<(), StackStr<96>> {
+    if cmd.is_empty() || cmd.len() > 240 {
+        return Err(StackStr::from_bytes(b"Command path exceeds limit"));
+    }
+    let mut out = [0u8; 4096];
+    let res = abi::shell_exec(cmd, &mut out);
+    if res < 0 {
+        return Err(StackStr::from_bytes(b"Syscall rejected by sandbox"));
+    }
+    let len = (res as usize).min(4096);
+    if len == 0 {
+        return Ok(());
+    }
+    let msg = first_line_msg(&out[..len]);
+    if msg.is_empty() {
+        Ok(())
+    } else {
+        Err(msg)
+    }
+}
+
+pub fn query_root_rw() -> bool {
+    let mut out = [0u8; 4096];
+    if let Some(len) = run_shell(b"mount", &mut out) {
+        return contains_ci(&out[..len], b"read-write");
+    }
+    false
+}
+
 pub fn get_initial_cwd() -> StackStr<MAX_PATH> {
     let mut prompt_buf = [0u8; 96];
     let n = abi::shell_prompt(&mut prompt_buf);
     if n > 0 {
         let slice = &prompt_buf[..(n as usize).min(96)];
-        // Extract first '/' path segment if present in prompt (e.g. "aegis:/System> ")
         if let Some(pos) = slice.iter().position(|&b| b == b'/') {
             let mut end = pos;
             while end < slice.len()
@@ -429,37 +602,43 @@ pub fn get_initial_cwd() -> StackStr<MAX_PATH> {
             return out;
         }
     }
-    StackStr::from_bytes(b"/")
+    StackStr::from_bytes(b"/Users/aegis")
 }
 
-/// Lists directory contents into `entries` and returns count.
 pub fn list_dir(path: &[u8], entries: &mut [FileEntry; MAX_ENTRIES]) -> usize {
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"ls -la ");
     let _ = push_shell_arg(&mut cmd, path);
 
     let mut out_buf = [0u8; 4096];
-    let mut len = match run_shell(cmd.as_bytes(), &mut out_buf) {
-        Some(n) => n,
-        None => 0,
-    };
+    let mut len = run_shell(cmd.as_bytes(), &mut out_buf).unwrap_or(0);
 
-    // Fallback to plain `ls <path>` if `ls -la` failed or returned an error
-    if len == 0 || starts_with_err(&out_buf[..len]) {
+    if len > 0 && starts_with_err(&out_buf[..len]) {
         cmd.clear();
         let _ = cmd.push_str(b"ls ");
         let _ = push_shell_arg(&mut cmd, path);
         len = run_shell(cmd.as_bytes(), &mut out_buf).unwrap_or(0);
     }
 
-    parse_ls_output(&out_buf[..len], entries)
+    parse_ls_output(path, &out_buf[..len], entries)
 }
 
 fn starts_with_err(b: &[u8]) -> bool {
     contains_ci(b, b"unknown option") || contains_ci(b, b"invalid flag")
 }
 
-fn parse_ls_output(raw: &[u8], entries: &mut [FileEntry; MAX_ENTRIES]) -> usize {
+fn is_ls_header_line(line: &[u8]) -> bool {
+    line.is_empty()
+        || line.starts_with(b"total ")
+        || line.starts_with(b"Directory Listing")
+        || line.starts_with(b"PERMISSIONS ")
+        || line.starts_with(b"INODE ")
+        || line.starts_with(b"Total:")
+        || line.starts_with(b"----")
+        || line.starts_with(b"(Directory ")
+}
+
+fn parse_ls_output(cwd: &[u8], raw: &[u8], entries: &mut [FileEntry; MAX_ENTRIES]) -> usize {
     let mut count = 0usize;
     let mut i = 0usize;
 
@@ -473,15 +652,20 @@ fn parse_ls_output(raw: &[u8], entries: &mut [FileEntry; MAX_ENTRIES]) -> usize 
             i += 1;
         }
 
-        if line.is_empty() || line.starts_with(b"total ") {
+        if is_ls_header_line(line) {
             continue;
         }
 
-        if let Some(entry) = parse_ls_line(line) {
+        if let Some(mut entry) = parse_ls_line(line) {
             let nm = entry.name.as_bytes();
             if nm == b"." || nm == b".." || nm.is_empty() {
                 continue;
             }
+            // Deduplicate directory entries (VFS can synthesize parent dirs alongside children)
+            if (0..count).any(|k| entries[k].name.as_bytes() == nm) {
+                continue;
+            }
+            entry.is_protected = is_entry_protected(cwd, nm);
             entries[count] = entry;
             count += 1;
         }
@@ -492,13 +676,11 @@ fn parse_ls_output(raw: &[u8], entries: &mut [FileEntry; MAX_ENTRIES]) -> usize 
 fn parse_ls_line(line: &[u8]) -> Option<FileEntry> {
     let mut entry = FileEntry::empty();
 
-    // Case 1: Long listing format e.g. `drwxr-xr-x ... <size> ... <name>`
     if line.len() > 10 && (line[0] == b'd' || line[0] == b'-' || line[0] == b'l') {
         let is_dir = line[0] == b'd';
         entry.is_dir = is_dir;
         entry.perms.set(&line[..10.min(line.len())]);
 
-        // Tokenize by whitespace
         let mut tokens: [&[u8]; 12] = [&[]; 12];
         let mut tcount = 0usize;
         let mut idx = 0usize;
@@ -525,7 +707,6 @@ fn parse_ls_line(line: &[u8]) -> Option<FileEntry> {
             };
             entry.name.set(clean_name);
 
-            // Try to find numeric size token
             let mut size_val = 0u64;
             for k in 1..(tcount - 1) {
                 if let Some(v) = parse_u64(tokens[k]) {
@@ -542,7 +723,6 @@ fn parse_ls_line(line: &[u8]) -> Option<FileEntry> {
         }
     }
 
-    // Case 2: `[DIR] name` or `DIR name`
     if line.starts_with(b"[DIR]") || line.starts_with(b"<DIR>") {
         let rest = trim_ws(&line[5..]);
         entry.is_dir = true;
@@ -553,7 +733,6 @@ fn parse_ls_line(line: &[u8]) -> Option<FileEntry> {
         return Some(entry);
     }
 
-    // Case 3: Simple name (trailing `/` indicates directory)
     let is_dir = line.ends_with(b"/");
     let clean = if is_dir && line.len() > 1 {
         &line[..line.len() - 1]
@@ -594,70 +773,106 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
 }
 
 // ============================================================================
-// Standard File Operations
+// Standard File Operations (Enforcing System Protection Policy)
 // ============================================================================
 
-pub fn mkdir(parent: &[u8], name: &[u8]) -> bool {
+pub fn mkdir(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
     let target = join_path(parent, name);
+    if !classify_zone(target.as_bytes()).allows_dir_create() {
+        return Err(StackStr::from_bytes(b"Protected path: folders can only be created under /Users/aegis"));
+    }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"mkdir ");
     if !push_shell_arg(&mut cmd, target.as_bytes()) {
-        return false;
+        return Err(StackStr::from_bytes(b"Directory path too long"));
     }
-    let mut out = [0u8; 4096];
-    run_shell(cmd.as_bytes(), &mut out).is_some()
+    run_checked_op(cmd.as_bytes())
 }
 
-pub fn create_file(parent: &[u8], name: &[u8]) -> bool {
+pub fn create_file(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
     let target = join_path(parent, name);
+    if classify_zone(target.as_bytes()).is_read_only() {
+        return Err(StackStr::from_bytes(b"Protected system path: file creation blocked"));
+    }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"touch ");
     if !push_shell_arg(&mut cmd, target.as_bytes()) {
-        return false;
+        return Err(StackStr::from_bytes(b"File path too long"));
     }
-    let mut out = [0u8; 4096];
-    run_shell(cmd.as_bytes(), &mut out).is_some()
+    run_checked_op(cmd.as_bytes())
 }
 
-pub fn rename_or_move(src: &[u8], dst: &[u8]) -> bool {
+pub fn write_file(path: &[u8], text: &[u8]) -> Result<(), StackStr<96>> {
+    if classify_zone(path).is_read_only() {
+        return Err(StackStr::from_bytes(b"Protected system path: write blocked"));
+    }
+    let mut cmd = StackStr::<240>::new();
+    let _ = cmd.push_str(b"write ");
+    if !push_shell_arg(&mut cmd, path) || !cmd.push_byte(b' ') {
+        return Err(StackStr::from_bytes(b"Path too long"));
+    }
+    for &b in text {
+        if b < 0x20 || b > 0x7E || b == b'&' || b == b';' || b == b'<' || b == b'|' {
+            continue;
+        }
+        if !cmd.push_byte(b) {
+            break;
+        }
+    }
+    run_checked_op(cmd.as_bytes())
+}
+
+pub fn rename_or_move(src: &[u8], dst: &[u8]) -> Result<(), StackStr<96>> {
+    if classify_zone(src).is_read_only() || classify_zone(dst).is_read_only() {
+        return Err(StackStr::from_bytes(b"Protected system path: move/rename blocked"));
+    }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"mv ");
-    if !push_shell_arg(&mut cmd, src) {
-        return false;
+    if !push_shell_arg(&mut cmd, src) || !cmd.push_byte(b' ') || !push_shell_arg(&mut cmd, dst) {
+        return Err(StackStr::from_bytes(b"Path too long"));
     }
-    let _ = cmd.push_byte(b' ');
-    if !push_shell_arg(&mut cmd, dst) {
-        return false;
-    }
-    let mut out = [0u8; 4096];
-    run_shell(cmd.as_bytes(), &mut out).is_some()
+    run_checked_op(cmd.as_bytes())
 }
 
-pub fn copy_item(src: &[u8], dst: &[u8], is_dir: bool) -> bool {
+pub fn copy_item(src: &[u8], dst: &[u8], is_dir: bool) -> Result<(), StackStr<96>> {
+    if is_dir {
+        return Err(StackStr::from_bytes(b"Directory copy is not supported"));
+    }
+    if classify_zone(dst).is_read_only() {
+        return Err(StackStr::from_bytes(b"Protected system destination: paste blocked"));
+    }
+    if src.starts_with(b"/dev/") || src.starts_with(b"/System/Kernel/") || src.starts_with(b"/Boot/") {
+        return Err(StackStr::from_bytes(b"Protected system source: copy blocked"));
+    }
     let mut cmd = StackStr::<240>::new();
-    let _ = cmd.push_str(if is_dir { b"cp -r " } else { b"cp " });
-    if !push_shell_arg(&mut cmd, src) {
-        return false;
+    let _ = cmd.push_str(b"cp ");
+    if !push_shell_arg(&mut cmd, src) || !cmd.push_byte(b' ') || !push_shell_arg(&mut cmd, dst) {
+        return Err(StackStr::from_bytes(b"Path too long"));
     }
-    let _ = cmd.push_byte(b' ');
-    if !push_shell_arg(&mut cmd, dst) {
-        return false;
-    }
-    let mut out = [0u8; 4096];
-    run_shell(cmd.as_bytes(), &mut out).is_some()
+    run_checked_op(cmd.as_bytes())
 }
 
-pub fn delete_item(path: &[u8], is_dir: bool) -> bool {
+pub fn delete_item(path: &[u8], is_dir: bool) -> Result<(), StackStr<96>> {
+    if classify_zone(path).is_read_only()
+        || path == b"/Users/aegis"
+        || path == b"/tmp"
+    {
+        return Err(StackStr::from_bytes(b"Protected system path: deletion blocked"));
+    }
     let mut cmd = StackStr::<240>::new();
-    let _ = cmd.push_str(if is_dir { b"rm -rf " } else { b"rm " });
+    let _ = cmd.push_str(if is_dir { b"rmdir " } else { b"rm " });
     if !push_shell_arg(&mut cmd, path) {
-        return false;
+        return Err(StackStr::from_bytes(b"Path too long"));
     }
-    let mut out = [0u8; 4096];
-    run_shell(cmd.as_bytes(), &mut out).is_some()
+    run_checked_op(cmd.as_bytes())
 }
 
 pub fn read_preview(path: &[u8], out: &mut [u8; 4096]) -> usize {
+    if path.starts_with(b"/dev/") || path == b"/dev" {
+        let msg = b"[Device node preview disabled for system safety]";
+        out[..msg.len()].copy_from_slice(msg);
+        return msg.len();
+    }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"cat ");
     if !push_shell_arg(&mut cmd, path) {
@@ -666,7 +881,7 @@ pub fn read_preview(path: &[u8], out: &mut [u8; 4096]) -> usize {
     run_shell(cmd.as_bytes(), out).unwrap_or(0)
 }
 
-pub fn launch_app(name: &[u8]) -> bool {
+pub fn launch_app(name: &[u8]) -> Result<(), StackStr<96>> {
     let app_id = if ends_with_ci(name, b".apapplication") {
         &name[..name.len() - b".apapplication".len()]
     } else {
@@ -675,8 +890,7 @@ pub fn launch_app(name: &[u8]) -> bool {
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"launch ");
     if !push_shell_arg(&mut cmd, app_id) {
-        return false;
+        return Err(StackStr::from_bytes(b"Invalid app identifier"));
     }
-    let mut out = [0u8; 4096];
-    run_shell(cmd.as_bytes(), &mut out).is_some()
+    run_checked_op(cmd.as_bytes())
 }

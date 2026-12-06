@@ -7,14 +7,14 @@ Native freestanding Rust (`x86_64-unknown-none`) file explorer for **Purple OS**
 - **Live Aero Glass UI & Inter Typography**: Uses `0x110C` backdrop glass with `ARGB8888` translucent obsidian-plum surfaces, anti-aliased rounded geometry, and bundled `Inter-Regular.ttf` outline rasterization via `sdk/gui/inter.rs`.
 - **Right-Side macOS-Style Window Controls**: Circular Minimize (`#FEBC2E`), Maximize/Restore (`#28C840`), and Close (`#FF5F57`) buttons aligned on the right side of the headerbar with hover glyphs.
 - **Navigation & Views**:
-  - Sidebar quick access (`Home`, `Root /`, `System`, `Applications`, `Documents`, `Downloads`)
-  - Back / Forward history, Up to parent, Refresh, clickable breadcrumbs, and editable path bar (`Ctrl+L`)
-  - **Grid View** and **List View** with sorting (Name, Size, Type) and live search filtering (`Ctrl+F` or `/`)
-  - Collapsible **Inspector & Text Preview** pane
-- **Standard File Operations** (via GUI ABI v1 Shell capability `0x04` / `0x110A`):
-  - Open folder / Launch `.apapplication`
-  - New Folder (`Ctrl+Shift+N`), New File (`Ctrl+N`)
-  - Rename (`F2`), Copy (`Ctrl+C`), Cut (`Ctrl+X`), Paste (`Ctrl+V`), Delete (`Del` with confirmation)
+  - Sidebar quick access (`Home`, `Desktop`, `Documents`, `Apps`, `Temp (/tmp)`) plus live `PurpleFS: RO/RW` & `AegisDetect Active` indicator
+  - Back / Forward history, Up to parent, vector Refresh, editable path bar (`Ctrl+L`)
+  - **Grid View** and **List View** with sorting (Name, Size, Type + ascending/descending toggle), scrollbar + wheel scrolling, and live search filtering (`Ctrl+F` or `/`)
+  - Collapsible **Inspector & Text Preview** pane with protection badges
+- **Standard File Operations & System Restrictions** (via GUI ABI v1 Shell capability `0x04` / `0x110A`):
+  - Open folder / Launch `.apapplication` / Edit text note (`Edit`)
+  - New Folder, New File, Rename, Copy, Cut, Paste, Delete (with confirmation & exact kernel feedback)
+  - Strict system-path protection blocking edits/deletions/renames under `/System`, `/Boot`, `/Recovery`, `/proc`, `/dev`, `/`, and `/Users`
   - Right-click context menu & keyboard shortcuts
 
 ## Building & Packaging

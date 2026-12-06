@@ -268,7 +268,7 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
     let (resources, resources_len) = map_section(app.bundle.resources)?;
     let (metadata, metadata_len) = map_section(app.bundle.metadata)?;
 
-    let is_csd = app.bundle.id == "purple.files";
+    let is_csd = matches!(app.bundle.id, "purple.files" | "purple.settings");
     let mut compositor = COMPOSITOR.lock();
     let window = compositor
         .create_client_window(
