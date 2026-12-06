@@ -1,10 +1,34 @@
 //! Compact, crisp 8x14 bitmap font for printable ASCII (0x20..=0x7E)
 //! with alpha-blended rendering and ellipsis truncation.
 
-use crate::gfx::blend_pixel;
+use crate::gfx::{blend_pixel, with_alpha};
+use crate::inter::{self, Glyph, Inter, SUBPIXELS};
 
 pub const FONT_W: i32 = 8;
-pub const FONT_H: i32 = 14;
+pub const FONT_H: i32 = 16;
+
+static mut ACTIVE_INTER: Option<&'static Inter> = None;
+
+pub fn init_from_resources(addr: u64, size: u64) -> bool {
+    let len = size as usize;
+    if addr == 0 || !(1..=1024 * 1024).contains(&len) {
+        return false;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    if let Some(font) = unsafe { inter::initialize(bytes) } {
+        unsafe {
+            ACTIVE_INTER = Some(font);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn active_inter() -> Option<&'static Inter> {
+    unsafe { ACTIVE_INTER }
+}
 
 /// 8x14 monochrome bitmap font for ASCII 0x20..=0x7E (95 glyphs, 14 bytes each).
 /// Designed for clean legibility on dark translucent Aero glass surfaces.
@@ -204,6 +228,9 @@ const GLYPHS: [[u8; 14]; 95] = [
 
 #[inline]
 pub fn measure_str(s: &[u8]) -> i32 {
+    if let Some(font) = active_inter() {
+        return ((font.measure(s) + SUBPIXELS / 2) / SUBPIXELS) as i32;
+    }
     (s.len() as i32) * FONT_W
 }
 
@@ -212,7 +239,7 @@ pub fn draw_char(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, ch: u8, colo
         return;
     }
     let glyph = &GLYPHS[(ch - 0x20) as usize];
-    for row in 0..FONT_H {
+    for row in 0..14 {
         let py = y + row;
         if py < 0 || py >= bh {
             continue;
@@ -232,7 +259,58 @@ pub fn draw_char(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, ch: u8, colo
     }
 }
 
+fn draw_inter_str(
+    font: &Inter,
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    x: i32,
+    y: i32,
+    s: &[u8],
+    color: u32,
+) {
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    // Shift -3px so Inter's 17px baseline aligns with the 14px UI label slots.
+    let draw_y = y - 3;
+    let mut pen = x.max(0) * SUBPIXELS as i32;
+    let clip_left = x.max(0);
+    for &b in s {
+        let glyph = font.glyph(b);
+        let left = (pen + SUBPIXELS as i32 / 2) / SUBPIXELS as i32;
+        if left >= bw {
+            break;
+        }
+        for (row, coverage) in glyph.coverage.iter().enumerate() {
+            let py = draw_y + row as i32;
+            if py < 0 || py >= bh {
+                continue;
+            }
+            for (column, &alpha) in coverage.iter().enumerate() {
+                if alpha == 0 {
+                    continue;
+                }
+                let px = left + Glyph::x_offset(column) as i32;
+                if px < clip_left || px >= bw {
+                    continue;
+                }
+                let sa = ((u32::from(alpha) * base_a) / 255) as u8;
+                if sa > 0 {
+                    blend_pixel(buf, bw, px, py, with_alpha(color, sa));
+                }
+            }
+        }
+        pen += glyph.advance as i32;
+    }
+}
+
 pub fn draw_str(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, s: &[u8], color: u32) {
+    if let Some(font) = active_inter() {
+        draw_inter_str(font, buf, bw, bh, x, y, s, color);
+        return;
+    }
     let mut cx = x;
     for &b in s {
         if cx >= bw {
@@ -256,6 +334,35 @@ pub fn draw_str_truncated(
     max_w: i32,
     color: u32,
 ) {
+    if let Some(font) = active_inter() {
+        if max_w <= 0 {
+            return;
+        }
+        let max_sub = (max_w as usize) * SUBPIXELS;
+        if font.measure(s) <= max_sub {
+            draw_inter_str(font, buf, bw, bh, x, y, s, color);
+            return;
+        }
+        let dots_sub = font.measure(b"...");
+        if max_sub <= dots_sub {
+            draw_inter_str(font, buf, bw, bh, x, y, b"...", color);
+            return;
+        }
+        let mut used = 0usize;
+        let mut show = 0usize;
+        for &b in s {
+            let adv = font.glyph(b).advance;
+            if used + adv + dots_sub > max_sub {
+                break;
+            }
+            used += adv;
+            show += 1;
+        }
+        draw_inter_str(font, buf, bw, bh, x, y, &s[..show], color);
+        let dots_x = x + ((used + SUBPIXELS / 2) / SUBPIXELS) as i32;
+        draw_inter_str(font, buf, bw, bh, dots_x, y, b"...", color);
+        return;
+    }
     if max_w < FONT_W {
         return;
     }
