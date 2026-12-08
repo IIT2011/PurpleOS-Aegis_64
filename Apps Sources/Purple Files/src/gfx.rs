@@ -89,12 +89,16 @@ pub fn blend_pixel(buf: &mut [u32], bw: i32, x: i32, y: i32, src: u32) {
     let db = dst & 0xFF;
 
     if da == 255 {
-        let r = (sr * sa + dr * inv_sa + 127) / 255;
-        let g = (sg * sa + dg * inv_sa + 127) / 255;
-        let b = (sb * sa + db * inv_sa + 127) / 255;
+        let rr = sr * sa + dr * inv_sa + 127;
+        let gg = sg * sa + dg * inv_sa + 127;
+        let bb = sb * sa + db * inv_sa + 127;
+        let r = (rr + 1 + (rr >> 8)) >> 8;
+        let g = (gg + 1 + (gg >> 8)) >> 8;
+        let b = (bb + 1 + (bb >> 8)) >> 8;
         buf[idx] = (0xFF << 24) | (r << 16) | (g << 8) | b;
     } else {
-        let out_a = sa + (da * inv_sa + 127) / 255;
+        let aa = da * inv_sa + 127;
+        let out_a = sa + ((aa + 1 + (aa >> 8)) >> 8);
         if out_a == 0 {
             buf[idx] = 0;
             return;
@@ -209,9 +213,9 @@ pub fn fill_rounded_rect_vgrad(
         return;
     }
 
-    let r_outer_sq = r * r;
-    let r_inner_sq = if r > 1 { (r - 1) * (r - 1) } else { 0 };
-    let span = (r_outer_sq - r_inner_sq).max(1);
+    let r2_outer = (2 * r) * (2 * r);
+    let r2_inner = if r > 1 { (2 * (r - 1)) * (2 * (r - 1)) } else { 0 };
+    let span = (r2_outer - r2_inner).max(1);
 
     for py in y0..y1 {
         let row_color = if top_color == bot_color {
@@ -221,39 +225,39 @@ pub fn fill_rounded_rect_vgrad(
         };
         let base_a = ((row_color >> 24) & 0xFF) as i32;
 
-        let dy_corner = if py < y + r {
-            (y + r) - py
+        let dy2 = if py < y + r {
+            2 * ((y + r) - py) - 1
         } else if py >= y + h - r {
-            py - (y + h - r - 1)
+            2 * (py - (y + h - r)) + 1
         } else {
             0
         };
 
         for px in x0..x1 {
-            let dx_corner = if px < x + r {
-                (x + r) - px
+            let dx2 = if px < x + r {
+                2 * ((x + r) - px) - 1
             } else if px >= x + w - r {
-                px - (x + w - r - 1)
+                2 * (px - (x + w - r)) + 1
             } else {
                 0
             };
 
-            if dx_corner == 0 || dy_corner == 0 || r == 0 {
+            if dx2 == 0 || dy2 == 0 || r == 0 {
                 if raw_replace {
                     set_pixel(buf, bw, px, py, row_color);
                 } else {
                     blend_pixel(buf, bw, px, py, row_color);
                 }
             } else {
-                let d2 = dx_corner * dx_corner + dy_corner * dy_corner;
-                if d2 <= r_inner_sq {
+                let d2 = dx2 * dx2 + dy2 * dy2;
+                if d2 <= r2_inner {
                     if raw_replace {
                         set_pixel(buf, bw, px, py, row_color);
                     } else {
                         blend_pixel(buf, bw, px, py, row_color);
                     }
-                } else if d2 < r_outer_sq {
-                    let cov = (r_outer_sq - d2) * 255 / span;
+                } else if d2 < r2_outer {
+                    let cov = (r2_outer - d2) * 255 / span;
                     let a = ((base_a * cov) / 255) as u8;
                     let c = with_alpha(row_color, a);
                     blend_pixel(buf, bw, px, py, c);
@@ -305,26 +309,26 @@ pub fn stroke_rounded_rect(
         return;
     }
 
-    let r_outer = r * r;
-    let r_inner = (r - 1).max(0) * (r - 1).max(0);
+    let r2_outer = (2 * r) * (2 * r);
+    let r2_inner = (2 * (r - 1).max(0)) * (2 * (r - 1).max(0));
     for py in y0..y1 {
-        let dy = if py < y + r {
-            (y + r) - py
+        let dy2 = if py < y + r {
+            2 * ((y + r) - py) - 1
         } else if py >= y + h - r {
-            py - (y + h - r - 1)
+            2 * (py - (y + h - r)) + 1
         } else {
             continue;
         };
         for px in x0..x1 {
-            let dx = if px < x + r {
-                (x + r) - px
+            let dx2 = if px < x + r {
+                2 * ((x + r) - px) - 1
             } else if px >= x + w - r {
-                px - (x + w - r - 1)
+                2 * (px - (x + w - r)) + 1
             } else {
                 continue;
             };
-            let d2 = dx * dx + dy * dy;
-            if d2 <= r_outer && d2 >= r_inner {
+            let d2 = dx2 * dx2 + dy2 * dy2;
+            if d2 <= r2_outer && d2 >= r2_inner {
                 blend_pixel(buf, bw, px, py, color);
             }
         }

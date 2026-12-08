@@ -72,31 +72,24 @@ pub struct SettingsApp {
     pub frosted_grain: bool,
 
     // Display
-    pub ui_scale: u8,          // 0=100%, 1=125%, 2=150%
-    pub night_light: i32,      // 0..100
-    pub vsync_60: bool,
-
-    // Account / Network / Storage / Input
-    pub lock_timeout_min: i32, // 1..60
-    pub wifi_on: bool,
-    pub eth_on: bool,
-    pub usb_tether: bool,
-    pub key_repeat: i32,       // 1..10
-    pub pointer_speed: i32,    // 1..10
-    pub natural_scroll: bool,
+    pub night_light: i32,      // 0..100 (applied dynamically to rendered glass)
 
     // Live Input Tester & Stress
     pub last_key: u8,
     pub last_wheel: i8,
     pub last_ptr_x: i32,
     pub last_ptr_y: i32,
+    pub last_btns: u32,
     pub stress_runs: u32,
+    pub last_stress_kcycles: u32,
     pub tick: u32,
+    pub idle_subtick: u8,
+    pub blur_dirty: bool,
 
     // Pointer state
     pub hovered_win_btn: u8,
     pub prev_buttons: u32,
-    pub dragging_slider: u8, // 0=none, 1..6 active slider id
+    pub dragging_slider: u8, // 0=none, 1..3 active slider id
     pub status_msg: [u8; 48],
     pub status_len: usize,
 
@@ -129,24 +122,18 @@ impl SettingsApp {
             glass_opacity: 86,
             frosted_grain: true,
 
-            ui_scale: 0,
             night_light: 0,
-            vsync_60: true,
-
-            lock_timeout_min: 15,
-            wifi_on: true,
-            eth_on: false,
-            usb_tether: true,
-            key_repeat: 7,
-            pointer_speed: 6,
-            natural_scroll: false,
 
             last_key: 0,
             last_wheel: 0,
             last_ptr_x: 0,
             last_ptr_y: 0,
+            last_btns: 0,
             stress_runs: 0,
+            last_stress_kcycles: 0,
             tick: 0,
+            idle_subtick: 0,
+            blur_dirty: true,
 
             hovered_win_btn: 0,
             prev_buttons: 0,
@@ -170,6 +157,7 @@ impl SettingsApp {
         self.width = w as i32;
         self.height = h as i32;
         self.is_maximized = self.width >= 1000;
+        self.blur_dirty = true;
         self.dirty = true;
     }
 
@@ -184,8 +172,12 @@ impl SettingsApp {
 
     pub fn tick_idle(&mut self) {
         if self.animate_blur && !self.is_minimized {
-            self.tick = self.tick.wrapping_add(1);
-            self.dirty = true;
+            self.idle_subtick = self.idle_subtick.wrapping_add(1);
+            if (self.idle_subtick & 3) == 0 {
+                self.tick = self.tick.wrapping_add(1);
+                self.blur_dirty = true;
+                self.dirty = true;
+            }
         }
     }
 
@@ -234,6 +226,19 @@ impl SettingsApp {
                 self.search_focused = true;
                 self.dirty = true;
             }
+            b'r' | b'R' => {
+                self.telemetry.refresh_all();
+                self.set_status(b"Live system telemetry refreshed");
+                self.dirty = true;
+            }
+            b'1'..=b'9' => {
+                let idx = (key - b'1') as usize;
+                if idx < CATEGORIES.len() {
+                    self.active_cat = idx;
+                    self.set_status(CATEGORIES[idx].name);
+                    self.dirty = true;
+                }
+            }
             0x1B => self.should_exit = true,
             _ => {
                 self.dirty = true;
@@ -269,9 +274,12 @@ impl SettingsApp {
         let left_down = left_held && (self.prev_buttons & BTN_LEFT) == 0;
         let wheel = ((buttons >> 8) & 0xFF) as u8 as i8;
         self.prev_buttons = buttons;
+        self.last_btns = buttons & 0x07;
 
         if wheel != 0 {
             self.last_wheel = wheel;
+            self.dirty = true;
+        } else if self.active_cat == 7 {
             self.dirty = true;
         }
 
@@ -316,7 +324,7 @@ impl SettingsApp {
 
     fn slider_x(&self) -> (i32, i32) {
         let sx = SIDEBAR_W + 210;
-        let sw = (self.width - sx - 44).max(100);
+        let sw = (self.width - sx - 86).max(100);
         (sx, sw)
     }
 
@@ -324,12 +332,15 @@ impl SettingsApp {
         let (sx, sw) = self.slider_x();
         let pct = (((mx - sx) * 100) / sw).clamp(0, 100);
         match self.dragging_slider {
-            1 => self.blur_radius = (pct * 24) / 100,
-            2 => self.glass_opacity = 45 + (pct * 55) / 100,
+            1 => {
+                self.blur_radius = (pct * 24) / 100;
+                self.blur_dirty = true;
+            }
+            2 => {
+                self.glass_opacity = 45 + (pct * 55) / 100;
+                self.blur_dirty = true;
+            }
             3 => self.night_light = pct,
-            4 => self.lock_timeout_min = 1 + (pct * 59) / 100,
-            5 => self.key_repeat = 1 + (pct * 9) / 100,
-            6 => self.pointer_speed = 1 + (pct * 9) / 100,
             _ => {}
         }
         self.dirty = true;
@@ -341,15 +352,21 @@ impl SettingsApp {
         let top = TITLEBAR_H + 54;
         let (sx, sw) = self.slider_x();
 
+        // Global Refresh Telemetry button available across all telemetry tabs
+        if matches!(self.active_cat, 0 | 2 | 3 | 4 | 5 | 6 | 8)
+            && x >= cx + cw - 130
+            && x <= cx + cw - 12
+            && y >= TITLEBAR_H + 14
+            && y <= TITLEBAR_H + 40
+        {
+            self.telemetry.refresh_all();
+            self.set_status(b"Live system telemetry refreshed");
+            self.dirty = true;
+            return;
+        }
+
         match self.active_cat {
-            0 => {
-                // Refresh Telemetry button
-                if x >= cx + cw - 130 && x <= cx + cw - 12 && y >= TITLEBAR_H + 14 && y <= TITLEBAR_H + 40 {
-                    self.telemetry.refresh_all();
-                    self.set_status(b"Telemetry refreshed");
-                    self.dirty = true;
-                }
-            }
+            0 => {}
             1 => {
                 // Appearance & Blur
                 // Theme presets row: y = top + 28..58
@@ -359,7 +376,8 @@ impl SettingsApp {
                         let bx = cx + 12 + (i as i32) * (bw + 4);
                         if x >= bx && x <= bx + bw {
                             self.theme_idx = i as u8;
-                            self.set_status(b"Theme updated");
+                            self.blur_dirty = true;
+                            self.set_status(b"Backdrop theme updated");
                             self.dirty = true;
                             return;
                         }
@@ -379,6 +397,7 @@ impl SettingsApp {
                 // Live Aero toggle: y = top + 112..140
                 if y >= top + 112 && y <= top + 140 {
                     self.live_aero = !self.live_aero;
+                    self.blur_dirty = true;
                     let _ = set_glass(self.handle, self.live_aero);
                     self.set_status(if self.live_aero { b"Live Aero enabled" } else { b"Live Aero disabled" });
                     self.dirty = true;
@@ -409,13 +428,19 @@ impl SettingsApp {
                 }
             }
             2 => {
-                // Display
+                // Dynamic Bochs VBE + Compositor Resolution Switcher
                 if y >= top + 28 && y <= top + 58 {
-                    let bw = ((cw - 32) / 3).max(60);
-                    for i in 0..3 {
+                    let modes: [(u32, u32); 4] = [(800, 600), (1024, 768), (1280, 720), (1280, 800)];
+                    let bw = ((cw - 36) / 4).max(60);
+                    for i in 0..4 {
                         let bx = cx + 12 + (i as i32) * (bw + 4);
                         if x >= bx && x <= bx + bw {
-                            self.ui_scale = i as u8;
+                            let (mw, mh) = modes[i];
+                            if self.telemetry.set_resolution(mw, mh) {
+                                self.set_status(b"Display resolution updated dynamically");
+                            } else {
+                                self.set_status(b"Resolution switch failed (needs Bochs VBE)");
+                            }
                             self.dirty = true;
                             return;
                         }
@@ -424,52 +449,30 @@ impl SettingsApp {
                 if y >= top + 74 && y <= top + 102 && x >= sx - 8 && x <= sx + sw + 8 {
                     self.dragging_slider = 3;
                     self.update_slider_drag(x);
-                    return;
-                }
-                if y >= top + 114 && y <= top + 142 {
-                    self.vsync_60 = !self.vsync_60;
-                    self.dirty = true;
-                }
-            }
-            3 => {
-                // Account lock timeout slider
-                if y >= top + 144 && y <= top + 174 && x >= sx - 8 && x <= sx + sw + 8 {
-                    self.dragging_slider = 4;
-                    self.update_slider_drag(x);
                 }
             }
             4 => {
-                // Network toggles
-                if y >= top + 16 && y <= top + 46 {
-                    self.wifi_on = !self.wifi_on;
-                    self.dirty = true;
-                } else if y >= top + 52 && y <= top + 82 {
-                    self.eth_on = !self.eth_on;
-                    self.dirty = true;
-                } else if y >= top + 88 && y <= top + 118 {
-                    self.usb_tether = !self.usb_tether;
-                    self.dirty = true;
-                }
-            }
-            7 => {
-                // Input
-                if y >= top + 20 && y <= top + 48 && x >= sx - 8 && x <= sx + sw + 8 {
-                    self.dragging_slider = 5;
-                    self.update_slider_drag(x);
-                } else if y >= top + 60 && y <= top + 88 && x >= sx - 8 && x <= sx + sw + 8 {
-                    self.dragging_slider = 6;
-                    self.update_slider_drag(x);
-                } else if y >= top + 98 && y <= top + 126 {
-                    self.natural_scroll = !self.natural_scroll;
+                // Live Ping Loopback Test button
+                if y >= top + 266 && y <= top + 300 && x >= cx + 14 && x <= cx + 220 {
+                    self.telemetry.run_ping_test();
+                    self.set_status(b"Executed ICMP echo to 127.0.0.1");
                     self.dirty = true;
                 }
             }
             8 => {
-                // Developer Heavy Blur Stress Benchmark
-                if y >= top + 160 && y <= top + 194 && x >= cx + 14 && x <= cx + 240 {
+                // Developer Heavy Blur Stress Benchmark + Telemetry Refresh
+                if y >= top + 168 && y <= top + 202 && x >= cx + 14 && x <= cx + 234 {
+                    let start = read_tsc();
                     blur.run_stress_passes(12, 16);
+                    let elapsed = read_tsc().saturating_sub(start);
+                    self.last_stress_kcycles = (elapsed / 12_000).min(u32::MAX as u64) as u32;
                     self.stress_runs += 1;
-                    self.set_status(b"Completed 12-pass heavy blur stress");
+                    self.blur_dirty = true;
+                    self.set_status(b"Completed 12-pass blur stress test");
+                    self.dirty = true;
+                } else if y >= top + 168 && y <= top + 202 && x >= cx + 250 && x <= cx + 450 {
+                    self.telemetry.refresh_all();
+                    self.set_status(b"Queried gpu3d, video, & trust telemetry");
                     self.dirty = true;
                 }
             }
@@ -495,9 +498,16 @@ impl SettingsApp {
             return;
         }
 
-        // 1. Live Multi-Pass Blur Backdrop
-        let alpha = ((self.glass_opacity * 255) / 100).clamp(90, 255) as u8;
-        blur.render_and_blur(self.tick, self.theme_idx, self.blur_radius, alpha);
+        // 1. Live Multi-Pass Blur Backdrop (cached until theme/radius/opacity/tick changes)
+        let alpha = if self.live_aero {
+            ((self.glass_opacity * 255) / 100).clamp(115, 245) as u8
+        } else {
+            255
+        };
+        if self.blur_dirty {
+            blur.render_and_blur(self.tick, self.theme_idx, self.blur_radius, alpha);
+            self.blur_dirty = false;
+        }
         blit_frosted_backdrop(buf, blur.bg.as_slice(), bw, bh, self.frosted_grain);
 
         // 2. Translucent Window Chrome
@@ -540,6 +550,20 @@ impl SettingsApp {
         self.render_titlebar(buf, bw, bh);
         self.render_sidebar(buf, bw, bh);
         self.render_content(buf, bw, bh);
+
+        // Draw opaque-backed status bar strip AFTER content so text never bleeds behind it
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            0,
+            bh - STATUSBAR_H,
+            bw,
+            STATUSBAR_H,
+            0,
+            argb(0xF0, 0x0F, 0x0B, 0x1D),
+        );
+        draw_line_h(buf, bw, bh, 0, bh - STATUSBAR_H, bw, COL_BORDER);
         self.render_statusbar(buf, bw, bh);
 
         if self.night_light > 0 {
@@ -672,6 +696,10 @@ impl SettingsApp {
         let head_y = TITLEBAR_H + 18;
         font::draw_str(buf, bw, bh, cx, head_y, CATEGORIES[self.active_cat].name, COL_TEXT);
 
+        if matches!(self.active_cat, 0 | 2 | 3 | 4 | 5 | 6 | 8) {
+            self.draw_btn(buf, bw, bh, cx + cw - 130, TITLEBAR_H + 14, 118, 26, b"Refresh Info", true);
+        }
+
         let top = TITLEBAR_H + 54;
         match self.active_cat {
             0 => self.page_system(buf, bw, bh, cx, top, cw),
@@ -687,52 +715,42 @@ impl SettingsApp {
     }
 
     fn page_system(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        self.draw_btn(buf, bw, bh, cx + cw - 130, TITLEBAR_H + 14, 118, 26, b"Refresh Info", true);
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 128, 10, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 12, b"Purple OS / Aegis64 (x86_64-unknown-none)", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 34,
-            cw - 32,
-            5,
-            &self.telemetry.cpu_out[..self.telemetry.cpu_len],
-            COL_SUB,
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 54, 10, COL_CARD, COL_BORDER);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 10, cw - 32, top + 50,
+            &self.telemetry.ver_out[..self.telemetry.ver_len], COL_TEXT,
         );
 
-        draw_frosted_card(buf, bw, bh, cx, top + 140, cw, 118, 10, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 152, b"Memory & Tasks (0x110A):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 174,
-            cw - 32,
-            4,
-            &self.telemetry.mem_out[..self.telemetry.mem_len],
-            COL_SUB,
+        draw_frosted_card(buf, bw, bh, cx, top + 62, cw, 92, 10, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 70, b"Processor & Topology (cpuinfo)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 90, cw - 32, top + 150,
+            &self.telemetry.cpu_out[..self.telemetry.cpu_len], COL_SUB,
         );
 
-        draw_frosted_card(buf, bw, bh, cx, top + 270, cw, 120, 10, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 282, b"Hardware Inventory (0x110A devices):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 304,
-            cw - 32,
-            4,
-            &self.telemetry.devices_out[..self.telemetry.devices_len],
-            COL_SUB,
+        draw_frosted_card(buf, bw, bh, cx, top + 162, cw, 92, 10, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 170, b"Memory & Frame Accounting (mem)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 190, cw - 32, top + 250,
+            &self.telemetry.mem_out[..self.telemetry.mem_len], COL_SUB,
+        );
+
+        let last_h = (max_bottom - (top + 262)).max(60);
+        draw_frosted_card(buf, bw, bh, cx, top + 262, cw, last_h, 10, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 270, b"System Uptime & Hardware Devices", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 290, cw - 32, top + 312,
+            &self.telemetry.uptime_out[..self.telemetry.uptime_len], self.accent(),
+        );
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 310, cw - 32, top + 262 + last_h - 6,
+            &self.telemetry.devices_out[..self.telemetry.devices_len], COL_SUB,
         );
     }
 
     fn page_appearance(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 310, 12, COL_CARD, COL_BORDER);
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 316, 12, COL_CARD, COL_BORDER);
         font::draw_str(buf, bw, bh, cx + 14, top + 8, b"Backdrop Theme", COL_SUB);
 
         let names: [&[u8]; 4] = [b"Obsidian", b"Amethyst", b"Indigo", b"Neon"];
@@ -745,6 +763,9 @@ impl SettingsApp {
         font::draw_str(buf, bw, bh, cx + 14, top + 78, b"Accent Color", COL_SUB);
         for (i, &col) in ACCENTS.iter().enumerate() {
             let acx = cx + 140 + (i as i32) * 28;
+            if self.accent_idx == i {
+                fill_circle(buf, bw, bh, acx, top + 84, 11, COL_TEXT);
+            }
             fill_circle(buf, bw, bh, acx, top + 84, 9, col);
             if self.accent_idx == i {
                 fill_circle(buf, bw, bh, acx, top + 84, 3, COL_TEXT);
@@ -755,135 +776,162 @@ impl SettingsApp {
         self.draw_toggle_row(buf, bw, bh, cx + 14, top + 150, cw - 28, b"Animated Aurora Backdrop", self.animate_blur);
         self.draw_toggle_row(buf, bw, bh, cx + 14, top + 186, cw - 28, b"Frosted Micro-Grain Texture", self.frosted_grain);
 
-        self.draw_slider_row(buf, bw, bh, cx + 14, top + 228, cw - 28, b"Live Blur Radius", (self.blur_radius * 100) / 24);
-        self.draw_slider_row(buf, bw, bh, cx + 14, top + 266, cw - 28, b"Glass Opacity", ((self.glass_opacity - 45) * 100) / 55);
+        let mut blur_val = [0u8; 16];
+        let blur_label = fmt_num_suffix(self.blur_radius, b" px", &mut blur_val);
+        self.draw_slider_row_val(buf, bw, bh, cx + 14, top + 228, cw - 28, b"Live Blur Radius", (self.blur_radius * 100) / 24, blur_label);
+
+        let mut op_val = [0u8; 16];
+        let op_label = fmt_num_suffix(self.glass_opacity, b"%", &mut op_val);
+        self.draw_slider_row_val(buf, bw, bh, cx + 14, top + 266, cw - 28, b"Glass Opacity", ((self.glass_opacity - 45) * 100) / 55, op_label);
     }
 
     fn page_display(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 160, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 14, top + 8, b"UI Scale", COL_SUB);
-        let scales: [&[u8]; 3] = [b"100%", b"125%", b"150%"];
-        let b_w = ((cw - 32) / 3).max(60);
-        for i in 0..3 {
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 112, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 14, top + 8, b"Dynamic Video Resolution (Bochs VBE + Compositor)", COL_SUB);
+        let modes: [(u32, u32, &[u8]); 4] = [
+            (800, 600, b"800x600"),
+            (1024, 768, b"1024x768"),
+            (1280, 720, b"1280x720"),
+            (1280, 800, b"1280x800"),
+        ];
+        let b_w = ((cw - 36) / 4).max(60);
+        for (i, &(mw, mh, label)) in modes.iter().enumerate() {
             let bx = cx + 12 + (i as i32) * (b_w + 4);
-            self.draw_btn(buf, bw, bh, bx, top + 28, b_w, 28, scales[i], self.ui_scale as usize == i);
+            let active = self.telemetry.res_w == mw && self.telemetry.res_h == mh;
+            self.draw_btn(buf, bw, bh, bx, top + 28, b_w, 28, label, active);
         }
-        self.draw_slider_row(buf, bw, bh, cx + 14, top + 76, cw - 28, b"Night Light Warmth", self.night_light);
-        self.draw_toggle_row(buf, bw, bh, cx + 14, top + 116, cw - 28, b"60 Hz Software Frame Pacing", self.vsync_60);
+        let mut nl_val = [0u8; 16];
+        let nl_label = fmt_num_suffix(self.night_light, b"%", &mut nl_val);
+        self.draw_slider_row_val(buf, bw, bh, cx + 14, top + 72, cw - 28, b"Night Light Warmth", self.night_light, nl_label);
 
-        draw_frosted_card(buf, bw, bh, cx, top + 174, cw, 140, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 14, top + 186, b"Compositor Status (0x110A compositor):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 14,
-            top + 210,
-            cw - 28,
-            5,
-            &self.telemetry.comp_out[..self.telemetry.comp_len],
-            COL_SUB,
+        draw_frosted_card(buf, bw, bh, cx, top + 122, cw, 118, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 14, top + 130, b"GPU & 3D Acceleration Engine (gpu3d)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 14, top + 150, cw - 28, top + 236,
+            &self.telemetry.gpu_out[..self.telemetry.gpu_len], COL_SUB,
+        );
+
+        let comp_h = (max_bottom - (top + 250)).max(80);
+        draw_frosted_card(buf, bw, bh, cx, top + 250, cw, comp_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 14, top + 258, b"Active Framebuffer & Compositor (video / compositor)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 14, top + 278, cw - 28, top + 250 + comp_h - 6,
+            &self.telemetry.comp_out[..self.telemetry.comp_len], COL_SUB,
         );
     }
 
     fn page_account(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 200, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 16, b"Active Home Path (0x110B):", COL_SUB);
-        font::draw_str(buf, bw, bh, cx + 16, top + 36, self.telemetry.home_bytes(), COL_TEXT);
-        font::draw_str(buf, bw, bh, cx + 16, top + 68, b"Trust Policy: APTRUST1 + Creator RSA-2048", COL_SUB);
-        font::draw_str(buf, bw, bh, cx + 16, top + 90, b"Capabilities: GUI (0x02) + Shell (0x04)", COL_MUTED);
-        self.draw_slider_row(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 144,
-            cw - 32,
-            b"Session Lock (min)",
-            ((self.lock_timeout_min - 1) * 100) / 59,
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 108, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 12, b"Active User Home Path (0x110B)", COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 16, top + 32, self.telemetry.home_bytes(), COL_TEXT);
+        font::draw_str(buf, bw, bh, cx + 16, top + 58, b"Trust Anchor: APTRUST1 + Creator RSA-2048", COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 16, top + 78, b"Granted Capabilities: GUI (0x02) + Shell (0x04)", COL_MUTED);
+
+        draw_frosted_card(buf, bw, bh, cx, top + 118, cw, 134, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 128, b"AegisDetect Integrity Baseline (aegisdetect)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 150, cw - 32, top + 248,
+            &self.telemetry.trust_out[..self.telemetry.trust_len], COL_SUB,
+        );
+
+        let cmd_h = (max_bottom - (top + 262)).max(64);
+        draw_frosted_card(buf, bw, bh, cx, top + 262, cw, cmd_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 272, b"Command Database Signature (cmd verify)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 294, cw - 32, top + 262 + cmd_h - 6,
+            &self.telemetry.cmd_out[..self.telemetry.cmd_len], COL_SUB,
         );
     }
 
     fn page_network(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 130, 12, COL_CARD, COL_BORDER);
-        self.draw_toggle_row(buf, bw, bh, cx + 14, top + 16, cw - 28, b"Wi-Fi Adapter", self.wifi_on);
-        self.draw_toggle_row(buf, bw, bh, cx + 14, top + 52, cw - 28, b"Wired Ethernet", self.eth_on);
-        self.draw_toggle_row(buf, bw, bh, cx + 14, top + 88, cw - 28, b"Android USB Tethering", self.usb_tether);
-
-        draw_frosted_card(buf, bw, bh, cx, top + 144, cw, 160, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 14, top + 156, b"Interfaces (0x110A ifconfig):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 14,
-            top + 180,
-            cw - 28,
-            6,
-            &self.telemetry.net_out[..self.telemetry.net_len],
-            COL_SUB,
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 210, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 14, top + 12, b"Live Network Interfaces (ifconfig)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 14, top + 34, cw - 28, top + 204,
+            &self.telemetry.net_out[..self.telemetry.net_len], COL_SUB,
         );
+
+        let ping_h = (max_bottom - (top + 220)).max(90);
+        draw_frosted_card(buf, bw, bh, cx, top + 220, cw, ping_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 14, top + 230, b"ICMP Loopback & Stack Check (ping 127.0.0.1)", COL_TEXT);
+        self.draw_btn(buf, bw, bh, cx + 14, top + 266, 200, 32, b"Ping 127.0.0.1", true);
+        if self.telemetry.ping_len > 0 {
+            self.draw_multiline_bounded(
+                buf, bw, bh, cx + 14, top + 308, cw - 28, top + 220 + ping_h - 6,
+                &self.telemetry.ping_out[..self.telemetry.ping_len], self.accent(),
+            );
+        }
     }
 
     fn page_storage(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 170, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 14, b"Active VFS Mounts (0x110A mount):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 38,
-            cw - 32,
-            7,
-            &self.telemetry.mount_out[..self.telemetry.mount_len],
-            COL_SUB,
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 114, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 10, b"Block Devices & GPT Partitions (disks)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 32, cw - 32, top + 108,
+            &self.telemetry.disks_out[..self.telemetry.disks_len], COL_SUB,
         );
 
-        draw_frosted_card(buf, bw, bh, cx, top + 184, cw, 180, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 196, b"Filesystem Space Usage (0x110A df):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 220,
-            cw - 32,
-            7,
-            &self.telemetry.storage_out[..self.telemetry.storage_len],
-            COL_SUB,
+        draw_frosted_card(buf, bw, bh, cx, top + 124, cw, 124, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 134, b"PurpleFS Volume Status (df)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 154, cw - 32, top + 242,
+            &self.telemetry.storage_out[..self.telemetry.storage_len], COL_SUB,
+        );
+
+        let mnt_h = (max_bottom - (top + 258)).max(80);
+        draw_frosted_card(buf, bw, bh, cx, top + 258, cw, mnt_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 268, b"Active VFS Mountpoints (mount)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 288, cw - 32, top + 258 + mnt_h - 6,
+            &self.telemetry.mount_out[..self.telemetry.mount_len], COL_SUB,
         );
     }
 
     fn page_apps(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 280, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 14, b"/System/Applications (0x110A ls):", COL_TEXT);
-        self.draw_multiline(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 40,
-            cw - 32,
-            12,
-            &self.telemetry.apps_out[..self.telemetry.apps_len],
-            COL_SUB,
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 184, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 12, b"Signed Bundles in /System/Applications", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 34, cw - 32, top + 178,
+            &self.telemetry.apps_out[..self.telemetry.apps_len], COL_SUB,
+        );
+
+        let task_h = (max_bottom - (top + 194)).max(80);
+        draw_frosted_card(buf, bw, bh, cx, top + 194, cw, task_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 204, b"Active Kernel & Ring 3 Tasks (tasks)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 226, cw - 32, top + 194 + task_h - 6,
+            &self.telemetry.tasks_out[..self.telemetry.tasks_len], COL_SUB,
         );
     }
 
     fn page_input(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 150, 12, COL_CARD, COL_BORDER);
-        self.draw_slider_row(buf, bw, bh, cx + 14, top + 20, cw - 28, b"Key Repeat Rate", ((self.key_repeat - 1) * 100) / 9);
-        self.draw_slider_row(buf, bw, bh, cx + 14, top + 60, cw - 28, b"Pointer Speed", ((self.pointer_speed - 1) * 100) / 9);
-        self.draw_toggle_row(buf, bw, bh, cx + 14, top + 98, cw - 28, b"Natural Scroll Direction", self.natural_scroll);
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 128, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 12, b"Hardware Mouse & Keyboard Subsystems (mouse)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 34, cw - 32, top + 122,
+            &self.telemetry.mouse_out[..self.telemetry.mouse_len], COL_SUB,
+        );
 
-        draw_frosted_card(buf, bw, bh, cx, top + 166, cw, 124, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 180, b"Live Input Event Tester (0x1105):", COL_TEXT);
+        let test_h = (max_bottom - (top + 138)).max(110);
+        draw_frosted_card(buf, bw, bh, cx, top + 138, cw, test_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 150, b"Live Input Event Monitor (0x1105)", COL_TEXT);
+
         let mut line = [b' '; 48];
         let prefix = b"Last Key ASCII: ";
         line[..prefix.len()].copy_from_slice(prefix);
         line[prefix.len()] = if (0x20..=0x7E).contains(&self.last_key) { self.last_key } else { b'.' };
-        font::draw_str(buf, bw, bh, cx + 16, top + 208, &line[..prefix.len() + 1], self.accent());
+        font::draw_str(buf, bw, bh, cx + 16, top + 180, &line[..prefix.len() + 1], self.accent());
+
+        let mut ptr_buf = [0u8; 48];
+        let ptr_txt = fmt_ptr(self.last_ptr_x, self.last_ptr_y, self.last_btns, &mut ptr_buf);
+        font::draw_str(buf, bw, bh, cx + 16, top + 206, ptr_txt, COL_TEXT);
+
         let wmsg: &[u8] = if self.last_wheel < 0 {
             b"Last Mouse Wheel: Scroll Up"
         } else if self.last_wheel > 0 {
@@ -891,16 +939,32 @@ impl SettingsApp {
         } else {
             b"Last Mouse Wheel: None"
         };
-        font::draw_str(buf, bw, bh, cx + 16, top + 234, wmsg, COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 16, top + 232, wmsg, COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 16, top + 260, b"Shortcuts: 1-9 tabs, / search, R refresh, Esc quit", COL_MUTED);
     }
 
     fn page_developer(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 220, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 16, top + 16, b"ABI Arena: 256 MiB / 512 Live Mappings (0x1108)", COL_TEXT);
-        font::draw_str(buf, bw, bh, cx + 16, top + 40, b"Bundle Ceiling: 32 MiB (APAPP200)", COL_SUB);
-        font::draw_str(buf, bw, bh, cx + 16, top + 64, b"Offscreen Buffers: 2x ARGB8888 Blur Surfaces", COL_SUB);
-        font::draw_str(buf, bw, bh, cx + 16, top + 88, b"Production Syscall Ceiling: 0x110C", COL_MUTED);
-        self.draw_btn(buf, bw, bh, cx + 16, top + 160, 224, 34, b"Run 12-Pass Blur Stress", true);
+        let max_bottom = bh - STATUSBAR_H - 8;
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 214, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 14, b"ABI Arena: 256 MiB / 512 Live Mappings (0x1108)", COL_TEXT);
+        font::draw_str(buf, bw, bh, cx + 16, top + 38, b"Bundle Ceiling: 32 MiB (APAPP200, Ed25519 + APTRUST1)", COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 16, top + 62, b"Offscreen Buffers: 2x ARGB8888 Blur Surfaces (cached)", COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 16, top + 86, b"Framebuffer: Write-Combining PAT1 + Dirty-Rect Present", COL_MUTED);
+
+        let mut stress_buf = [0u8; 48];
+        let stress_txt = fmt_stress(self.stress_runs, self.last_stress_kcycles, &mut stress_buf);
+        font::draw_str(buf, bw, bh, cx + 16, top + 118, stress_txt, self.accent());
+
+        self.draw_btn(buf, bw, bh, cx + 16, top + 166, 216, 34, b"Run 12-Pass Blur Stress", true);
+        self.draw_btn(buf, bw, bh, cx + 244, top + 166, 200, 34, b"Refresh GPU / Video", false);
+
+        let vid_h = (max_bottom - (top + 224)).max(76);
+        draw_frosted_card(buf, bw, bh, cx, top + 224, cw, vid_h, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 16, top + 234, b"Framebuffer & Video Mode (video)", COL_TEXT);
+        self.draw_multiline_bounded(
+            buf, bw, bh, cx + 16, top + 256, cw - 32, top + 224 + vid_h - 6,
+            &self.telemetry.video_out[..self.telemetry.video_len], COL_SUB,
+        );
     }
 
     // ========================================================================
@@ -914,9 +978,11 @@ impl SettingsApp {
         fill_circle(buf, bw, bh, if on { tx + 31 } else { tx + 11 }, y + 14, 8, COL_TEXT);
     }
 
-    fn draw_slider_row(&self, buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, _w: i32, label: &[u8], pct: i32) {
+    fn draw_slider_row_val(&self, buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, w: i32, label: &[u8], pct: i32, val_txt: &[u8]) {
         font::draw_str(buf, bw, bh, x, y + 4, label, COL_SUB);
         let (sx, sw) = self.slider_x();
+        let vw = font::measure_str(val_txt);
+        font::draw_str(buf, bw, bh, (x + w - vw).max(sx + sw + 8), y + 4, val_txt, COL_TEXT);
         fill_rounded_rect(buf, bw, bh, sx, y + 9, sw, 6, 3, COL_SURFACE);
         let fill = ((pct.clamp(0, 100) * sw) / 100).max(4);
         fill_rounded_rect(buf, bw, bh, sx, y + 9, fill, 6, 3, self.accent());
@@ -930,17 +996,18 @@ impl SettingsApp {
         font::draw_str(buf, bw, bh, x + (w - tw) / 2, y + (h - font::FONT_H) / 2, label, COL_TEXT);
     }
 
-    fn draw_multiline(&self, buf: &mut [u32], bw: i32, bh: i32, x: i32, mut y: i32, max_w: i32, max_lines: usize, data: &[u8], col: u32) {
+    fn draw_multiline_bounded(&self, buf: &mut [u32], bw: i32, bh: i32, x: i32, mut y: i32, max_w: i32, max_y: i32, data: &[u8], col: u32) {
         let mut pos = 0;
-        let mut lines = 0;
-        while pos < data.len() && lines < max_lines {
+        while pos < data.len() && (data[pos] == b'\n' || data[pos] == b'\r') {
+            pos += 1;
+        }
+        while pos < data.len() && y + 16 <= max_y {
             let st = pos;
             while pos < data.len() && data[pos] != b'\n' && data[pos] != b'\r' {
                 pos += 1;
             }
             font::draw_str_truncated(buf, bw, bh, x, y, &data[st..pos], max_w, col);
             y += 17;
-            lines += 1;
             while pos < data.len() && (data[pos] == b'\n' || data[pos] == b'\r') {
                 pos += 1;
             }
@@ -981,4 +1048,89 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
         if ok { return true; }
     }
     false
+}
+
+#[inline]
+fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+fn push_u32(val: u32, out: &mut [u8], pos: &mut usize) {
+    if val == 0 {
+        if *pos < out.len() {
+            out[*pos] = b'0';
+            *pos += 1;
+        }
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut n = 0;
+    let mut v = val;
+    while v > 0 && n < 10 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in (0..n).rev() {
+        if *pos < out.len() {
+            out[*pos] = tmp[i];
+            *pos += 1;
+        }
+    }
+}
+
+fn fmt_num_suffix<'a>(val: i32, suffix: &[u8], buf: &'a mut [u8; 16]) -> &'a [u8] {
+    let mut pos = 0;
+    push_u32(val.max(0) as u32, buf, &mut pos);
+    for &b in suffix {
+        if pos < buf.len() {
+            buf[pos] = b;
+            pos += 1;
+        }
+    }
+    &buf[..pos]
+}
+
+fn fmt_stress<'a>(runs: u32, kcycles: u32, buf: &'a mut [u8; 48]) -> &'a [u8] {
+    let mut pos = 0;
+    for &b in b"Stress runs: " {
+        if pos < buf.len() { buf[pos] = b; pos += 1; }
+    }
+    push_u32(runs, buf, &mut pos);
+    if runs > 0 {
+        for &b in b"  (" {
+            if pos < buf.len() { buf[pos] = b; pos += 1; }
+        }
+        push_u32(kcycles, buf, &mut pos);
+        for &b in b" kcycles/pass)" {
+            if pos < buf.len() { buf[pos] = b; pos += 1; }
+        }
+    }
+    &buf[..pos]
+}
+
+fn fmt_ptr<'a>(x: i32, y: i32, btns: u32, buf: &'a mut [u8; 48]) -> &'a [u8] {
+    let mut pos = 0;
+    for &b in b"Pointer: (" {
+        if pos < buf.len() { buf[pos] = b; pos += 1; }
+    }
+    push_u32(x.max(0) as u32, buf, &mut pos);
+    for &b in b", " {
+        if pos < buf.len() { buf[pos] = b; pos += 1; }
+    }
+    push_u32(y.max(0) as u32, buf, &mut pos);
+    for &b in b")  Buttons: 0x" {
+        if pos < buf.len() { buf[pos] = b; pos += 1; }
+    }
+    let hex = b"0123456789ABCDEF";
+    if pos < buf.len() {
+        buf[pos] = hex[(btns & 0xF) as usize];
+        pos += 1;
+    }
+    &buf[..pos]
 }

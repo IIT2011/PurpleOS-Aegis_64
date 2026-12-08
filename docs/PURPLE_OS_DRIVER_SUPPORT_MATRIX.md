@@ -1,65 +1,20 @@
 # Purple OS Driver Support Matrix
 
-This matrix reflects the current repository state as verified from the GitHub branch content at `Aegis_Purple`.
+Current as of December 8, 2026. Hardware support and test coverage are listed separately where they differ.
 
-## High-level status legend
-- Implemented and source-verified
-- Implemented and test-described in Makefile
-- Partially implemented / design-only
-- Blocked by missing specification
-
-## Platform and kernel
-| Component | Status | Evidence |
+| Area | Current support | Source or verification |
 | --- | --- | --- |
-| x86-64 kernel entry / init | Implemented | `src/kernel/main.c` |
-| PMM | Implemented | `src/mm/pmm.c` |
-| VMM | Implemented | `src/mm/vmm.c` |
-| IDT / PIC / APIC | Implemented | `src/kernel/idt.c`, `src/kernel/pic.c`, `src/drivers/apic.c` |
-| ACPI | Implemented | `src/kernel/acpi.c` |
-| SMP | Implemented | `src/kernel/smp.c` |
-| Scheduler | Implemented | `src/kernel/task.c` |
-| Input: keyboard / mouse | Implemented | `src/drivers/keyboard.c`, `src/drivers/mouse.c` |
-| Serial console | Implemented | `src/drivers/serial.c` |
-| Video / framebuffer | Implemented | `src/drivers/video.c` |
-| Desktop | Implemented | `src/drivers/desktop.c` |
-| Shell | Implemented | `src/kernel/shell.c` |
+| x86-64 kernel, paging and SMP | Native Rust kernel with Multiboot and UEFI entry paths, four-level paging, and ACPI MADT discovery | `src/main.rs`, `src/mm/`, `src/kernel/smp.rs` |
+| Desktop and Bochs VGA | Software compositing on a linear framebuffer. Live mode changes and compositor restart tested in QEMU | `src/compositor/`, `src/drivers/gpu.rs`, `src/drivers/video.rs` |
+| Intel Iris Xe Alder Lake-P (`8086:46a6`) | Physical VFIO tests passed for PCI discovery, render forcewake, and reversible GGTT entry access. Aperture-read test awaits hardware verification. Render queue and hardware 3D are pending | `src/drivers/intel_gpu.rs` |
+| AMD Radeon | Detection and PM4 staging exist. Generation-specific queue initialization and hardware rendering remain pending | `src/drivers/gpu_accel.rs` |
+| NVIDIA | Experimental FIFO code. Hardware rendering is unverified | `src/drivers/gpu_accel.rs` |
+| GPU driver packages | `gpu.apdrv` can hold signed `igd.apdrv` and `amdrdn.apdrv` members. The loader matches and authenticates member images | [APDRV format](APDRV_FORMAT_SPECIFICATION.md) |
+| Keyboard and mouse | PS/2 input and USB HID keyboard enumeration in QEMU | `src/drivers/keyboard.rs`, `src/drivers/mouse.rs`, `src/drivers/usb.rs` |
+| Network | E1000 and RTL8139 drivers with a native IPv4 stack | `src/drivers/e1000.rs`, `src/drivers/rtl8139.rs`, `src/net/` |
+| Audio | Intel HDA path and PC-speaker fallback | `src/drivers/audio.rs` |
+| Storage | ATA PIO, AHCI and first-active NVMe namespace paths. USB mass storage and SD block I/O remain unavailable | `src/drivers/storage/` |
+| Filesystems | PurpleFS v2 is the system filesystem. PurpleFS v3 remains a design | `src/fs/`, [PurpleFS v2](PURPLEFS_DESIGN.md) |
+| Driver authentication | AegisDetect verifies APDRV signatures. The module loader applies W^X to mapped sections | `src/security/aegis_detect.rs`, `src/kernel/apdrv.rs` |
 
-## Storage and filesystem
-| Component | Status | Evidence |
-| --- | --- | --- |
-| PurpleFS v2 | Implemented | `src/fs/purplefs_v2.c` |
-| GPT / partition logic | Implemented | `src/fs/gpt.c`, `src/fs/partition_dev.c` |
-| ATA PIO | Implemented with LBA28 limits | `src/drivers/storage/ata_pio.rs` |
-| AHCI | Unavailable: probing and IDENTIFY are not implemented | `src/drivers/storage/ahci.rs` |
-| NVMe | Unavailable: queue and namespace initialization are not implemented | `src/drivers/storage/nvme.rs` |
-| USB MSC and SD block I/O | Unavailable | Drivers do not perform real media I/O and are not registered |
-| PurpleFS v3 design | Missing / blocked | `docs/PURPLEFS_DESIGN.md` is v2, not v3 |
-| Bootable-image architecture plan | Missing / blocked | not found in `docs/` |
-
-## Driver packages and security
-| Component | Status | Evidence |
-| --- | --- | --- |
-| `.apdrv` loader | Implemented | `src/drivers/apdrv.c` |
-| Kernel symbol resolution | Implemented | `src/kernel/ksym.c` |
-| AegisDetect | Implemented | `src/security/aegis_detect.c` |
-| PurpleDetect | Implemented | `src/drivers/purple_detect.c` |
-| HMAC trust anchor model | Implemented as design/runtime support | `src/security/aegis_detect.c` |
-
-## Network / devices
-| Component | Status | Evidence |
-| --- | --- | --- |
-| NIC stack | Implemented | `src/drivers/netdev.c`, `src/drivers/e1000.c` |
-| USB host controller logic | Implemented | `src/drivers/usb.c` |
-| Audio | Implemented | `src/drivers/audio.c` |
-| RTC | Implemented | `src/drivers/rtc.c` |
-| DMA abstractions | Implemented | `src/drivers/dma.c` |
-| PCI enumeration | Implemented | `src/drivers/pci.c` |
-
-## Explicit blockers
-- Formal PurpleFS v3 layout and addressing review docs are absent.
-- Formal bootable image architecture plan is absent.
-- A true independent review of v3 crash/recovery and journal sizing policy is not present in checked-in docs.
-- QEMU or UEFI execution was not performed in this GitHub-only environment, so emulator status is not confirmed here.
-
-## Canonical interpretation
-The repository is already a substantial kernel/OS implementation with real code and tests, but the mission-level v3 boot and PFS3 specification gate remains unresolved because the required design files are missing from the current branch.
+See [Testing](../TESTING.md) for commands and [Status](../STATUS.md) for the verification record.

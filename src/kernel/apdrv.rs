@@ -316,25 +316,77 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
 ];
 
 impl ApdrvBundleDriver {
+    fn load_image(&self, image: &[u8]) -> Result<usize, &'static str> {
+        if self.name == "gpu" && image.starts_with(b"APDRVGPU") {
+            return load_gpu_bundle(image);
+        }
+        load_binary(image)
+    }
+
     fn load(&self) -> Result<usize, &'static str> {
         #[cfg(not(feature = "signed-components"))]
-        return load_binary(self.binary);
+        return self.load_image(self.binary);
 
         #[cfg(feature = "signed-components")]
         {
-            const MAX_BOOT_MODULE_SIZE: usize = 8192;
+            let max_size = if self.name == "gpu" { 256 * 1024 } else { 8192 };
             let path = alloc::format!("/System/Drivers/{}", self.filename);
             let size = crate::fs::vfs::file_size(&path)?;
-            if size == 0 || size > MAX_BOOT_MODULE_SIZE {
+            if size == 0 || size > max_size {
                 return Err("Invalid boot module size");
             }
-            let mut image = [0u8; MAX_BOOT_MODULE_SIZE];
+            let mut image = alloc::vec![0u8; size];
             if crate::fs::vfs::read(&path, &mut image)? != size {
                 return Err("Could not read the complete boot module");
             }
-            load_binary(&image[..size])
+            self.load_image(&image)
         }
     }
+}
+
+/// The category contains two complete APDRV images. The normal module loader
+/// authenticates each matching member before it can execute.
+fn load_gpu_bundle(image: &[u8]) -> Result<usize, &'static str> {
+    let lengths = image.get(8..16).ok_or("Truncated GPU bundle header")?;
+    let intel_len = u32::from_le_bytes(lengths[..4].try_into().unwrap()) as usize;
+    let amd_len = u32::from_le_bytes(lengths[4..].try_into().unwrap()) as usize;
+    let payload = &image[16..];
+    if payload.len() > 256 * 1024 - 16 || intel_len.checked_add(amd_len) != Some(payload.len()) {
+        return Err("Invalid GPU bundle size");
+    }
+    let (intel, amd) = payload.split_at(intel_len);
+    let members = [(intel, b"igd".as_slice(), 0x8086), (amd, b"amdrdn".as_slice(), 0x1002)];
+    let mut matched = [false; 2];
+    for (index, &(member, name, vendor)) in members.iter().enumerate() {
+        if member.len() < core::mem::size_of::<ApdrvHeader>() {
+            return Err("Truncated GPU bundle member");
+        }
+        let header = unsafe { core::ptr::read_unaligned(member.as_ptr().cast::<ApdrvHeader>()) };
+        if &header.magic != APDRV_MAGIC
+            || !header.name.starts_with(name)
+            || header.name[name.len()] != 0
+            || header.target_vendor != vendor
+        {
+            return Err("Invalid GPU bundle member");
+        }
+        crate::drivers::pci::for_each_device(|device| {
+            if device.class_id == 0x03 && device.vendor_id == vendor
+                && (header.target_device == 0xffff || device.device_id == header.target_device)
+            {
+                matched[index] = true;
+            }
+        });
+        if matched[index] && !crate::security::aegis_detect::verify_driver("gpu", member) {
+            return Err("GPU bundle member signature verification failed");
+        }
+    }
+    let mut loaded = None;
+    for ((member, _, _), matches) in members.into_iter().zip(matched) {
+        if matches {
+            loaded = Some(load_binary(member)?);
+        }
+    }
+    loaded.ok_or("No GPU bundle member matches the hardware")
 }
 
 pub fn load_matching_drivers() -> (usize, usize) {

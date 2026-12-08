@@ -8,6 +8,7 @@
 //! - SYS_PURPLE_GPU_CLEAR: Hardware accelerated surface clear
 //! - SYS_PURPLE_GPU_SUBMIT_3D: Hardware 3D primitive / packet stream execution
 
+use alloc::{string::String, format};
 use vlccore::hw_accel::{HardwareAccelerator, HwAccelType, HwCapabilities};
 use crate::syscall::*;
 
@@ -85,25 +86,20 @@ impl PurpleHardwareAccelerator {
         if ret == 0 {
             caps.vendor_id = raw_caps.vendor_id;
             caps.device_id = raw_caps.device_id;
-            caps.has_hardware_blit = (raw_caps.flags & 0x01) != 0;
+            // Bit 0 describes access to a linear framebuffer. The current
+            // blit, scaling and presentation paths do their pixel work on the CPU.
             caps.has_hardware_3d = (raw_caps.flags & 0x02) != 0;
-            caps.has_page_flip = true;
-            caps.has_hardware_scaling = true;
             caps.max_surface_width = if raw_caps.max_texture_dim > 0 { raw_caps.max_texture_dim } else { 2048 };
-            caps.max_surface_height = if raw_caps.max_texture_dim > 0 { raw_caps.max_texture_dim } else { 2048 };
+            caps.max_surface_height = caps.max_surface_width;
 
-            caps.accel_type = match raw_caps.vendor_id {
-                0x8086 => HwAccelType::IntelIgd,
-                0x1002 => HwAccelType::AmdRadeon,
-                0x10DE => HwAccelType::NvidiaNvgd,
-                _ => {
-                    if caps.has_hardware_blit {
-                        HwAccelType::Purple2DBlit
-                    } else {
-                        HwAccelType::None
-                    }
-                }
-            };
+            if caps.has_hardware_3d {
+                caps.accel_type = match raw_caps.vendor_id {
+                    0x8086 => HwAccelType::IntelIgd,
+                    0x1002 => HwAccelType::AmdRadeon,
+                    0x10DE => HwAccelType::NvidiaNvgd,
+                    _ => HwAccelType::None,
+                };
+            }
 
             caps.driver_name = match caps.accel_type {
                 HwAccelType::IntelIgd => "Intel HD/Iris Graphics (igd 3D)",

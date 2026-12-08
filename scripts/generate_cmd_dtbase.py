@@ -51,10 +51,15 @@ COMMANDS = [
     ("rd", "FileOps", "ring0:rmdir", "Remove directory (MS-DOS rd)", "rd <dir>"),
 
     # Storage & Hardware
+    ("disk", "Storage", "ring0:disk", "List physical storage devices and GPT partitions", "disk [status|list]"),
     ("disks", "Storage", "ring0:disks", "List physical storage block devices", "disks"),
+    ("diskutil", "Storage", "ring0:disks", "List physical disks and GPT partition layout", "diskutil"),
+    ("diskpart", "Storage", "ring0:disks", "Display GPT partitions and disk layout", "diskpart"),
     ("df", "Storage", "ring0:df", "Display filesystem disk space usage", "df"),
     ("filesystem", "Storage", "ring0:df", "Filesystem status and superblock", "filesystem"),
+    ("filesystems", "Storage", "ring0:filesystems", "List registered filesystem drivers", "filesystems"),
     ("mount", "Storage", "ring0:mount", "Display active VFS mountpoints", "mount"),
+    ("list", "Navigation", "ring0:list", "List directory files or storage disks", "list <files|disks>"),
     ("sync", "Storage", "ring0:sync", "Synchronize cached disk writes to storage", "sync"),
     ("remount", "Storage", "ring0:remount", "Remount filesystem read-only or read-write", "remount <ro|rw>"),
     ("devices", "Storage", "ring0:devices", "List enumerated hardware peripherals", "devices"),
@@ -192,8 +197,14 @@ def get_creator_private_key():
 
 def sign_payload_rsa(payload: bytes, key_path: str) -> str:
     openssl = get_openssl_bin()
+    cmd = [openssl, "dgst", "-sha256", "-sign", key_path]
+    pass_file = Path(key_path).parent / "creator_key.txt"
+    if pass_file.is_file():
+        cmd.extend(["-passin", f"file:{pass_file}"])
+    elif os.environ.get("AEGIS_CREATOR_KEY_PASSPHRASE"):
+        cmd.extend(["-passin", "env:AEGIS_CREATOR_KEY_PASSPHRASE"])
     p = subprocess.Popen(
-        [openssl, "dgst", "-sha256", "-sign", key_path],
+        cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE

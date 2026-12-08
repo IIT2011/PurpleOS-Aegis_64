@@ -53,40 +53,46 @@ impl BlurEngine {
         let r2_sq = r2_sq * r2_sq;
         let r3_sq = ((w.min(h) * 40) / 100).max(40);
         let r3_sq = r3_sq * r3_sq;
+        let recip1 = ((140i64) << 16) / (r1_sq as i64);
+        let recip2 = ((120i64) << 16) / (r2_sq as i64);
+        let recip3 = ((110i64) << 16) / (r3_sq as i64);
 
         let bg_slice = self.bg.as_mut_slice();
         for py in 0..h {
             let dy1 = py - o1y;
             let dy2 = py - o2y;
             let dy3 = py - o3y;
+            let dy1_sq = dy1 * dy1;
+            let dy2_sq = dy2 * dy2;
+            let dy3_sq = dy3 * dy3;
             let row = (py as usize) * (w as usize);
             for px in 0..w {
                 let dx1 = px - o1x;
                 let dx2 = px - o2x;
                 let dx3 = px - o3x;
 
-                let d1 = dx1 * dx1 + dy1 * dy1;
-                let d2 = dx2 * dx2 + dy2 * dy2;
-                let d3 = dx3 * dx3 + dy3 * dy3;
+                let d1 = dx1 * dx1 + dy1_sq;
+                let d2 = dx2 * dx2 + dy2_sq;
+                let d3 = dx3 * dx3 + dy3_sq;
 
                 let mut r = base_r as i32;
                 let mut g = base_g as i32;
                 let mut b = base_b as i32;
 
                 if d1 < r1_sq {
-                    let w1 = ((r1_sq - d1) * 140) / r1_sq;
+                    let w1 = (((r1_sq - d1) as i64 * recip1) >> 16) as i32;
                     r += (orb1.0 as i32 * w1) >> 8;
                     g += (orb1.1 as i32 * w1) >> 8;
                     b += (orb1.2 as i32 * w1) >> 8;
                 }
                 if d2 < r2_sq {
-                    let w2 = ((r2_sq - d2) * 120) / r2_sq;
+                    let w2 = (((r2_sq - d2) as i64 * recip2) >> 16) as i32;
                     r += (orb2.0 as i32 * w2) >> 8;
                     g += (orb2.1 as i32 * w2) >> 8;
                     b += (orb2.2 as i32 * w2) >> 8;
                 }
                 if d3 < r3_sq {
-                    let w3 = ((r3_sq - d3) * 110) / r3_sq;
+                    let w3 = (((r3_sq - d3) as i64 * recip3) >> 16) as i32;
                     r += (orb3.0 as i32 * w3) >> 8;
                     g += (orb3.1 as i32 * w3) >> 8;
                     b += (orb3.2 as i32 * w3) >> 8;
@@ -134,9 +140,11 @@ fn tri_wave(x: i32, period: i32) -> i32 {
     }
 }
 
-/// O(W * H) horizontal sliding-window box blur.
+/// O(W * H) horizontal sliding-window box blur using fixed-point reciprocal.
 fn box_blur_h(src: &[u32], dst: &mut [u32], w: i32, h: i32, r: i32, alpha: u8) {
-    let win = r * 2 + 1;
+    let win = (r * 2 + 1) as u32;
+    let recip = (1u32 << 16) / win + 1;
+    let alpha_bits = (alpha as u32) << 24;
     for y in 0..h {
         let row = (y as usize) * (w as usize);
         let mut sr = 0i32;
@@ -152,12 +160,10 @@ fn box_blur_h(src: &[u32], dst: &mut [u32], w: i32, h: i32, r: i32, alpha: u8) {
         }
 
         for x in 0..w {
-            dst[row + (x as usize)] = argb(
-                alpha,
-                (sr / win) as u8,
-                (sg / win) as u8,
-                (sb / win) as u8,
-            );
+            let rv = (((sr as u32) * recip) >> 16).min(255);
+            let gv = (((sg as u32) * recip) >> 16).min(255);
+            let bv = (((sb as u32) * recip) >> 16).min(255);
+            dst[row + (x as usize)] = alpha_bits | (rv << 16) | (gv << 8) | bv;
 
             let add_x = (x + r + 1).clamp(0, w - 1) as usize;
             let sub_x = (x - r).clamp(0, w - 1) as usize;
@@ -170,9 +176,11 @@ fn box_blur_h(src: &[u32], dst: &mut [u32], w: i32, h: i32, r: i32, alpha: u8) {
     }
 }
 
-/// O(W * H) vertical sliding-window box blur.
+/// O(W * H) vertical sliding-window box blur using fixed-point reciprocal.
 fn box_blur_v(src: &[u32], dst: &mut [u32], w: i32, h: i32, r: i32, alpha: u8) {
-    let win = r * 2 + 1;
+    let win = (r * 2 + 1) as u32;
+    let recip = (1u32 << 16) / win + 1;
+    let alpha_bits = (alpha as u32) << 24;
     let wu = w as usize;
     for x in 0..w {
         let xu = x as usize;
@@ -189,12 +197,10 @@ fn box_blur_v(src: &[u32], dst: &mut [u32], w: i32, h: i32, r: i32, alpha: u8) {
         }
 
         for y in 0..h {
-            dst[(y as usize) * wu + xu] = argb(
-                alpha,
-                (sr / win) as u8,
-                (sg / win) as u8,
-                (sb / win) as u8,
-            );
+            let rv = (((sr as u32) * recip) >> 16).min(255);
+            let gv = (((sg as u32) * recip) >> 16).min(255);
+            let bv = (((sb as u32) * recip) >> 16).min(255);
+            dst[(y as usize) * wu + xu] = alpha_bits | (rv << 16) | (gv << 8) | bv;
 
             let add_y = ((y + r + 1).clamp(0, h - 1) as usize) * wu;
             let sub_y = ((y - r).clamp(0, h - 1) as usize) * wu;

@@ -1676,6 +1676,14 @@ impl AppState {
 
         match self.view_mode {
             ViewMode::Grid => {
+                let clip_top = cy.max(0);
+                let clip_bot = (cy + ch).min(bh);
+                if clip_top >= clip_bot {
+                    return;
+                }
+                let clip_h = clip_bot - clip_top;
+                let vbuf = &mut buf[(clip_top as usize * bw as usize)..(clip_bot as usize * bw as usize)];
+
                 let pad = 14;
                 let cell_w = 114;
                 let cell_h = 108;
@@ -1686,8 +1694,8 @@ impl AppState {
                     let col = (vi as i32) % cols;
                     let row = (vi as i32) / cols;
                     let ix = cx + pad + col * (cell_w + gap);
-                    let iy = cy + pad + row * (cell_h + gap) - self.scroll_y;
-                    if iy + cell_h <= cy || iy >= cy + ch {
+                    let iy = (cy + pad + row * (cell_h + gap) - self.scroll_y) - clip_top;
+                    if iy + cell_h <= 0 || iy >= clip_h {
                         continue;
                     }
                     let ent = &self.entries[self.view_indices[vi]];
@@ -1698,13 +1706,13 @@ impl AppState {
                             == self.clip_path.as_bytes();
 
                     if is_sel {
-                        fill_rounded_rect(buf, bw, bh, ix, iy, cell_w, cell_h, 10, COL_BG_SELECTED);
-                        stroke_rounded_rect(buf, bw, bh, ix, iy, cell_w, cell_h, 10, COL_ACCENT_LIGHT);
+                        fill_rounded_rect(vbuf, bw, clip_h, ix, iy, cell_w, cell_h, 10, COL_BG_SELECTED);
+                        stroke_rounded_rect(vbuf, bw, clip_h, ix, iy, cell_w, cell_h, 10, COL_ACCENT_LIGHT);
                     } else if is_hov {
                         fill_rounded_rect(
-                            buf,
+                            vbuf,
                             bw,
-                            bh,
+                            clip_h,
                             ix,
                             iy,
                             cell_w,
@@ -1712,18 +1720,18 @@ impl AppState {
                             10,
                             COL_BG_SURFACE_HOVER,
                         );
-                        stroke_rounded_rect(buf, bw, bh, ix, iy, cell_w, cell_h, 10, COL_BORDER_SUBTLE);
+                        stroke_rounded_rect(vbuf, bw, clip_h, ix, iy, cell_w, cell_h, 10, COL_BORDER_SUBTLE);
                     }
 
                     let icon_x = ix + (cell_w - 48) / 2;
                     let icon_y = iy + 12;
                     if ent.is_dir {
-                        draw_folder_icon(buf, bw, bh, icon_x, icon_y, 48, is_sel);
+                        draw_folder_icon(vbuf, bw, clip_h, icon_x, icon_y, 48, is_sel);
                     } else {
                         draw_file_icon(
-                            buf,
+                            vbuf,
                             bw,
-                            bh,
+                            clip_h,
                             icon_x,
                             icon_y,
                             48,
@@ -1734,9 +1742,9 @@ impl AppState {
 
                     if ent.is_protected {
                         draw_lock_glyph(
-                            buf,
+                            vbuf,
                             bw,
-                            bh,
+                            clip_h,
                             ix + cell_w - 16,
                             iy + 8,
                             if is_sel { COL_TEXT_PRIMARY } else { COL_PROTECT_AMBER },
@@ -1747,9 +1755,9 @@ impl AppState {
                     let tw = font::measure_str(name).min(cell_w - 12);
                     let tx = ix + (cell_w - tw) / 2;
                     font::draw_str_truncated(
-                        buf,
+                        vbuf,
                         bw,
-                        bh,
+                        clip_h,
                         tx,
                         iy + 68,
                         name,
@@ -1760,9 +1768,9 @@ impl AppState {
                     let sub = ent.size_label.as_bytes();
                     let sw = font::measure_str(sub);
                     font::draw_str(
-                        buf,
+                        vbuf,
                         bw,
-                        bh,
+                        clip_h,
                         ix + (cell_w - sw) / 2,
                         iy + 86,
                         sub,
@@ -1771,88 +1779,106 @@ impl AppState {
                 }
             }
             ViewMode::List => {
+                let show_perms = usable_w >= 460;
+                let size_x = cx + usable_w - 82;
+                let type_x = cx + usable_w - 160;
+                let perms_x = cx + usable_w - 258;
+                let lock_x = if show_perms { perms_x - 18 } else { type_x - 18 };
+                let name_max = (lock_x - (cx + 38) - 8).max(72);
+
                 fill_rect(buf, bw, bh, cx, cy, usable_w, 26, argb(0xA0, 0x1E, 0x18, 0x33));
                 font::draw_str(buf, bw, bh, cx + 38, cy + 6, b"Name", COL_TEXT_MUTED);
-                font::draw_str(buf, bw, bh, cx + usable_w - 290, cy + 6, b"Perms", COL_TEXT_MUTED);
-                font::draw_str(buf, bw, bh, cx + usable_w - 195, cy + 6, b"Type", COL_TEXT_MUTED);
-                font::draw_str(buf, bw, bh, cx + usable_w - 92, cy + 6, b"Size", COL_TEXT_MUTED);
+                if show_perms {
+                    font::draw_str(buf, bw, bh, perms_x, cy + 6, b"Perms", COL_TEXT_MUTED);
+                }
+                font::draw_str(buf, bw, bh, type_x, cy + 6, b"Type", COL_TEXT_MUTED);
+                font::draw_str(buf, bw, bh, size_x, cy + 6, b"Size", COL_TEXT_MUTED);
                 draw_line_h(buf, bw, bh, cx, cy + 26, usable_w, COL_BORDER_SUBTLE);
 
-                let row_h = 30;
-                for vi in 0..self.view_count {
-                    let ry = cy + 28 + (vi as i32) * row_h - self.scroll_y;
-                    if ry + row_h <= cy + 28 || ry >= cy + ch {
-                        continue;
-                    }
-                    let ent = &self.entries[self.view_indices[vi]];
-                    let is_sel = self.selected == Some(vi);
-                    let is_hov = self.hovered_item == Some(vi);
+                let clip_top = (cy + 27).max(0);
+                let clip_bot = (cy + ch).min(bh);
+                if clip_top < clip_bot {
+                    let clip_h = clip_bot - clip_top;
+                    let vbuf = &mut buf[(clip_top as usize * bw as usize)..(clip_bot as usize * bw as usize)];
 
-                    if is_sel {
-                        fill_rounded_rect(buf, bw, bh, cx + 6, ry + 1, usable_w - 12, row_h - 2, 6, COL_BG_SELECTED);
-                    } else if is_hov {
-                        fill_rounded_rect(
-                            buf,
+                    let row_h = 30;
+                    for vi in 0..self.view_count {
+                        let ry = (cy + 28 + (vi as i32) * row_h - self.scroll_y) - clip_top;
+                        if ry + row_h <= 0 || ry >= clip_h {
+                            continue;
+                        }
+                        let ent = &self.entries[self.view_indices[vi]];
+                        let is_sel = self.selected == Some(vi);
+                        let is_hov = self.hovered_item == Some(vi);
+
+                        if is_sel {
+                            fill_rounded_rect(vbuf, bw, clip_h, cx + 6, ry + 1, usable_w - 12, row_h - 2, 6, COL_BG_SELECTED);
+                        } else if is_hov {
+                            fill_rounded_rect(
+                                vbuf,
+                                bw,
+                                clip_h,
+                                cx + 6,
+                                ry + 1,
+                                usable_w - 12,
+                                row_h - 2,
+                                6,
+                                COL_BG_SURFACE_HOVER,
+                            );
+                        } else if vi % 2 == 1 {
+                            fill_rect(vbuf, bw, clip_h, cx + 6, ry + 1, usable_w - 12, row_h - 2, argb(0x28, 0xFF, 0xFF, 0xFF));
+                        }
+
+                        if ent.is_dir {
+                            draw_folder_icon(vbuf, bw, clip_h, cx + 14, ry + 8, 16, is_sel);
+                        } else {
+                            draw_file_icon(vbuf, bw, clip_h, cx + 14, ry + 7, 16, ent.badge_color(), b"");
+                        }
+
+                        font::draw_str_truncated(
+                            vbuf,
                             bw,
-                            bh,
-                            cx + 6,
-                            ry + 1,
-                            usable_w - 12,
-                            row_h - 2,
-                            6,
-                            COL_BG_SURFACE_HOVER,
+                            clip_h,
+                            cx + 38,
+                            ry + 8,
+                            ent.name.as_bytes(),
+                            name_max,
+                            COL_TEXT_PRIMARY,
                         );
-                    } else if vi % 2 == 1 {
-                        fill_rect(buf, bw, bh, cx + 6, ry + 1, usable_w - 12, row_h - 2, argb(0x28, 0xFF, 0xFF, 0xFF));
+                        if ent.is_protected {
+                            draw_lock_glyph(vbuf, bw, clip_h, lock_x, ry + 9, COL_PROTECT_AMBER);
+                        }
+                        if show_perms {
+                            font::draw_str(
+                                vbuf,
+                                bw,
+                                clip_h,
+                                perms_x,
+                                ry + 8,
+                                ent.perms.as_bytes(),
+                                COL_TEXT_MUTED,
+                            );
+                        }
+                        font::draw_str(
+                            vbuf,
+                            bw,
+                            clip_h,
+                            type_x,
+                            ry + 8,
+                            ent.type_label(),
+                            COL_TEXT_SECONDARY,
+                        );
+                        font::draw_str_truncated(
+                            vbuf,
+                            bw,
+                            clip_h,
+                            size_x,
+                            ry + 8,
+                            ent.size_label.as_bytes(),
+                            76,
+                            COL_TEXT_SECONDARY,
+                        );
                     }
-
-                    if ent.is_dir {
-                        draw_folder_icon(buf, bw, bh, cx + 14, ry + 8, 16, is_sel);
-                    } else {
-                        draw_file_icon(buf, bw, bh, cx + 14, ry + 7, 16, ent.badge_color(), b"");
-                    }
-
-                    let name_max = (usable_w - 340).max(80);
-                    font::draw_str_truncated(
-                        buf,
-                        bw,
-                        bh,
-                        cx + 38,
-                        ry + 8,
-                        ent.name.as_bytes(),
-                        name_max,
-                        COL_TEXT_PRIMARY,
-                    );
-                    if ent.is_protected {
-                        draw_lock_glyph(buf, bw, bh, cx + usable_w - 306, ry + 9, COL_PROTECT_AMBER);
-                    }
-                    font::draw_str(
-                        buf,
-                        bw,
-                        bh,
-                        cx + usable_w - 290,
-                        ry + 8,
-                        ent.perms.as_bytes(),
-                        COL_TEXT_MUTED,
-                    );
-                    font::draw_str(
-                        buf,
-                        bw,
-                        bh,
-                        cx + usable_w - 195,
-                        ry + 8,
-                        ent.type_label(),
-                        COL_TEXT_SECONDARY,
-                    );
-                    font::draw_str(
-                        buf,
-                        bw,
-                        bh,
-                        cx + usable_w - 92,
-                        ry + 8,
-                        ent.size_label.as_bytes(),
-                        COL_TEXT_SECONDARY,
-                    );
                 }
             }
         }

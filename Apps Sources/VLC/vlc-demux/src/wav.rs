@@ -2,6 +2,7 @@
 //! VLC RIFF/WAVE Demuxer.
 //! Port of modules/demux/wav.c into Pure Rust.
 
+use alloc::vec;
 use vlccore::block::Block;
 use vlccore::es::EsFormat;
 use vlccore::fourcc::{VLC_CODEC_F32L, VLC_CODEC_S16L};

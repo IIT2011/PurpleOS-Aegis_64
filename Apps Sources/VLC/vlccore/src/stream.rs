@@ -2,6 +2,7 @@
 //! VLC Stream Access Abstraction.
 //! Port of include/vlc_stream.h into Pure Rust.
 
+use alloc::{vec::Vec, string::String};
 #[derive(Debug)]
 pub enum StreamError {
     EndOfStream,

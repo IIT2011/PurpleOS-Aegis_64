@@ -294,9 +294,8 @@ pub fn print_table() {
         "  --------------------------------------------------------------------------------",
     );
 
-    if video::is_available() {
+    if video::is_available() && !crate::compositor::is_running() {
         video::puts(header);
-        // Video puts
     }
 
     for i in 0..reg.count {

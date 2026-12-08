@@ -2,6 +2,7 @@
 //! VLC Audio Output Subsystem.
 //! Port of include/vlc_aout.h into Pure Rust.
 
+use alloc::{string::String};
 use crate::block::Block;
 use crate::es::AudioFormat;
 

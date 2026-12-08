@@ -1,5 +1,7 @@
 # APEXEC — PURPLE OS NATIVE EXECUTABLE FORMAT SPECIFICATION (v1.0)
 
+The 64 KiB default in the executable header describes the user stack. The kernel allocates a separate 64 KiB task kernel stack for syscall and interrupt work.
+
 **Document ID:** SPEC-APEXEC-20261025  
 **Target Architecture:** x86-64 AMD64 Long Mode  
 **Operating System:** Purple OS (Aegis64 Kernel)  

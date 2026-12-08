@@ -1,5 +1,7 @@
 # PURPLE OS / AEGIS64 — CANONICAL FILESYSTEM DIRECTORY STRUCTURE SPECIFICATION
 
+System packages use lowercase identifiers such as `terminal`, `purple.files`, `purple.settings`, and `vlc`. The GPU category container lives at `/System/Drivers/gpu.apdrv`.
+
 **Document Version:** 1.0.0  
 **Status:** Approved Architectural Standard  
 **Kernel:** Aegis64 Native 64-bit Kernel (Pure Rust)  

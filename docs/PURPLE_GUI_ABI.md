@@ -1,5 +1,7 @@
 # Purple OS GUI runtime ABI v1
 
+The Rust VLC frontend uses the published startup, size, event, and present calls. Presentation passes the entire tightly packed framebuffer in bytes. Software rendering remains available while the experimental hardware queue is unavailable.
+
 Purple Desktop owns the framebuffer. Native clients run in isolated x86-64 Ring 3 tasks and draw into kernel-owned windows through a copy-based interface. A client owns only the window handles issued to its task. Closing or terminating the task releases its windows and process memory.
 
 ## Build and deploy

@@ -2,24 +2,37 @@
 //! VLC Video Output and Window Provider for PurpleOS Linear Compositor.
 //! Port of modules/video_output/purple.c and window_purple.c into Pure Rust.
 
-use std::sync::{Arc, Mutex};
+use alloc::vec;
+use alloc::{vec::Vec, string::String, format};
+use alloc::sync::Arc;
+use vlccore::mutex::Mutex;
 use vlccore::es::VideoFormat;
 use vlccore::hw_accel::HardwareAccelerator;
 use vlccore::vout::{VideoOutput, VideoPicture};
 use crate::accel::PurpleHardwareAccelerator;
 use crate::syscall::*;
 
-pub const PURPLE_GUI_WINDOW_NORMAL: u64 = 0;
-pub const PURPLE_GUI_WINDOW_GLASS: u64  = 1;
-pub const PURPLE_GUI_WINDOW_ACRYLIC: u64= 2;
+pub const GUI_POINTER: u32 = 1;
+pub const GUI_KEY: u32 = 2;
+pub const GUI_CLOSE: u32 = 4;
+pub const GUI_RESIZE: u32 = 5;
+pub const GUI_OVERFLOW: u32 = 6;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct GuiEvent {
-    pub event_type: u32,
-    pub p1: u32,
-    pub p2: u32,
-    pub p3: u32,
+    pub kind: u32,
+    pub x: i32,
+    pub y: i32,
+    pub detail: u32,
+}
+
+#[repr(C)]
+struct Startup {
+    version: u64,
+    window: u64,
+    width: u64,
+    height: u64,
 }
 
 #[derive(Clone)]
@@ -51,22 +64,49 @@ impl PurpleWindow {
 
     pub fn open(&self) -> Result<u32, String> {
         let mut inner = self.inner.lock().unwrap();
-        let ret = unsafe {
-            syscall4(
-                SYS_GUI_CREATE_WINDOW,
-                inner.width as u64,
-                inner.height as u64,
-                PURPLE_GUI_WINDOW_GLASS,
-                0,
-            )
-        };
-        if ret < 0 {
-            return Err(format!("SYS_GUI_CREATE_WINDOW failed: {}", ret));
+        if inner.active {
+            return Ok(inner.window_id);
         }
-        inner.window_id = ret as u32;
-        unsafe { syscall2(SYS_GUI_MAP_WINDOW, inner.window_id as u64, 1) };
+        let startup = unsafe { syscall0(SYS_GUI_STARTUP) };
+        if startup <= 0 {
+            return Err(String::from("Purple GUI startup information unavailable"));
+        }
+        let startup = unsafe { &*(startup as *const Startup) };
+        if startup.version != 1 || startup.window == 0 {
+            return Err(String::from("Unsupported Purple GUI startup information"));
+        }
+        inner.window_id = u32::try_from(startup.window)
+            .map_err(|_| String::from("Invalid window handle"))?;
+        Self::resize_buffer(&mut inner, startup.width as u32, startup.height as u32)?;
         inner.active = true;
         Ok(inner.window_id)
+    }
+
+    fn resize_buffer(inner: &mut PurpleWindowInner, width: u32, height: u32) -> Result<(), String> {
+        let size = (width as usize).checked_mul(height as usize)
+            .filter(|&count| count != 0)
+            .ok_or_else(|| String::from("Invalid window geometry"))?;
+        let buffer = &mut inner.frame_buffer;
+        buffer.try_reserve(size.saturating_sub(buffer.len()))
+            .map_err(|_| String::from("Could not allocate window framebuffer"))?;
+        buffer.resize(size, 0xff1e1e2e);
+        inner.width = width;
+        inner.height = height;
+        Ok(())
+    }
+
+    pub fn sync_size(&self) -> Result<bool, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let size = unsafe { syscall1(SYS_GUI_SIZE, inner.window_id as u64) };
+        if size <= 0 {
+            return Err(format!("SYS_GUI_SIZE failed: {}", size));
+        }
+        let (width, height) = ((size as u64 >> 32) as u32, size as u32);
+        if (width, height) == (inner.width, inner.height) {
+            return Ok(false);
+        }
+        Self::resize_buffer(&mut inner, width, height)?;
+        Ok(true)
     }
 
     pub fn window_id(&self) -> u32 {
@@ -95,8 +135,8 @@ impl PurpleWindow {
             return Ok(());
         }
         let ptr = inner.frame_buffer.as_ptr() as u64;
-        let pitch = (inner.width * 4) as u64;
-        let ret = unsafe { syscall3(SYS_GUI_PRESENT, inner.window_id as u64, ptr, pitch) };
+        let bytes = core::mem::size_of_val(inner.frame_buffer.as_slice()) as u64;
+        let ret = unsafe { syscall3(SYS_GUI_PRESENT, inner.window_id as u64, ptr, bytes) };
         if ret < 0 {
             return Err(format!("SYS_GUI_PRESENT failed: {}", ret));
         }
@@ -133,8 +173,8 @@ impl PurpleWindow {
         let mut inner = self.inner.lock().unwrap();
         let width = inner.width;
         let height = inner.height;
-        let x_end = (x + w).min(width);
-        let y_end = (y + h).min(height);
+        let x_end = x.saturating_add(w).min(width);
+        let y_end = y.saturating_add(h).min(height);
         for cy in y..y_end {
             let row = (cy * width) as usize;
             for cx in x..x_end {
@@ -195,35 +235,23 @@ impl VideoOutput for PurpleVideoOutput {
     }
 
     fn display(&mut self, pic: &VideoPicture) -> Result<(), String> {
-        self.window.with_buffer_mut(|buf| {
-            let copy_w = self.window.width().min(pic.width) as usize;
-            let copy_h = self.window.height().min(pic.height) as usize;
-            let src_chunks = pic.data.chunks_exact(4);
-            let total_pixels = copy_w * copy_h;
-            let mut i = 0;
-            let mut src_iter = src_chunks;
-            while i + 4 <= total_pixels {
-                if let (Some(c0), Some(c1), Some(c2), Some(c3)) =
-                    (src_iter.next(), src_iter.next(), src_iter.next(), src_iter.next())
+        {
+            let mut inner = self.window.inner.lock().unwrap();
+            let width = inner.width as usize;
+            let copy_width = width.min(pic.width as usize);
+            let copy_height = (inner.height as usize).min(pic.height as usize);
+            let src_stride = pic.pitch as usize;
+            if src_stride != 0 {
+                for (src, dst) in pic.data.chunks(src_stride)
+                    .zip(inner.frame_buffer.chunks_exact_mut(width))
+                    .take(copy_height)
                 {
-                    buf[i] = u32::from_le_bytes([c0[0], c0[1], c0[2], c0[3]]);
-                    buf[i + 1] = u32::from_le_bytes([c1[0], c1[1], c1[2], c1[3]]);
-                    buf[i + 2] = u32::from_le_bytes([c2[0], c2[1], c2[2], c2[3]]);
-                    buf[i + 3] = u32::from_le_bytes([c3[0], c3[1], c3[2], c3[3]]);
-                    i += 4;
-                } else {
-                    break;
+                    for (pixel, rgba) in dst[..copy_width].iter_mut().zip(src.chunks_exact(4)) {
+                        *pixel = u32::from_le_bytes([rgba[0], rgba[1], rgba[2], rgba[3]]);
+                    }
                 }
             }
-            while i < total_pixels {
-                if let Some(c) = src_iter.next() {
-                    buf[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-        });
+        }
         self.window.present()
     }
 

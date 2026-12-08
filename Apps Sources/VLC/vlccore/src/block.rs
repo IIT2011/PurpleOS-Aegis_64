@@ -2,8 +2,11 @@
 //! VLC Memory Block Subsystem.
 //! Port of include/vlc_block.h into Pure Rust.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use alloc::vec;
+use alloc::{vec::Vec};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use crate::mutex::Mutex;
 use crate::tick::VlcTick;
 
 pub const BLOCK_FLAG_DISCONTINUITY: u32 = 0x0001;

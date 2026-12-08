@@ -1,12 +1,14 @@
 # Purple OS / Aegis64
 
+> 3D GPU acceleration is difficult to implement and is progressing slowly because I’m developing Purple OS on my own.
+
 > [!WARNING]
 > **Active Development Warning:**
 > Purple OS and the Aegis64 kernel are under heavy active development. System architectures, driver ABIs, memory layouts, and filesystem formats are subject to frequent changes. Not intended for production use.
 
 ---
 
-**Purple OS** is an independent, native-first 64-bit operating system engineered from scratch in **pure bare-metal Rust** (`#![no_std]`, `#![no_main]`, `target = "x86_64-unknown-none"`, with zero external crate dependencies and zero legacy C/C++ runtime code).
+**Purple OS** is an independent, native-first 64-bit operating system engineered from scratch in **pure bare-metal Rust** (`#![no_std]`, `#![no_main]`, `target = "x86_64-unknown-none"`, with a freestanding Rust runtime and selected no-std dependencies).
 
 Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS v2**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
 
@@ -23,9 +25,9 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 |   APDRV v3 Dynamic Kernel Modules (W^X Enforced, Hardware PCI Matching)   |
 |  [e1000] [r8139] [xhci] [hdaudio] [bochs_gpu] [gpu-intel/amd/nvidia]     |
 +--------------------------------------------------------------------------+
-|         3D Acceleration (Intel RCS | AMD PM4 | NVIDIA Nouveau FIFO)      |
+|         Software Compositor | Experimental Hardware 3D      |
 +--------------------------------------------------------------------------+
-|   AegisSched_64 (Preemptive Multi-Core Scheduler, 5 Priority Tiers)       |
+|   AegisSched_64 (Preemptive Multi-Core Scheduler, 4 Priority Tiers)       |
 +--------------------------------------------------------------------------+
 |   SMP Engine (4/4 Cores Online, ACPI MADT Enumeration, APIC IPIs)        |
 +--------------------------------------------------------------------------+
@@ -41,7 +43,7 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 - **Physical Memory Management (PMM):** Dual 128 KiB bitmap allocator managing 4 GiB of physical address space in 4 KiB frames with Multiboot memory map parsing and reserved hardware regions.
 - **Virtual Memory Management (VMM):** 4-level paging (`PML4`, `PDPT`, `PD`, `PT`) supporting 2 MiB huge page splitting, canonical address validation, and strict $W \oplus X$ (Write XOR Execute) memory protection with supervisor `CR0.WP` enforcement.
 - **Symmetric Multiprocessing (SMP):** ACPI MADT topology discovery, real-mode AP trampoline bootstrap (`smp_trampoline.s`), INIT/SIPI inter-processor interrupts, and per-CPU runqueues across 4 concurrent cores.
-- **Preemptive Multi-Core Scheduler (AegisSched_64):** 5 priority tiers (`IDLE`, `LOW`, `NORMAL`, `HIGH`, `REALTIME`), per-CPU task queues, time-slice quantums driven by 100 Hz Local APIC timer ticks, and hardware context switching.
+- **Preemptive Multi-Core Scheduler (AegisSched_64):** four priority tiers (`IDLE`, `LOW`, `NORMAL`, `HIGH`), per-CPU task queues, time-slice quantums driven by 100 Hz Local APIC timer ticks, and hardware context switching.
 - **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. Manifest coverage is limited to the entries defined in `src/security/aegis_detect.rs`.
 - **Native Filesystem (PurpleFS v2):** GPT-backed volumes with 4096-byte blocks, directory entries, direct-block writes, and reads through singly indirect blocks. PurpleFS v3 is a design in progress and has no mount support.
 - **Fast Hardware Syscalls:** MSR-based `SYSCALL`/`SYSRET` handler (`EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`) with user pointer validation.
@@ -50,7 +52,7 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 
 ## 2. Authentic Hardware Drivers & 3D Acceleration
 
-The kernel features authentic, bare-metal hardware drivers derived directly from Linux Kernel driver sources:
+The kernel implements native hardware drivers in Rust. Linux drivers and hardware documentation serve as implementation references.
 
 ### Network Controllers
 - **Intel 82540EM Gigabit Ethernet (`src/drivers/e1000.rs`):** Full MMIO register map (`CTRL`, `STATUS`, `EERD`, `RCTL`, `TCTL`, `TIPG`), EEPROM MAC address reading via `EERD`, and coherent DMA ring buffers (32 RX / 32 TX descriptors).
@@ -63,10 +65,14 @@ The kernel features authentic, bare-metal hardware drivers derived directly from
 ### Display & Modesetting
 - **Bochs / QEMU DRM Video (`src/drivers/gpu.rs`):** VBE Dispi 1024x768 @ 32bpp modesetting via ports `0x1CE`/`0x1CF`, PCI BAR0 16 MiB VRAM binding (`0xFD000000`), hardware double-buffering page-flipping (`VBE_DISPI_INDEX_Y_OFFSET`), 2D solid rect fill, and linear framebuffer fallback.
 
-### 3D Hardware Acceleration Engine (`src/drivers/gpu_accel.rs`)
-- **Intel Gen9/Gen11 Graphics (`i915` DRM Reference):** Render Command Streamer (RCS) ring buffer, `INTEL_CMD_3D_PIPELINE_SELECT`, `INTEL_CMD_3D_PRIMITIVE` draw calls, `INTEL_MI_FLUSH_DW` cache invalidation, and tail updates via `INTEL_RCS_RING_TAIL` (`0x02030`).
-- **AMD Radeon GCN/RDNA (`amdgpu` DRM Reference):** Command Processor (CP) PM4 packet processor, Type-3 packet encoding (`PACKET3`), `AMD_PACKET3_INDEX_BUFFER_SIZE`, `AMD_PACKET3_DRAW_INDEX_AUTO`, and CP Ring 0 write pointer dispatch via `AMD_CP_RB0_WPTR` (`0xC0C8`).
-- **NVIDIA GeForce via Nouveau (`nouveau` DRM Reference):** Pushbuffer FIFO channel, NV9097/NVC0 3D class method dispatch (`nv_method`), viewport bounding (`NV9097_SET_VIEWPORT_HORIZ/VERT`), `NV9097_DRAW_ELEMENTS`, and FIFO kicks via user aperture `NOUVEAU_USER_PUT` (`0x0040`).
+### Graphics status
+
+- **Desktop:** The software compositor supports damage-based redraws, cursor and window movement, and Bochs VBE mode changes. Terminal, Purple Files, and Purple Settings opened together in QEMU with hardware 3D unavailable.
+- **Intel Iris Xe (`8086:46a6`):** PCI passthrough, render forcewake, and a reversible GGTT entry readback were verified on a physical Alder Lake-P iGPU. The graphics-aperture memory test is implemented and awaiting a hardware result. Render-context submission, GPU completion, and hardware drawing are pending.
+- **AMD Radeon:** PCI detection and initial PM4 packet and ring staging code exist. Generation-specific initialization and verified hardware submission are pending.
+- **NVIDIA:** Experimental submission code exists. Hardware rendering has not been verified.
+
+Use `gpu3d` in Purple Terminal to see the guest's current graphics status. See [Testing](TESTING.md) for the passthrough procedure and [Driver Support](docs/PURPLE_OS_DRIVER_SUPPORT_MATRIX.md) for the support matrix.
 
 ---
 
@@ -77,9 +83,9 @@ The native driver package format (**APDRV v3**) packages kernel extensions into 
 - **Specification:** [docs/APDRV_FORMAT_SPECIFICATION.md](docs/APDRV_FORMAT_SPECIFICATION.md)
 - **Header:** 240-byte packed header (`APDRV100` magic, module metadata, section offsets, hardware PCI IDs).
 - **Execution:** Modules contain genuine x86-64 machine code (`entry_init`, `entry_fini`, `entry_probe`, `entry_ioctl`) with relocations resolved against the kernel symbol table (`KSYM`).
-- **Standard Modules:**
+- **GPU category:** `gpu.apdrv` can contain `igd.apdrv` and `amdrdn.apdrv`. Each matched module is authenticated before loading. The fixture builder emits test modules and the development disk can still use its legacy Bochs package.
+- **Example package names:**
   - `e1000.apdrv`, `r8139.apdrv`, `xhci.apdrv`, `hdaudio.apdrv`, `bochs_gpu.apdrv`
-  - `gpu-intel.apdrv`, `gpu-amd.apdrv`, `gpu-nvidia.apdrv`
   - `Storage.apdrv`, `Network.apdrv`, `WiFi.apdrv`, `USB.apdrv`, `Audio.apdrv`, `Graphics.apdrv`, `Input.apdrv`, `Bluetooth.apdrv`, `Camera.apdrv`
 
 ---
@@ -104,14 +110,15 @@ cargo build --target x86_64-unknown-none
 # Generate Multiboot-compliant 32-bit ELF bootstrap image
 rust-objcopy -O elf32-i386 target/x86_64-unknown-none/debug/aegis64 target/kernel.elf
 
-# Build loadable APDRV modules with the trusted signing key
+# Build APDRV test packages with the trusted signing key
 python scripts/build_apdrv.py build/drivers_apdrv --signing-key /path/to/trusted-private-key.pem
 ```
 
 ### Launch in QEMU
 ```bash
 # 4 vCPUs, 256 MiB RAM, serial console on stdio
-qemu-system-x86_64 -kernel target/kernel.elf -serial stdio -vga std -m 256M -smp 4
+qemu-system-x86_64 -kernel target/kernel.elf -serial stdio -vga std -m 256M -smp 4 \
+  -drive file=build/disk.img,format=raw,index=0,media=disk -snapshot
 ```
 
 Purple Desktop starts automatically when the kernel finds an active framebuffer.

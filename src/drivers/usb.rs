@@ -850,10 +850,12 @@ fn hid_usage_to_bytes(usage: u8, modifiers: u8, caps: bool) -> &'static [u8] {
         (0x4C, _) => b"\x1b[3~", // Delete
         (0x4D, _) => b"\x1b[F",  // End
         (0x4E, _) => b"\x1b[6~", // Page Down
-        (0x4F, _) => b"\x1b[C",  // Right
-        (0x50, _) => b"\x1b[D",  // Left
-        (0x51, _) => b"\x1b[B",  // Down
-        (0x52, _) => b"\x1b[A",  // Up
+        (0x4F, _) => b"\x1b[C",    // Right
+        (0x50, _) => b"\x1b[D",    // Left
+        (0x51, true) => b"\x1b[1;2B", // Shift+Down
+        (0x51, false) => b"\x1b[B",   // Down
+        (0x52, true) => b"\x1b[1;2A", // Shift+Up
+        (0x52, false) => b"\x1b[A",   // Up
         (0x54, _) => b"/",
         (0x55, _) => b"*",
         (0x56, _) => b"-",

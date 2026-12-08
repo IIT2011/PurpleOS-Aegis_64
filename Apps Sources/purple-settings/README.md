@@ -1,5 +1,7 @@
 # Purple Settings
 
+Purple Settings exposes runtime telemetry and Bochs VBE resolution controls. The app checks the mode command result before reporting success. Hardware 3D can remain unavailable while Settings runs.
+
 Heavyweight native freestanding Rust (`x86_64-unknown-none`) Settings application for **Purple OS** (`.apapplication` v2 / GUI ABI v1).
 
 ## Features

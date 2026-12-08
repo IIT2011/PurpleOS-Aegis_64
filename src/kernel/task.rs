@@ -1,10 +1,13 @@
 use crate::arch::x86_64::cpu::{hlt, sti};
-use crate::mm::pmm::{alloc_frames, free_frames};
+use crate::mm::pmm::{alloc_frames, free_frames, PAGE_SIZE};
 use crate::sync::Spinlock;
 
 pub const MAX_TASKS: usize = 32;
 pub const MAX_CPUS: usize = 8;
-pub const TASK_STACK_SIZE: usize = 16384;
+// Native GUI tasks can enter the filesystem and shell from a syscall on
+// their kernel stack, including while other application stacks are live.
+pub(crate) const TASK_STACK_PAGES: usize = 16;
+const TASK_STACK_SIZE: usize = TASK_STACK_PAGES * PAGE_SIZE;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum TaskState {
@@ -286,7 +289,7 @@ pub(crate) fn alloc_task_slot(s: &mut SchedState) -> Option<usize> {
                 continue;
             }
             if s.tasks[i].stack_base != 0 {
-                let _ = free_frames(s.tasks[i].stack_base as usize, 4);
+                let _ = free_frames(s.tasks[i].stack_base as usize, TASK_STACK_PAGES);
                 s.tasks[i].stack_base = 0;
             }
             if s.tasks[i].cr3 != 0 {
@@ -316,7 +319,7 @@ pub fn spawn_affined(
     prio: TaskPriority,
     affinity: u64,
 ) -> Option<u32> {
-    let stack_phys = alloc_frames(4)?;
+    let stack_phys = alloc_frames(TASK_STACK_PAGES)?;
     let stack_top = stack_phys + TASK_STACK_SIZE;
 
     let mut s = SCHED.lock();
@@ -324,7 +327,7 @@ pub fn spawn_affined(
         Some(idx) => idx,
         None => {
             drop(s);
-            let _ = free_frames(stack_phys, 4);
+            let _ = free_frames(stack_phys, TASK_STACK_PAGES);
             return None;
         }
     };
@@ -422,11 +425,11 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
     }
     let code_pages = code.len().checked_add(4095)?.checked_div(4096)?;
 
-    let kernel_stack_phys = alloc_frames(4)?;
+    let kernel_stack_phys = alloc_frames(TASK_STACK_PAGES)?;
     let pml4 = match crate::mm::vmm::create_pml4() {
         Some(pml4) => pml4,
         None => {
-            let _ = free_frames(kernel_stack_phys, 4);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
             return None;
         }
     };
@@ -437,7 +440,7 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
             Some(frame) => frame,
             None => {
                 crate::mm::vmm::destroy_pml4(pml4);
-                let _ = free_frames(kernel_stack_phys, 4);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
                 return None;
             }
         };
@@ -454,7 +457,7 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
         {
             let _ = free_frames(code_frame, 1);
             crate::mm::vmm::destroy_pml4(pml4);
-            let _ = free_frames(kernel_stack_phys, 4);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
             return None;
         }
     }
@@ -465,7 +468,7 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
             Some(frame) => frame,
             None => {
                 crate::mm::vmm::destroy_pml4(pml4);
-                let _ = free_frames(kernel_stack_phys, 4);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
                 return None;
             }
         };
@@ -483,7 +486,7 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
         ) {
             let _ = free_frames(stack_frame, 1);
             crate::mm::vmm::destroy_pml4(pml4);
-            let _ = free_frames(kernel_stack_phys, 4);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
             return None;
         }
     }
@@ -513,7 +516,7 @@ pub(crate) fn install_user_task(
         None => {
             drop(s);
             crate::mm::vmm::destroy_pml4(pml4);
-            let _ = free_frames(kernel_stack_phys, 4);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
             return None;
         }
     };
@@ -523,7 +526,7 @@ pub(crate) fn install_user_task(
     let Some(next_id) = tid.checked_add(1) else {
         drop(s);
         crate::mm::vmm::destroy_pml4(pml4);
-        let _ = free_frames(kernel_stack_phys, 4);
+        let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
         return None;
     };
     s.next_id = next_id;
@@ -645,7 +648,7 @@ pub fn reap_native() {
         }
         let task = &mut scheduler.tasks[index];
         crate::mm::vmm::destroy_pml4(task.cr3 as *mut _);
-        let _ = free_frames(task.stack_base as usize, 4);
+        let _ = free_frames(task.stack_base as usize, TASK_STACK_PAGES);
         task.cr3 = 0;
         task.stack_base = 0;
         task.native = None;

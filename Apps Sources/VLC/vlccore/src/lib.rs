@@ -12,6 +12,10 @@
 //! - Video Output interface (`vout`)
 //! - Authentic VLC Player state machine (`player`)
 
+#![cfg_attr(target_os = "none", no_std)]
+
+extern crate alloc;
+
 pub mod tick;
 pub mod fourcc;
 pub mod es;
@@ -93,3 +97,6 @@ mod tests {
         assert_eq!(player.state(), PlayerState::Stopped);
     }
 }
+
+#[doc(hidden)]
+pub mod mutex;

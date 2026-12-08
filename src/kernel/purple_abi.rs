@@ -813,15 +813,25 @@ pub fn dispatch_native_syscall(
             }
             match a1 {
                 // Opcode 1: Intel draw triangles (a2 = vertex_count, a3 = start_vertex)
-                1 => match gpu_3d.intel_submit_draw_triangles(a2 as u32, a3 as u32) {
-                    Ok(()) => 0,
-                    Err(_) => -EINVAL,
-                },
-                // Opcode 2: AMD PM4 draw (a2 = index_count, a3 = is_32bit)
-                2 => match gpu_3d.amd_submit_pm4_draw(a2 as u32, a3 != 0) {
-                    Ok(()) => 0,
-                    Err(_) => -EINVAL,
-                },
+                1 => {
+                    let (Ok(count), Ok(start)) = (u32::try_from(a2), u32::try_from(a3)) else {
+                        return -EINVAL;
+                    };
+                    if count == 0 || start.checked_add(count).is_none() {
+                        return -EINVAL;
+                    }
+                    gpu_3d.intel_submit_draw_triangles(count, start).err().unwrap_or(0)
+                }
+                // Opcode 2: AMD sequential vertices (a2 = vertex_count).
+                2 => {
+                    let Ok(count) = u32::try_from(a2) else {
+                        return -EINVAL;
+                    };
+                    if count == 0 {
+                        return -EINVAL;
+                    }
+                    gpu_3d.amd_submit_pm4_draw(count).err().unwrap_or(0)
+                }
                 // Opcode 3: NVIDIA Pushbuffer draw (a2 = vertex_count)
                 3 => match gpu_3d.nvgd_submit_pushbuffer_draw(a2 as u32) {
                     Ok(()) => 0,
@@ -829,6 +839,9 @@ pub fn dispatch_native_syscall(
                 },
                 // Opcode 4: Raw DWORD batch buffer stream (a2 = user_ptr, a3 = dword_count)
                 4 => {
+                    if gpu_3d.gpu_type != crate::drivers::gpu_accel::AccelGpuType::Nvgd {
+                        return -EOPNOTSUPP;
+                    }
                     let count = a3 as usize;
                     if count == 0 || count > 1024 {
                         return -EINVAL;
@@ -855,6 +868,7 @@ pub fn dispatch_native_syscall(
                         }
                         offset += chunk;
                     }
+                    gpu_3d.ring_doorbell();
                     gpu_3d.submitted_batches += 1;
                     0
                 }

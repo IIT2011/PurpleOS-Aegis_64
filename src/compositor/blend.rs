@@ -5,7 +5,7 @@
 
 use super::surface::{Rect, Surface};
 
-/// Fast SourceOver Porter-Duff alpha blending:
+/// Fast SourceOver Porter-Duff alpha blending without hardware division:
 /// `out = src * alpha + dst * (1 - alpha)`
 #[inline(always)]
 pub fn blend_pixels(src: u32, dst: u32) -> u32 {
@@ -27,12 +27,27 @@ pub fn blend_pixels(src: u32, dst: u32) -> u32 {
     let dst_b = dst & 0xFF;
     let dst_a = (dst >> 24) & 0xFF;
 
-    let out_r = (src_r * src_a + dst_r * inv_a) / 255;
-    let out_g = (src_g * src_a + dst_g * inv_a) / 255;
-    let out_b = (src_b * src_a + dst_b * inv_a) / 255;
-    let out_a = src_a + (dst_a * inv_a) / 255;
+    let rr = src_r * src_a + dst_r * inv_a;
+    let gg = src_g * src_a + dst_g * inv_a;
+    let bb = src_b * src_a + dst_b * inv_a;
+    let aa = dst_a * inv_a;
+
+    let out_r = (rr + 1 + (rr >> 8)) >> 8;
+    let out_g = (gg + 1 + (gg >> 8)) >> 8;
+    let out_b = (bb + 1 + (bb >> 8)) >> 8;
+    let out_a = src_a + ((aa + 1 + (aa >> 8)) >> 8);
 
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+}
+
+#[inline(always)]
+fn interpolate_256(c1: u32, c2: u32, weight: u32) -> u32 {
+    let inv = 256 - weight;
+    let r = (((c1 >> 16) & 0xFF) * inv + ((c2 >> 16) & 0xFF) * weight) >> 8;
+    let g = (((c1 >> 8) & 0xFF) * inv + ((c2 >> 8) & 0xFF) * weight) >> 8;
+    let b = ((c1 & 0xFF) * inv + (c2 & 0xFF) * weight) >> 8;
+    let a = (((c1 >> 24) & 0xFF) * inv + ((c2 >> 24) & 0xFF) * weight) >> 8;
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 
 /// Linear color interpolation between c1 (factor = 0) and c2 (factor = max)
@@ -125,30 +140,18 @@ pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: u
         return;
     }
 
-    // Shadow color is deep black with falloff alpha
-    for y in y_start..y_end {
-        let py = y as i32;
-        for x in x_start..x_end {
-            let px = x as i32;
+    // Render only the outer shadow border strips, skipping the window interior completely
+    let win_left = (window_rect.x.max(0) as usize).clamp(x_start, x_end);
+    let win_right = (window_rect.right().max(0) as usize).clamp(x_start, x_end);
+    let win_top = (window_rect.y.max(0) as usize).clamp(y_start, y_end);
+    let win_bottom = (window_rect.bottom().max(0) as usize).clamp(y_start, y_end);
 
-            // If inside the window itself, skip (window will be drawn over it)
-            if px >= window_rect.x
-                && px < window_rect.right()
-                && py >= window_rect.y
-                && py < window_rect.bottom()
-            {
-                continue;
-            }
-
-            // Calculate distance to closest window edge
-            let dx = if px < window_rect.x {
-                window_rect.x - px
-            } else if px >= window_rect.right() {
-                px - window_rect.right() + 1
-            } else {
-                0
-            };
-
+    let blend_band = |row_start: usize, row_end: usize, col_start: usize, col_end: usize| {
+        if row_start >= row_end || col_start >= col_end {
+            return;
+        }
+        for y in row_start..row_end {
+            let py = y as i32;
             let dy = if py < window_rect.y {
                 window_rect.y - py
             } else if py >= window_rect.bottom() {
@@ -156,19 +159,33 @@ pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: u
             } else {
                 0
             };
-
-            // Chebyshev / Euclidean hybrid metric
-            let dist = (dx.max(dy) as usize).min(shadow_margin);
-            let falloff = shadow_margin - dist;
-            // Max shadow alpha at edge is ~0x60 (96), fading to 0
-            let alpha = ((falloff * 85) / shadow_margin) as u32;
-
-            if alpha > 0 {
-                let shadow_color = (alpha << 24) | 0x000000;
-                dst.blend_pixel(x, y, shadow_color);
+            unsafe {
+                let row_ptr = dst.pixels.add(y * dst.stride);
+                for x in col_start..col_end {
+                    let px = x as i32;
+                    let dx = if px < window_rect.x {
+                        window_rect.x - px
+                    } else if px >= window_rect.right() {
+                        px - window_rect.right() + 1
+                    } else {
+                        0
+                    };
+                    let dist = (dx.max(dy) as usize).min(shadow_margin);
+                    let falloff = shadow_margin - dist;
+                    let alpha = ((falloff * 85) / shadow_margin) as u32;
+                    if alpha > 0 {
+                        let px_ptr = row_ptr.add(x);
+                        *px_ptr = blend_pixels(alpha << 24, *px_ptr);
+                    }
+                }
             }
         }
-    }
+    };
+
+    blend_band(y_start, win_top, x_start, x_end);
+    blend_band(win_top, win_bottom, x_start, win_left);
+    blend_band(win_top, win_bottom, win_right, x_end);
+    blend_band(win_bottom, y_end, x_start, x_end);
 }
 pub fn gray_level(color: u32) -> u32 {
     let red = (color >> 16) & 0xff;
@@ -218,35 +235,54 @@ pub fn frost_backdrop(target: &mut Surface, area: Rect, radius: usize) {
             backdrop[row * GRID_W + col] = interpolate_color(h, v, 1, 2);
         }
     }
+    let mut x_weights = [0u32; 512];
+    let mut cached_fx = false;
+    let vis_w = right - left;
+    if vis_w <= x_weights.len() {
+        for x in left..right {
+            let fx = (x - left) % step;
+            x_weights[x - left] = ((fx * 256) / step) as u32;
+        }
+        cached_fx = true;
+    }
+
     let radius = radius.min(area.w / 2).min(area.h / 2);
+    let r_sq = radius * radius;
     for y in top..bottom {
         let row = (y - top) / step;
         let next_row = (row + 1).min(rows - 1);
         let fy = (y - top) % step;
+        let fy_w = ((fy * 256) / step) as u32;
         let rel_y = (y as i32 - area.y) as usize;
         let dy = radius.saturating_sub(rel_y.min(area.h - 1 - rel_y) + 1);
-        for x in left..right {
-            let rel_x = (x as i32 - area.x) as usize;
-            let dx = radius.saturating_sub(rel_x.min(area.w - 1 - rel_x) + 1);
-            if dx * dx + dy * dy > radius * radius {
-                continue;
+        let dy_sq = dy * dy;
+        unsafe {
+            let dst_row = target.pixels.add(y * target.stride);
+            for x in left..right {
+                let rel_x = (x as i32 - area.x) as usize;
+                let dx = radius.saturating_sub(rel_x.min(area.w - 1 - rel_x) + 1);
+                if dx * dx + dy_sq > r_sq {
+                    continue;
+                }
+                let col = (x - left) / step;
+                let next_col = (col + 1).min(cols - 1);
+                let fx_w = if cached_fx {
+                    x_weights[x - left]
+                } else {
+                    (((x - left) % step) * 256 / step) as u32
+                };
+                let a = interpolate_256(
+                    backdrop[row * GRID_W + col],
+                    backdrop[row * GRID_W + next_col],
+                    fx_w,
+                );
+                let b = interpolate_256(
+                    backdrop[next_row * GRID_W + col],
+                    backdrop[next_row * GRID_W + next_col],
+                    fx_w,
+                );
+                *dst_row.add(x) = interpolate_256(a, b, fy_w);
             }
-            let col = (x - left) / step;
-            let next_col = (col + 1).min(cols - 1);
-            let fx = (x - left) % step;
-            let a = interpolate_color(
-                backdrop[row * GRID_W + col],
-                backdrop[row * GRID_W + next_col],
-                fx,
-                step,
-            );
-            let b = interpolate_color(
-                backdrop[next_row * GRID_W + col],
-                backdrop[next_row * GRID_W + next_col],
-                fx,
-                step,
-            );
-            target.set_pixel(x, y, interpolate_color(a, b, fy, step));
         }
     }
 }

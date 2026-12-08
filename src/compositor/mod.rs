@@ -75,7 +75,10 @@ pub struct CompositorEngine {
     animation_start: u64,
     rendered_tick: u64,
     client_frame_pending: bool,
+    client_dirty_window: Option<usize>,
+    client_dirty_multi: bool,
     scene_dirty: bool,
+    present_damage: Option<Rect>,
     last_cursor: (i32, i32, bool, bool),
     panel: desktop::Panel,
     painted_panel: desktop::Panel,
@@ -115,7 +118,10 @@ impl CompositorEngine {
             animation_start: 0,
             rendered_tick: 0,
             client_frame_pending: false,
+            client_dirty_window: None,
+            client_dirty_multi: false,
             scene_dirty: true,
+            present_damage: None,
             last_cursor: (0, 0, false, false),
             panel: desktop::Panel::Closed,
             painted_panel: desktop::Panel::Closed,
@@ -173,6 +179,15 @@ impl CompositorEngine {
         );
     }
 
+    pub(crate) fn mark_client_dirty(&mut self, win_id: usize) {
+        self.client_frame_pending = true;
+        match self.client_dirty_window {
+            None => self.client_dirty_window = Some(win_id),
+            Some(prev) if prev == win_id => {}
+            Some(_) => self.client_dirty_multi = true,
+        }
+    }
+
     /// Start the compositor and present the initial desktop scene.
     pub fn start(&mut self) {
         if self.running {
@@ -212,6 +227,63 @@ impl CompositorEngine {
         crate::drivers::serial::println(
             "Compositor: Native framebuffer compositor active (Purple Desktop UI online)",
         );
+    }
+
+    /// Allocate the replacement surface before changing the display mode.
+    fn set_video_mode(&mut self, width: usize, height: usize) -> Result<(), &'static str> {
+        if width < 640 || height < 480 {
+            return Err("Invalid compositor dimensions");
+        }
+        let Some(mut new_back) = Surface::new(width, height) else {
+            return Err("Could not allocate compositor back buffer");
+        };
+        if !crate::drivers::gpu::GPU.lock().set_vbe_mode(width as u16, height as u16, 32) {
+            new_back.destroy();
+            return Err("Bochs VBE unavailable");
+        }
+        {
+            let mut video = VIDEO.lock();
+            video.width = width;
+            video.height = height;
+            video.pitch = width;
+            video.bpp = 32;
+        }
+        if self.back_buffer.is_valid() {
+            self.back_buffer.destroy();
+        }
+        self.back_buffer = new_back;
+        self.width = width;
+        self.height = height;
+        self.stride = width;
+        self.cursor.x = self.cursor.x.clamp(0, (width as i32).saturating_sub(1));
+        self.cursor.y = self.cursor.y.clamp(0, (height as i32).saturating_sub(1));
+        self.mouse_x = self.cursor.x;
+        self.mouse_y = self.cursor.y;
+        crate::drivers::mouse::set_position(self.mouse_x, self.mouse_y);
+
+        let (ax, ay, aw, ah) = self.work_area();
+        for win in self.windows.iter_mut().flatten() {
+            if win.is_maximized && aw > window::MIN_CLIENT_WIDTH + 2 && ah > win.titlebar_height() + 2 + window::MIN_CLIENT_HEIGHT {
+                let cw = aw - 2;
+                let ch = ah - win.titlebar_height() - 2;
+                if win.resize_surface(cw, ch) {
+                    win.x = ax;
+                    win.y = ay;
+                    win.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
+                }
+            } else {
+                let max_x = (ax + aw as i32 - win.total_w() as i32).max(ax);
+                let max_y = (ay + ah as i32 - win.total_h() as i32).max(ay);
+                win.x = win.x.clamp(ax, max_x);
+                win.y = win.y.clamp(ay, max_y);
+            }
+        }
+        self.scene_dirty = true;
+        self.present_damage = None;
+        if self.running {
+            self.render_frame();
+        }
+        Ok(())
     }
 
     /// Stop compositor and return to text console
@@ -538,12 +610,17 @@ impl CompositorEngine {
         let left_released = (buttons & 0x01) == 0 && (self.last_mouse_buttons & 0x01) != 0;
         self.last_mouse_buttons = buttons;
 
-        if self.panel == desktop::Panel::Closed {
+        if self.panel == desktop::Panel::Closed
+            && self.dragging_window_id.is_none()
+            && self.resize_gesture.is_none()
+        {
             if let Some(id) = self.focused_window_id {
+                let holding_client = (buttons & 0x01) != 0 && !left_clicked;
                 if self.windows.iter().flatten().any(|win| {
                     win.id == id
                         && win.owner.is_some()
-                        && (!left_clicked && (win.client_rect().contains(x, y) || left_released))
+                        && (!left_clicked
+                            && (win.client_rect().contains(x, y) || left_released || holding_client))
                 }) {
                     self.client_pointer(id, x, y, detail);
                 }
@@ -634,17 +711,27 @@ impl CompositorEngine {
                 let new_x = x - self.drag_offset_x;
                 let new_y = y - self.drag_offset_y;
                 let (ax, ay, aw, ah) = self.work_area();
+                let mut drag_damage: Option<Rect> = None;
                 for win in self.windows.iter_mut().flatten() {
                     if win.id == drag_id {
                         let maxx = (ax + aw as i32 - win.total_w() as i32).max(ax);
                         let maxy = (ay + ah as i32 - win.total_h() as i32).max(ay);
-                        win.x = new_x.clamp(ax, maxx);
-                        win.y = new_y.clamp(ay, maxy);
+                        let x = new_x.clamp(ax, maxx);
+                        let y = new_y.clamp(ay, maxy);
+                        if (win.x, win.y) != (x, y) {
+                            let old_rect = win.damage_rect();
+                            win.x = x;
+                            win.y = y;
+                            drag_damage = Some(old_rect.union(&win.damage_rect()));
+                        }
                         break;
                     }
                 }
-                if self.running {
-                    self.render_frame();
+                if let Some(damage) = drag_damage {
+                    self.present_damage = Some(match self.present_damage {
+                        Some(pending) => pending.union(&damage),
+                        None => damage,
+                    });
                 }
                 return;
             }
@@ -741,8 +828,10 @@ impl CompositorEngine {
                     (win.hit_test(x, y), win.id, win.x, win.y)
                 };
 
-                // Bring clicked window to front
-                self.focus_window(win_id);
+                // Bring clicked window to front only if it is not already focused
+                if self.focused_window_id != Some(win_id) {
+                    self.focus_window(win_id);
+                }
 
                 match hit_area {
                     WindowHitArea::CloseButton => {
@@ -838,6 +927,7 @@ impl CompositorEngine {
         let force_scene = !desktop_only
             || self.scene_dirty
             || self.client_frame_pending
+            || self.present_damage.is_some()
             || panel_changed
             || self.panel.is_power()
             || self.painted_panel.is_power();
@@ -846,6 +936,10 @@ impl CompositorEngine {
             return;
         }
 
+        let dirty_win_id = self.client_dirty_window.take();
+        let dirty_multi = self.client_dirty_multi;
+        self.client_dirty_multi = false;
+        let was_client_pending = self.client_frame_pending;
         self.client_frame_pending = false;
         self.frame_count = self.frame_count.saturating_add(1);
         self.last_cursor = cursor_state;
@@ -859,6 +953,82 @@ impl CompositorEngine {
         }
 
         let [bar, dock] = desktop::animated_regions(self.width, self.height);
+
+        if desktop_only && !self.scene_dirty && !was_client_pending && !blink_changed
+            && !panel_changed && !lift_changed && self.panel == desktop::Panel::Closed
+        {
+            if let Some((damage, id)) = self.present_damage.zip(self.dragging_window_id) {
+                let overlaps_other = self.windows.iter().flatten().any(|window| {
+                    window.id != id && window.is_visible && !window.is_minimized
+                        && window.damage_rect().intersects(&damage)
+                });
+                if !overlaps_other && !bar.intersects(&damage) && !dock.intersects(&damage) {
+                    if let Some(window) = self.windows.iter().flatten().find(|window| window.id == id) {
+                        let previous_pointer = self.cursor.saved_bounds();
+                        self.cursor.restore(&mut self.back_buffer);
+                        Wallpaper::restore_regions(&mut self.back_buffer, &[damage]);
+                        window.render_decorations(&mut self.back_buffer);
+                        window.render_content(&mut self.back_buffer);
+                        self.cursor.draw(&mut self.back_buffer);
+                        self.present_frame(&[damage, previous_pointer, self.cursor.bounds()]);
+                        self.present_damage = None;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Fast-path single client window commit: only repaint & flush that window's client rect
+        if desktop_only
+            && was_client_pending
+            && !dirty_multi
+            && self.present_damage.is_none()
+            && !self.scene_dirty
+            && !panel_changed
+            && !lift_changed
+            && !blink_changed
+            && self.panel == desktop::Panel::Closed
+            && self.painted_panel == desktop::Panel::Closed
+        {
+            if let Some(win_id) = dirty_win_id {
+                if let Some(target_idx) = self.windows.iter().position(|w| {
+                    w.as_ref()
+                        .is_some_and(|w| w.id == win_id && w.is_visible && !w.is_minimized)
+                }) {
+                    let target_win = self.windows[target_idx].as_ref().unwrap();
+                    let crect = target_win.client_rect();
+                    let chrome_clear =
+                        crect.intersection(&bar).is_none() && crect.intersection(&dock).is_none();
+                    let occluded_above = self.windows.iter().flatten().any(|other| {
+                        other.id != win_id
+                            && other.is_visible
+                            && !other.is_minimized
+                            && other.z_order > target_win.z_order
+                            && other.damage_rect().intersects(&crect)
+                    });
+                    let occluded_below = target_win.is_glass
+                        && self.windows.iter().flatten().any(|other| {
+                            other.id != win_id
+                                && other.is_visible
+                                && !other.is_minimized
+                                && other.z_order < target_win.z_order
+                                && other.damage_rect().intersects(&crect)
+                        });
+                    if chrome_clear && !occluded_above && !occluded_below {
+                        let previous_pointer = self.cursor.saved_bounds();
+                        self.cursor.restore(&mut self.back_buffer);
+                        if target_win.is_glass {
+                            Wallpaper::restore_regions(&mut self.back_buffer, &[crect]);
+                        }
+                        target_win.render_content(&mut self.back_buffer);
+                        self.cursor.draw(&mut self.back_buffer);
+                        self.present_frame(&[crect, previous_pointer, self.cursor.bounds()]);
+                        return;
+                    }
+                }
+            }
+        }
+
         let windows_overlap_chrome = self.windows.iter().flatten().any(|w| {
             w.is_visible && !w.is_minimized && {
                 let d = w.damage_rect();
@@ -866,7 +1036,27 @@ impl CompositorEngine {
             }
         });
 
-        if desktop_only && !force_scene && !windows_overlap_chrome {
+        if desktop_only
+            && !force_scene
+            && !windows_overlap_chrome
+            && !lift_changed
+            && !panel_changed
+            && self.panel == desktop::Panel::Closed
+            && self.painted_panel == desktop::Panel::Closed
+        {
+            let previous_pointer = self.cursor.saved_bounds();
+            self.cursor.restore(&mut self.back_buffer);
+            Wallpaper::restore_regions(&mut self.back_buffer, &[bar]);
+            let active_title = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
+                .map(|w| w.title_str());
+            desktop::render_top_bar(&mut self.back_buffer, tick, active_title);
+            self.cursor.draw(&mut self.back_buffer);
+            self.present_frame(&[bar, previous_pointer, self.cursor.bounds()]);
+        } else if desktop_only && !force_scene && !windows_overlap_chrome {
             let old_panel = desktop::panel_region(self.width, self.height, self.painted_panel);
             let panel = desktop::panel_region(self.width, self.height, self.panel);
             let previous_pointer = self.cursor.saved_bounds();
@@ -898,6 +1088,7 @@ impl CompositorEngine {
                 self.cursor.bounds(),
             ]);
         } else {
+            let previous_pointer = self.cursor.saved_bounds();
             CompositorPipeline::render_scene(
                 &mut self.back_buffer,
                 &self.windows,
@@ -906,8 +1097,19 @@ impl CompositorEngine {
                 &self.dock_lift,
                 self.panel,
             );
-            self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
+            if let Some(drag_rect) = self.present_damage.take() {
+                if !panel_changed && !lift_changed && !windows_overlap_chrome
+                    && !self.scene_dirty && !was_client_pending && !blink_changed
+                {
+                    self.present_frame(&[drag_rect, previous_pointer, self.cursor.bounds()]);
+                } else {
+                    self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
+                }
+            } else {
+                self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
+            }
         }
+        self.present_damage = None;
         self.scene_dirty = false;
         self.painted_panel = self.panel;
     }
@@ -1159,6 +1361,10 @@ pub fn focus_window(id: usize) -> bool {
 
 pub fn move_window(id: usize, x: i32, y: i32) -> bool {
     COMPOSITOR.lock().move_window(id, x, y)
+}
+
+pub fn set_video_mode(width: usize, height: usize) -> Result<(), &'static str> {
+    COMPOSITOR.lock().set_video_mode(width, height)
 }
 
 pub fn render_frame() {

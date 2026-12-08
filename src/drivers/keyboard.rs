@@ -224,18 +224,21 @@ pub fn process_scancode(sc: u8) {
             k.last_scancode = 0;
             return;
         }
+        let shift = (k.modifiers & KBD_MOD_SHIFT) != 0;
         let ext_seq: &[u8] = match sc {
-            0x48 => b"\x1b[A",  // Up Arrow
-            0x50 => b"\x1b[B",  // Down Arrow
-            0x4D => b"\x1b[C",  // Right Arrow
-            0x4B => b"\x1b[D",  // Left Arrow
-            0x47 => b"\x1b[H",  // Home
-            0x4F => b"\x1b[F",  // End
-            0x53 => b"\x1b[3~", // Delete
-            0x49 => b"\x1b[5~", // Page Up
-            0x51 => b"\x1b[6~", // Page Down
-            0x1C => b"\n",      // Keypad Enter
-            0x35 => b"/",       // Keypad /
+            0x48 if shift => b"\x1b[1;2A", // Shift+Up
+            0x50 if shift => b"\x1b[1;2B", // Shift+Down
+            0x48 => b"\x1b[A",             // Up Arrow
+            0x50 => b"\x1b[B",             // Down Arrow
+            0x4D => b"\x1b[C",             // Right Arrow
+            0x4B => b"\x1b[D",             // Left Arrow
+            0x47 => b"\x1b[H",             // Home
+            0x4F => b"\x1b[F",             // End
+            0x53 => b"\x1b[3~",            // Delete
+            0x49 => b"\x1b[5~",            // Page Up
+            0x51 => b"\x1b[6~",            // Page Down
+            0x1C => b"\n",                 // Keypad Enter
+            0x35 => b"/",                  // Keypad /
             _ => b"",
         };
         for &byte in ext_seq {
