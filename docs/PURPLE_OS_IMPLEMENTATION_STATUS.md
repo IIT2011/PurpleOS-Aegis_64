@@ -1,12 +1,12 @@
 # Purple OS / Aegis64 — Kernel Implementation Status
 
-For the current graphics and native application verification record, see the [December 8 update](../STATUS.md#december-8-2026-update). The software compositor remains the active renderer.
+See [current verification status](../STATUS.md#december-9-2026-update) for disk-backed UEFI boot, PCI discovery, APDRV provenance, and TmpFS copy behavior. The [December 8 update](../STATUS.md#december-8-2026-update) covers graphics and native applications.
 
 ## Repository & Subsystem State
 - Repository: `IIT2011/PurpleOS-Aegis_64`
 - Branch: `Aegis_Purple`
 - Architecture: `x86_64-unknown-none` (`#![no_std]`, `#![no_main]`)
-- Verification Status: Kernel build, xHCI USB HID keyboard (`usb-kbd`), IntelliMouse scroll wheel, native topbar without Finder/global menus, redesigned `Purple Files` with system-file guards, ported `purple-settings`, `scripts/test_gui_keyboard.py` (3/3), and `scripts/test_ring3_isolation.py` (17/17) verified on 2026-12-06. Older standalone scripts in Section 3 remain un-rerun or require disk attachments for `AegisDetect`.
+- Verification Status: Kernel build, xHCI USB HID keyboard (`usb-kbd`), IntelliMouse scroll wheel, native topbar without Finder/global menus, redesigned `Purple Files` with system-file guards, ported `purple-settings`, `scripts/test_gui_keyboard.py` (3/3), and `scripts/test_ring3_isolation.py` (17/17) verified on 2026-12-06. Older standalone scripts in Section 3 describe the previous boot path. Current guest tests require a packaged UEFI disk.
 
 ---
 
@@ -27,7 +27,7 @@ For the current graphics and native application verification record, see the [De
 - **Raw storage paths:** Sector-zero reads are available for inspection; writes are rejected to protect disk metadata.
 - **Character Device Filesystem (`/dev`):** Nodes for `null`, `zero`, and `console` (strictly non-storage devices).
 - **Process Information Filesystem (`/proc`):** Live kernel telemetry nodes (`version`, `meminfo`, `uptime`, `cpuinfo`, `tasks`).
-- **Temporary Filesystem (`/tmp`):** In-memory ephemeral volatile RAM disk.
+- **Temporary Filesystem (`/tmp`):** Volatile RAM storage with a 4 KiB per-file limit. Oversized copies fail without modifying the destination.
 
 ### C. Per-Process Virtual Memory Isolation (`src/kernel/task.rs` & `src/mm/vmm.rs`)
 - Each task structure features a dedicated `cr3: u64` field.

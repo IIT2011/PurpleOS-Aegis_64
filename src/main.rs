@@ -69,22 +69,19 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     drivers::serial::print_hex(kend as u64);
     drivers::serial::println("");
 
-    use arch::x86_64::boot::{AEGIS_UEFI_BOOT_MAGIC, MULTIBOOT_BOOTLOADER_MAGIC};
-    let mbi =
-        if matches!(magic, MULTIBOOT_BOOTLOADER_MAGIC | AEGIS_UEFI_BOOT_MAGIC) && mbi_addr != 0 {
-            drivers::serial::println(if magic == AEGIS_UEFI_BOOT_MAGIC {
-                "AegisX64 native UEFI bootloader detected"
-            } else {
-                "Multiboot 1 bootloader detected"
-            });
-            Some(unsafe { &*(mbi_addr as *const arch::x86_64::boot::MultibootInfo) })
-        } else {
-            None
-        };
+    use arch::x86_64::boot::{AEGIS_UEFI_BOOT_MAGIC, AEGIS_UEFI_DISK_KERNEL, MultibootInfo};
+    if magic != AEGIS_UEFI_BOOT_MAGIC || mbi_addr == 0 {
+        security::aegis_detect::halt_boot("kernel requires the native UEFI disk loader");
+    }
+    let boot_info = unsafe { &*(mbi_addr as *const MultibootInfo) };
+    if boot_info.flags & AEGIS_UEFI_DISK_KERNEL == 0 {
+        security::aegis_detect::halt_boot("kernel must be loaded from /System/Kernel");
+    }
+    drivers::serial::println("AegisX64 native UEFI disk loader detected");
+    let mbi = Some(boot_info);
 
     #[cfg(feature = "signed-components")]
-    if magic != AEGIS_UEFI_BOOT_MAGIC
-        || !mbi.is_some_and(|info| info.flags & arch::x86_64::boot::AEGIS_UEFI_SECURE_BOOT != 0)
+    if boot_info.flags & arch::x86_64::boot::AEGIS_UEFI_SECURE_BOOT == 0
     {
         security::aegis_detect::halt_boot("protected kernel requires a Secure Boot UEFI handoff");
     }
@@ -93,10 +90,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     arch::x86_64::cpu::init_bsp();
 
     // 3. Physical Memory Manager (PMM)
-    let Some(info) = mbi else {
-        security::aegis_detect::halt_boot("missing recognized boot handoff");
-    };
-    if let Err(reason) = mm::pmm::init(info, kstart, kend) {
+    if let Err(reason) = mm::pmm::init(boot_info, kstart, kend) {
         security::aegis_detect::halt_boot(reason);
     }
 

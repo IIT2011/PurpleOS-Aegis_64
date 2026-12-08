@@ -316,37 +316,44 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
 ];
 
 impl ApdrvBundleDriver {
-    fn load_image(&self, image: &[u8]) -> Result<usize, &'static str> {
-        if self.name == "gpu" && image.starts_with(b"APDRVGPU") {
-            return load_gpu_bundle(image);
-        }
-        load_binary(image)
+    fn source(&self) -> alloc::string::String {
+        #[cfg(not(feature = "signed-components"))]
+        return alloc::format!("kernel-embedded:build/drivers_apdrv/{}", self.filename);
+
+        #[cfg(feature = "signed-components")]
+        return alloc::format!("/System/Drivers/{}", self.filename);
     }
 
-    fn load(&self) -> Result<usize, &'static str> {
+    fn load_image(&self, image: &[u8], source: &str) -> Result<bool, &'static str> {
+        if self.name == "gpu" && image.starts_with(b"APDRVGPU") {
+            return load_gpu_bundle(image, source);
+        }
+        load_binary(image, Some(source)).map(|_| true)
+    }
+
+    fn load(&self, source: &str) -> Result<bool, &'static str> {
         #[cfg(not(feature = "signed-components"))]
-        return self.load_image(self.binary);
+        return self.load_image(self.binary, source);
 
         #[cfg(feature = "signed-components")]
         {
             let max_size = if self.name == "gpu" { 256 * 1024 } else { 8192 };
-            let path = alloc::format!("/System/Drivers/{}", self.filename);
-            let size = crate::fs::vfs::file_size(&path)?;
+            let size = crate::fs::vfs::file_size(source)?;
             if size == 0 || size > max_size {
                 return Err("Invalid boot module size");
             }
             let mut image = alloc::vec![0u8; size];
-            if crate::fs::vfs::read(&path, &mut image)? != size {
+            if crate::fs::vfs::read(source, &mut image)? != size {
                 return Err("Could not read the complete boot module");
             }
-            self.load_image(&image)
+            self.load_image(&image, source)
         }
     }
 }
 
 /// The category contains two complete APDRV images. The normal module loader
 /// authenticates each matching member before it can execute.
-fn load_gpu_bundle(image: &[u8]) -> Result<usize, &'static str> {
+fn load_gpu_bundle(image: &[u8], source: &str) -> Result<bool, &'static str> {
     let lengths = image.get(8..16).ok_or("Truncated GPU bundle header")?;
     let intel_len = u32::from_le_bytes(lengths[..4].try_into().unwrap()) as usize;
     let amd_len = u32::from_le_bytes(lengths[4..].try_into().unwrap()) as usize;
@@ -380,51 +387,52 @@ fn load_gpu_bundle(image: &[u8]) -> Result<usize, &'static str> {
             return Err("GPU bundle member signature verification failed");
         }
     }
-    let mut loaded = None;
-    for ((member, _, _), matches) in members.into_iter().zip(matched) {
+    for ((member, name, _), matches) in members.into_iter().zip(matched) {
+        let name = core::str::from_utf8(name).unwrap_or("unknown");
         if matches {
-            loaded = Some(load_binary(member)?);
+            load_binary(member, Some(source)).map_err(|reason| {
+                crate::kprintln!("APDRV: GPU member {} failed ({})", name, reason);
+                reason
+            })?;
+        } else {
+            crate::kprintln!("APDRV: skipped GPU member {} from {} (no matching PCI device)", name, source);
         }
     }
-    loaded.ok_or("No GPU bundle member matches the hardware")
+    Ok(matched.contains(&true))
 }
 
 pub fn load_matching_drivers() -> (usize, usize) {
     let mut loaded = 0usize;
     let mut skipped = 0usize;
+    let mut failed = 0usize;
 
-    crate::drivers::serial::println(
-        "PurpleDetect: Scanning hardware inventory and matching APDRV driver bundle...",
-    );
+    crate::drivers::serial::println("APDRV: selecting boot driver packages");
 
     for drv in APDRV_BUNDLE.iter() {
-        let is_matched = match drv.condition {
-            DriverCondition::Core => true,
-            DriverCondition::Category(cat) => crate::drivers::purple_detect::has_category(cat),
-            DriverCondition::PciDevice(v, d) => crate::drivers::purple_detect::has_pci_device(v, d),
+        let source = drv.source();
+        let missing = match drv.condition {
+            DriverCondition::Core => None,
+            DriverCondition::Category(cat) if !crate::drivers::purple_detect::has_category(cat) => {
+                Some(cat.as_str())
+            }
+            DriverCondition::PciDevice(v, d) if !crate::drivers::purple_detect::has_pci_device(v, d) => {
+                Some("PCI device")
+            }
+            _ => None,
         };
 
-        if is_matched {
-            crate::drivers::serial::print("PurpleDetect: Matched hardware for '");
-            crate::drivers::serial::print(drv.filename);
-            crate::drivers::serial::println("' — loading driver module");
-            match drv.load() {
-                Ok(_) => loaded += 1,
-                Err(reason) => {
-                    skipped += 1;
-                    crate::drivers::serial::print("PurpleDetect: Driver '");
-                    crate::drivers::serial::print(drv.filename);
-                    crate::drivers::serial::print("' rejected: ");
-                    crate::drivers::serial::println(reason);
-                }
-            }
-        } else {
+        if let Some(device) = missing {
             skipped += 1;
-            crate::drivers::serial::print("PurpleDetect: No matching hardware detected for '");
-            crate::drivers::serial::print(drv.filename);
-            crate::drivers::serial::print("' (");
-            crate::drivers::serial::print(drv.description);
-            crate::drivers::serial::println(") — skipped.");
+            crate::kprintln!("APDRV: skipped {} (no matching {} hardware)", source, device);
+            continue;
+        }
+        match drv.load(&source) {
+            Ok(true) => loaded += 1,
+            Ok(false) => skipped += 1,
+            Err(reason) => {
+                failed += 1;
+                crate::kprintln!("APDRV: failed to load {} ({})", source, reason);
+            }
         }
     }
 
@@ -433,13 +441,12 @@ pub fn load_matching_drivers() -> (usize, usize) {
         probe_pci_device(dev.vendor_id, dev.device_id);
     });
 
-    crate::drivers::serial::print("PurpleDetect: Hardware-driven driver load complete: ");
-    crate::drivers::serial::print_u64(loaded as u64);
-    crate::drivers::serial::print(" loaded, ");
-    crate::drivers::serial::print_u64(skipped as u64);
-    crate::drivers::serial::println(" skipped.");
+    crate::kprintln!(
+        "APDRV: boot packages: {} loaded, {} skipped, {} failed",
+        loaded, skipped, failed
+    );
 
-    (loaded, skipped)
+    (loaded, skipped + failed)
 }
 
 pub fn init() {
@@ -449,7 +456,7 @@ pub fn init() {
     load_matching_drivers();
 }
 
-pub fn load_binary(image: &[u8]) -> Result<usize, &'static str> {
+fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
     if image.len() < core::mem::size_of::<ApdrvHeader>() {
         return Err("Image smaller than APDRV header");
     }
@@ -824,13 +831,14 @@ pub fn load_binary(image: &[u8]) -> Result<usize, &'static str> {
                 .position(|&c| c == 0)
                 .unwrap_or(hdr.name.len());
             let name_str = core::str::from_utf8(&hdr.name[0..name_len]).unwrap_or("unknown");
-            crate::drivers::serial::print("APDRV: Module '");
-            crate::drivers::serial::print(name_str);
             if init_succeeded {
-                crate::drivers::serial::println("' loaded with W^X enforcement");
+                if let Some(source) = source {
+                    crate::kprintln!("APDRV: loaded module {} from {}", name_str, source);
+                } else {
+                    crate::kprintln!("APDRV: loaded module {}", name_str);
+                }
                 return Ok(idx);
             }
-            crate::drivers::serial::println("' initialization failed");
             return Err("Module initialization failed");
         }
     }
@@ -914,7 +922,7 @@ pub fn insmod(name: &str) {
             if len == 0 {
                 result = Err("Module file is empty or could not be read");
             } else {
-                result = load_binary(&buf[..len]).map(|_| ());
+                result = load_binary(&buf[..len], None).map(|_| ());
             }
         }
     });

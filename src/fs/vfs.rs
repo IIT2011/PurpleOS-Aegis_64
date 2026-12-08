@@ -916,6 +916,22 @@ fn write_tmpfs_at(name: &str, offset: usize, content: &[u8]) -> Result<usize, &'
     write_tmpfs(name, Some(offset), false, content)
 }
 
+pub(crate) fn copy_to_tmpfs(source: &str, destination: &str) -> Result<usize, &'static str> {
+    let (_, name) = classify_path(destination);
+    let mut content = [0; MAX_TMPFS_SIZE + 1];
+    // Keep the existing bounded read for the infinite zero device.
+    let limit = if classify_path(source) == (VfsMountType::DevFs, "zero") {
+        MAX_TMPFS_SIZE
+    } else {
+        content.len()
+    };
+    let count = read(source, &mut content[..limit])?;
+    if count > MAX_TMPFS_SIZE {
+        return Err("Source exceeds the 4096-byte TmpFS file limit");
+    }
+    write_tmpfs(name, Some(0), true, &content[..count])
+}
+
 /// GUI redirection writes only volatile regular files, with atomic append or replacement.
 pub(crate) fn redirect_tmpfs(
     path: &str,
