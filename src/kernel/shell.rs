@@ -697,10 +697,11 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
                 return Err("Directory copy is unsupported; copy files individually.");
             }
             ensure_gui_parent(resolved_dst)?;
-            if !resolved_src.starts_with("/tmp/")
-                && !resolved_src.starts_with("/proc/")
-                && !resolved_dst.starts_with("/tmp/")
-            {
+            if resolved_dst.starts_with("/tmp/") {
+                crate::fs::vfs::copy_to_tmpfs(resolved_src, resolved_dst)?;
+                return Ok(true);
+            }
+            if !resolved_src.starts_with("/tmp/") && !resolved_src.starts_with("/proc/") {
                 if !crate::kernel::storage::is_read_write() {
                     return Err("Filesystem is mounted read-only (remount rw or copy to /tmp).");
                 }
@@ -714,7 +715,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             data.try_reserve_exact(65536).map_err(|_| "Out of memory.")?;
             data.resize(65536, 0);
             let n = crate::fs::vfs::read(resolved_src, &mut data)?;
-            if !resolved_dst.starts_with("/tmp/") && !crate::kernel::storage::is_read_write() {
+            if !crate::kernel::storage::is_read_write() {
                 return Err("Filesystem is mounted read-only (remount rw or copy to /tmp).");
             }
             crate::fs::vfs::write(resolved_dst, &data[..n])?;
@@ -4609,37 +4610,7 @@ impl Shell {
 
     fn show_pci(&self) {
         serial::println("\nPCI Bus Device Inventory:");
-        crate::drivers::pci::for_each_device(|dev| {
-            serial::print("  ");
-            serial::print_u64(dev.bus as u64);
-            serial::print(":");
-            serial::print_u64(dev.slot as u64);
-            serial::print(".");
-            serial::print_u64(dev.func as u64);
-            serial::print(" ");
-
-            if dev.vendor_id == 0x8086 && dev.device_id == 0x1237 {
-                serial::print("Host Bridge");
-            } else if dev.vendor_id == 0x8086 && dev.device_id == 0x7000 {
-                serial::print("ISA Bridge");
-            } else if dev.vendor_id == 0x1234 && dev.device_id == 0x1111 {
-                serial::print("VGA Compatible Controller (Bochs VBE)");
-            } else if dev.vendor_id == 0x8086 && dev.device_id == 0x100E {
-                serial::print("Ethernet Controller (Intel 82540EM)");
-            } else if dev.vendor_id == 0x8086 && dev.device_id == 0x2922 {
-                serial::print("SATA Controller (AHCI)");
-            } else if dev.class_id == 0x01 && dev.subclass_id == 0x08 {
-                serial::print("NVMe Controller");
-            } else {
-                serial::print("PCI Device");
-            }
-
-            serial::print(" [");
-            serial::print_hex(dev.vendor_id as u64);
-            serial::print(":");
-            serial::print_hex(dev.device_id as u64);
-            serial::println("]");
-        });
+        crate::drivers::pci::for_each_device(crate::drivers::pci::PciDevice::print_inventory_line);
         serial::println("");
     }
 
@@ -5456,11 +5427,25 @@ impl Shell {
             return;
         }
 
+        if resolved_dst.starts_with("/tmp/") {
+            match crate::fs::vfs::copy_to_tmpfs(resolved_src, resolved_dst) {
+                Ok(bytes) => {
+                    crate::kprintln!(
+                        "Successfully copied '{}' to '{}' ({} bytes).",
+                        src, dst, bytes
+                    );
+                }
+                Err(err) => {
+                    crate::kprintln!("Failed to copy file: {}", err);
+                }
+            }
+            return;
+        }
+
         // Try VFS cross-copy first if absolute or special mount
         if resolved_src.starts_with("/tmp/")
             || resolved_src.starts_with("/dev/")
             || resolved_src.starts_with("/proc/")
-            || resolved_dst.starts_with("/tmp/")
             || resolved_dst.starts_with("/dev/")
         {
             let mut buf = [0u8; 4096];

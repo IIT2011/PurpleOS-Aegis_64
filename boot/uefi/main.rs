@@ -11,6 +11,8 @@ mod boot;
 #[allow(dead_code)]
 mod crypto;
 
+mod system_disk;
+
 use boot::{MultibootInfo, MultibootMmapEntry};
 
 const PAGE: usize = 4096;
@@ -22,21 +24,15 @@ const EFI_LOAD_ERROR: usize = EFI_ERROR | 1;
 const EFI_SECURITY_VIOLATION: usize = EFI_ERROR | 26;
 const EFI_INVALID_PARAMETER: usize = EFI_ERROR | 2;
 const REQUIRE_SECURE_BOOT: bool = option_env!("AEGIS_ALLOW_INSECURE_UEFI").is_none();
-const KERNEL: &[u8] = include_bytes!(env!("AEGIS_KERNEL_ELF"));
-const ENTRY: &[u8; 8] = include_bytes!(env!("AEGIS_UEFI_ENTRY"));
-
-const KERNEL_SIGNATURE: &[u8; crypto::rsa::RSA_2048_BYTES] =
-    include_bytes!(env!("AEGIS_KERNEL_SIGNATURE"));
-
-fn verify_kernel() -> bool {
+fn verify_kernel(entry: &[u8], kernel: &[u8], signature: &[u8; 256]) -> bool {
     let mut digest = crypto::sha256::Sha256::new();
     digest.update(b"PurpleOS/UEFI-KERNEL/v1\0");
-    digest.update(ENTRY);
-    digest.update(KERNEL);
+    digest.update(entry);
+    digest.update(kernel);
     crypto::rsa::verify_rsa_2048_sha256_digest(
         &crypto::creator::CREATOR_RSA_MODULUS,
         &digest.finalize(),
-        KERNEL_SIGNATURE,
+        signature,
     )
 }
 
@@ -62,9 +58,13 @@ struct BootServices {
     header: [u8; 24],
     tpl: [usize; 2],
     allocate_pages: AllocatePages,
-    free_pages: usize,
+    free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status,
     get_memory_map: GetMemoryMap,
-    before_exit_boot_services: [usize; 21],
+    before_handle_protocol: [usize; 11],
+    handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
+    before_locate_device_path: [usize; 3],
+    locate_device_path: unsafe extern "efiapi" fn(*const Guid, *mut *const u8, *mut Handle) -> Status,
+    before_exit_boot_services: [usize; 5],
     exit_boot_services: ExitBootServices,
     before_locate_protocol: [usize; 10],
     locate_protocol: LocateProtocol,
@@ -170,8 +170,7 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
-unsafe fn load_kernel(services: &BootServices, entry: u64) -> Option<()> {
-    let elf = KERNEL;
+unsafe fn load_kernel(services: &BootServices, elf: &[u8], entry: u64) -> Option<()> {
     if elf.len() < 64 || &elf[..7] != b"\x7fELF\x02\x01\x01"
         || u16_at(elf, 16) != 2 || u16_at(elf, 18) != 62 || u16_at(elf, 54) != 56
     {
@@ -249,12 +248,12 @@ unsafe fn graphics(services: &BootServices, info: &mut MultibootInfo) {
 }
 
 unsafe fn handoff(image: Handle, table: &SystemTable, services: &BootServices, entry: u64, secure_boot: bool) -> Status {
-    if load_kernel(services, entry).is_none() { return EFI_LOAD_ERROR; }
     let mut buffer = LIMIT - 1;
     if (services.allocate_pages)(1, 2, BUFFER_PAGES, &mut buffer) != 0 {
         return EFI_LOAD_ERROR;
     }
     let mut info: MultibootInfo = core::mem::zeroed();
+    info.flags |= boot::AEGIS_UEFI_DISK_KERNEL;
     if secure_boot {
         info.flags |= boot::AEGIS_UEFI_SECURE_BOOT;
     }
@@ -320,17 +319,47 @@ unsafe fn handoff(image: Handle, table: &SystemTable, services: &BootServices, e
 pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status {
     let Some(table) = table.as_ref() else { return EFI_INVALID_PARAMETER };
     let Some(services) = table.boot_services.as_ref() else { return EFI_INVALID_PARAMETER };
-    if !verify_kernel() {
-        print_status(table, b"AegisX64: kernel signature rejected. Boot halted.\r\n");
-        return EFI_SECURITY_VIOLATION;
-    }
     let secure_boot = secure_boot_enabled(table);
     if REQUIRE_SECURE_BOOT && !secure_boot {
         print_status(table, b"AegisX64: Secure Boot required. Boot halted.\r\n");
         return EFI_SECURITY_VIOLATION;
     }
-    print_status(table, b"AegisX64: verified embedded kernel\r\n");
-    handoff(image, table, services, u64::from_le_bytes(*ENTRY), secure_boot)
+    let Some(disk) = system_disk::SystemDisk::open(image, services) else {
+        print_status(table, b"AegisX64: PurpleFS system partition unavailable. Boot halted.\r\n");
+        return EFI_LOAD_ERROR;
+    };
+    let Some((kernel, signature)) = disk.kernel_files() else {
+        print_status(table, b"AegisX64: /System/Kernel/kernel.elf or its signature is missing or invalid.\r\n");
+        return EFI_LOAD_ERROR;
+    };
+    let mut metadata = [0; 264];
+    if !disk.read_file(&signature, &mut metadata) {
+        return EFI_LOAD_ERROR;
+    }
+    let pages = kernel.size.div_ceil(PAGE);
+    let mut address = 0;
+    if (services.allocate_pages)(0, 2, pages, &mut address) != 0 {
+        return EFI_LOAD_ERROR;
+    }
+    ptr::write_bytes(address as *mut u8, 0, pages * PAGE);
+    let bytes = slice::from_raw_parts_mut(address as *mut u8, kernel.size);
+    let entry = u64_at(&metadata, 0);
+    let result = if !disk.read_file(&kernel, bytes) {
+        Err(EFI_LOAD_ERROR)
+    } else if !verify_kernel(&metadata[..8], bytes, metadata[8..].try_into().unwrap()) {
+        print_status(table, b"AegisX64: kernel signature rejected. Boot halted.\r\n");
+        Err(EFI_SECURITY_VIOLATION)
+    } else {
+        load_kernel(services, bytes, entry).ok_or(EFI_LOAD_ERROR)
+    };
+    if (services.free_pages)(address, pages) != 0 {
+        return EFI_LOAD_ERROR;
+    }
+    if let Err(status) = result {
+        return status;
+    }
+    print_status(table, b"AegisX64: verified /System/Kernel/kernel.elf\r\n");
+    handoff(image, table, services, entry, secure_boot)
 }
 
 #[panic_handler]

@@ -386,13 +386,7 @@ def build_gpt_disk(disk_path, esp_img_path, system_disk, total_disk_sectors=5242
     entries[56:56 + len(name1)] = name1
 
     # Entry 2: PurpleFS Partition GUID
-    pfs_guid = bytes([
-        0x46, 0x50, 0x53, 0x4F,
-        0x33, 0x53,
-        0x01, 0x00,
-        0x80, 0x00,
-        0x00, 0xA0, 0xC9, 0x11, 0xD5, 0x04
-    ])
+    pfs_guid = b"PURPLE-OS-FS-V20"
     unique_guid2 = os.urandom(16)
     entries[128:144] = pfs_guid
     entries[144:160] = unique_guid2

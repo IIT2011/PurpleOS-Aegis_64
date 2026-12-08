@@ -231,40 +231,13 @@ pub fn scan_all() {
             _ => DeviceCategory::Unknown,
         };
 
-        let vendor_name = match pdev.vendor_id {
-            0x8086 => "Intel",
-            0x1234 => "Bochs/QEMU",
-            0x10EC => "Realtek",
-            0x10DE => "NVIDIA",
-            0x1002 => "AMD",
-            _ => "Generic PCI",
-        };
-
-        let model_name = match (pdev.vendor_id, pdev.device_id) {
-            (0x8086, 0x1237) => "440FX PCI Bridge",
-            (0x8086, 0x7000) => "PIIX3 ISA Bridge",
-            (0x1234, 0x1111) => "Standard VGA VBE Graphics",
-            (0x8086, 0x100E) => "82540EM Gigabit NIC",
-            (0x8086, 0x2922) => "ICH9 SATA AHCI Controller",
-            (0x10EC, 0x8139) => "RTL-8139 Fast Ethernet",
-            _ => match cat {
-                DeviceCategory::Storage => "Mass Storage Device",
-                DeviceCategory::Network => "Network Controller",
-                DeviceCategory::Display => "VGA Display Adapter",
-                DeviceCategory::Audio => "High Definition Audio",
-                DeviceCategory::Bridge => "PCI Host/Bridge",
-                DeviceCategory::Bus => "USB Controller",
-                _ => "PCI Peripheral",
-            },
-        };
-
         let bdf_addr =
             ((pdev.bus as u64) << 16) | ((pdev.slot as u64) << 11) | ((pdev.func as u64) << 8);
         register(
             cat,
             "PCI_DEV",
-            vendor_name,
-            model_name,
+            pdev.vendor_name(),
+            pdev.model_name(),
             "PCI",
             bdf_addr,
             pdev.irq_line,

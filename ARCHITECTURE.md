@@ -8,23 +8,26 @@ Aegis64 is a monolithic, 64-bit native operating system kernel developed for x86
 
 ```mermaid
 graph TD
-    Firmware[UEFI Firmware / OVMF] --> Bootloader[GRUB BOOTX64.EFI]
-    Bootloader --> Bootstrap[kernel.elf Entry 0x101000]
-    Bootstrap --> Paging[PAE, EFER.LME, CR0.PG Bootstrap Page Tables]
-    Paging --> LongMode[Long Mode Entry 64-bit]
-    LongMode --> Kernel[Aegis64 kernel_main_64]
-    Kernel --> PMM[PMM: Dual-Bitmap 4 GiB Manager]
-    Kernel --> VMM[VMM: 4-Level Page Tables & W^X]
-    Kernel --> Interrupts[IDT & PIC 100 Hz Timer]
-    Kernel --> Scheduler[AegisSched_64 Preemptive Engine]
-    Scheduler --> Shell[AegisShell Command Environment]
+    Firmware[UEFI firmware] --> Loader[AegisX64 on the EFI System Partition]
+    Loader --> Verify[Read and verify kernel.elf and kernel.sig on PurpleFS]
+    Verify --> Entry[aegis_uefi_entry and _start_rust]
+    Entry --> Memory[Physical and virtual memory initialization]
+    Memory --> Scheduler[SMP and preemptive scheduler]
+    Scheduler --> Trust[Mount PurpleFS and enforce AegisDetect boot policy]
+    Trust --> Desktop[Software compositor and AegisShell]
 ```
+
+AegisX64 reads `/System/Kernel/kernel.elf` and `/System/Kernel/kernel.sig` from
+the PurpleFS partition on the same GPT disk as the EFI System Partition. It
+verifies the kernel signature before mapping the ELF. Aegis64 requires that
+disk-backed UEFI handoff. See [boot trust](docs/AEGISDETECT_BOOT_TRUST.md) for
+the signing and packaging workflow.
 
 ## 2. Core Protection Boundaries
 
 - **Privilege Levels:**
   - Kernel core, scheduler, and memory management execute in **Ring 0**.
-  - Future application bundles execute in **Ring 3** with narrow syscall interfaces.
+  - Native GUI application bundles execute in **Ring 3** with narrow syscall interfaces.
 - **Memory Protection (W^X):**
   - Code sections (`.text`, `.boot`) are mapped `Read + Execute` (No Write).
   - Data, BSS, and stacks are mapped `Read + Write` with the No-Execute (`NX`) bit enforced.
@@ -37,9 +40,9 @@ graph TD
 
 Aegis64 implements a hierarchical Virtual File System (`src/fs/vfs.rs`) multiplexing multiple storage drivers:
 - `/` -> PurpleFS v2 journaled persistent storage on GPT block devices (ATA, AHCI SATA, NVMe PCIe).
-- `/dev` -> DevFS providing character/block device interfaces (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/storage`).
+- `/dev` -> DevFS providing character/block device interfaces (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/compositor`).
 - `/proc` -> ProcFS exposing dynamic kernel state (`/proc/version`, `/proc/meminfo`, `/proc/uptime`, `/proc/cpuinfo`, `/proc/tasks`).
-- `/tmp` -> Volatile high-speed RAM disk (TmpFS).
+- `/tmp` -> Volatile TmpFS with eight file slots and a 4 KiB limit per file. Copying a larger file to this mount returns an error before changing the destination.
 
 ## 4. Pure Rust TCP/IP Network Protocol Stack
 
@@ -59,3 +62,16 @@ Tasks support independent 4-level PML4 page tables (`src/kernel/task.rs`):
 ## 6. Expressive Shell Grammar
 
 AegisShell 2.0 (`src/kernel/shell.rs`) features natural English command syntax (`copy <source> to <destination>`, `move <source> to <destination>`, `delete <file>`, `show <category>`, `ping to <ip>`, `remount volume as <mode>`, etc.) alongside classic command shortcuts.
+
+## 7. PCI discovery and APDRV provenance
+
+PCI enumeration identifies each function by bus, slot, and function. Boot and
+`lspci` use the same device-name lookup, and PurpleDetect records the same vendor
+and model names. The built-in name table covers selected IDs. Other devices use
+their PCI class where recognized, or a generic label, with their raw IDs available
+in the inventory.
+
+APDRV logs identify the loaded module and its source package. Development kernels
+read embedded APDRV packages. The `signed-components` kernel reads packages from
+`/System/Drivers`. GPU category members are reported by module name. The
+summary counts packages and reports hardware skips separately from load failures.

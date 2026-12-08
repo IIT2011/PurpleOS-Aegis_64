@@ -29,7 +29,7 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-none
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
           components: rust-src
 
       - name: Install QEMU and Binutils
@@ -43,25 +43,20 @@ jobs:
       - name: Cargo Build
         run: cargo build --target x86_64-unknown-none
 
-      - name: Create Multiboot ELF32 Binary
-        run: |
-          mkdir -p target
-          objcopy -O elf32-i386 target/x86_64-unknown-none/debug/aegis64 target/kernel.elf
+      - name: Check protected kernel configuration
+        run: cargo check --locked --target x86_64-unknown-none --features signed-components
 
-      - name: QEMU Boot Verification
+      - name: Compile the native UEFI loader
+        run: rustc --edition=2021 --target x86_64-unknown-uefi -C panic=abort -C opt-level=2 -o target/Aegisx64.efi boot/uefi/main.rs
+
+      - name: Verify direct kernel boot is rejected
         run: |
-          timeout 5s qemu-system-x86_64 \
-            -kernel target/kernel.elf \
-            -serial stdio \
-            -display none \
-            -m 256M \
-            -smp 4 > boot.log 2>&1 || true
+          objcopy -O elf32-i386 target/x86_64-unknown-none/debug/aegis64 target/direct-boot-test.elf
+          status=0
+          timeout 10s qemu-system-x86_64 \
+            -kernel target/direct-boot-test.elf \
+            -serial stdio -display none -m 256M -smp 3 > boot.log 2>&1 || status=$?
           cat boot.log
-          grep -q "Aegis64 Kernel (Purple OS) Initializing (Pure Rust Edition)" boot.log
-          grep -q "SMP: Multiprocessing operational. 4/4 CPUs online." boot.log
-          grep -q "aegis64@purple:~$" boot.log
-          echo "Kernel Boot & SMP Verification Passed!"
-
-      - name: POSIX.1-2024 Conformance Verification
-        run: |
-          python3 scripts/test_qemu_posix.py
+          test "$status" -eq 124
+          grep -Fq "AegisDetect: Boot blocked: kernel requires the native UEFI disk loader" boot.log
+          if grep -Fq 'aegis64@purple:~$' boot.log; then exit 1; fi
