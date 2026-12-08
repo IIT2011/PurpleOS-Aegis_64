@@ -205,7 +205,7 @@ impl AddressSpace {
         point: (u64, u64),
         context: crate::kernel::task::NativeContext,
     ) -> Option<u32> {
-        let stack = crate::mm::pmm::alloc_frames(4)?;
+        let stack = crate::mm::pmm::alloc_frames(crate::kernel::task::TASK_STACK_PAGES)?;
         let pml4 = self.0;
         core::mem::forget(self);
         crate::kernel::task::install_user_task(name, priority, pml4, stack, point, Some(context))

@@ -2,6 +2,7 @@
 //! VLC Player State Machine and Controller.
 //! Port of include/vlc_player.h into Pure Rust.
 
+use alloc::{string::String, boxed::Box};
 use crate::aout::AudioOutput;
 use crate::clock::VlcClock;
 use crate::tick::VlcTick;

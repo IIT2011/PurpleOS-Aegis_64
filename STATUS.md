@@ -1,5 +1,12 @@
 # Purple OS / Aegis64: Implementation Status
 
+## December 8, 2026 update
+
+- Verified Intel `8086:46a6` PCI passthrough, render forcewake, and restoration of a temporary GGTT entry on physical hardware. The aperture test and GPU-written completion marker have no confirmed physical result.
+- Fixed framebuffer copy alignment and resolution changes across compositor restarts. Added a damage-only redraw path for isolated dragged windows, with a full redraw when surrounding content overlaps.
+- Verified Terminal, Purple Files, and Purple Settings together in QEMU after raising kernel task stacks to 64 KiB. The installed VLC package opened separately. The new native Rust VLC ELF builds without a host standard library and uses the current GUI ABI.
+- Added the Intel/AMD GPU category container and command ring staging with alignment, wrap padding, and queue-full handling. Hardware acceleration stays separate from application startup.
+
 > [!WARNING]
 > **Active Development Warning:**
 > Purple OS and the Aegis64 kernel are under heavy active development.
@@ -44,8 +51,8 @@
 | **Intel High Definition Audio** | Complete | `src/drivers/audio.rs` | CRST reset sequencing, 256-entry CORB and RIRB DMA rings, codec verb dispatch, 44.1 kHz 16-bit PCM streams. |
 | **xHCI USB 3.0 Host Controller**| Complete | `src/drivers/usb.rs` | Event Ring + ERST, PCI bus mastering, port reset, slot/address/endpoint setup, and USB HID Boot Keyboard (`usb-kbd`) polling. |
 | **Bochs / QEMU DRM Video** | Complete | `src/drivers/gpu.rs`, `video.rs` | VBE Dispi 1024x768 @ 32bpp, PCI BAR0 16 MiB VRAM binding, hardware page-flipping, 2D blit, framebuffer fallback. |
-| **3D Hardware Acceleration** | Complete | `src/drivers/gpu_accel.rs` | Intel Gen9/Gen11 RCS ring buffer, AMD GCN/RDNA PM4 packets, NVIDIA Nouveau pushbuffer FIFO methods. |
-| **APDRV v3 Native Modules** | Complete | `scripts/build_apdrv.py`, `kernel/apdrv.rs` | 17 production `.apdrv` modules generated with real x86-64 machine code, relocations, and W^X memory enforcement. |
+| **3D hardware acceleration** | In bring-up | `src/drivers/intel_gpu.rs`, `src/drivers/gpu_accel.rs` | Intel forcewake and GGTT entry readback verified on Iris Xe. Hardware command execution and rendering are pending. AMD and NVIDIA hardware rendering are unverified. |
+| **APDRV v3 Native Modules** | Complete | `scripts/build_apdrv.py`, `kernel/apdrv.rs` | 17 fixture `.apdrv` modules generated with real x86-64 machine code, relocations, and W^X memory enforcement. |
 | **Interactive Terminal Shell** | Complete | `src/kernel/shell.rs` | AegisShell 2.5 hybrid console supporting MS-DOS commands (`dir`, `cd`, `type`, `copy`, `ren`, `del`, `md`, `rd`, `cls`, `ver`, `date`, `time`), Linux POSIX commands (`ls`, `pwd`, `cat`, `head`, `tail`, `grep`, `wc`, `dump`, `hexdump`, `clear`, `free`, `ps`, `df`, `stat`, `whoami`), and Natural Expressive Phrasing (`copy <src> to <dst>`, `ping to <ip>`, etc.). |
 | **Pure Rust TCP/IP Stack** | Complete | `src/net/` | Full L2/L3/L4 protocol stack (Ethernet II, dynamic ARP, IPv4, ICMP echo ping, UDP, TCP) wired to NIC DMA rings. |
 | **Virtual File System (VFS)** | Complete | `src/fs/vfs.rs` | Unified namespace over `/` (PurpleFS), `/dev` (null, zero, console), `/proc` (version, meminfo, uptime, cpuinfo, tasks), `/tmp` (volatile RAM disk), and dedicated storage paths (`/ssd`, `/hdd`, `/usb`, `/sdxc`, `/sdhc`). |
@@ -62,7 +69,7 @@
 * **Compilation:**
   * `make build` (`cargo build --target x86_64-unknown-none` + `rust-objcopy -O elf32-i386`) succeeds cleanly (`target/kernel.elf`).
   * `cargo check --features signed-components --target x86_64-unknown-none` succeeds.
-  * `Apps Sources/Purple Files`, `Apps Sources/Terminal/native`, and `Apps Sources/purple-settings` compile and pack cleanly for `x86_64-unknown-none` with bundled `Inter-Regular.ttf` (`Apps Sources/VLC` still requires `no_std` port of `vlccore`; prebuilt `build/applications/vlc.apapplication` is verified).
+  * The Rust VLC workspace now builds for `x86_64-unknown-none` and its ELF passes the application packer format checks. The rebuilt frontend still needs signed deployment and a guest launch test.
 * **Live QEMU Verification (with PurpleFS v2 disk):**
   * **USB & PS/2 Keyboard + Ring 3 Checks:** Verified `USB: xHCI USB 3.0 Host Controller online` + `USB: HID Boot Keyboard ready on xHCI Slot` with QMP `send-key` under `-device qemu-xhci -device usb-kbd`, `scripts/test_gui_keyboard.py` (3/3 passed), and `scripts/test_ring3_isolation.py` (17/17 passed).
   * **Desktop & App UI Verification:** Verified via QMP framebuffer screendump that the topbar omits Finder/fake global menus, `Purple Files` opens cleanly to `/Users/aegis` without `SYSTEM (PROTECTED)` clutter or fake empty-folder entries, and `mkdir`/`touch`/`write`/`cp`/`mv`/`rm` GUI shell ops enforce `/Users/aegis` and `/tmp` write bounds while blocking `/System`, `/Boot`, `/Recovery`, `/proc`, and `/dev`.

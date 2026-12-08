@@ -249,7 +249,8 @@ pub fn present(owner: u32, handle: u64, source: u64, length: u64) -> Result<i64,
     let destination =
         unsafe { core::slice::from_raw_parts_mut(surface.pixels.cast::<u8>(), count) };
     uaccess::copy_from_user(source, destination)?;
-    engine.client_frame_pending = true;
+    let win_id = window.id;
+    engine.mark_client_dirty(win_id);
     Ok(0)
 }
 
@@ -271,6 +272,7 @@ pub fn set_glass(owner: u32, handle: u64, enabled: u64) -> Result<i64, i64> {
     if enabled != 0 {
         window.surface.clear(0);
     }
-    engine.client_frame_pending = true;
+    let win_id = window.id;
+    engine.mark_client_dirty(win_id);
     Ok(0)
 }

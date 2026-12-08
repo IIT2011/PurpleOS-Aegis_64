@@ -1,5 +1,7 @@
 # Memory Management Design (PMM & VMM)
 
+Task kernel stacks use 16 physical pages (64 KiB). This allocation is separate from the native userspace stack. The Intel bring-up tests reserve a scratch page while inspecting a temporary GGTT mapping and keep that page reserved if the original entry cannot be confirmed.
+
 ## 1. Physical Memory Manager (PMM)
 
 - **Source:** [`src/mm/pmm.rs`](src/mm/pmm.rs)

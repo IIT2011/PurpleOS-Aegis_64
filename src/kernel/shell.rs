@@ -519,7 +519,8 @@ fn gui_builtin(target: &str) -> Option<&'static str> {
     const BUILTINS: &[&str] = &[
         "help", "cd", "pwd", "dir", "ls", "tree", "stat", "cat", "head", "tail", "grep", "wc",
         "dump", "echo", "ver", "uname", "date", "time", "uptime", "mem", "whoami", "sysinfo",
-        "cpuinfo", "smp", "tasks", "disks", "df", "mount", "devices", "pci", "mouse", "gpu3d",
+        "cpuinfo", "smp", "tasks", "disk", "disks", "df", "filesystem", "filesystems", "mount",
+        "list", "devices", "pci", "mouse", "gpu3d",
         "modules", "calc", "seq", "fortune", "which", "peek", "view", "top", "bench",
         "aegisdetect", "video", "compositor", "window", "ifconfig", "posix", "native",
         "cmd", "path", "mkdir", "rmdir", "touch", "write", "copy", "move", "del",
@@ -781,9 +782,22 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
 }
 
 fn gui_subcommand_allowed(builtin: &str, arguments: &str) -> bool {
-    let sub = arguments.split_ascii_whitespace().next().unwrap_or("");
+    let mut words = arguments.split_ascii_whitespace();
+    let sub = words.next().unwrap_or("");
     match builtin {
-        "tasks" | "devices" | "compositor" | "video" => matches!(sub, "" | "info" | "status"),
+        "tasks" | "devices" | "compositor" => matches!(sub, "" | "info" | "status"),
+        "video" => {
+            if matches!(sub, "" | "info" | "status") {
+                true
+            } else if sub == "mode" {
+                let w = words.next().and_then(|s| s.parse::<usize>().ok());
+                let h = words.next().and_then(|s| s.parse::<usize>().ok());
+                matches!((w, h, words.next()), (Some(800..=1600), Some(600..=1080), None) if w.unwrap() % 8 == 0)
+            } else {
+                false
+            }
+        }
+        "gpu3d" => matches!(sub, "" | "info" | "status"),
         "window" => matches!(sub, "" | "list"),
         "ifconfig" => sub.is_empty(),
         "posix" => matches!(sub, "" | "info"),
@@ -2471,13 +2485,13 @@ impl Shell {
             }
 
             // Storage & Filesystem
-            "disks" => self.show_disks(),
+            "disks" | "diskutil" | "diskpart" => self.show_disks(),
             "disk" => {
                 let sub = parts.next().unwrap_or("");
-                if sub == "status" || sub == "list" {
+                if sub.is_empty() || sub == "status" || sub == "list" {
                     self.show_disks();
                 } else {
-                    serial::println("Usage: disk <status|list>");
+                    serial::println("Usage: disk [status|list]");
                 }
             }
             "filesystem" => {
@@ -2494,10 +2508,12 @@ impl Shell {
             "df" => self.show_df(),
             "list" => {
                 let sub = parts.next().unwrap_or("");
-                if sub == "files" || sub == "all" {
+                if sub == "disk" || sub == "disks" || sub == "storage" {
+                    self.show_disks();
+                } else if sub.is_empty() || sub == "files" || sub == "all" {
                     self.show_list("", false, false);
                 } else {
-                    serial::println("Usage: list files");
+                    serial::println("Usage: list <files|disks>");
                 }
             }
             "remount" => {
@@ -4502,13 +4518,19 @@ impl Shell {
     fn show_cpuinfo(&self) {
         let info = crate::arch::x86_64::cpu::get_bsp_info();
         serial::println("\nCPU Information:");
-        let vendor = core::str::from_utf8(&info.vendor).unwrap_or("Unknown");
         serial::print("  Vendor:   ");
-        serial::println(vendor);
-        let brand = core::str::from_utf8(&info.brand).unwrap_or("Generic x86-64");
+        serial::println(info.vendor_str());
         serial::print("  Model:    ");
-        serial::println(brand);
-        serial::println("  Features: SSE=1, SSE2=1, APIC=1, LongMode=1\n");
+        serial::println(info.brand_str());
+        serial::print("  Features: SSE=");
+        serial::print_u64(u64::from(info.has_sse));
+        serial::print(", SSE2=");
+        serial::print_u64(u64::from(info.has_sse2));
+        serial::print(", AVX=");
+        serial::print_u64(u64::from(info.has_avx));
+        serial::print(", APIC=");
+        serial::print_u64(u64::from(info.has_apic));
+        serial::println(", LongMode=1\n");
     }
 
     fn show_mem(&self) {
@@ -4635,16 +4657,18 @@ impl Shell {
 
     fn show_video(&self, mode_change: Option<(&str, &str)>) {
         if let Some((w_str, h_str)) = mode_change {
-            let w = if w_str == "800" { 800 } else { 1024 };
-            let h = if h_str == "600" { 600 } else { 768 };
-            crate::drivers::gpu::GPU
-                .lock()
-                .set_vbe_mode(w as u16, h as u16, 32);
-            {
-                let mut v = crate::drivers::video::VIDEO.lock();
-                v.width = w;
-                v.height = h;
-                v.pitch = w;
+            let Some(w) = w_str.parse::<usize>().ok().filter(|&v| (640..=1600).contains(&v) && v % 8 == 0) else {
+                serial::println("Invalid width (supported: 640..=1600, multiple of 8)");
+                return;
+            };
+            let Some(h) = h_str.parse::<usize>().ok().filter(|&v| (480..=1080).contains(&v)) else {
+                serial::println("Invalid height (supported: 480..=1080)");
+                return;
+            };
+            if let Err(reason) = crate::compositor::set_video_mode(w, h) {
+                serial::print("Video mode change failed: ");
+                serial::println(reason);
+                return;
             }
             serial::print("Video mode switched to ");
             serial::print_u64(w as u64);
@@ -4656,6 +4680,7 @@ impl Shell {
                 let v = crate::drivers::video::VIDEO.lock();
                 (v.width, v.height, v.bpp)
             };
+            let is_comp = crate::compositor::is_running();
             serial::println("\nVideo Display Configuration:");
             serial::println("  Bochs VBE:  Supported (Ports 0x1CE/0x1CF, PCI 1234:1111)");
             serial::print("  Resolution: ");
@@ -4665,22 +4690,55 @@ impl Shell {
             serial::print("@");
             serial::print_u64(bpp as u64);
             serial::println("bpp");
-            serial::println("  Console:    Active (CP437 Text Windowing Engine)\n");
+            serial::println(if is_comp {
+                "  Output:     Active (PurpleOS Native Compositor)\n"
+            } else {
+                "  Console:    Active (CP437 Text Windowing Engine)\n"
+            });
         }
     }
 
     fn show_gpu3d(&self) {
         let engine = crate::drivers::gpu_accel::GPU_3D.lock();
         serial::println("\n=== Purple OS 3D Hardware Acceleration Engine ===");
+        if !engine.is_ready && engine.gpu_type != crate::drivers::gpu_accel::AccelGpuType::None {
+            serial::println("  Status:        Software rendering (hardware queue unavailable)");
+            if engine.forcewake_acked {
+                serial::println("  Intel GT:      Render forcewake acknowledged and released");
+            }
+            serial::print("  Detected PCI:  ");
+            serial::print_hex(engine.vendor_id as u64);
+            serial::print(":");
+            serial::print_hex(engine.device_id as u64);
+            serial::println("");
+            return;
+        }
         match engine.gpu_type {
             crate::drivers::gpu_accel::AccelGpuType::Igd => {
                 serial::println("  Driver:        igd (Intel Graphics Driver)");
+                serial::print("  Hardware:      ");
+                serial::println(crate::drivers::gpu_accel::igd_chip_name(engine.device_id));
                 serial::println(
-                    "  Domain:        Clean-room Gen9/Gen11 3D Command Streamer (MI Batch)",
+                    "  Engines:       Render Command Streamer (RCS 0x2000) + Blitter (BCS 0x22000)",
                 );
                 serial::print("  PCI Device:    8086:");
                 serial::print_hex(engine.device_id as u64);
-                serial::println(" (Hardware spec ref: i915)");
+                serial::print(" | GTTMMADR: 0x");
+                serial::print_hex(engine.mmio_base as u64);
+                serial::println("");
+                serial::print("  Forcewake ACK: ");
+                serial::println(if engine.forcewake_acked {
+                    "ONLINE (Render & Blitter awake)"
+                } else {
+                    "Unacknowledged (emulated / deferred)"
+                });
+                serial::print("  RCS Ring:      HEAD=0x");
+                serial::print_hex(engine.igd_rcs_head() as u64);
+                serial::print(" TAIL=0x");
+                serial::print_hex(engine.ring_offset_bytes() as u64);
+                serial::print(" | Batches=");
+                serial::print_u64(engine.submitted_batches);
+                serial::println("");
             }
             crate::drivers::gpu_accel::AccelGpuType::Radeongd => {
                 serial::println("  Driver:        radeongd (AMD Radeon Graphics Driver)");

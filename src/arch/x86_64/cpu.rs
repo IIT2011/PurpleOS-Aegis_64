@@ -149,6 +149,30 @@ pub struct CpuInfo {
     pub apic_id: u8,
 }
 
+impl CpuInfo {
+    pub fn vendor_str(&self) -> &str {
+        let len = self
+            .vendor
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.vendor.len());
+        core::str::from_utf8(&self.vendor[..len])
+            .unwrap_or("Unknown")
+            .trim()
+    }
+
+    pub fn brand_str(&self) -> &str {
+        let len = self
+            .brand
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.brand.len());
+        core::str::from_utf8(&self.brand[..len])
+            .unwrap_or("Generic x86-64")
+            .trim()
+    }
+}
+
 impl Default for CpuInfo {
     fn default() -> Self {
         Self {

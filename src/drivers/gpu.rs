@@ -250,8 +250,9 @@ pub fn init() {
 
     // 1. Scan PCI for Bochs / QEMU Standard VGA (1234:1111)
     if let Some(dev) = find_device(GPU_VENDOR_BOCHS, GPU_DEV_BOCHS_VGA) {
-        let bar0 = (dev.bar0 & !0xF) as u64;
-        let _ = crate::mm::vmm::map_mmio_range(bar0, 16 * 1024 * 1024);
+        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
+        let bar0 = dev.bar_addr_64(0);
+        let _ = crate::mm::vmm::map_framebuffer_range(bar0, 16 * 1024 * 1024);
         gpu.gpu_type = GpuType::BochsVga;
         gpu.vendor_id = GPU_VENDOR_BOCHS;
         gpu.device_id = GPU_DEV_BOCHS_VGA;
@@ -279,7 +280,8 @@ pub fn init() {
     });
 
     if let Some(dev) = intel_pci {
-        let bar2 = (dev.bar2 & !0xF) as u64; // Aperture base
+        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
+        let bar2 = dev.bar_addr_64(2); // Aperture base
         gpu.gpu_type = GpuType::IntelHd;
         gpu.vendor_id = GPU_VENDOR_INTEL;
         gpu.device_id = dev.device_id;
@@ -317,7 +319,9 @@ pub fn init_hardware_display() -> Option<(*mut u32, usize, usize, usize, usize)>
 
     // If not already initialized, check Bochs VGA PCI
     if let Some(dev) = find_device(GPU_VENDOR_BOCHS, GPU_DEV_BOCHS_VGA) {
-        let bar0 = (dev.bar0 & !0xF) as u64;
+        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
+        let bar0 = dev.bar_addr_64(0);
+        let _ = crate::mm::vmm::map_framebuffer_range(bar0, 16 * 1024 * 1024);
         gpu.gpu_type = GpuType::BochsVga;
         gpu.vendor_id = GPU_VENDOR_BOCHS;
         gpu.device_id = GPU_DEV_BOCHS_VGA;

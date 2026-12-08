@@ -1,10 +1,10 @@
-# PURPLEOS COMMAND DATABASE — CRYPTOGRAPHICALLY SIGNED BY CREATOR
+# PURPLEOS COMMAND DATABASE
 # SIGNER: Creator (Aegis Root Developer)
 # KEY_ID: AEGIS-CREATOR-V1
 # ALGORITHM: RSA-2048 PKCS#1 v1.5 / SHA-256
-# SIGNATURE: 7f1496c9f173bdbfbc1462bbdbfdd162d6f1036b577493d5aaed320b6092629bc0f65a9f564a5ea4428b43829071b1f73a15c7dc4a316203c99323a872decc63186c033e19025195b81cba02aae909c13fecab590fbe1af7cf21b665372b426a16356af9a5c88d3197c35491edc2b3e78f5f870a16be89acbbf572487a433667312d6557ed6f4a0590c3b4b431f956dad7a0992a5e6711ed818e929850eb9fc36d9a91eb2878efc3b12c60aaeff3f9645a4700399db2f4ba651dfcb3f77af16fe35b3ba5e173b57d8aaea4240dd9dffd9b030f64af143b4b59cdbccf145de4f481461bd96821c1fc7a0a343dbbd3c5fa7ec845927f95472353e1605af6a43282
+# SIGNATURE: 0d30e64fbbf175b367eb08b45495f09872b7c42144fc5f356143112b6ac59a73b067a87c3827348d91873590cf1df47b4e2196cfe4988383c6831d28f5b6e231c9fd8653f22276e85b59104466503da53ede9efe59b74ad165ac8419e844d4ed1ac22ffbd665940d0f547275c8580c9e715459018532fe45fec627d2caf6a3161caf134d767208be6ad1abd561211b4a8fb8d47273176257cae436d99f7b3dc472e60ea7e411cf163de0f766c48ef81a734826e6cc8167fcd0360f4b8a5abb8f36dc80fc11c7156992383f8909d311b71ac04974473b3127d7b9b08eab6a2307a33188d63364229d32cc42436cd03c01a93aedec7e27e9b7e3ba7074624d3889
 # CANONICAL PATH: /System/CLI/cmd.dtbase
-# COMMAND COUNT: 123
+# COMMAND COUNT: 128
 
 [cmd:cd]
 cat=Navigation
@@ -216,11 +216,29 @@ target=ring0:rmdir
 desc=Remove directory (MS-DOS rd)
 usage=rd <dir>
 
+[cmd:disk]
+cat=Storage
+target=ring0:disk
+desc=List physical storage devices and GPT partitions
+usage=disk [status|list]
+
 [cmd:disks]
 cat=Storage
 target=ring0:disks
 desc=List physical storage block devices
 usage=disks
+
+[cmd:diskutil]
+cat=Storage
+target=ring0:disks
+desc=List physical disks and GPT partition layout
+usage=diskutil
+
+[cmd:diskpart]
+cat=Storage
+target=ring0:disks
+desc=Display GPT partitions and disk layout
+usage=diskpart
 
 [cmd:df]
 cat=Storage
@@ -234,11 +252,23 @@ target=ring0:df
 desc=Filesystem status and superblock
 usage=filesystem
 
+[cmd:filesystems]
+cat=Storage
+target=ring0:filesystems
+desc=List registered filesystem drivers
+usage=filesystems
+
 [cmd:mount]
 cat=Storage
 target=ring0:mount
 desc=Display active VFS mountpoints
 usage=mount
+
+[cmd:list]
+cat=Navigation
+target=ring0:list
+desc=List directory files or storage disks
+usage=list <files|disks>
 
 [cmd:sync]
 cat=Storage

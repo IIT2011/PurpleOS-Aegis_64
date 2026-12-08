@@ -2,6 +2,8 @@
 //! VLC Video Output Subsystem.
 //! Port of include/vlc_vout.h and include/vlc_vout_display.h into Pure Rust.
 
+use alloc::vec;
+use alloc::{vec::Vec, string::String};
 use crate::es::VideoFormat;
 use crate::tick::VlcTick;
 

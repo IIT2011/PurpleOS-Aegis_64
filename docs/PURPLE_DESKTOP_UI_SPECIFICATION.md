@@ -1,5 +1,7 @@
 # Purple Desktop UI Specification
 
+The current renderer is CPU-based. Mode changes, damage-based presentation, and native GUI apps work through the framebuffer without relying on hardware 3D.
+
 **Version:** 1.0.0  
 **Target:** PurpleOS / Aegis64 Pure Bare-Metal Rust Kernel (`x86_64-unknown-none`)  
 **Design Baseline:** Project Looking Glass (`lg3d-core`) Modernization  

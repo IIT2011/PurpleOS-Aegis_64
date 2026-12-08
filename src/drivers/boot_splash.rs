@@ -237,7 +237,8 @@ fn blend_pixel(
     let dst = unsafe { fb.add(y * pitch + x).read_volatile() };
     let inv = 255 - alpha;
     let blend = |shift: u32| {
-        ((((fg >> shift) & 255u32) * alpha + ((dst >> shift) & 255u32) * inv + 127) / 255) << shift
+        let v = ((fg >> shift) & 255u32) * alpha + ((dst >> shift) & 255u32) * inv + 127;
+        ((v + 1 + (v >> 8)) >> 8) << shift
     };
     unsafe {
         fb.add(y * pitch + x)

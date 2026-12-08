@@ -332,7 +332,7 @@ impl Window {
                         return action;
                     }
                 }
-                if lx < 160 {
+                if self.title_str() == "Purple Settings" || lx < 160 {
                     return WindowHitArea::Titlebar;
                 }
             }
@@ -401,7 +401,7 @@ impl Window {
             title_rect.y,
             title_rect.w,
             title_rect.h,
-            7,
+            0,
             tint,
             border_color,
         );
@@ -445,12 +445,20 @@ impl Window {
         let src_rect = Rect::new(0, 0, self.client_w, self.client_h);
         if self.is_glass {
             let area = Rect::new(dst_x, dst_y, self.client_w, self.client_h);
-            frost_backdrop(dst, area, 16);
+            frost_backdrop(dst, area, 0);
             let screen = Rect::new(0, 0, dst.width, dst.height);
             if let Some(visible) = area.intersection(&screen) {
-                for y in visible.y as usize..visible.bottom() as usize {
-                    for x in visible.x as usize..visible.right() as usize {
-                        dst.blend_pixel(x, y, 0x76130C1F);
+                let y0 = visible.y as usize;
+                let y1 = visible.bottom() as usize;
+                let x0 = visible.x as usize;
+                let x1 = visible.right() as usize;
+                unsafe {
+                    for y in y0..y1 {
+                        let row_ptr = dst.pixels.add(y * dst.stride);
+                        for x in x0..x1 {
+                            let p = row_ptr.add(x);
+                            *p = super::blend::blend_pixels(0x76130C1F, *p);
+                        }
                     }
                 }
             }

@@ -12,6 +12,7 @@
 //!   and command opcodes. No code from Linux or other GPL sources has been copied, ensuring complete
 //!   independence and zero license conflicts.
 
+use super::gpu_ring::{self, RingError};
 use crate::drivers::dma::alloc_coherent;
 use crate::sync::Spinlock;
 
@@ -25,25 +26,37 @@ pub const INTEL_PCI_VENDOR: u16 = 0x8086;
 pub const INTEL_MI_NOOP: u32 = 0x00000000;
 pub const INTEL_MI_USER_INTERRUPT: u32 = 0x02000000;
 pub const INTEL_MI_WAIT_FOR_EVENT: u32 = 0x03000000;
-pub const INTEL_MI_FLUSH_DW: u32 = 0x26000004; // Flush & Invalidate
+pub const INTEL_MI_FLUSH_DW: u32 = (0x26 << 23) | 2; // Four-DWORD MI command
 pub const INTEL_MI_BATCH_BUFFER_START: u32 = 0x31000001; // Dispatch 3D Batch
 
 /* Intel 3D Pipeline Commands */
 pub const INTEL_CMD_3D_PIPELINE_SELECT: u32 = 0x69040000; // Select 3D vs Media GPGPU
 pub const INTEL_CMD_3D_STATE_BASE_ADDR: u32 = 0x6101000E; // 3D State Base Addresses (16 DWORDS)
 pub const INTEL_CMD_3D_VIEWPORT_STATE: u32 = 0x610D0000; // Viewport state pointer
-pub const INTEL_CMD_3D_PRIMITIVE: u32 = 0x78000005; // 3D Primitive Draw Call
+pub const INTEL_CMD_3D_PRIMITIVE: u32 = 0x7B000005; // 3D Primitive Draw Call
 
 /* Topology types */
-pub const INTEL_3D_PRIM_TRIANGLES: u32 = 0x03;
-pub const INTEL_3D_PRIM_TRISTRIP: u32 = 0x04;
+pub const INTEL_3D_PRIM_TRIANGLES: u32 = 0x04;
+pub const INTEL_3D_PRIM_TRISTRIP: u32 = 0x05;
 pub const INTEL_3D_PRIM_LINES: u32 = 0x01;
 
-/* Render Command Streamer (RCS) MMIO Offsets */
+/* Render Command Streamer (RCS) & Blitter Command Streamer (BCS) MMIO Offsets */
 pub const INTEL_RCS_RING_TAIL: usize = 0x02030;
 pub const INTEL_RCS_RING_HEAD: usize = 0x02034;
 pub const INTEL_RCS_RING_START: usize = 0x02038;
 pub const INTEL_RCS_RING_CTL: usize = 0x0203C;
+
+pub const INTEL_BCS_RING_TAIL: usize = 0x22030;
+pub const INTEL_BCS_RING_HEAD: usize = 0x22034;
+pub const INTEL_BCS_RING_START: usize = 0x22038;
+pub const INTEL_BCS_RING_CTL: usize = 0x2203C;
+pub const INTEL_XY_COLOR_BLT: u32 = (2 << 29) | (0x50 << 22) | (3 << 20) | 5;
+
+/* Gen9-Gen12 Forcewake Power Domain Control (GTTMMADR offsets) */
+pub const INTEL_FORCEWAKE_ACK_RENDER_GEN9: usize = 0x0D84;
+pub const INTEL_FORCEWAKE_BLITTER_GEN9: usize = 0xA188;
+pub const INTEL_FORCEWAKE_RENDER_GEN9: usize = 0xA278;
+pub const INTEL_MMIO_MAP_SIZE: usize = 256 * 1024;
 
 /* =========================================================================
  * 2. AMD RADEON GRAPHICS DRIVER ("radeongd") PM4 3D CONSTANTS & COMMANDS
@@ -66,12 +79,6 @@ pub const AMD_PACKET3_DISPATCH_DIRECT: u32 = 0x15;
 pub const AMD_PACKET3_DRAW_INDEX_AUTO: u32 = 0x2D;
 pub const AMD_PACKET3_INDIRECT_BUFFER: u32 = 0x3F;
 pub const AMD_PACKET3_SET_CONTEXT_REG: u32 = 0x69;
-
-/* AMD GFX CP (Command Processor) MMIO Offsets */
-pub const AMD_CP_RB0_BASE: usize = 0xC0C0;
-pub const AMD_CP_RB0_CNTL: usize = 0xC0C4;
-pub const AMD_CP_RB0_WPTR: usize = 0xC0C8;
-pub const AMD_CP_RB0_RPTR: usize = 0xC0CC;
 
 /* =========================================================================
  * 3. NVIDIA GRAPHICS DRIVER ("nvgd") PUSHBUFFER & 3D METHODS
@@ -105,7 +112,21 @@ pub const NOUVEAU_USER_GET: usize = NVGD_USER_GET;
 /* =========================================================================
  * 4. UNIFIED 3D ACCELERATION ENGINE ABSTRACTION
  * ========================================================================= */
-pub const RING_BUFFER_CAPACITY: usize = 1024; // 1024 DWORDs (4 KiB)
+pub const RING_BUFFER_CAPACITY: usize = 4096; // 4096 DWORDs (16 KiB / 4 pages)
+pub const RING_BUFFER_BYTES: usize = RING_BUFFER_CAPACITY * 4;
+
+pub fn igd_chip_name(device_id: u16) -> &'static str {
+    match device_id {
+        0x46A6 | 0x46A8 | 0x46AA | 0x4626 | 0x4628 | 0x46A0..=0x46BF => {
+            "Intel Alder Lake-P Iris Xe (Gen12 Xe-LP)"
+        }
+        0x9A49 | 0x9A40 | 0x9A60 | 0x9A78 => "Intel Tiger Lake Iris Xe (Gen12 Xe-LP)",
+        0x5912 | 0x5916 | 0x591B => "Intel Kaby Lake HD/UHD (Gen9.5)",
+        0x3EA0 | 0x3E92 | 0x3E9B => "Intel Coffee Lake UHD (Gen9.5)",
+        0x1912 | 0x1916 | 0x191B => "Intel Skylake HD (Gen9)",
+        _ => "Intel HD/Iris Graphics (Gen9-Gen12)",
+    }
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AccelGpuType {
@@ -113,6 +134,14 @@ pub enum AccelGpuType {
     Igd,      // "igd" - Intel Graphics Driver
     Radeongd, // "radeongd" - AMD Radeon Graphics Driver
     Nvgd,     // "nvgd" - NVIDIA Graphics Driver (daily 3D accel, not for gaming for now)
+}
+
+#[derive(Clone, Copy)]
+struct AmdRingRegisters {
+    read_pointer: usize,
+    write_pointer: usize,
+    alignment_dwords: usize,
+    nop: u32,
 }
 
 pub struct Gpu3dEngine {
@@ -123,8 +152,13 @@ pub struct Gpu3dEngine {
     pub ring_buffer: *mut u32,
     pub ring_phys: u64,
     pub ring_tail: usize,
+    pub bcs_ring_buffer: *mut u32,
+    pub bcs_ring_phys: u64,
+    pub bcs_ring_tail: usize,
+    pub forcewake_acked: bool,
     pub is_ready: bool,
     pub submitted_batches: u64,
+    amd_ring: Option<AmdRingRegisters>,
 }
 
 unsafe impl Send for Gpu3dEngine {}
@@ -140,9 +174,19 @@ impl Gpu3dEngine {
             ring_buffer: core::ptr::null_mut(),
             ring_phys: 0,
             ring_tail: 0,
+            bcs_ring_buffer: core::ptr::null_mut(),
+            bcs_ring_phys: 0,
+            bcs_ring_tail: 0,
+            forcewake_acked: false,
             is_ready: false,
             submitted_batches: 0,
+            amd_ring: None,
         }
+    }
+
+    #[inline(always)]
+    pub fn ring_offset_bytes(&self) -> u32 {
+        ((self.ring_tail % RING_BUFFER_CAPACITY) * 4) as u32
     }
 
     /// Emits a 32-bit DWORD into the active ring buffer
@@ -150,109 +194,144 @@ impl Gpu3dEngine {
     pub unsafe fn write_dword(&mut self, val: u32) {
         if !self.ring_buffer.is_null() {
             let offset = self.ring_tail % RING_BUFFER_CAPACITY;
-            *self.ring_buffer.add(offset) = val;
+            core::ptr::write_volatile(self.ring_buffer.add(offset), val);
             self.ring_tail += 1;
         }
+    }
+
+    fn submit_ring(&mut self, commands: &[u32], blitter: bool) -> Result<(), i64> {
+        use crate::kernel::posix::{EAGAIN, EIO, ENODEV};
+
+        if !self.is_ready || self.mmio_base == 0 {
+            return Err(-ENODEV);
+        }
+        let intel = self.gpu_type == AccelGpuType::Igd;
+        let (buffer, tail, head_reg, tail_reg, alignment, nop) = match (self.gpu_type, blitter) {
+            (AccelGpuType::Igd, false) => (
+                self.ring_buffer, &mut self.ring_tail,
+                INTEL_RCS_RING_HEAD, INTEL_RCS_RING_TAIL, 2, INTEL_MI_NOOP,
+            ),
+            (AccelGpuType::Igd, true) => (
+                self.bcs_ring_buffer, &mut self.bcs_ring_tail,
+                INTEL_BCS_RING_HEAD, INTEL_BCS_RING_TAIL, 2, INTEL_MI_NOOP,
+            ),
+            (AccelGpuType::Radeongd, false) => {
+                let registers = self.amd_ring.ok_or(-ENODEV)?;
+                (
+                    self.ring_buffer, &mut self.ring_tail,
+                    registers.read_pointer, registers.write_pointer,
+                    registers.alignment_dwords, registers.nop,
+                )
+            }
+            _ => return Err(-ENODEV),
+        };
+        if buffer.is_null() {
+            return Err(-ENODEV);
+        }
+
+        // Intel reports byte offsets. The AMD queue uses DWORD offsets.
+        let head_raw = unsafe { core::ptr::read_volatile((self.mmio_base + head_reg) as *const u32) };
+        let head = if intel { ((head_raw & 0x001f_fffc) >> 2) as usize } else { head_raw as usize };
+        let ring = unsafe { core::slice::from_raw_parts_mut(buffer, RING_BUFFER_CAPACITY) };
+        let next_tail = gpu_ring::stage(ring, head, *tail, commands, alignment, nop)
+            .map_err(|error| match error {
+                RingError::Full => -EAGAIN,
+                RingError::Invalid => -EIO,
+            })?;
+        let tail_value = if intel { next_tail * 4 } else { next_tail };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            core::ptr::write_volatile((self.mmio_base + tail_reg) as *mut u32, tail_value as u32);
+        }
+        *tail = next_tail;
+        self.submitted_batches = self.submitted_batches.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn ring_doorbell(&self) {
+        if self.gpu_type == AccelGpuType::Nvgd && self.mmio_base != 0 && self.is_ready {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                core::ptr::write_volatile(
+                    (self.mmio_base + NVGD_USER_PUT) as *mut u32,
+                    self.ring_offset_bytes(),
+                );
+            }
+        }
+    }
+
+    /// Reads the current Intel RCS RING_HEAD byte offset from MMIO.
+    pub fn igd_rcs_head(&self) -> u32 {
+        if self.gpu_type != AccelGpuType::Igd || self.mmio_base == 0 {
+            return 0;
+        }
+        unsafe { core::ptr::read_volatile((self.mmio_base + INTEL_RCS_RING_HEAD) as *const u32) }
     }
 
     /* ---------------------------------------------------------------------
      * 1. INTEL GRAPHICS DRIVER ("igd") 3D COMMAND STREAM GENERATION
      * (Clean-room implementation; Linux i915 specification used as reference)
      * --------------------------------------------------------------------- */
-    pub fn igd_submit_draw_triangles(
-        &mut self,
-        vertex_count: u32,
-        start_vertex: u32,
-    ) -> Result<(), &'static str> {
-        if self.gpu_type != AccelGpuType::Igd || !self.is_ready {
-            return Err("igd 3D engine not active");
-        }
-
-        unsafe {
-            // 1. Select 3D Pipeline
-            self.write_dword(INTEL_CMD_3D_PIPELINE_SELECT);
-
-            // 2. 3D Primitive Draw Call
-            self.write_dword(INTEL_CMD_3D_PRIMITIVE | (INTEL_3D_PRIM_TRIANGLES << 16));
-            self.write_dword(vertex_count); // Vertex count per instance
-            self.write_dword(start_vertex); // Start vertex location
-            self.write_dword(1); // Instance count
-            self.write_dword(0); // Start instance location
-            self.write_dword(0); // Base vertex location
-
-            // 3. Flush Cache & Invalidate
-            self.write_dword(INTEL_MI_FLUSH_DW);
-            self.write_dword(0);
-            self.write_dword(0);
-            self.write_dword(0);
-
-            // 4. Update RCS Tail Register in MMIO
-            if self.mmio_base != 0 {
-                let tail_reg = (self.mmio_base + INTEL_RCS_RING_TAIL) as *mut u32;
-                core::ptr::write_volatile(tail_reg, (self.ring_tail * 4) as u32);
-            }
-        }
-
-        self.submitted_batches += 1;
-        Ok(())
-    }
-
-    #[inline(always)]
     pub fn intel_submit_draw_triangles(
         &mut self,
         vertex_count: u32,
         start_vertex: u32,
-    ) -> Result<(), &'static str> {
-        self.igd_submit_draw_triangles(vertex_count, start_vertex)
+    ) -> Result<(), i64> {
+        if self.gpu_type != AccelGpuType::Igd {
+            return Err(-crate::kernel::posix::ENODEV);
+        }
+        // The backend must bind a render target, vertex data and pipeline
+        // state before enabling draws against this context.
+        self.submit_ring(
+            &[INTEL_CMD_3D_PRIMITIVE, INTEL_3D_PRIM_TRIANGLES, vertex_count, start_vertex, 1, 0, 0],
+            false,
+        )
     }
 
-    /* ---------------------------------------------------------------------
-     * 2. AMD RADEON GRAPHICS DRIVER ("radeongd") PM4 COMMAND STREAM GENERATION
-     * (Clean-room implementation; Linux amdgpu specification used as reference)
-     * --------------------------------------------------------------------- */
-    pub fn radeongd_submit_pm4_draw(
+    /// Queue a solid fill into a linear 32-bit surface mapped in the GPU VM.
+    pub fn igd_submit_blitter_fill(
         &mut self,
-        index_count: u32,
-        is_32bit: bool,
-    ) -> Result<(), &'static str> {
-        if self.gpu_type != AccelGpuType::Radeongd || !self.is_ready {
-            return Err("radeongd 3D engine not active");
+        dst_gpu_addr: u64,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        pitch_bytes: u32,
+        color: u32,
+    ) -> Result<(), i64> {
+        if self.gpu_type != AccelGpuType::Igd {
+            return Err(-crate::kernel::posix::ENODEV);
         }
-
-        unsafe {
-            // 1. Packet 3: Index Buffer Configuration
-            let fmt = if is_32bit { 1 } else { 0 };
-            self.write_dword(amd_packet3(AMD_PACKET3_INDEX_BUFFER_SIZE, 1));
-            self.write_dword(index_count);
-            self.write_dword(fmt);
-
-            // 2. Packet 3: Auto Index Draw Call
-            self.write_dword(amd_packet3(AMD_PACKET3_DRAW_INDEX_AUTO, 2));
-            self.write_dword(index_count); // Index count
-            self.write_dword(0); // Draw initiator flags
-
-            // 3. Packet 3: NOP Padding
-            self.write_dword(amd_packet3(AMD_PACKET3_NOP, 0));
-            self.write_dword(0x00000000);
-
-            // 4. Update CP Ring Write Pointer in MMIO
-            if self.mmio_base != 0 {
-                let wptr_reg = (self.mmio_base + AMD_CP_RB0_WPTR) as *mut u32;
-                core::ptr::write_volatile(wptr_reg, (self.ring_tail * 4) as u32);
-            }
+        if x2 <= x1 || y2 <= y1 || pitch_bytes < u32::from(x2) * 4
+            || pitch_bytes > u16::MAX.into() || pitch_bytes % 4 != 0 || dst_gpu_addr % 4 != 0
+        {
+            return Err(-crate::kernel::posix::EINVAL);
         }
-
-        self.submitted_batches += 1;
-        Ok(())
+        self.submit_ring(
+            &[
+                INTEL_XY_COLOR_BLT,
+                (0xF0 << 16) | (3 << 24) | pitch_bytes,
+                (u32::from(y1) << 16) | u32::from(x1),
+                (u32::from(y2) << 16) | u32::from(x2),
+                dst_gpu_addr as u32,
+                (dst_gpu_addr >> 32) as u32,
+                color,
+                INTEL_MI_FLUSH_DW, 0, 0, 0,
+            ],
+            true,
+        )
     }
 
-    #[inline(always)]
-    pub fn amd_submit_pm4_draw(
-        &mut self,
-        index_count: u32,
-        is_32bit: bool,
-    ) -> Result<(), &'static str> {
-        self.radeongd_submit_pm4_draw(index_count, is_32bit)
+    pub fn amd_submit_pm4_draw(&mut self, vertex_count: u32) -> Result<(), i64> {
+        if self.gpu_type != AccelGpuType::Radeongd {
+            return Err(-crate::kernel::posix::ENODEV);
+        }
+        // DRAW_INDEX_AUTO selects sequential vertices. No index buffer or
+        // index-width setting is consumed by this packet.
+        self.submit_ring(
+            &[amd_packet3(AMD_PACKET3_DRAW_INDEX_AUTO, 1), vertex_count, 2],
+            false,
+        )
     }
 
     /* ---------------------------------------------------------------------
@@ -281,10 +360,7 @@ impl Gpu3dEngine {
             self.write_dword(vertex_count);
 
             // 4. Kick Hardware FIFO by updating User PUT register
-            if self.mmio_base != 0 {
-                let put_reg = (self.mmio_base + NVGD_USER_PUT) as *mut u32;
-                core::ptr::write_volatile(put_reg, (self.ring_tail * 4) as u32);
-            }
+            self.ring_doorbell();
         }
 
         self.submitted_batches += 1;
@@ -314,19 +390,13 @@ pub fn init() {
     });
 
     if let Some(dev) = intel_dev {
-        let (ring_ptr, ring_phys) =
-            unsafe { alloc_coherent(4096) }.unwrap_or((core::ptr::null_mut(), 0));
         engine.gpu_type = AccelGpuType::Igd;
-        engine.vendor_id = INTEL_PCI_VENDOR;
+        engine.vendor_id = dev.vendor_id;
         engine.device_id = dev.device_id;
-        engine.mmio_base = (dev.bar0 & !0xF) as usize;
-        let _ = crate::mm::vmm::map_mmio_range(engine.mmio_base as u64, 65536);
-        engine.ring_buffer = ring_ptr as *mut u32;
-        engine.ring_phys = ring_phys;
-        engine.is_ready = true;
-        crate::drivers::serial::print("GPU 3D: igd (Intel Graphics Driver) online (PCI 8086:");
-        crate::drivers::serial::print_hex(dev.device_id as u64);
-        crate::drivers::serial::println(", MI Batch Pipeline Ready)");
+        engine.forcewake_acked = super::intel_gpu::init(&dev);
+        crate::drivers::serial::println(
+            "GPU 3D: Intel detected; no verified graphics queue, using software rendering",
+        );
         return;
     }
 
@@ -339,21 +409,12 @@ pub fn init() {
     });
 
     if let Some(dev) = amd_dev {
-        let (ring_ptr, ring_phys) =
-            unsafe { alloc_coherent(4096) }.unwrap_or((core::ptr::null_mut(), 0));
         engine.gpu_type = AccelGpuType::Radeongd;
-        engine.vendor_id = AMD_PCI_VENDOR;
+        engine.vendor_id = dev.vendor_id;
         engine.device_id = dev.device_id;
-        engine.mmio_base = (dev.bar0 & !0xF) as usize;
-        let _ = crate::mm::vmm::map_mmio_range(engine.mmio_base as u64, 65536);
-        engine.ring_buffer = ring_ptr as *mut u32;
-        engine.ring_phys = ring_phys;
-        engine.is_ready = true;
-        crate::drivers::serial::print(
-            "GPU 3D: radeongd (AMD Radeon Graphics Driver) online (PCI 1002:",
+        crate::drivers::serial::println(
+            "GPU 3D: AMD Radeon detected; no verified graphics queue, using software rendering",
         );
-        crate::drivers::serial::print_hex(dev.device_id as u64);
-        crate::drivers::serial::println(", CP Packet 3 Pipeline Ready)");
         return;
     }
 
@@ -367,13 +428,17 @@ pub fn init() {
     });
 
     if let Some(dev) = nv_dev {
+        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
         let (ring_ptr, ring_phys) =
-            unsafe { alloc_coherent(4096) }.unwrap_or((core::ptr::null_mut(), 0));
+            unsafe { alloc_coherent(RING_BUFFER_BYTES) }.unwrap_or((core::ptr::null_mut(), 0));
+        let mmio = dev.bar_addr_64(0);
         engine.gpu_type = AccelGpuType::Nvgd;
         engine.vendor_id = NVIDIA_PCI_VENDOR;
         engine.device_id = dev.device_id;
-        engine.mmio_base = (dev.bar0 & !0xF) as usize;
-        let _ = crate::mm::vmm::map_mmio_range(engine.mmio_base as u64, 65536);
+        engine.mmio_base = mmio as usize;
+        if mmio != 0 {
+            let _ = crate::mm::vmm::map_mmio_range(mmio, 65536);
+        }
         engine.ring_buffer = ring_ptr as *mut u32;
         engine.ring_phys = ring_phys;
         engine.is_ready = true;

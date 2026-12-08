@@ -1,5 +1,7 @@
 # Purple Terminal
 
+Purple Terminal opens through the native GUI ABI on the software compositor. Recent source changes expand scrollback and support more keyboard navigation.
+
 Native PurpleOS terminal application. It uses the AegisShell GUI command interface and the system-signed command database. The published source is the bare-metal `purple-terminal` crate; the former OXIDE/egui desktop prototype is not part of this app.
 
 ## Source

@@ -110,10 +110,10 @@ impl VlcUi {
                 let dx = x * 10 / 30;
                 let dy = y * 10 / 6;
                 if dx * dx + dy * dy <= 100 {
-                    let px = (cx + x * scale / 10) as u32;
-                    let py = (cy + 45 * scale / 10 + y * scale / 10) as u32;
-                    if px < self.width && py < self.height {
-                        buf[(py * self.width + px) as usize] = base_dark;
+                    let px = cx + x * scale / 10;
+                    let py = cy + 45 * scale / 10 + y * scale / 10;
+                    if px >= 0 && py >= 0 && (px as u32) < self.width && (py as u32) < self.height {
+                        buf[(py as u32 * self.width + px as u32) as usize] = base_dark;
                     }
                 }
             }
@@ -168,7 +168,7 @@ impl VlcUi {
             let h = ((avg * max_h) / 32768).min(max_h).max(3);
 
             let bx = start_x + (i as u32) * (bar_width + gap);
-            let by = base_y - h;
+            let by = base_y.saturating_sub(h);
 
             // Gradient bar
             for y in 0..h {
@@ -228,12 +228,12 @@ impl VlcUi {
         }
 
         // Control Toolbar
-        let bar_y = self.height - 60;
+        let bar_y = self.height.saturating_sub(60);
         self.draw_rect(buf, 0, bar_y, self.width, 60, 0xFF1A1A28u32);
 
         // Progress bar track
-        self.draw_rect(buf, 16, bar_y + 10, self.width - 32, 6, 0xFF2E2E3Eu32);
-        let fill_w = (((self.width - 32) as f64) * position.clamp(0.0, 1.0)) as u32;
+        self.draw_rect(buf, 16, bar_y + 10, self.width.saturating_sub(32), 6, 0xFF2E2E3Eu32);
+        let fill_w = (((self.width.saturating_sub(32)) as f64) * position.clamp(0.0, 1.0)) as u32;
         self.draw_rect(buf, 16, bar_y + 10, fill_w, 6, 0xFFF07000u32);
 
         // Play/Pause button
@@ -254,12 +254,12 @@ impl VlcUi {
         }
 
         // Volume bar
-        let vol_x = self.width - 150;
+        let vol_x = self.width.saturating_sub(150);
         let vol_y = bar_y + 36;
         self.draw_rect(buf, vol_x, vol_y, 100, 4, 0xFF2E2E3Eu32);
         let vol_fill = ((100.0 * (volume / 2.0).clamp(0.0, 1.0))) as u32;
         self.draw_rect(buf, vol_x, vol_y, vol_fill, 4, 0xFFF07000u32);
-        self.draw_text(buf, vol_x - 30, bar_y + 35, "VOL", 0xFF9999AA);
+        self.draw_text(buf, vol_x.saturating_sub(30), bar_y + 35, "VOL", 0xFF9999AA);
 
         // Big VLC Cone in center
         let center_x = (self.width / 2) as i32;
@@ -267,6 +267,6 @@ impl VlcUi {
         self.draw_cone(buf, center_x, center_y, 14);
 
         // Spectrum visualizer at bottom of viewport
-        self.draw_spectrum(buf, pcm, bar_y - 10, 60);
+        self.draw_spectrum(buf, pcm, bar_y.saturating_sub(10), 60);
     }
 }

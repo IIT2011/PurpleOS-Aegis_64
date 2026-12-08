@@ -2,6 +2,7 @@
 //! VLC Audio PCM and Floating Point Converter / Decoder.
 //! Port of modules/audio_filter/converter/format.c into Pure Rust.
 
+use alloc::{vec::Vec};
 use vlccore::block::Block;
 use vlccore::es::AudioFormat;
 use vlccore::fourcc::{VLC_CODEC_F32L, VLC_CODEC_S16L};

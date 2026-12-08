@@ -45,9 +45,10 @@ pub fn desktop_face(weight: FontWeight) -> Option<&'static inter::Inter> {
 
 pub fn text_width(text: &str, weight: FontWeight) -> usize {
     desktop_face(weight).map_or_else(
-        || text.chars().count() * FONT_WIDTH,
+        || text.chars().take_while(|&c| c != '\0' && c != '\n').count() * FONT_WIDTH,
         |face| {
             text.chars()
+                .take_while(|&c| c != '\0' && c != '\n')
                 .map(|c| face.glyph(u8::try_from(c as u32).unwrap_or(b'?')).advance)
                 .sum::<usize>()
                 .div_ceil(inter::SUBPIXELS)
@@ -137,27 +138,28 @@ pub fn get_glyph_alpha(c: u8, row: usize, col: usize, weight: FontWeight) -> u8 
 /// Anti-alias alpha blend foreground pixel onto destination pixel
 #[inline(always)]
 pub fn blend_alpha(fg: u32, bg: u32, alpha: u8) -> u32 {
-    if alpha == 255 {
-        return fg;
+    let fg_a = (fg >> 24) & 0xFF;
+    let a = if fg_a == 255 {
+        alpha as u32
+    } else {
+        let m = alpha as u32 * fg_a + 127;
+        (m + 1 + (m >> 8)) >> 8
+    };
+    if a == 255 {
+        return fg | 0xFF00_0000;
     }
-    if alpha == 0 {
+    if a == 0 {
         return bg;
     }
 
-    let a = alpha as u32;
     let inv_a = 255 - a;
+    let vr = ((fg >> 16) & 0xFF) * a + ((bg >> 16) & 0xFF) * inv_a + 127;
+    let vg = ((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv_a + 127;
+    let vb = (fg & 0xFF) * a + (bg & 0xFF) * inv_a + 127;
 
-    let fg_r = (fg >> 16) & 0xFF;
-    let fg_g = (fg >> 8) & 0xFF;
-    let fg_b = fg & 0xFF;
-
-    let bg_r = (bg >> 16) & 0xFF;
-    let bg_g = (bg >> 8) & 0xFF;
-    let bg_b = bg & 0xFF;
-
-    let out_r = ((fg_r * a + bg_r * inv_a) + 127) / 255;
-    let out_g = ((fg_g * a + bg_g * inv_a) + 127) / 255;
-    let out_b = ((fg_b * a + bg_b * inv_a) + 127) / 255;
+    let out_r = (vr + 1 + (vr >> 8)) >> 8;
+    let out_g = (vg + 1 + (vg >> 8)) >> 8;
+    let out_b = (vb + 1 + (vb >> 8)) >> 8;
 
     0xFF000000 | (out_r << 16) | (out_g << 8) | out_b
 }

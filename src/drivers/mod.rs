@@ -9,6 +9,8 @@ pub mod font8x16;
 pub mod font_ttf;
 pub mod gpu;
 pub mod gpu_accel;
+mod gpu_ring;
+mod intel_gpu;
 pub mod inter_font;
 pub mod keyboard;
 pub mod mouse;

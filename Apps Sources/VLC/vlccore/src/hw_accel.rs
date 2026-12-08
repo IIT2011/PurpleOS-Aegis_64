@@ -4,6 +4,8 @@
 //! Provides abstract interfaces mirroring VLC's official vlc_va (video acceleration)
 //! and vlc_decoder_device architectures in Pure Rust.
 
+use alloc::vec;
+use alloc::{vec::Vec, string::String};
 use crate::fourcc::FourCC;
 
 /// Type of hardware graphics / acceleration engine detected

@@ -1,5 +1,7 @@
 # Purple Files
 
+Purple Files uses the native software compositor. Recent source changes update its Inter text rendering, controls, and client-side window decoration.
+
 Native freestanding Rust (`x86_64-unknown-none`) file explorer for **Purple OS** (`.apapplication` v2 / GUI ABI v1).
 
 ## Features

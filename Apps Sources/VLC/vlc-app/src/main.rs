@@ -1,27 +1,37 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Authentic VideoLAN VLC Media Player - Pure Rust Application for PurpleOS with Hardware Acceleration.
 
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+extern crate alloc;
+
+use alloc::{boxed::Box, vec::Vec};
+
+#[cfg(target_os = "none")]
+mod runtime;
 mod ui;
 
 use ui::VlcUi;
+use vlc_platform_purple::video::{GUI_CLOSE, GUI_OVERFLOW, GUI_POINTER, GUI_RESIZE};
+use vlc_platform_purple::syscall::{syscall2, SYS_NANOSLEEP};
 use vlccore::aout::AudioOutput;
 use vlccore::block::Block;
 use vlccore::es::AudioFormat;
 use vlccore::fourcc::VLC_CODEC_S16L;
-use vlccore::hw_accel::{HardwareAccelerator, HwAccelType};
 use vlccore::player::VlcPlayer;
 use vlccore::tick::VlcTick;
 use vlc_codec::PcmDecoder;
 use vlc_demux::RawAudDemuxer;
-use vlc_platform_purple::{PurpleAudioOutput, PurpleHardwareAccelerator, PurpleVideoOutput, PurpleWindow};
+use vlc_platform_purple::{PurpleAudioOutput, PurpleVideoOutput, PurpleWindow};
 
 fn generate_synthetic_audio(samples: usize, phase: &mut f32) -> (Vec<u8>, Vec<i16>) {
     let mut raw = Vec::with_capacity(samples * 4);
     let mut pcm16 = Vec::with_capacity(samples * 2);
 
     for _ in 0..samples {
-        let val1 = (*phase * 2.0 * core::f32::consts::PI).sin();
-        let val2 = (*phase * 3.0 * core::f32::consts::PI).sin() * 0.5;
+        let val1 = libm::sinf(*phase * 2.0 * core::f32::consts::PI);
+        let val2 = libm::sinf(*phase * 3.0 * core::f32::consts::PI) * 0.5;
         let s = ((val1 + val2) * 12000.0) as i16;
 
         *phase += 440.0 / 44100.0;
@@ -39,7 +49,12 @@ fn generate_synthetic_audio(samples: usize, phase: &mut f32) -> (Vec<u8>, Vec<i1
     (raw, pcm16)
 }
 
+#[cfg(not(target_os = "none"))]
 fn main() {
+    run();
+}
+
+fn run() {
     let width = 854u32;
     let height = 480u32;
 
@@ -56,18 +71,7 @@ fn main() {
     let _demuxer = RawAudDemuxer::new(44100, 2);
 
     let vout = PurpleVideoOutput::new(window.clone());
-    let ui = VlcUi::new(width, height);
-
-    // Hardware acceleration discovery & probe
-    let hw_accel = PurpleHardwareAccelerator::probe();
-    let mut hw_enabled = hw_accel.accel_type().is_hardware();
-    let hw_desc = match hw_accel.accel_type() {
-        HwAccelType::IntelIgd => "INTEL IGD",
-        HwAccelType::AmdRadeon => "AMD RADEON",
-        HwAccelType::NvidiaNvgd => "NVIDIA 3D",
-        HwAccelType::Purple2DBlit => "GPU 2D BLIT",
-        HwAccelType::None => "OFF",
-    };
+    let mut ui = VlcUi::new(window.width(), window.height());
 
     let mut player = VlcPlayer::new(Box::new(aout), Box::new(vout));
     player.set_length(VlcTick::from_sec(214)); // 3:34 length track
@@ -75,50 +79,37 @@ fn main() {
 
     let mut phase = 0.0f32;
 
-    loop {
-        // Handle input events
-        if let Some(evt) = window.poll_event() {
-            match evt.event_type {
-                1 => {
-                    // Close request
-                    let _ = player.stop();
-                    break;
-                }
-                2 => {
-                    // Pointer click
-                    let px = evt.p1;
-                    let py = evt.p2;
-                    let bar_y = height - 60;
-
-                    // Toggle HW Acceleration badge click
-                    let badge_w = 175u32;
-                    let badge_x = width.saturating_sub(badge_w + 12);
-                    if px >= badge_x && px <= badge_x + badge_w && py >= 9 && py <= 27 {
-                        hw_enabled = !hw_enabled;
+    let mut previous_buttons = 0;
+    'app: loop {
+        while let Some(event) = window.poll_event() {
+            match event.kind {
+                GUI_CLOSE => break 'app,
+                GUI_RESIZE | GUI_OVERFLOW => {
+                    if window.sync_size() == Ok(true) {
+                        ui = VlcUi::new(window.width(), window.height());
                     }
-
-                    // Play/Pause button
-                    if px >= 30 && px <= 58 && py >= bar_y + 24 && py <= bar_y + 52 {
+                    previous_buttons = 0;
+                }
+                GUI_POINTER => {
+                    let pressed = event.detail & 1 != 0 && previous_buttons & 1 == 0;
+                    previous_buttons = event.detail;
+                    if !pressed || event.x < 0 || event.y < 0 {
+                        continue;
+                    }
+                    let px = event.x as u32;
+                    let py = event.y as u32;
+                    let bar_y = ui.height.saturating_sub(60);
+                    if (30..=58).contains(&px) && (bar_y + 24..=bar_y + 52).contains(&py) {
                         let _ = player.toggle_pause();
                     }
-
-                    // Progress scrub bar
-                    if py >= bar_y + 6 && py <= bar_y + 20 && px >= 16 && px <= width - 16 {
-                        let rel = (px - 16) as f64 / (width - 32) as f64;
-                        let _ = player.seek(rel);
+                    if ui.width > 32 && (bar_y + 6..=bar_y + 20).contains(&py)
+                        && (16..=ui.width - 16).contains(&px)
+                    {
+                        let _ = player.seek(f64::from(px - 16) / f64::from(ui.width - 32));
                     }
-
-                    // Volume slider
-                    let vol_x = width - 150;
-                    if py >= bar_y + 30 && py <= bar_y + 46 && px >= vol_x && px <= vol_x + 100 {
-                        let v = ((px - vol_x) as f32 / 100.0) * 2.0;
-                        let _ = player.set_volume(v);
-                    }
-                }
-                3 => {
-                    // Key press: 'H' or 'h' toggles hardware acceleration
-                    if evt.p1 == b'h' as u32 || evt.p1 == b'H' as u32 {
-                        hw_enabled = !hw_enabled;
+                    let vol_x = ui.width.saturating_sub(150);
+                    if (bar_y + 30..=bar_y + 46).contains(&py) && (vol_x..=vol_x + 100).contains(&px) {
+                        let _ = player.set_volume((px - vol_x) as f32 / 50.0);
                     }
                 }
                 _ => {}
@@ -154,19 +145,18 @@ fn main() {
                 player.volume(),
                 player.time().to_ms(),
                 &pcm_vis,
-                hw_enabled,
-                hw_desc,
+                false,
+                "OFF",
             );
         });
 
         let _ = window.present();
 
-        // Sleep ~16ms for 60fps
-        unsafe {
-            vlc_platform_purple::syscall::syscall1(
-                vlc_platform_purple::syscall::SYS_PURPLE_SLEEP_NANOS,
-                16_000_000,
-            );
-        }
+        // One 1024-sample interval at 44.1 kHz.
+        let delay = [0i64, 23_219_955];
+        unsafe { syscall2(SYS_NANOSLEEP, delay.as_ptr() as u64, 0) };
     }
+
+    let _ = player.stop();
+    window.close();
 }

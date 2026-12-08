@@ -151,6 +151,14 @@ pub fn render_rounded_glass_rect(
     let r_sq = r * r;
     let top_fill = interpolate_color(fill_color, 0xB8AD85D2, 1, 3);
     let bottom_fill = interpolate_color(fill_color, 0xDC080413, 1, 3);
+    let cut_at = |edge_d: usize| -> usize {
+        if r == 0 || edge_d >= r {
+            0
+        } else {
+            let dy = r.saturating_sub(edge_d + 1);
+            r.saturating_sub(isqrt(r_sq - dy * dy))
+        }
+    };
 
     for row in 0..h {
         let py = y + row as i32;
@@ -160,7 +168,12 @@ pub fn render_rounded_glass_rect(
 
         let edge_distance = row.min(h - 1 - row);
         let dy = r.saturating_sub(edge_distance + 1);
-        let cut = r.saturating_sub(isqrt(r_sq - dy * dy));
+        let cut = cut_at(edge_distance);
+        let prev_cut = if edge_distance == 0 {
+            w
+        } else {
+            cut_at(edge_distance - 1)
+        };
         let fill = interpolate_color(top_fill, bottom_fill, row, h - 1);
         let rim = interpolate_color(COLOR_GLASS_HIGHLIGHT, border_color, row, h - 1);
         let start = cut.max(x.saturating_neg().max(0) as usize);
@@ -168,13 +181,14 @@ pub fn render_rounded_glass_rect(
         for col in start..end {
             let px = (x + col as i32) as usize;
             let on_side = col == cut || col + 1 == w - cut;
+            let on_rim = on_side || edge_distance == 0 || col < prev_cut || col >= w - prev_cut;
             let body = if on_side && dy != 0 {
                 scale_alpha(fill, 156)
             } else {
                 fill
             };
             target.blend_pixel(px, py as usize, body);
-            if on_side || edge_distance == 0 {
+            if on_rim {
                 target.blend_pixel(px, py as usize, rim);
             }
         }
@@ -185,17 +199,40 @@ pub fn render_rounded_glass_rect(
 fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
     let dock_bottom = dock_rect.bottom();
     let reflection_h = REFLECTION_HEIGHT.min(target.height.saturating_sub(dock_bottom as usize));
+    if reflection_h == 0 || dock_rect.w == 0 || dock_rect.h == 0 {
+        return;
+    }
+    let r = 22usize.min(dock_rect.w / 2).min(dock_rect.h / 2);
+    let r_sq = r * r;
 
     for row in 0..reflection_h {
         let src_y = dock_bottom - 1 - (row * dock_rect.h / reflection_h) as i32;
         let dst_y = dock_bottom + row as i32;
+        if dst_y < 0 || dst_y as usize >= target.height {
+            continue;
+        }
+        let src_row = (src_y - dock_rect.y).max(0) as usize;
+        let edge_d = src_row.min(dock_rect.h.saturating_sub(1 + src_row));
+        let src_cut = if r == 0 || edge_d >= r {
+            0
+        } else {
+            let dy = r.saturating_sub(edge_d + 1);
+            r.saturating_sub(isqrt(r_sq - dy * dy))
+        };
         let remaining = reflection_h - row;
         let opacity = (105 * remaining * remaining / (reflection_h * reflection_h)) as u8;
         let inset = row * dock_rect.w / (reflection_h * 16);
         let width = dock_rect.w - 2 * inset;
         for col in 0..width {
-            let src_x = dock_rect.x as usize + col * dock_rect.w / width;
+            let src_col = col * dock_rect.w / width;
+            if src_col < src_cut || src_col >= dock_rect.w - src_cut {
+                continue;
+            }
+            let src_x = dock_rect.x as usize + src_col;
             let dst_x = dock_rect.x as usize + inset + col;
+            if dst_x >= target.width {
+                break;
+            }
             let source = target.get_pixel(src_x, src_y as usize);
             target.blend_pixel(dst_x, dst_y as usize, scale_alpha(source, opacity));
         }
@@ -216,18 +253,22 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
     // 1. Frosted acrylic glass panel spanning x = 0..target.width, y = 0..BAR_HEIGHT
     frost_backdrop(target, bar, 8);
     for py in 0..BAR_HEIGHT {
-        let y = py;
-        let border_tint = if y == 0 {
+        let border_tint = if py == 0 {
             0x20FFFFFF // Subtle specular sheen line at top
-        } else if y == BAR_HEIGHT - 1 {
+        } else if py == BAR_HEIGHT - 1 {
             0x408C67C8 // Crisp bottom separator border
         } else {
-            0x00000000
+            0
         };
-        for px in 0..target.width {
-            target.blend_pixel(px, y, 0xDC120824); // Frosted dark amethyst/acrylic
-            if border_tint != 0 {
-                target.blend_pixel(px, y, border_tint);
+        unsafe {
+            let row_ptr = target.pixels.add(py * target.stride);
+            for px in 0..target.width {
+                let p = row_ptr.add(px);
+                let mut c = super::blend::blend_pixels(0xDC120824, *p);
+                if border_tint != 0 {
+                    c = super::blend::blend_pixels(border_tint, c);
+                }
+                *p = c;
             }
         }
     }
@@ -266,7 +307,6 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
     clock_buf[len] = b'0' + (time.day % 10); len += 1;
     clock_buf[len] = b' '; len += 1;
     for b in mon.bytes() { clock_buf[len] = b; len += 1; }
-    clock_buf[len] = b' '; len += 1;
     clock_buf[len] = b' '; len += 1;
 
     let colon_idx = len + 2;
@@ -449,6 +489,10 @@ pub fn dock_open_state(windows: &[Option<Window>]) -> [bool; DOCK_NUM_ICONS] {
         }
     }
     open
+}
+
+pub fn render_top_bar(target: &mut Surface, tick: u64, active_app: Option<&str>) {
+    render_purple_bar(target, tick, active_app);
 }
 
 pub fn render_desktop_shell(
@@ -666,10 +710,12 @@ fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
 }
 
 fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
+    let ux = x.max(0) as usize;
+    let uy = y.max(0) as usize;
     if bold {
-        target.draw_text_bold(x as usize, y as usize, label, color, 0, true);
+        target.draw_text_bold(ux, uy, label, color, 0, true);
     } else {
-        target.draw_text(x as usize, y as usize, label, color, 0, true);
+        target.draw_text(ux, uy, label, color, 0, true);
     }
 }
 
@@ -724,9 +770,14 @@ fn power_cancel(panel: Rect) -> Rect {
 }
 
 fn dim_desktop(target: &mut Surface) {
-    for y in 0..target.height {
-        for x in 0..target.width {
-            target.blend_pixel(x, y, 0x7205010B);
+    if !target.is_valid() {
+        return;
+    }
+    let total = target.height.saturating_mul(target.stride);
+    unsafe {
+        for i in 0..total {
+            let p = target.pixels.add(i);
+            *p = super::blend::blend_pixels(0x7205010B, *p);
         }
     }
 }
@@ -859,19 +910,31 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
                 if let Some(entry) = entry {
                     let row = app_row(area, index);
                     tile(target, row, hovered(row), 0xFF261B36);
+                    let id = entry.as_str();
+                    let (icon, icon_col, label) = if id.eq_ignore_ascii_case("terminal") {
+                        (ShellIcon::Terminal, 0xFF8BE9FD, "Purple Terminal")
+                    } else if id.eq_ignore_ascii_case("purple.files") {
+                        (ShellIcon::Files, 0xFFFFC078, "Purple Files")
+                    } else if id.eq_ignore_ascii_case("purple.settings") {
+                        (ShellIcon::Settings, COLOR_NEON_VIOLET, "Purple Settings")
+                    } else if id.eq_ignore_ascii_case("vlc") {
+                        (ShellIcon::Resources, 0xFFFF9E44, "VLC Media Player")
+                    } else {
+                        (ShellIcon::Code, COLOR_NEON_VIOLET, id)
+                    };
                     shell_icon(
                         target,
-                        ShellIcon::Files,
+                        icon,
                         row.x + 9,
                         row.y + 10,
                         21,
-                        COLOR_NEON_VIOLET,
+                        icon_col,
                     );
                     text(
                         target,
                         row.x + 40,
                         row.y + 12,
-                        entry.as_str(),
+                        label,
                         COLOR_TEXT_PRIMARY,
                         true,
                     );
@@ -972,19 +1035,28 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
                 ),
                 QuickItem::Power => {}
                 QuickItem::Settings => {
-                    text(
-                        target,
-                        x,
-                        y + 34,
-                        "Display: linear framebuffer",
-                        COLOR_TEXT_MUTED,
-                        false,
-                    );
+                    let mut mode_buf = [0u8; 40];
+                    let prefix = b"Display: ";
+                    mode_buf[..prefix.len()].copy_from_slice(prefix);
+                    let mut len = prefix.len();
+                    len += crate::fs::vfs::format_u64(target.width as u64, &mut mode_buf[len..]);
+                    if len < mode_buf.len() {
+                        mode_buf[len] = b'x';
+                        len += 1;
+                    }
+                    len += crate::fs::vfs::format_u64(target.height as u64, &mut mode_buf[len..]);
+                    let suffix = b" ARGB";
+                    let n = suffix.len().min(mode_buf.len() - len);
+                    mode_buf[len..len + n].copy_from_slice(&suffix[..n]);
+                    len += n;
+                    if let Ok(mode_str) = core::str::from_utf8(&mode_buf[..len]) {
+                        text(target, x, y + 34, mode_str, COLOR_TEXT_MUTED, false);
+                    }
                     text(
                         target,
                         x,
                         y + 55,
-                        "Pointer: PS/2 mouse",
+                        "Compositor: Live Aero Glass",
                         COLOR_TEXT_MUTED,
                         false,
                     );

@@ -1,5 +1,7 @@
 # PurpleFS v2 On-Disk Specification & Architecture
 
+The GUI app and GPU driver changes continue to use this PurpleFS v2 system volume. They do not introduce a new on-disk format.
+
 **Document Version:** 2.0.0  
 **Status:** Approved Specification (Stage 4A Reconstruction)  
 **Kernel:** Aegis64 / Purple OS  

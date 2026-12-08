@@ -1,5 +1,25 @@
 # APDRV v3 Native Kernel Module Format Specification
 
+## GPU category bundle
+
+`/System/Drivers/gpu.apdrv` can hold two complete APDRV v3 images. Its header
+contains the eight bytes `APDRVGPU`, the Intel image length, and the AMD image
+length. Both lengths are little-endian 32-bit integers. The Intel image follows
+the header, followed by the AMD image, with a total size limit of 256 KiB.
+
+The Intel module is named `igd` and targets PCI vendor `8086`. The AMD module
+is named `amdrdn` and targets vendor `1002`. The loader matches the signed
+module's PCI device ID to a display controller. A module with device ID `FFFF`
+must perform its own device and graphics-generation checks before initializing
+hardware. Each matching image must carry its normal APDRV signature.
+
+```sh
+python3 scripts/build_apdrv.py --gpu-bundle build/drivers_apdrv/gpu.apdrv igd.apdrv amdrdn.apdrv
+```
+
+The packer preserves the member bytes. Use the real driver modules as inputs.
+Existing single-module GPU packages still use the APDRV v3 loader.
+
 **Document Version:** 3.0.0  
 **Target Architecture:** x86_64 (`x86_64-unknown-none`)  
 **Operating System:** Purple OS / Aegis64 Monolithic Kernel  

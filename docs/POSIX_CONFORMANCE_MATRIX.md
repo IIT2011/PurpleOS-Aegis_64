@@ -1,5 +1,7 @@
 # Aegis_64 Kernel (Purple OS) — POSIX.1-2024 Conformance & Implementation Matrix
 
+The recent GUI and GPU work adds no POSIX conformance claims. The native GUI ABI is documented separately in [Purple OS GUI runtime ABI](PURPLE_GUI_ABI.md).
+
 **Operating System:** Purple OS  
 **Kernel:** Aegis_64 Kernel (Pure Rust Edition `#![no_std]`)  
 **Target Specification:** POSIX.1-2024 (IEEE Std 1003.1-2024 / Issue 8)  

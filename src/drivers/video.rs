@@ -58,6 +58,8 @@ pub fn init(mbi: Option<&MultibootInfo>) {
     let mut v = VIDEO.lock();
 
     if let Some(info) = mbi.filter(|info| has_boot_framebuffer(info)) {
+        let fb_bytes = (info.framebuffer_pitch as usize).saturating_mul(info.framebuffer_height as usize);
+        let _ = crate::mm::vmm::map_framebuffer_range(info.framebuffer_addr, fb_bytes);
         v.fb_ptr = info.framebuffer_addr as *mut u32;
         v.width = info.framebuffer_width as usize;
         v.height = info.framebuffer_height as usize;
@@ -235,6 +237,9 @@ fn putc_inner(v: &mut VideoState, c: u8) {
 }
 
 pub fn putc(c: u8) {
+    if crate::compositor::is_running() {
+        return;
+    }
     let mut v = VIDEO.lock();
     if !v.available || v.fb_ptr.is_null() {
         return;
@@ -243,6 +248,9 @@ pub fn putc(c: u8) {
 }
 
 pub fn puts(s: &str) {
+    if crate::compositor::is_running() {
+        return;
+    }
     let mut v = VIDEO.lock();
     if !v.available || v.fb_ptr.is_null() {
         return;
@@ -291,6 +299,9 @@ pub fn get_cursor() -> (usize, usize) {
 }
 
 pub fn clear_to_eol() {
+    if crate::compositor::is_running() {
+        return;
+    }
     let v = VIDEO.lock();
     if !v.available || v.fb_ptr.is_null() {
         return;

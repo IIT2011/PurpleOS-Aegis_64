@@ -11,6 +11,7 @@ import sys
 import os
 import subprocess
 import zlib
+from pathlib import Path
 
 HEADER_FMT = "<8sII8s32s64s32s" + ("I" * 18) + "HHIII"
 HEADER_SIZE = struct.calcsize(HEADER_FMT) # 240 bytes
@@ -183,8 +184,34 @@ def build_module(filename, name, desc, author, vendor, device, imports, signing_
 
     print(f"[OK] Generated APDRV module: {filename} ({len(full_binary)} bytes)")
 
+def build_gpu_bundle(output, intel_path, amd_path):
+    members = []
+    for path, name, vendor in ((intel_path, b"igd", 0x8086), (amd_path, b"amdrdn", 0x1002)):
+        image = Path(path).read_bytes()
+        if len(image) < HEADER_SIZE:
+            raise ValueError(f"{path}: truncated APDRV module")
+        header = struct.unpack_from(HEADER_FMT, image)
+        if (header[:4] != (b"APDRV100", 3, HEADER_SIZE, b"AEGISMOD")
+                or header[4].rstrip(b"\0") != name or header[-5] != vendor):
+            raise ValueError(f"{path}: expected an APDRV member named {name.decode()}")
+        members.append(image)
+
+    header = struct.pack("<8sII", b"APDRVGPU", *map(len, members))
+    if len(header) + sum(map(len, members)) > 256 * 1024:
+        raise ValueError("GPU bundle exceeds the 256 KiB boot module limit")
+    destination = Path(output)
+    if destination.resolve() in (Path(intel_path).resolve(), Path(amd_path).resolve()):
+        raise ValueError("GPU bundle output would overwrite an input member")
+    destination.write_bytes(header + b"".join(members))
+
+
 def main():
     global SIGNING_KEY
+    if sys.argv[1:2] == ["--gpu-bundle"]:
+        if len(sys.argv) != 5:
+            raise SystemExit("Usage: build_apdrv.py --gpu-bundle OUTPUT IGD_APDRV AMDRDN_APDRV")
+        build_gpu_bundle(*sys.argv[2:])
+        return
     out_dir = "build/drivers_apdrv"
     signing_key = None
     args = iter(sys.argv[1:])
