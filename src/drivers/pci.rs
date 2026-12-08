@@ -23,6 +23,27 @@ pub struct PciDevice {
     pub irq_line: u8,
 }
 
+impl PciDevice {
+    /// Returns the full 64-bit physical address for memory BAR `index` (`0..=5`),
+    /// combining BAR[index + 1] when the BAR encodes a 64-bit MMIO type (`0x04`).
+    pub fn bar_addr_64(&self, index: usize) -> u64 {
+        let bars = [self.bar0, self.bar1, self.bar2, self.bar3, self.bar4, self.bar5];
+        if index >= bars.len() {
+            return 0;
+        }
+        let low = bars[index];
+        if (low & 0x01) != 0 {
+            return u64::from(low & !0x03);
+        }
+        let base = u64::from(low & !0x0F);
+        if (low & 0x06) == 0x04 && index + 1 < bars.len() {
+            base | (u64::from(bars[index + 1]) << 32)
+        } else {
+            base
+        }
+    }
+}
+
 struct PciState {
     devices: [PciDevice; 32],
     count: usize,

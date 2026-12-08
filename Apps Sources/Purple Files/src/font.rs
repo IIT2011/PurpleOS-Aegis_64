@@ -227,7 +227,16 @@ const GLYPHS: [[u8; 14]; 95] = [
 ];
 
 #[inline]
+fn c_prefix(s: &[u8]) -> &[u8] {
+    match s.iter().position(|&b| b == 0) {
+        Some(n) => &s[..n],
+        None => s,
+    }
+}
+
+#[inline]
 pub fn measure_str(s: &[u8]) -> i32 {
+    let s = c_prefix(s);
     if let Some(font) = active_inter() {
         return ((font.measure(s) + SUBPIXELS / 2) / SUBPIXELS) as i32;
     }
@@ -277,7 +286,7 @@ fn draw_inter_str(
     let draw_y = y - 3;
     let mut pen = x.max(0) * SUBPIXELS as i32;
     let clip_left = x.max(0);
-    for &b in s {
+    for &b in c_prefix(s) {
         let glyph = font.glyph(b);
         let left = (pen + SUBPIXELS as i32 / 2) / SUBPIXELS as i32;
         if left >= bw {
@@ -296,7 +305,8 @@ fn draw_inter_str(
                 if px < clip_left || px >= bw {
                     continue;
                 }
-                let sa = ((u32::from(alpha) * base_a) / 255) as u8;
+                let v = u32::from(alpha) * base_a + 127;
+                let sa = ((v + 1 + (v >> 8)) >> 8) as u8;
                 if sa > 0 {
                     blend_pixel(buf, bw, px, py, with_alpha(color, sa));
                 }
@@ -307,6 +317,7 @@ fn draw_inter_str(
 }
 
 pub fn draw_str(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, s: &[u8], color: u32) {
+    let s = c_prefix(s);
     if let Some(font) = active_inter() {
         draw_inter_str(font, buf, bw, bh, x, y, s, color);
         return;
@@ -334,6 +345,7 @@ pub fn draw_str_truncated(
     max_w: i32,
     color: u32,
 ) {
+    let s = c_prefix(s);
     if let Some(font) = active_inter() {
         if max_w <= 0 {
             return;

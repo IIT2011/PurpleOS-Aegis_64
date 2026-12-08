@@ -2,6 +2,20 @@
 
 Pure Rust native conversion and port of VideoLAN's official VLC Media Player architecture for PurpleOS / Aegis64.
 
+## Build and run
+
+From the repository root, run `bash 'Apps Sources/VLC/build.sh'` to build
+`Apps Sources/VLC/build/vlc.elf` for the PurpleOS GUI ABI. The build does
+not replace the installed package. To package it, run the same command
+with `PUBLISHER_KEY` pointing to an authorized Ed25519 publisher key.
+Stage the resulting `vlc.apapplication` in `build/applications` and use
+the existing system image build to install it.
+
+The frontend currently plays a generated audio demonstration and renders
+its interface through the software compositor. The workspace demuxers are
+available as libraries. Local media selection and general video playback
+are still pending.
+
 ---
 
 ## Architecture & Subsystems

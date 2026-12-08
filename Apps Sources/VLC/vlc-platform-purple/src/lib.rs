@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! VLC Platform Provider for PurpleOS in Pure Rust.
 
+#![cfg_attr(target_os = "none", no_std)]
+
+extern crate alloc;
+
 pub mod syscall;
 pub mod audio;
 pub mod video;

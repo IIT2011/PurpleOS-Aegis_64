@@ -1,6 +1,6 @@
 # AegisDetect and boot trust
 
-AegisDetect initializes as soon as kernel serial logging is available. It verifies disk-backed command records, shell scripts, and APDRV packages before those inputs are applied or executed. Its application-bundle verifier is available for future loader integration.
+AegisDetect initializes as soon as kernel serial logging is available. It verifies disk-backed command records, shell scripts, and APDRV packages before those inputs are applied or executed. The GUI runtime verifies application bundles against the Creator-signed publisher trust policy before launching them.
 
 Boot halts before external driver loading, desktop startup, and shell startup if the system volume is unavailable, a required component fails verification, or the required command database fails signature verification. At runtime an unsuccessful database reload clears the old database. `path.dtbase` is unsigned by design. Executables resolved through its search paths still require their own signatures.
 

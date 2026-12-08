@@ -1,5 +1,7 @@
 # Scheduler Design: AegisSched_64 / PurpleSched
 
+Task kernel stacks now use 64 KiB, with allocation and cleanup sharing one page-count constant across kernel, user, and APEXEC tasks. Terminal, Purple Files, and Purple Settings reached the window list together in four-vCPU QEMU with this configuration.
+
 ## 1. Overview
 
 **AegisSched_64** is a priority-aware round-robin preemptive scheduler designed for the Aegis64 kernel.

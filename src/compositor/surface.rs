@@ -357,7 +357,7 @@ impl Surface {
             self.fill_rect(Rect::new(x as i32, y as i32, width, height), bg);
         }
         let mut pen = x * SUBPIXELS;
-        for c in text.chars().take_while(|&c| c != '\n') {
+        for c in text.chars().take_while(|&c| c != '\0' && c != '\n') {
             let byte = u8::try_from(u32::from(c)).unwrap_or(b'?');
             if let Some(face) = face {
                 let glyph = face.glyph(byte);
@@ -366,18 +366,14 @@ impl Surface {
                 }
                 let left = ((pen + SUBPIXELS / 2) / SUBPIXELS) as isize;
                 for (row, coverage) in glyph.coverage.iter().take(self.height - y).enumerate() {
+                    let row_ptr = unsafe { self.pixels.add((y + row) * self.stride) };
                     for (column, &alpha) in coverage.iter().enumerate() {
                         let px = left + Glyph::x_offset(column);
                         if alpha == 0 || px < x as isize || px >= right as isize {
                             continue;
                         }
-                        let px = px as usize;
-                        let py = y + row;
-                        self.set_pixel(
-                            px,
-                            py,
-                            font::blend_alpha(fg, self.get_pixel(px, py), alpha),
-                        );
+                        let dst = unsafe { row_ptr.add(px as usize) };
+                        unsafe { *dst = font::blend_alpha(fg, *dst, alpha) };
                     }
                 }
                 pen += glyph.advance;
@@ -387,17 +383,14 @@ impl Surface {
                     break;
                 }
                 for row in 0..font::FONT_HEIGHT.min(self.height - y) {
+                    let row_ptr = unsafe { self.pixels.add((y + row) * self.stride) };
                     for column in 0..font::FONT_WIDTH {
                         let alpha = font::get_glyph_alpha(byte, row, column, weight);
                         if alpha == 0 {
                             continue;
                         }
-                        let (px, py) = (left + column, y + row);
-                        self.set_pixel(
-                            px,
-                            py,
-                            font::blend_alpha(fg, self.get_pixel(px, py), alpha),
-                        );
+                        let dst = unsafe { row_ptr.add(left + column) };
+                        unsafe { *dst = font::blend_alpha(fg, *dst, alpha) };
                     }
                 }
                 pen += font::FONT_WIDTH * SUBPIXELS;

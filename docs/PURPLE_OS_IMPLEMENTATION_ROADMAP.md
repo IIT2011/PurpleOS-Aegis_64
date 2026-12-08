@@ -1,5 +1,7 @@
 # Purple OS Implementation Roadmap
 
+The immediate Intel milestone is a bounded render-context submission that writes a verified completion marker. Follow it with an offscreen pixel test and then a compositor operation. AMD hardware support requires generation-specific initialization.
+
 ## Phase 0 — repository audit and spec gate
 Status: complete for repository forensics; pending strict v3 doc gate
 

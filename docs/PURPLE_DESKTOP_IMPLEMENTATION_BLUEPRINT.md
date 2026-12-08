@@ -1,5 +1,7 @@
 # Purple Desktop Implementation Blueprint
 
+December 8 update: The compositor coalesces drag damage and uses a local redraw when a window is isolated from other damage. Framebuffer copies preserve pixel alignment, and video mode changes prepare the new surface before changing hardware mode.
+
 **Status:** Implementation contract for future desktop work
 
 **Target:** PurpleOS / Aegis64, `x86_64-unknown-none`, bare metal, `no_std`

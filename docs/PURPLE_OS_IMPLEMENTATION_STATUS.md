@@ -1,5 +1,7 @@
 # Purple OS / Aegis64 — Kernel Implementation Status
 
+For the current graphics and native application verification record, see the [December 8 update](../STATUS.md#december-8-2026-update). The software compositor remains the active renderer.
+
 ## Repository & Subsystem State
 - Repository: `IIT2011/PurpleOS-Aegis_64`
 - Branch: `Aegis_Purple`

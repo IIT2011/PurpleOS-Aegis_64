@@ -1,5 +1,7 @@
 # Aegis64 Architecture
 
+The current desktop uses a software compositor and the native GUI ABI. Applications can start independently of hardware 3D readiness. Intel hardware bring-up lives in `src/drivers/intel_gpu.rs`, and the command ring staging logic lives in `src/drivers/gpu_ring.rs`. See [Status](STATUS.md) for verified milestones.
+
 ## 1. System Overview
 
 Aegis64 is a monolithic, 64-bit native operating system kernel developed for x86-64 hardware.

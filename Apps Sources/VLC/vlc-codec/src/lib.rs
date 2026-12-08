@@ -4,6 +4,10 @@
 //! Provides decoders for:
 //! - Raw PCM / Float formats (`pcm`)
 
+#![cfg_attr(target_os = "none", no_std)]
+
+extern crate alloc;
+
 pub mod pcm;
 pub mod hw_converter;
 

@@ -6,6 +6,10 @@
 //! - Raw Audio (`raw`)
 //! - MPEG Audio (`mp3`)
 
+#![cfg_attr(target_os = "none", no_std)]
+
+extern crate alloc;
+
 pub mod wav;
 pub mod raw;
 pub mod mp3;

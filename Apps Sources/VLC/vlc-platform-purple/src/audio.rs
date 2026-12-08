@@ -2,6 +2,7 @@
 //! VLC Audio Output Plugin for PurpleOS Native Audio Subsystem.
 //! Port of modules/audio_output/purple.c into Pure Rust.
 
+use alloc::{string::String, format};
 use vlccore::aout::AudioOutput;
 use vlccore::block::Block;
 use vlccore::es::AudioFormat;

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Native PurpleOS Ring 3 Syscall Invocations in Pure Rust.
 
-pub const SYS_PURPLE_CLOCK_NANOS: u64 = 0x1000;
-pub const SYS_PURPLE_SLEEP_NANOS: u64 = 0x1001;
+pub const SYS_NANOSLEEP: u64 = 35;
 
 pub const SYS_PURPLE_AUDIO_STREAM_START: u64 = 0x1021;
 pub const SYS_PURPLE_AUDIO_STREAM_STOP: u64  = 0x1022;
@@ -18,13 +17,14 @@ pub const SYS_PURPLE_GPU_DRAW_LINE: u64      = 0x1007;
 pub const SYS_PURPLE_GPU_SUBMIT_3D: u64      = 0x1008;
 pub const SYS_PURPLE_GPU_GET_CAPS: u64       = 0x1009;
 
-pub const SYS_GUI_GET_METRICS: u64    = 0x1100;
-pub const SYS_GUI_CREATE_WINDOW: u64  = 0x1101;
-pub const SYS_GUI_RESIZE_WINDOW: u64  = 0x1102;
-pub const SYS_GUI_MAP_WINDOW: u64     = 0x1103;
-pub const SYS_GUI_PRESENT: u64        = 0x1104;
-pub const SYS_GUI_POLL: u64           = 0x1105;
-pub const SYS_GUI_CLOSE_WINDOW: u64   = 0x1106;
+pub const SYS_GUI_STARTUP: u64 = 0x1101;
+pub const SYS_GUI_CREATE_WINDOW: u64 = 0x1102;
+pub const SYS_GUI_CLOSE_WINDOW: u64 = 0x1103;
+pub const SYS_GUI_PRESENT: u64 = 0x1104;
+pub const SYS_GUI_POLL: u64 = 0x1105;
+pub const SYS_GUI_SIZE: u64 = 0x1106;
+pub const SYS_GUI_ALLOC: u64 = 0x1108;
+pub const SYS_GUI_FREE: u64 = 0x1109;
 
 #[inline(always)]
 pub unsafe fn syscall0(n: u64) -> i64 {

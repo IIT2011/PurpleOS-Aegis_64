@@ -11,7 +11,11 @@ pub const PAGE_HUGE: u64 = 1 << 7;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
 pub const PAGE_MMIO: u64 =
     PAGE_PRESENT | PAGE_WRITABLE | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH | PAGE_NO_EXECUTE;
+/// Selects PAT1 (Write-Combining once `init_pat()` configures IA32_PAT PA1 = 0x01)
+pub const PAGE_FRAMEBUFFER: u64 =
+    PAGE_PRESENT | PAGE_WRITABLE | PAGE_WRITE_THROUGH | PAGE_NO_EXECUTE;
 pub const ENTRY_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const IA32_PAT_MSR: u32 = 0x277;
 
 #[repr(C, align(4096))]
 pub struct PageTable {
@@ -53,6 +57,19 @@ fn pt_index(vaddr: u64) -> usize {
     ((vaddr >> 12) & 0x1FF) as usize
 }
 
+/// Program IA32_PAT entry 1 (PWT=1, PCD=0, PAT=0) to Write-Combining (0x01)
+/// so linear framebuffers mapped with `PAGE_FRAMEBUFFER` burst-write cleanly.
+pub fn init_pat() {
+    if (crate::arch::x86_64::cpu::cpuid(1, 0).edx & (1 << 16)) == 0 {
+        return;
+    }
+    let pat = crate::arch::x86_64::cpu::rdmsr(IA32_PAT_MSR);
+    let updated = (pat & !(0xFF << 8)) | (0x01 << 8);
+    if updated != pat {
+        crate::arch::x86_64::cpu::wrmsr(IA32_PAT_MSR, updated);
+    }
+}
+
 pub fn init() {
     let _guard = VMM_LOCK.lock();
     let cr3 = read_cr3();
@@ -63,10 +80,11 @@ pub fn init() {
     // Enforce Write Protect (CR0.WP, bit 16)
     let cr0 = read_cr0();
     write_cr0(cr0 | (1 << 16));
+    init_pat();
 
     crate::drivers::serial::print("VMM Initialized: Kernel PML4 at 0x");
     crate::drivers::serial::print_hex(cr3 & ENTRY_ADDR_MASK);
-    crate::drivers::serial::println(", CR0.WP enforced");
+    crate::drivers::serial::println(", CR0.WP + PAT WC enforced");
 }
 
 pub fn get_kernel_pml4() -> *mut PageTable {
@@ -368,15 +386,27 @@ pub fn switch_pml4(pml4: *mut PageTable) {
 
 /// Identity-maps a physical MMIO aperture with Cache-Disable and Write-Through attributes
 pub fn map_mmio_range(paddr: u64, size: usize) -> Result<(), &'static str> {
+    map_identity_range(paddr, size, PAGE_MMIO)
+}
+
+/// Identity-maps a GPU linear framebuffer aperture with Write-Combining (`PAGE_FRAMEBUFFER`)
+pub fn map_framebuffer_range(paddr: u64, size: usize) -> Result<(), &'static str> {
+    map_identity_range(paddr, size, PAGE_FRAMEBUFFER)
+}
+
+fn map_identity_range(paddr: u64, size: usize, flags: u64) -> Result<(), &'static str> {
+    if size == 0 {
+        return Ok(());
+    }
     unsafe {
         let pml4 = KERNEL_PML4;
         if pml4.is_null() {
             return Err("VMM not initialized");
         }
         let mut curr = paddr & !0xFFF;
-        let end = (paddr + size as u64 + 0xFFF) & !0xFFF;
+        let end = (paddr.saturating_add(size as u64).saturating_add(0xFFF)) & !0xFFF;
         while curr < end {
-            map_page(pml4, curr, curr, PAGE_MMIO)?;
+            map_page(pml4, curr, curr, flags)?;
             curr += PAGE_SIZE as u64;
         }
         Ok(())

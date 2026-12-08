@@ -1,5 +1,7 @@
 # Purple OS / Aegis64 .apapplication Bundle Specification
 
+The freestanding Rust VLC frontend now produces a native ELF with the shared GUI linker script. An ELF still needs an authorized publisher signature and deployment before the kernel will launch it as an application.
+
 **Status:** System-installed GUI bundles launch through the [GUI runtime ABI](PURPLE_GUI_ABI.md). User-profile installation and the additional capability classes in this format remain reserved for future runtime support.
 
 ## 1. File format

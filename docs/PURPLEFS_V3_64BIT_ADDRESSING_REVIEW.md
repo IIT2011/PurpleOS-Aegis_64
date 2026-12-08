@@ -1,5 +1,7 @@
 # PurpleFS v3 64-Bit Addressing Architecture Review & Verification Report (Final Pass)
 
+This is a design and verification review for a proposed format. Current desktop and GPU bring-up use PurpleFS v2.
+
 **Document:** `docs/PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md`  
 **Classification:** Technical Architecture Review & Verification Report (Planning Only)  
 **Target Repository:** `<repository-root>`

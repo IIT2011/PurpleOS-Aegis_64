@@ -1,0 +1,83 @@
+5fe611f20ac99544701e5d8edad0c23d6800b0bbecfb4440a158b3f4588ac9e0  ARCHITECTURE.md
+2c42694bf9fe334d52f6632c678e1b40efad98bf2f9cbccdcf9d60175413439b  Apps Sources/Purple Files/README.md
+a6569c7f4ea2b253ac441a1cd0518c41deb8669257486d14b9d7d694cd0ff991  Apps Sources/Terminal/README.md
+64f960408edd5d7e4319fd2b49ab241e4c46a3caad3237db99a8220ded3e0b0a  Apps Sources/VLC/README.md
+6e58242face2f641bcd7ac6d38397ae3c9f10fafb51363997d71ef9ed41bcc58  Apps Sources/purple-settings/README.md
+587b03a4d78b87b1a9687ce73805233e17ba54e3f8d4b1f2ee1785a232832336  Journals/06-12-2026 - Dock App Launcher, Purple Files CSD & Inter Font, and Signed Trust Verification.md
+0d3181eb5decc66f4081d8ea1e8e5aa421611b8410d42239ab086404c9f0fbc0  Journals/06-12-2026 - USB HID Keyboard, Scrollback, Native Topbar & Purple Settings.md
+d748973b2e967f7b02ba93d44172acd546779e31e9066492019f7b9738732a75  Journals/16-11-2026 - Complete Migration to Pure Rust Bare-Metal Architecture.md
+db4083c9dec3a1e0157cd1e04edcfd1d9a9ec455a82bc02726a6794498840230  Journals/16-11-2026 - Kernel Multi-Core TSS, MMIO Caching, Fast Video, and AegisDetect Integrity Verification.md
+02e3d1f29ab58d5716fe4be064ad528cf003ea7b1496a80557241455815c318f  Journals/16-11-2026 - Linux Reference Driver Analysis and APDRV Rust Subsystem Deployment.md
+b3cce423d01377a2023eaff0d3850c3d7c9f90f6fd2991e0d2557b4d793f692b  Journals/16-11-2026 - Purge of Stale Configs, Installers, and Obsolete Code.md
+38089be96cd732e24d5b2127484624ce681cb13f6ab6d3272a9f26d987188733  Journals/16-11-2026 - Removal of Desktop and Kernel Verification.md
+8751c8b4df9991f5122337f2fdf17b11997c9a4116bd249c02785857e158f8d4  Journals/17-11-2026 - Complete POSIX.1-2024 Kernel Implementation, Hardening, and Conformance Overhaul.md
+2ff127a6f3db75bf87cc8470ed022183a655465a814d914a5d6716b070bc08b9  Journals/17-11-2026 - Comprehensive Codebase Audit, 18 Flaw Remediation, Multi-Core Concurrency, and Zero-Hardcoding Verification.md
+10caa07d20743dd42c3418a8c26e5b428c5ed3f19e0acb7e4084b769ef602b8b  Journals/17-11-2026 - Comprehensive Kernel Vulnerability Elimination, Zero-Hardcoding & POSIX Hardening Audit.md
+68ac2dbd97ccc480e666223df194b14d42e3611fff6ce3ab8dce15079cf753ce  Journals/17-11-2026 - Directory Structure Standardization and Core Application Separation.md
+afc8da72751ba47e04607b9d62f4f0f6df3a637c9ec81c5d25a5b168488ce4e1  Journals/17-11-2026 - Dynamic Networking, Zero Hardcoded Values, GUI Typematic Filtering & APPL v3.0.md
+3432578ead845bb9a51127054106db1f07915669e4bfdf31af75efdee9b902d2  Journals/17-11-2026 - Synchronization with Remote Subsystems (POSIX 2024, TCP-IP, VFS, Storage Hierarchy, Shell 2.5).md
+6450b286c842688688ed2cfabf16ae2e8ac2b42d81e85e9c801a079ed96c08fe  Journals/17-11-2026- 14-08-13 IST.md
+f1614daee1de0a329d8f2af6fb5bea9f093ba181a49d50024c29435146c7506a  Journals/17-11-2026- 17-29-00 IST.md
+301c218a3441f5a04c6a2169b75b739c1215f41864b07b9a132ea276228f1940  Journals/17-11-2026- 17-55-00 IST.md
+40a426a39b5922bffbd52f05e73165a5b78c9d8679fc676b0ef62a5172424392  Journals/17-11-2026- 18-35-00 IST.md
+b73f2345104658185e2a2d4c058bf7af929676e8b91d7a6e27efae575e994254  Journals/17-11-2026- 19-10-00 IST.md
+6450b286c842688688ed2cfabf16ae2e8ac2b42d81e85e9c801a079ed96c08fe  Journals/17/11/2026- 14-08-13 IST.md
+f1614daee1de0a329d8f2af6fb5bea9f093ba181a49d50024c29435146c7506a  Journals/17/11/2026- 17-29-00 IST.md
+301c218a3441f5a04c6a2169b75b739c1215f41864b07b9a132ea276228f1940  Journals/17/11/2026- 17-55-00 IST.md
+6030bcd324bcd0c166237057b44839ebf68a51fca83824c99b911f099c3602b4  Journals/17/11/2026- 18-35-00 IST.md
+686e1355f16cbe7e30c05cc5a3178cca073fef0992ab03731248df9a8238cbdf  Journals/18-11-2026 - Asymmetric RSA-2048 Digital Signature Enforcement and Unforgeable Creator Root of Trust.md
+f85aadf0e67d136cb1f0a2c96dad9ab9a505a293dca2c424983973c9d74d6a5b  Journals/18-11-2026 - Central AegisDetect Signature Verification Engine, 256-Bit Hardware Root of Trust, and Isolated Creator Key.md
+1f21716b160fc454dd5bab2db9b7e9d3a0dcac36ee4f19ee03d1ce1064289989  Journals/18-11-2026 - Clean-Room 3D GPU Driver Nomenclature and Licensing Disclaimers (igd, radeongd, nvgd).md
+a738822a26f84699d4bd618c9b0ede51957d03bc0b4a345ac42bcc345d19be22  Journals/18-11-2026 - Comprehensive 5-Pass Kernel Codebase Audit, Zero-Flaw Remediation, and Hardware Integrity Verification.md
+d62a580184940cb867e7df709998bece180dec492d9a7ff7489d9658e4584893  Journals/18-11-2026 - Comprehensive CLI Engine Overhaul, Advanced Readline UX, Pipelines, In-Terminal Editor, and QoL Subsystem.md
+01698cf943df1e3f60261571a09a0152dc8bf92034e3381f348e203db2572fe4  Journals/18-11-2026 - Comprehensive Zero-Flaw Remediation, Full Storage Hardening, POSIX Overflow Prevention, and Multi-Core Synchronization.md
+9d4b6946ecad2426620880330859670283e2106182eece23ba2753c9905cff23  Journals/18-11-2026 - Direct Native Compositor Boot Architecture, Display-Serial Decoupling, and CUI Preservation.md
+4e9e62950ecc9a10b5c62d327423f32e7c05ba79926632497b3154f24612d124  Journals/18-11-2026 - Elimination of Flaws, Hardcoded Items, and Security Vulnerabilities in PurpleOS Native ABI.md
+82d783f844def6c7828e740ca88a8a189677a81fd88ce01a1ada6277081e4521  Journals/18-11-2026 - Hierarchical VFS Namespace Overhaul and Canonical System Directory Navigation.md
+544e3b0aa638d59c6d52b0d8ced989b099f457bf3b71b98f6999a1c6459086ae  Journals/18-11-2026 - Injection of 68 Native PurpleOS First-Class System Calls for High-Performance Heavy-Load Applications.md
+59c952f43a2f6e71ef4f0a3b354886a5d4d0de423df397b0946efdb1991f2bf5  Journals/18-11-2026 - Integration of Unified Filesystem Category (filesystems.apdrv) and PurpleDetect Driver Registry.md
+15a099562aa7512511225a824611619016a53546f68cff5e04b318ec89d96837  Journals/18-11-2026 - Migration of Shell Commands to Centralized Cryptographic Database (System-CLI-cmd.dtbase) with SHA-256 Authentication.md
+8b1df98ae61259f56d5f81d66ffdde1d817a71a0172cfe5176c17d6ad8685e80  Journals/18-11-2026 - Modular Bundling of All OS Drivers into Unified Common Categories.md
+fd14bc560976e73d9ebf7906bac9a006386ade6e8aa65462c333b4c99841f609  Journals/18-11-2026 - Native Framebuffer Compositor, Window Server Subsystem, and Resigned OS Hierarchy.md
+b2b4c6df4ae6c04085253079a42fe8b7c4194557a24fbdbc4c7b2b4899d33dbe  Journals/18-11-2026 - Pure Rust Ring 3 Userland Architecture, Privilege Drop, Hardware SYSCALL-SYSRET ABI, and Fault Isolation.md
+64ffebde7224720b6deca75d1513eba0fb5ebc492bfb078713b42fc5b03e8dc9  Journals/18-11-2026 - Purple Desktop UI Concept, Looking Glass Modernization, and Final Specification.md
+1c89c8180d29eb09577c9df538c3caa864137974536edb41620b3ed0ec13cbad  Journals/18-11-2026 - PurpleDetect Hardware-Driven APDRV Bundle Matching and Auto-Loading.md
+1da770022346b91f2ed46f07a1b08f33f41d3f6e41cd61f6703fdc54b2d13a46  Journals/18-11-2026 - PurpleFS On-Disk Directory Inode Allocation, Variable Dirents, and Multi-Boot Persistence Verification.md
+9b7ceb996dadd6f61b2bbad1fc947bf57b64d6a31ba74c95cabc2576c1bc5658  Journals/18-11-2026 - PurpleOS Native Visual Text Editor, Shell Job Control, Themes, Benchmarks, and Clean-Room CLI Engine.md
+824b657336e6502c59aa986d3601bab11910528e485d161abc8f403d75d4f917  Journals/18-11-2026 - Separation of Path Database (path.dtbase) and Cryptographic Creator Signing of cmd.dtbase.md
+203afa22fc4e0ba1f80334ac83f334bbb90d81f15318d8497d69634ad6681afc  Journals/18-11-2026 - Unification of GPU Drivers under gpu.apdrv Category.md
+2de1084e200d6f9447f6446d1b5a0aebbf023426600922a0c6c3ebbd6ec90a91  Journals/19-11-2026 - Desktop Shell Bar Refinement and Removal of Application Sources.md
+a7de2bbc59b8894d8bf393b042fb8dc5b33aea8c53c48e83954be8d2b559b399  Journals/19-11-2026 - Native Purple Desktop UI Implementation in Compositor.md
+853a01bebe3f982248ae90fccdf7ecfd8024562d6d024ffc33ea2469d44e3989  Journals/19-11-2026 - Purple Bar Visual Design and 60Hz Animations.md
+2141eda4a87166349ae29db06b22c62f9dd3cb5e5f283028b0f748d19f6698c0  Journals/19-11-2026 - Stylish Brand Logo, Centered Digital Clock, and Systemwide Vector Icon Integration.md
+c0cf1786a18f98e2247afd0e2886df8026c0508d957694909a1da3be3b307269  Journals/19-11-2026 - Systemwide Inter Vector Font Subsystem and PurpleFS Indirect Storage.md
+ee7118d380dd001c56ced9b6d94c94958aa19c6fe3065f5bab70ccf5346bd712  Journals/20-11-2026 - Native VLC Media Player Port and Syscall Integration.md
+0e9460c2773ac423dc91baaab87ad75d588f89ed28f91bc9e54117f51649cc28  Journals/21-11-2026 - Hardware Video and 2D-3D GPU Acceleration Integration in VLC Architecture.md
+b5f633388bd8e88f99cf6cd79c56bfd4918fcb9b3c2da82c3f95ee0bb0f1b3d6  Journals/21-11-2026 - Official VLC Media Player UI, Logos, and Controls Integration.md
+e2d0954be0efe0fcc0373a4d660ab114b30ec6b7e76fa1c57883089e303ef420  Journals/21-11-2026 - QEMU Intel HDA Audio Driver and VLC Media Player Sound Playback.md
+574110affada268749e8a87695b507381b1c52e75265af8809c2b5a079ed0f4d  Journals/21-11-2026 - macOS Global Application Bar and System Font Implementation.md
+88321bc3cf0bd4dda9d73bcfe20bb39d9d1bcf638ffdee5a105f64c8794fbe33  Journals/22-11-2026 - Compositor Mouse Drag Latch Fix, App Lifecycle Cleanup, and Global Bar Persistence.md
+2edb5c9d194c9b9996d38c1ec09203ef221ff52d9e2331cc06a3b44065ea9732  LICENSE.md
+30f519207cc2e8c38c36b892437b13d11046105c6e65c4515e5101cff596e800  MEMORY_DESIGN.md
+ab5bc51c0b7a8b5b189eabffcb45c9cb103477fb9476e05c0686a9842876d820  README.md
+2b49fa85774fe1c7f72d96169b23312d5604e43340c4e3a2acfb85674f055884  SCHEDULER_DESIGN.md
+4c8e78072f8076dee51bf8f14625f8c5e01e413f0f405e6a78833c0f71a4b680  STATUS.md
+1b63b71e92144ba92c4d49b7d65e035fdb33e5242fd3430a9efd6ef02e963c8c  TESTING.md
+da7933a90f6dd477699c2c21af23dab28f4ee1641a9bd8586688b697bcda8f31  assets/cursors/zen/README.md
+a14a7db2d83c83242c14f5a992591690bfaf2af05a14fda0ecab2984f6082728  docs/AEGISDETECT_BOOT_TRUST.md
+f6499e3200a2b853b1ff88e79c5a906ac6687913302f3f837d8cc982e868b7aa  docs/APAPPLICATION_SPECIFICATION.md
+a3d82bc0824d958e67d0e74641d78ae5cb740c717c1651f3ba397d4035452c7e  docs/APDRV_FORMAT_SPECIFICATION.md
+3c9c1e0d0b5177fc5c480f98ddaedcbe6ff83e2b0cb809058234f5eace769bb7  docs/APEXEC_FORMAT_SPECIFICATION.md
+1e290f2e42795541f2c25be94e15fa5ac1bda0eeb2312e479110ce331dddc773  docs/POSIX_CONFORMANCE_MATRIX.md
+ac105bded408c6471281ed581c073aba2fef7b6f87534bc23bc4ba8a3f400abf  docs/PURPLEFS_DESIGN.md
+2362fe424dfa289a6a2c1e7afb67479ac50a4b0b82a00debd8f9d250ef1bbe34  docs/PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md
+874d841e76488e1aee31a7fa7b02b0845a2eb0215f028eeb3c43a11d8c14e6cc  docs/PURPLE_DESKTOP_IMPLEMENTATION_BLUEPRINT.md
+9079ac914adafecb14ebed5fd6284eadc2e37b183444ecefce14daa24c50aa32  docs/PURPLE_DESKTOP_UI_SPECIFICATION.md
+e0ab3591d4e9f6949d4a2b35681d0bdd4b84128c89b322e7fdebeb88b145e6e8  docs/PURPLE_GUI_ABI.md
+67d1e4b6b950bdb1fe54c3ad5032eb24f9773ceaf2b10eebe6c1a0aa950bc8e7  docs/PURPLE_OS_ARCHITECTURE_DECISIONS.md
+8b8e408245cc1c7fe710c820db88537810b3aebb8de64792158dc72a398932dc  docs/PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md
+b3d42ca094afbb13e39850bfe36334609a64d5ad50f91ff9f2848be0055798f5  docs/PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md
+718d240bfd29e083226a911fdec413206576f75524d84bafccebefc3e2dd103d  docs/PURPLE_OS_DRIVER_SUPPORT_MATRIX.md
+6ed75028177cb0ae75aef15644a9b659032dd483cc74ae003f6444493ee48911  docs/PURPLE_OS_IMPLEMENTATION_ROADMAP.md
+738a7ac38035b5d8bbe030163e1f856d0cc241f3d3efe0b7885c18f373783f72  docs/PURPLE_OS_IMPLEMENTATION_STATUS.md
+55e1bb14afe8411f4c9c30c9b7ef86578c84e9776289895e208343950d4d0434  Journals/08-12-2026 - Intel GPU Bring-Up and Native Applications.md

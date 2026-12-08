@@ -20,7 +20,7 @@ const MAX_TABS: usize = 8;
 
 const MAX_W: usize = 1240;
 const MAX_H: usize = 740;
-const HISTORY: usize = 256;
+const HISTORY: usize = 512;
 const COLS: usize = MAX_W / 3;
 const INPUT: usize = 240;
 const COMMAND_HISTORY: usize = 16;
@@ -134,7 +134,7 @@ impl Transcript {
 
     fn set_scroll_from_y(&mut self, y: usize, height: usize) {
         let track_top = TRANSCRIPT_TOP;
-        let track_h = body_rows(height).saturating_mul(ROW_HEIGHT).max(ROW_HEIGHT);
+        let track_h = body_rows(height).saturating_sub(1).saturating_mul(ROW_HEIGHT).max(ROW_HEIGHT);
         let max = self.max_scroll(height);
         if max == 0 {
             self.scroll = 0;
@@ -253,6 +253,8 @@ fn body_rows(height: usize) -> usize {
 
 static mut PIXELS: [u32; MAX_W * MAX_H] = [0; MAX_W * MAX_H];
 static mut TRANSCRIPTS: [Transcript; MAX_TABS] = [const { Transcript::new() }; MAX_TABS];
+static mut OUTPUT_BUF: [u8; OUTPUT] = [0; OUTPUT];
+static mut CLIPBOARD_BUF: [u8; CLIPBOARD] = [0; CLIPBOARD];
 
 #[derive(Clone, Copy)]
 struct Line {
@@ -360,6 +362,8 @@ enum Escape {
     Delete,
     PageUp,
     PageDown,
+    ShiftPrefix,
+    ShiftSemi,
 }
 
 impl Escape {
@@ -374,6 +378,20 @@ impl Escape {
                 *self = Self::Bracket;
                 None
             }
+            (Self::Bracket, b'1') => {
+                *self = Self::ShiftPrefix;
+                None
+            }
+            (Self::ShiftPrefix, b';') => {
+                *self = Self::ShiftSemi;
+                None
+            }
+            (Self::ShiftSemi, b'2' | b'5') => {
+                *self = Self::ShiftSemi;
+                None
+            }
+            (Self::ShiftSemi, b'A') => Some(130),
+            (Self::ShiftSemi, b'B') => Some(131),
             (Self::Bracket, b'3') => {
                 *self = Self::Delete;
                 None
@@ -433,21 +451,45 @@ impl Frame<'_> {
             return;
         }
         let edge = edge.min(self.width);
+        let cr = (color >> 16) & 0xFF;
+        let cg = (color >> 8) & 0xFF;
+        let cb = color & 0xFF;
+        let rgb = color & 0x00FF_FFFF;
         let mut pen = x * SUBPIXELS;
         for &byte in text {
+            if byte == 0 {
+                break;
+            }
             let glyph = self.font.glyph(byte);
             if pen + glyph.advance > edge * SUBPIXELS {
                 break;
             }
             let left = (pen + SUBPIXELS / 2) / SUBPIXELS;
             for (row, coverage) in glyph.coverage.iter().enumerate() {
+                let row_off = (y + row) * self.width;
                 for (column, &alpha) in coverage.iter().enumerate() {
                     let px = left as isize + Glyph::x_offset(column);
                     if alpha == 0 || px < x as isize || px >= edge as isize {
                         continue;
                     }
-                    let pixel = &mut self.pixels[(y + row) * self.width + px as usize];
-                    *pixel = (u32::from(alpha) << 24) | (color & 0x00FF_FFFF);
+                    let pixel = &mut self.pixels[row_off + px as usize];
+                    let sa = u32::from(alpha);
+                    let dst = *pixel;
+                    if sa == 255 || dst == 0 {
+                        *pixel = (sa << 24) | rgb;
+                    } else {
+                        let da = (dst >> 24) & 0xFF;
+                        let inv = 255 - sa;
+                        let aa = da * inv + 127;
+                        let out_a = sa + ((aa + 1 + (aa >> 8)) >> 8);
+                        let w_src = sa * 255;
+                        let w_dst = da * inv;
+                        let denom = out_a * 255;
+                        let r = (cr * w_src + ((dst >> 16) & 0xFF) * w_dst + denom / 2) / denom;
+                        let g = (cg * w_src + ((dst >> 8) & 0xFF) * w_dst + denom / 2) / denom;
+                        let b = (cb * w_src + (dst & 0xFF) * w_dst + denom / 2) / denom;
+                        *pixel = (out_a << 24) | (r << 16) | (g << 8) | b;
+                    }
                 }
             }
             pen += glyph.advance;
@@ -591,25 +633,18 @@ fn pane(
     }
     let max_scroll = transcript.max_scroll(frame.height);
     if max_scroll > 0 && edge > left + 16 {
-        let track_x = edge.saturating_sub(7);
-        let track_h = body_rows(frame.height).saturating_mul(ROW_HEIGHT).max(24);
-        frame.rect_alpha(track_x, TRANSCRIPT_TOP, 5, track_h, 0x55221833);
+        let track_x = edge.saturating_sub(8);
+        let track_h = body_rows(frame.height).saturating_sub(1).saturating_mul(ROW_HEIGHT).max(24);
+        frame.rect_alpha(track_x, TRANSCRIPT_TOP, 6, track_h, 0x60221833);
         let total = transcript.text_count().max(1);
-        let vis = body_rows(frame.height).max(1);
-        let thumb_h = ((vis * track_h) / total).clamp(18, track_h);
+        let vis = body_rows(frame.height).saturating_sub(1).max(1);
+        let thumb_h = ((vis * track_h) / total).clamp(20, track_h);
         let thumb_y = TRANSCRIPT_TOP
             + ((max_scroll - transcript.scroll.min(max_scroll)) * track_h.saturating_sub(thumb_h))
                 / max_scroll.max(1);
-        frame.rect_alpha(track_x, thumb_y, 5, thumb_h, 0xD0C084FC);
+        frame.rect_alpha(track_x, thumb_y, 6, thumb_h, 0xE0C084FC);
     }
     if transcript.scroll != 0 {
-        frame.text(
-            left,
-            frame.height.saturating_sub(ROW_HEIGHT + 5),
-            b"Scrollback  /  Wheel or PgDn",
-            palette.muted,
-            edge,
-        );
         return;
     }
     if let Some(line) = input {
@@ -661,6 +696,7 @@ fn close_tab(index:usize, terminal:&mut Terminal, tabs:&mut [Transcript;MAX_TABS
     if terminal.tab_count<2 {terminal.split=false;}
 }
 
+#[inline(never)]
 fn run_command(tab: usize, width: usize, height: usize, terminal: &Terminal, tabs: &mut [Transcript;MAX_TABS], inputs: &mut [Input;MAX_TABS], prompt: &mut Prompt, output: &mut [u8], font: &Inter) {
     let input=&mut inputs[tab];
     if input.line.len==0 {return;}
@@ -691,6 +727,7 @@ fn run_command(tab: usize, width: usize, height: usize, terminal: &Terminal, tab
     let _=height;
 }
 
+#[inline(never)]
 fn draw(
     frame: &mut Frame<'_>,
     terminal: &Terminal,
@@ -751,7 +788,12 @@ fn draw(
         let rule_y = height - ROW_HEIGHT - 6;
         frame.rect_alpha(INSET, rule_y, edge.saturating_sub(INSET), 1, 0x506D5A82);
         let status_y = height - ROW_HEIGHT - 2;
-        frame.text(INSET + 2, status_y, b"AegisShell  /  Ready", p.muted, edge);
+        let status_text: &[u8] = if tabs[terminal.tab].scroll != 0 {
+            b"Scrollback  /  Wheel, PgUp/PgDn, Shift+Arrows, or type to resume"
+        } else {
+            b"AegisShell  /  Ready"
+        };
+        frame.text(INSET + 2, status_y, status_text, if tabs[terminal.tab].scroll != 0 { p.accent } else { p.muted }, edge);
         let meta = b"Inter  /  UTF-8";
         let meta_width = frame.font.measure(meta).div_ceil(SUBPIXELS);
         frame.text(edge.saturating_sub(meta_width), status_y, meta, p.muted, edge);
@@ -795,9 +837,9 @@ pub extern "C" fn purple_terminal_main() -> ! {
     };
     let inputs = unsafe { &mut *(&raw mut INPUTS) };
     let mut escape = Escape::None;
-    let mut output = [0u8; OUTPUT];
+    let output = unsafe { &mut *(&raw mut OUTPUT_BUF) };
     let mut prompt = Prompt::new();
-    let mut clipboard = [0u8; CLIPBOARD];
+    let clipboard = unsafe { &mut *(&raw mut CLIPBOARD_BUF) };
     let mut clipboard_len = 0;
     let mut selecting = false;
     let mut dragging_scroll = false;
@@ -947,28 +989,54 @@ pub extern "C" fn purple_terminal_main() -> ! {
                     }
                     match key {
                         b'\r' | b'\n' if input.line.len > 0 => {
-                            run_command(terminal.tab,width,height,&terminal,tabs,inputs,&mut prompt,&mut output,font);
+                            run_command(terminal.tab,width,height,&terminal,tabs,inputs,&mut prompt,output,font);
                         }
-                        1 => input.line.cursor = 0,
-                        2 => input.line.cursor = input.line.cursor.saturating_sub(1),
+                        1 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line.cursor = 0;
+                        }
+                        2 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line.cursor = input.line.cursor.saturating_sub(1);
+                        }
                         3 => {
-                            if let Some(length) = tabs[terminal.tab].copy_selection(&mut clipboard)
+                            if let Some(length) = tabs[terminal.tab].copy_selection(clipboard)
                             {
                                 clipboard_len = length;
                             }
                         }
-                        4 => input.line.delete(),
-                        5 => input.line.cursor = input.line.len,
-                        6 => input.line.cursor = (input.line.cursor + 1).min(input.line.len),
+                        4 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line.delete();
+                        }
+                        5 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line.cursor = input.line.len;
+                        }
+                        6 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line.cursor = (input.line.cursor + 1).min(input.line.len);
+                        }
                         8 | 127 if input.line.cursor > 0 => {
+                            tabs[terminal.tab].scroll = 0;
                             input.line.cursor -= 1;
                             input.line.delete();
                         }
                         12 => clear_transcript(&mut tabs[terminal.tab]),
-                        14 => input.recall(false),
-                        16 => input.recall(true),
-                        21 => input.line = Line::EMPTY,
+                        14 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.recall(false);
+                        }
+                        16 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.recall(true);
+                        }
+                        21 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line = Line::EMPTY;
+                        }
                         22 => {
+                            tabs[terminal.tab].scroll = 0;
                             for &byte in &clipboard[..clipboard_len] {
                                 input.line.insert(if byte.is_ascii_graphic() {
                                     byte
@@ -979,7 +1047,12 @@ pub extern "C" fn purple_terminal_main() -> ! {
                         }
                         128 => tabs[terminal.tab].page(true, height),
                         129 => tabs[terminal.tab].page(false, height),
-                        32..=126 => input.line.insert(key),
+                        130 => tabs[terminal.tab].scroll_lines(3, height),
+                        131 => tabs[terminal.tab].scroll_lines(-3, height),
+                        32..=126 => {
+                            tabs[terminal.tab].scroll = 0;
+                            input.line.insert(key);
+                        }
                         _ => (),
                     }
                     dirty = true;

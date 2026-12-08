@@ -1,5 +1,7 @@
 # Purple OS Architecture Decisions
 
+The native desktop retains a software rendering path while Intel and AMD hardware backends are developed. GPU category packaging and a verified render queue are separate concerns.
+
 ## Decision record
 1. Repository branch used for this audit: `Aegis_Purple`
 2. Base commit used for evidence: `409c0cd00a7a074d50f2b8e0838aff466145e017`
