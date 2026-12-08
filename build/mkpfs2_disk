@@ -160,7 +160,7 @@ def format_purplefs_v2(total_blocks, label, files):
     return data
 
 def build_gpt_disk(disk_path, total_disk_sectors=2097152, signing_key=None, applications_dir=None,
-                   https_roots=None, account_profile=None): # 1024 MiB
+                   https_roots=None, account_profile=None, kernel=None, kernel_signature=None): # 1024 MiB
     os.makedirs(os.path.dirname(os.path.abspath(disk_path)), exist_ok=True)
     
     # Files to seed into PurpleFS
@@ -295,6 +295,19 @@ Library = libcompositor.a
                 ipath = os.path.join(icon_dir, icon_f)
                 files[f"System/Resources/Icons/{icon_f}"] = open(ipath, "rb").read()
 
+    if (kernel is None) != (kernel_signature is None):
+        raise ValueError("Supply both the kernel ELF and its signature metadata")
+    if kernel is not None:
+        from pathlib import Path
+        kernel_bytes = Path(kernel).read_bytes()
+        signature_bytes = Path(kernel_signature).read_bytes()
+        if not 64 <= len(kernel_bytes) <= 64 * 1024 * 1024 or kernel_bytes[:4] != b"\x7fELF":
+            raise ValueError("Invalid kernel ELF")
+        if len(signature_bytes) != 264:
+            raise ValueError("Kernel signature metadata must be 264 bytes")
+        files["System/Kernel/kernel.elf"] = kernel_bytes
+        files["System/Kernel/kernel.sig"] = signature_bytes
+
     if applications_dir:
         from pathlib import Path
         application_sources = Path(applications_dir)
@@ -417,6 +430,9 @@ if __name__ == "__main__":
     parser.add_argument("--applications-dir", help="stage an existing signed application policy and bundles")
     parser.add_argument("--https-roots", help="stage an approved CA bundle and its AegisDetect .sig sidecar")
     parser.add_argument("--account-profile", help="configure and sign a local account profile")
+    parser.add_argument("--kernel", help="stage the kernel ELF at /System/Kernel/kernel.elf")
+    parser.add_argument("--kernel-signature", help="stage the metadata produced by build_aegis_efi.py")
     args = parser.parse_args()
     build_gpt_disk(args.output_image, signing_key=args.signing_key, applications_dir=args.applications_dir,
-                   https_roots=args.https_roots, account_profile=args.account_profile)
+                   https_roots=args.https_roots, account_profile=args.account_profile,
+                   kernel=args.kernel, kernel_signature=args.kernel_signature)

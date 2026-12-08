@@ -15,13 +15,16 @@
 
 ## 1. Test & Build Commands
 
+Guest tests need the packaged UEFI disk. Older scripts that start QEMU with
+`-kernel` require migration to this boot path.
+
 | Verification Target | Command | Expected Outcome |
 | :--- | :--- | :--- |
 | **Cargo Check** | `cargo check --target x86_64-unknown-none` | Exit code 0, 0 compilation errors. |
 | **Kernel Build** | `cargo build --target x86_64-unknown-none` | Produces `target/x86_64-unknown-none/debug/aegis64`. |
-| **Multiboot ELF Bootstrap** | `rust-objcopy -O elf32-i386 target/x86_64-unknown-none/debug/aegis64 target/kernel.elf` | Generates 32-bit ELF wrapper with magic `0x1BADB002`. |
-| **APDRV Package Build** | `python scripts/build_apdrv.py` | Generates 17 verified `.apdrv` modules with machine code & PCI tables. |
-| **QEMU Multi-Core Boot** | `qemu-system-x86_64 -kernel target/kernel.elf -serial stdio -m 256M -smp 4` | Boots 4 SMP cores, initializes drivers, passes AegisDetect (12/12), reaches shell. |
+| **Native UEFI Loader** | `rustc --edition=2021 --target x86_64-unknown-uefi -C panic=abort -o target/Aegisx64.efi boot/uefi/main.rs` | Produces the loader, separately from the kernel. |
+| **APDRV Package Build** | `python scripts/build_apdrv.py` | Generates unsigned fixtures. Supply `--signing-key` to produce packages the kernel can authenticate. |
+| **QEMU Multi-Core Boot** | `make run-headless` with `UEFI_CODE`, `UEFI_VARS`, and a disk from the [boot trust guide](docs/AEGISDETECT_BOOT_TRUST.md) | AegisX64 verifies the kernel on PurpleFS, then the guest starts its CPUs and reaches the shell. |
 
 ---
 
@@ -30,8 +33,32 @@
 Once booted into AegisShell, the following automated kernel commands verify hardware subsystems:
 
 * `smptest`: Verifies atomic synchronization and concurrency across all 4 CPU cores simultaneously.
-* `gpu3d`: Verifies 3D hardware command submission pipeline for Intel RCS, AMD PM4, or NVIDIA Nouveau pushbuffers.
-* `aegisdetect`: Verifies SHA-256 cryptographic hashes for 12 system components under $W \oplus X$ memory protection.
+* `gpu3d`: Reports the current graphics acceleration and queue status.
+* `aegisdetect`: Reports the disk integrity checks for the configured component list.
 * `lsmod`: Confirms loaded APDRV v3 kernel modules with memory region access permissions.
 * `devices`: Inspects peripheral discovery via PurpleDetect.
-* `lspci`: Enumerate PCI devices and verify BAR configuration.
+* `lspci`: Lists PCI function addresses, device names where known, and raw IDs.
+
+## 3. Boot and device regression checks
+
+- Boot a signed development image with 3 or 5 vCPUs. Check the discovered and
+  online CPU counts, the PCI inventory, the PurpleFS mount, and the shell prompt.
+- Boot isolated copies of the development image with the kernel file missing or
+  with an invalid kernel signature. Expect a loader error before the kernel starts.
+- For the command database check, use a development image with a valid kernel
+  signature and omit `/System/CLI/cmd.dtbase` from the system volume. Expect
+  PurpleFS to mount and AegisDetect to halt before the shell.
+- Copy a file larger than 4 KiB to `/tmp`. Expect a size error and verify any
+  existing destination is intact. A file exactly 4 KiB should copy successfully.
+
+To verify APDRV source logging and hardware matching with the development image:
+
+```sh
+python scripts/test_qemu_hardware_driver_matching.py \
+  --firmware-code /path/to/OVMF_CODE.fd \
+  --firmware-vars /path/to/OVMF_VARS.fd \
+  --disk build/aegis64-uefi.img
+```
+
+The test boots once with standard hardware and once with Intel HDA and xHCI
+attached. It checks APDRV package results and the running modules from `lsmod`.

@@ -1,6 +1,6 @@
 # Purple OS / Aegis64 — Full System Architecture and Bootable SATA Image Architecture Plan (Final Pass)
 
-This document describes a proposed image. Current development builds use the PurpleFS v2 disk and either Multiboot QEMU startup or the development UEFI loader. See [boot trust](AEGISDETECT_BOOT_TRUST.md) for the protected image workflow.
+This document records the earlier image proposal. The implemented boot path uses AegisX64 on the EFI System Partition and a signed kernel under `/System/Kernel` on PurpleFS v2. Use the [boot trust guide](AEGISDETECT_BOOT_TRUST.md) for current image instructions.
 
 **Document:** `docs/PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md`  
 **Classification:** Engineering Architecture & Staged Implementation Plan (Planning Only)  

@@ -24,56 +24,70 @@ Verifies:
     - Confirms lsmod contains both 'audio' and 'usb' in RUNNING state!
 """
 
+import argparse
+import shutil
 import subprocess
 import tempfile
-import os
-import sys
+from pathlib import Path
 import time
 
-def run_session(desc, extra_qemu_args, expected_checks, unexpected_checks):
+def run_session(config, desc, extra_qemu_args, expected_checks, unexpected_checks):
     print(f"\n=== Running {desc} ===")
     with tempfile.TemporaryDirectory() as tmpdir:
-        disk_path = os.path.join(tmpdir, "match_test.img")
-        mkpfs_bin = os.path.join("build", "mkpfs2_disk")
-        subprocess.check_call([sys.executable, mkpfs_bin, disk_path])
-
+        vars_path = Path(tmpdir) / "vars.fd"
+        shutil.copyfile(config.firmware_vars, vars_path)
         qemu_cmd = [
             "qemu-system-x86_64",
-            "-kernel", "target/kernel.elf",
+            "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={config.firmware_code}",
+            "-drive", f"if=pflash,unit=1,format=raw,file={vars_path}",
+            "-drive", f"file={config.disk},format=raw,index=0,media=disk",
+            "-snapshot",
             "-serial", "stdio",
             "-display", "none",
-            "-m", "256M",
+            "-monitor", "none",
+            "-m", "512M",
             "-smp", "4",
-            "-drive", f"file={disk_path},format=raw,index=0,media=disk",
-            "-no-reboot"
+            "-no-reboot",
         ] + extra_qemu_args
 
-        proc = subprocess.Popen(
-            qemu_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
+        log_path = Path(tmpdir) / "serial.log"
+        with log_path.open("w") as log:
+            proc = subprocess.Popen(
+                qemu_cmd,
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            prompt = "aegis64@purple:~$ "
 
-        stdout_data = ""
-        try:
-            time.sleep(2.0)
-            proc.stdin.write("lsmod\n")
-            proc.stdin.flush()
-            time.sleep(0.4)
-            proc.stdin.write("devices\n")
-            proc.stdin.flush()
-            time.sleep(0.4)
-            proc.stdin.write("poweroff\n")
-            proc.stdin.flush()
+            def wait_for_prompt(count):
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline:
+                    if log_path.read_text(errors="replace").count(prompt) >= count:
+                        return True
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                return False
 
-            stdout_data, _ = proc.communicate(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout_data, _ = proc.communicate()
-
-        all_ok = True
+            try:
+                all_ok = wait_for_prompt(1)
+                if all_ok:
+                    proc.stdin.write("lsmod\n")
+                    proc.stdin.flush()
+                    all_ok = wait_for_prompt(2)
+                if not all_ok:
+                    print("[FAIL] Timed out waiting for the shell or lsmod to finish")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        stdout_data = log_path.read_text(errors="replace")
         print("--- Verifying Required Patterns ---")
         for label, pattern in expected_checks:
             if pattern in stdout_data:
@@ -93,22 +107,30 @@ def run_session(desc, extra_qemu_args, expected_checks, unexpected_checks):
         return all_ok, stdout_data
 
 def main():
+    parser = argparse.ArgumentParser(description="Check APDRV matching in a development UEFI disk")
+    parser.add_argument("--firmware-code", type=Path, required=True)
+    parser.add_argument("--firmware-vars", type=Path, required=True)
+    parser.add_argument("--disk", type=Path, default=Path("build/aegis64-uefi.img"))
+    config = parser.parse_args()
+    for path in (config.firmware_code, config.firmware_vars, config.disk):
+        if not path.is_file():
+            parser.error(f"file not found: {path}")
     print("=================================================================")
     print("  PURPLEDETECT HARDWARE-DRIVEN APDRV DRIVER MATCHING TEST SUITE  ")
     print("=================================================================")
 
     # Session 1: Standard Hardware (No audio, no USB controller attached)
     s1_expected = [
-        ("Core CPU Loaded", "PurpleDetect: Matched hardware for 'cpu.apdrv'"),
-        ("Core RAM Loaded", "PurpleDetect: Matched hardware for 'ram.apdrv'"),
-        ("Core Filesystems Loaded", "PurpleDetect: Matched hardware for 'filesystems.apdrv'"),
-        ("Storage Driver Matched", "PurpleDetect: Matched hardware for 'storage.apdrv'"),
-        ("Input Driver Matched", "PurpleDetect: Matched hardware for 'input.apdrv'"),
-        ("GPU Driver Matched", "PurpleDetect: Matched hardware for 'gpu.apdrv'"),
-        ("Network Driver Matched", "PurpleDetect: Matched hardware for 'network.apdrv'"),
-        ("Audio Driver Skipped", "PurpleDetect: No matching hardware detected for 'audio.apdrv'"),
-        ("USB Driver Skipped", "PurpleDetect: No matching hardware detected for 'usb.apdrv'"),
-        ("Driver Load Summary", "PurpleDetect: Hardware-driven driver load complete: 7 loaded, 2 skipped"),
+        ("Core CPU Loaded", "APDRV: loaded module cpu from kernel-embedded:build/drivers_apdrv/cpu.apdrv"),
+        ("Core RAM Loaded", "APDRV: loaded module ram from kernel-embedded:build/drivers_apdrv/ram.apdrv"),
+        ("Core Filesystems Loaded", "APDRV: loaded module filesystems from kernel-embedded:build/drivers_apdrv/filesystems.apdrv"),
+        ("Storage Driver Matched", "APDRV: loaded module storage from kernel-embedded:build/drivers_apdrv/storage.apdrv"),
+        ("Input Driver Matched", "APDRV: loaded module input from kernel-embedded:build/drivers_apdrv/input.apdrv"),
+        ("GPU Driver Matched", "APDRV: loaded module gpu from kernel-embedded:build/drivers_apdrv/gpu.apdrv"),
+        ("Network Driver Matched", "APDRV: loaded module network from kernel-embedded:build/drivers_apdrv/network.apdrv"),
+        ("Audio Driver Skipped", "APDRV: skipped kernel-embedded:build/drivers_apdrv/audio.apdrv (no matching AUDIO hardware)"),
+        ("USB Driver Skipped", "APDRV: skipped kernel-embedded:build/drivers_apdrv/usb.apdrv (no matching BUS hardware)"),
+        ("Driver Load Summary", "APDRV: boot packages: 7 loaded, 2 skipped, 0 failed"),
         ("LSMOD Has Storage", "storage                         RUNNING"),
         ("LSMOD Has Network", "network                         RUNNING"),
         ("LSMOD Has GPU", "gpu                             RUNNING"),
@@ -118,7 +140,7 @@ def main():
         ("Audio NOT in LSMOD", "audio                           RUNNING"),
         ("USB NOT in LSMOD", "usb                             RUNNING"),
     ]
-    s1_ok, _ = run_session("Session 1: Standard Hardware (Audio/USB Absent)", [], s1_expected, s1_unexpected)
+    s1_ok, _ = run_session(config, "Session 1: Standard Hardware (Audio/USB Absent)", [], s1_expected, s1_unexpected)
 
     # Session 2: Attached Audio (Intel HDA) & USB (xHCI) Controller
     s2_extra = [
@@ -127,18 +149,18 @@ def main():
         "-device", "qemu-xhci"
     ]
     s2_expected = [
-        ("Storage Driver Matched", "PurpleDetect: Matched hardware for 'storage.apdrv'"),
-        ("Audio Driver Matched", "PurpleDetect: Matched hardware for 'audio.apdrv'"),
-        ("USB Driver Matched", "PurpleDetect: Matched hardware for 'usb.apdrv'"),
-        ("Driver Load Summary (9 loaded, 0 skipped)", "PurpleDetect: Hardware-driven driver load complete: 9 loaded, 0 skipped"),
+        ("Storage Driver Matched", "APDRV: loaded module storage from kernel-embedded:build/drivers_apdrv/storage.apdrv"),
+        ("Audio Driver Matched", "APDRV: loaded module audio from kernel-embedded:build/drivers_apdrv/audio.apdrv"),
+        ("USB Driver Matched", "APDRV: loaded module usb from kernel-embedded:build/drivers_apdrv/usb.apdrv"),
+        ("Driver Load Summary (9 loaded, 0 skipped)", "APDRV: boot packages: 9 loaded, 0 skipped, 0 failed"),
         ("LSMOD Has Audio", "audio                           RUNNING"),
         ("LSMOD Has USB", "usb                             RUNNING"),
     ]
     s2_unexpected = [
-        ("No Skipped Audio Message", "No matching hardware detected for 'audio.apdrv'"),
-        ("No Skipped USB Message", "No matching hardware detected for 'usb.apdrv'"),
+        ("No Skipped Audio Message", "APDRV: skipped kernel-embedded:build/drivers_apdrv/audio.apdrv"),
+        ("No Skipped USB Message", "APDRV: skipped kernel-embedded:build/drivers_apdrv/usb.apdrv"),
     ]
-    s2_ok, _ = run_session("Session 2: Attached Hardware (Intel HDA & xHCI USB Present)", s2_extra, s2_expected, s2_unexpected)
+    s2_ok, _ = run_session(config, "Session 2: Attached Hardware (Intel HDA & xHCI USB Present)", s2_extra, s2_expected, s2_unexpected)
 
     if s1_ok and s2_ok:
         print("\n>>> ALL PURPLEDETECT HARDWARE MATCHING TESTS PASSED (100%)! <<<")
@@ -148,4 +170,4 @@ def main():
         return 1
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

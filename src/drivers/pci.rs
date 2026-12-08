@@ -24,6 +24,76 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
+    pub fn vendor_name(&self) -> &'static str {
+        match self.vendor_id {
+            0x1002 => "AMD",
+            0x10de => "NVIDIA",
+            0x10ec => "Realtek",
+            0x1234 | 0x1b36 => "QEMU",
+            0x8086 => "Intel",
+            _ => "",
+        }
+    }
+
+    pub fn model_name(&self) -> &'static str {
+        match (self.vendor_id, self.device_id) {
+            (0x8086, 0x100e) => "82540EM Gigabit Ethernet",
+            (0x8086, 0x1237) => "440FX Host Bridge",
+            (0x8086, 0x2668) => "ICH6 High Definition Audio",
+            (0x8086, 0x2918) => "ICH9 LPC Bridge",
+            (0x8086, 0x2922) => "ICH9 SATA AHCI Controller",
+            (0x8086, 0x2930) => "ICH9 SMBus Controller",
+            (0x8086, 0x29c0) => "Q35 Host Bridge",
+            (0x8086, 0x46a6) => "Alder Lake-P Iris Xe Graphics",
+            (0x8086, 0x7000) => "PIIX3 PCI-to-ISA Bridge",
+            (0x8086, 0x7010) => "PIIX3 IDE Controller",
+            (0x8086, 0x7113) => "PIIX4 ACPI Controller",
+            (0x10ec, 0x8139) => "RTL8139 Fast Ethernet",
+            (0x1234, 0x1111) => "Standard VGA (Bochs VBE)",
+            (0x1b36, 0x000d) => "xHCI USB Controller",
+            _ => self.class_name(),
+        }
+    }
+
+    fn class_name(&self) -> &'static str {
+        match (self.class_id, self.subclass_id, self.prog_if) {
+            (0x01, 0x01, _) => "IDE Controller",
+            (0x01, 0x06, 0x01) => "SATA AHCI Controller",
+            (0x01, 0x08, 0x02) => "NVMe Controller",
+            (0x01, _, _) => "Mass Storage Controller",
+            (0x02, 0x00, _) => "Ethernet Controller",
+            (0x02, _, _) => "Network Controller",
+            (0x03, 0x00, _) => "VGA Controller",
+            (0x03, _, _) => "Display Controller",
+            (0x04, 0x03, _) => "High Definition Audio",
+            (0x04, _, _) => "Multimedia Controller",
+            (0x06, 0x00, _) => "Host Bridge",
+            (0x06, 0x01, _) => "ISA Bridge",
+            (0x06, 0x04, _) => "PCI Bridge",
+            (0x06, _, _) => "Bridge Device",
+            (0x0c, 0x03, 0x30) => "xHCI USB Controller",
+            (0x0c, 0x03, _) => "USB Controller",
+            (0x0c, 0x05, _) => "SMBus Controller",
+            (0x0c, _, _) => "Serial Bus Controller",
+            _ => "PCI Device",
+        }
+    }
+
+    pub fn print_inventory_line(&self) {
+        let vendor = self.vendor_name();
+        crate::kprintln!(
+            "  {:02x}:{:02x}.{}  {}{}{} [{:04x}:{:04x}]",
+            self.bus,
+            self.slot,
+            self.func,
+            vendor,
+            if vendor.is_empty() { "" } else { " " },
+            self.model_name(),
+            self.vendor_id,
+            self.device_id
+        );
+    }
+
     /// Returns the full 64-bit physical address for memory BAR `index` (`0..=5`),
     /// combining BAR[index + 1] when the BAR encodes a 64-bit MMIO type (`0x04`).
     pub fn bar_addr_64(&self, index: usize) -> u64 {
@@ -138,41 +208,30 @@ pub fn init() {
                 let reg3c = read_config_u32(bus, slot, func, 0x3C);
                 let irq_line = (reg3c & 0xFF) as u8;
 
+                let detected = PciDevice {
+                    bus,
+                    slot,
+                    func,
+                    vendor_id: vendor,
+                    device_id: device,
+                    class_id,
+                    subclass_id,
+                    prog_if,
+                    bar0,
+                    bar1,
+                    bar2,
+                    bar3,
+                    bar4,
+                    bar5,
+                    irq_line,
+                };
                 if state.count < state.devices.len() {
                     let idx = state.count;
-                    state.devices[idx] = PciDevice {
-                        bus,
-                        slot,
-                        func,
-                        vendor_id: vendor,
-                        device_id: device,
-                        class_id,
-                        subclass_id,
-                        prog_if,
-                        bar0,
-                        bar1,
-                        bar2,
-                        bar3,
-                        bar4,
-                        bar5,
-                        irq_line,
-                    };
+                    state.devices[idx] = detected;
                     state.count += 1;
                 }
 
-                crate::drivers::serial::print("  [");
-                crate::drivers::serial::print_u64(bus as u64);
-                crate::drivers::serial::print(":");
-                crate::drivers::serial::print_u64(slot as u64);
-                crate::drivers::serial::print("] Device ");
-                crate::drivers::serial::print_hex(vendor as u64);
-                crate::drivers::serial::print(":");
-                crate::drivers::serial::print_hex(device as u64);
-                crate::drivers::serial::print(" (Class=");
-                crate::drivers::serial::print_hex(class_id as u64);
-                crate::drivers::serial::print(", Sub=");
-                crate::drivers::serial::print_hex(subclass_id as u64);
-                crate::drivers::serial::println(")");
+                detected.print_inventory_line();
             }
         }
     }

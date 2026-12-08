@@ -29,7 +29,7 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 +--------------------------------------------------------------------------+
 |   AegisSched_64 (Preemptive Multi-Core Scheduler, 4 Priority Tiers)       |
 +--------------------------------------------------------------------------+
-|   SMP Engine (4/4 Cores Online, ACPI MADT Enumeration, APIC IPIs)        |
+|   SMP Engine (ACPI MADT Enumeration, APIC IPIs)        |
 +--------------------------------------------------------------------------+
 |   VMM (4-Level Paging, CR0.WP, W^X)  |  PMM (Dual-Bitmap Frame Allocator)|
 +--------------------------------------------------------------------------+
@@ -40,9 +40,9 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 ### Key Subsystems
 
 - **Pure Bare-Metal Rust:** Built entirely in Rust 2021 Edition for `x86_64-unknown-none` with custom memory allocators, interrupt service routines, and hardware drivers.
-- **Physical Memory Management (PMM):** Dual 128 KiB bitmap allocator managing 4 GiB of physical address space in 4 KiB frames with Multiboot memory map parsing and reserved hardware regions.
+- **Physical Memory Management (PMM):** Dual 128 KiB bitmap allocator managing 4 GiB of physical address space in 4 KiB frames with UEFI memory map parsing and reserved hardware regions.
 - **Virtual Memory Management (VMM):** 4-level paging (`PML4`, `PDPT`, `PD`, `PT`) supporting 2 MiB huge page splitting, canonical address validation, and strict $W \oplus X$ (Write XOR Execute) memory protection with supervisor `CR0.WP` enforcement.
-- **Symmetric Multiprocessing (SMP):** ACPI MADT topology discovery, real-mode AP trampoline bootstrap (`smp_trampoline.s`), INIT/SIPI inter-processor interrupts, and per-CPU runqueues across 4 concurrent cores.
+- **Symmetric Multiprocessing (SMP):** ACPI MADT topology discovery, real-mode AP trampoline bootstrap (`smp_trampoline.s`), INIT/SIPI inter-processor interrupts, and per-CPU runqueues, verified with 3, 4, and 5 QEMU vCPUs.
 - **Preemptive Multi-Core Scheduler (AegisSched_64):** four priority tiers (`IDLE`, `LOW`, `NORMAL`, `HIGH`), per-CPU task queues, time-slice quantums driven by 100 Hz Local APIC timer ticks, and hardware context switching.
 - **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. Manifest coverage is limited to the entries defined in `src/security/aegis_detect.rs`.
 - **Native Filesystem (PurpleFS v2):** GPT-backed volumes with 4096-byte blocks, directory entries, direct-block writes, and reads through singly indirect blocks. PurpleFS v3 is a design in progress and has no mount support.
@@ -53,6 +53,10 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 ## 2. Authentic Hardware Drivers & 3D Acceleration
 
 The kernel implements native hardware drivers in Rust. Linux drivers and hardware documentation serve as implementation references.
+
+Boot and `lspci` show bus, slot, function, a device name when known, and the
+raw PCI IDs. The APDRV boot log shows which package provided each loaded module.
+See [Testing](TESTING.md) for the matching test.
 
 ### Network Controllers
 - **Intel 82540EM Gigabit Ethernet (`src/drivers/e1000.rs`):** Full MMIO register map (`CTRL`, `STATUS`, `EERD`, `RCTL`, `TCTL`, `TIPG`), EEPROM MAC address reading via `EERD`, and coherent DMA ring buffers (32 RX / 32 TX descriptors).
@@ -95,40 +99,26 @@ The native driver package format (**APDRV v3**) packages kernel extensions into 
 ### Prerequisites
 - **Rust Toolchain:** Stable or Nightly with `x86_64-unknown-none` target:
   ```bash
-  rustup target add x86_64-unknown-none
+  rustup target add x86_64-unknown-none x86_64-unknown-uefi
   cargo install cargo-binutils
   rustup component add llvm-tools-preview
   ```
 - **QEMU Emulator:** `qemu-system-x86_64`
 - **Python 3.10+** (for APDRV module packaging scripts)
 
-### Build Kernel
-```bash
-# Compile pure Rust kernel binary
-cargo build --target x86_64-unknown-none
+### Build and boot
 
-# Generate Multiboot-compliant 32-bit ELF bootstrap image
-rust-objcopy -O elf32-i386 target/x86_64-unknown-none/debug/aegis64 target/kernel.elf
-
-# Build APDRV test packages with the trusted signing key
-python scripts/build_apdrv.py build/drivers_apdrv --signing-key /path/to/trusted-private-key.pem
-```
-
-### Launch in QEMU
-```bash
-# 4 vCPUs, 256 MiB RAM, serial console on stdio
-qemu-system-x86_64 -kernel target/kernel.elf -serial stdio -vga std -m 256M -smp 4 \
-  -drive file=build/disk.img,format=raw,index=0,media=disk -snapshot
-```
+Build the kernel for `x86_64-unknown-none`, then follow the
+[boot trust guide](docs/AEGISDETECT_BOOT_TRUST.md) to sign the kernel, stage it
+under `/System/Kernel`, and package the UEFI disk. Attach that disk to a QEMU
+machine with x86-64 UEFI firmware. The firmware starts AegisX64 from the EFI
+System Partition, and AegisX64 reads and verifies the kernel on PurpleFS.
 
 Purple Desktop starts automatically when the kernel finds an active framebuffer.
 The Purple Bar and Purple Dock render over the wallpaper, and AegisShell stays
-available over serial. Dock icons provide hover and click feedback for the shell
-design. To include the font files and filesystem diagnostics, generate and attach
-a disk with `python build/mkpfs2_disk build/purple_gpt.img` and
-`-drive file=build/purple_gpt.img,format=raw,index=0,media=disk`.
-The desktop uses compiled Inter Regular and Bold glyph coverage from the bundled
-font files. Regenerate the coverage with `python scripts/generate_inter_font.py`.
+available over serial. The system disk builder stages the bundled fonts on
+PurpleFS. The desktop uses compiled Inter Regular and Bold glyph coverage.
+Regenerate the coverage with `python scripts/generate_inter_font.py`.
 
 ---
 
@@ -143,7 +133,7 @@ Storage devices in Aegis64 are decoupled from generic `/dev` character devices a
 | `/usb`, `/sdxc`, `/sdhc` | Removable storage | USB mass storage and SD block I/O are unavailable |
 | `/dev` | Non-Storage Devices | Character & pseudo devices (`null`, `zero`, `console`) |
 | `/proc` | Introspection | Virtual procfs (`version`, `meminfo`, `uptime`, `cpuinfo`, `tasks`) |
-| `/tmp` | Volatile Storage | In-memory RAM disk (TmpFS) |
+| `/tmp` | Volatile Storage | In-memory TmpFS with a 4 KiB per-file limit |
 | `/` | Root Storage | Mounted PurpleFS v2 volume from GPT partition |
 
 AHCI and NVMe support logical blocks of 512 to 4096 bytes. GPT and PurpleFS v2 currently require 512-byte logical blocks. Storage paths expose read-only sector-zero inspection. Writes to raw device paths are rejected to protect partition metadata; persistent file writes are available only through the mounted filesystem.
