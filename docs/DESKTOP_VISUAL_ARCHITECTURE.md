@@ -102,6 +102,8 @@ profile-aware preference loading. The app catalog continues to enforce the
 existing signed-bundle trust policy. See
 [Desktop feature foundations](DESKTOP_FEATURE_FOUNDATIONS.md) and the
 [Purple GUI ABI](PURPLE_GUI_ABI.md) for service and application boundaries.
+The icon and font sources used by the shell are listed in
+[Third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Work remaining
 

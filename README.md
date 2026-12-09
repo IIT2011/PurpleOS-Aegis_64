@@ -141,6 +141,12 @@ the current session. The desktop is rendered by the software compositor; the
 visual features do not require 3D acceleration. Hardware 3D and several device
 drivers remain in bring-up, and the OS remains under active development.
 
+Third-party source trees and assets are acknowledged in
+[Third-party notices](THIRD_PARTY_NOTICES.md), including Tabler, Lucide, Inter,
+Noto Sans, the Zen cursor artwork, and the official VLC icon. PurpleOS code,
+desktop design, shell icon masks, and generated app artwork are project-authored
+except where a notice identifies otherwise.
+
 ---
 
 ## 5. Dedicated Storage Hierarchy & VFS Namespace
@@ -228,3 +234,5 @@ Aegis64 contains a Rust POSIX compatibility layer for future applications. The k
 ## 8. License
 
 This project is licensed under the Aegis64/PurpleOS License (APPL) v3.0 - see the [LICENSE.md](LICENSE.md) file for details.
+Third-party assets retain their own licenses; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
