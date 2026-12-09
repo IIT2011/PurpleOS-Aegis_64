@@ -50,8 +50,8 @@ not a durable history of closed applications.
   tints and small workspace-specific star clusters. Main receives no overlay.
   These effects are rendered over whichever wallpaper is selected; they do
   not replace or rewrite the wallpaper file.
-- **Workspace chips and ambient clock:** compact colored chips identify the
-  active desktop; the top-bar clock is shown in a softly emphasized glass pill.
+- **Workspace chips, ambient clock & live indicators:** compact colored chips identify the
+  active desktop; the top-bar clock renders a solid `HH:MM` colon in a softly emphasized glass pill alongside dynamic battery/AC and audio volume indicators, and shutdown/restart actions render a 16-frame animated transition.
 - **Window focus:** the focused window gets a thin accent outline; inactive
   windows use quieter borders.
 - **Light and dark palettes:** Lavender Light and Amethyst Dark change shell

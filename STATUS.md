@@ -2,6 +2,9 @@
 
 ## December 9, 2026 update
 
+- **Desktop UX, shortcuts & lock fixes:** Normalized `Ctrl+<letter>` control codes in `src/kernel/desktop_services.rs` so `Ctrl+Alt+L` lock and `Ctrl+Alt+O/N/V/F/S` shortcuts trigger reliably; added a session-only lock fallback in `src/kernel/desktop_lock.rs` when `.cred` is absent on read-only media; fixed screenshot path formatting in `src/kernel/screenshot.rs` to stay within PurpleFS v2's 55-byte path limit; fixed the top-bar clock colon (`HH:MM`), `Detail` / `PowerProfile` / `Notifications` / `Clipboard` / `PowerError` panel layouts, dynamic battery & volume indicators, and a 16-frame shutdown/restart transition animation in `src/compositor/desktop.rs` and `src/compositor/mod.rs`.
+- **Clean-room drivers:** Added `src/drivers/battery.rs` (ACPI EC `0x62`/`0x66` power-source status), `probe_bcs0_ring` in `src/drivers/intel_gpu.rs` + `HARDWARE_3D_READY` wiring in `src/drivers/gpu_accel.rs` (Gen12 `BCS0` `0x22000` ring execution probe; physical `8086:46a6` hardware verification still pending), and USB Mass Storage Bulk-Only Transport / SCSI CDB primitives in `src/drivers/storage/usb.rs` (active xHCI endpoint binding still pending hardware testing).
+- **Tooling & QEMU verification:** Updated `scripts/purpleos-aegis64` and `scripts/build_aegis_efi.py` with workspace creator key fallbacks (`.purpleos-keys/`, `keys/`) and single-prompt OpenSSL passphrase probing; fixed `scripts/test_qemu_posix.py` (`vars_image`, `firmware/uefi/OVMF_*.4m.fd` auto-detection, `-snapshot`, unbuffered stdout) with 12/12 POSIX checks passing; ignored `/Reference/` and `.purpleos-keys/` in `.gitignore`.
 - The desktop visual pass now includes Obsidian Minimal and Aurora Amethyst
   treatments, lavender light/amethyst dark palettes, workspace chips and
   wallpaper accents, focused-window edges, optional clock/memory widget,
