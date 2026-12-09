@@ -142,14 +142,25 @@ pub fn init() {
         crate::security::aegis_detect::halt_boot("desktop lock credential storage unavailable");
     };
     if !exists {
-        match configure(INITIAL_PIN) {
-            Ok(()) => {
-                STATE.lock().locked = true;
-                crate::drivers::serial::println(
-                    "Desktop login initialized with temporary PIN 1234; change it in Settings",
-                );
+        if crate::kernel::storage::is_read_write() {
+            match configure(INITIAL_PIN) {
+                Ok(()) => {
+                    STATE.lock().locked = true;
+                    crate::drivers::serial::println(
+                        "Desktop login initialized with temporary PIN 1234; change it in Settings",
+                    );
+                }
+                Err(error) => crate::security::aegis_detect::halt_boot(error),
             }
-            Err(error) => crate::security::aegis_detect::halt_boot(error),
+        } else {
+            match init_session_only(INITIAL_PIN) {
+                Ok(()) => {
+                    crate::drivers::serial::println(
+                        "Desktop login initialized with session-only temporary PIN 1234 (storage is read-only)",
+                    );
+                }
+                Err(error) => crate::security::aegis_detect::halt_boot(error),
+            }
         }
         return;
     }
@@ -167,7 +178,7 @@ pub fn init() {
     state.locked = true;
 }
 
-pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
+fn set_state(pin: &[u8], persist_to_disk: bool) -> Result<(), &'static str> {
     if !(4..=12).contains(&pin.len()) || !pin.iter().all(u8::is_ascii_digit) {
         return Err("PIN must contain 4 to 12 digits");
     }
@@ -175,7 +186,9 @@ pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
     let mut salt = [0; 16];
     random_salt(&mut salt)?;
     let digest = derive(pin, &salt);
-    persist(account.uid, pin.len(), &salt, &digest)?;
+    if persist_to_disk {
+        persist(account.uid, pin.len(), &salt, &digest)?;
+    }
     let mut state = STATE.lock();
     state.digest = digest;
     state.salt = salt;
@@ -184,7 +197,18 @@ pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
     state.input_len = 0;
     state.failures = 0;
     state.blocked_until = 0;
+    if !persist_to_disk {
+        state.locked = true;
+    }
     Ok(())
+}
+
+fn init_session_only(pin: &[u8]) -> Result<(), &'static str> {
+    set_state(pin, false)
+}
+
+pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
+    set_state(pin, true)
 }
 
 pub fn lock() -> bool {

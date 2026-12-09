@@ -20,6 +20,7 @@ def main():
     vars_image = args.ovmf_vars
     if code is None or vars_image is None:
         pairs = [
+            (Path("firmware/uefi/OVMF_CODE.4m.fd"), Path("firmware/uefi/OVMF_VARS.4m.fd")),
             (Path("/usr/share/OVMF/OVMF_CODE.fd"), Path("/usr/share/OVMF/OVMF_VARS.fd")),
             (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
             (Path("/usr/share/OVMF/x64/OVMF_CODE.fd"), Path("/usr/share/OVMF/x64/OVMF_VARS.fd")),
@@ -38,13 +39,14 @@ def main():
     print("=== Launching UEFI QEMU to Validate Aegis64 POSIX.1-2024 ===")
     temp = tempfile.TemporaryDirectory(prefix="purpleos-posix-")
     vars_copy = Path(temp.name) / "OVMF_VARS.fd"
-    shutil.copyfile(args.ovmf_vars, vars_copy)
+    shutil.copyfile(vars_image, vars_copy)
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35",
         "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,unit=1,format=raw,file={vars_copy}",
         "-drive", f"file={args.disk},format=raw,index=0,media=disk",
+        "-snapshot",
         "-serial", "stdio",
         "-display", "none",
         "-m", "256M",
@@ -64,8 +66,8 @@ def main():
 
     captured_chunks = []
     def read_stdout():
-        for line in iter(proc.stdout.readline, ''):
-            captured_chunks.append(line)
+        for ch in iter(lambda: proc.stdout.read(1), ''):
+            captured_chunks.append(ch)
     t = threading.Thread(target=read_stdout, daemon=True)
     t.start()
 

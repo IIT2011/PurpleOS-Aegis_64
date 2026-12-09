@@ -481,7 +481,6 @@ fn render_purple_bar(
     clock_buf[len] = b' ';
     len += 1;
 
-    let colon_idx = len + 2;
     clock_buf[len] = b'0' + (time.hour / 10) % 10;
     len += 1;
     clock_buf[len] = b'0' + (time.hour % 10);
@@ -508,63 +507,64 @@ fn render_purple_bar(
         if light { 0x389944DD } else { 0x409C60E8 },
     );
 
-    let blink = (anim_tick / (ANIMATION_HZ / 2)) % 2 != 0;
-    if blink && !full_text.is_empty() && colon_idx < full_text.len() {
-        let prefix = &full_text[..colon_idx];
-        let colon_end = font::text_width(&full_text[..colon_idx + 1], FontWeight::Regular);
-        target.draw_text(
-            clock_x as usize,
-            text_y,
-            prefix,
-            if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
-            0,
-            true,
-        );
-        target.draw_text(
-            clock_x as usize + colon_end,
-            text_y,
-            &full_text[colon_idx + 1..],
-            if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
-            0,
-            true,
-        );
-    } else {
-        target.draw_text(
-            clock_x as usize,
-            text_y,
-            full_text,
-            if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
-            0,
-            true,
-        );
-    }
+    target.draw_text(
+        clock_x as usize,
+        text_y,
+        full_text,
+        if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
+        0,
+        true,
+    );
 
     right_x -= 22;
     shell_icon(target, ShellIcon::Chevron, right_x, 5, 18, COLOR_TEXT_MUTED);
     right_x -= 30;
     let bat_y = (BAR_HEIGHT as i32 - 10) / 2;
+    let power = crate::drivers::battery::status();
     for by in 0..10 {
         for bx in 0..20 {
             let is_border = by == 0 || by == 9 || bx == 0 || bx == 19;
-            let is_fill = bx >= 2 && bx <= 16 && by >= 2 && by <= 7;
             if is_border {
-                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, 0xA0E2E8F0);
-            } else if is_fill {
-                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, 0xE034D399);
+                let border_col = if power.present { 0xA0E2E8F0 } else { 0x709CA3AF };
+                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, border_col);
+            } else if power.present && by >= 2 && by <= 7 && bx >= 2 {
+                let fill_cols = ((power.percent as i32).clamp(0, 100) * 15 / 100).max(1);
+                if bx < 2 + fill_cols {
+                    let fill_col = if power.charging {
+                        0xE038BDF8
+                    } else if power.percent <= 20 {
+                        0xE0F59E0B
+                    } else {
+                        0xE034D399
+                    };
+                    target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, fill_col);
+                }
+            } else if !power.present && by >= 3 && by <= 6 && (bx == 6 || bx == 12) {
+                // AC mains plug prongs when no battery is present
+                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, 0xD034D399);
             }
         }
     }
     for ny in 3..7 {
-        target.blend_pixel((right_x + 20) as usize, (bat_y + ny) as usize, 0xA0E2E8F0);
+        target.blend_pixel(
+            (right_x + 20) as usize,
+            (bat_y + ny) as usize,
+            if power.present { 0xA0E2E8F0 } else { 0x709CA3AF },
+        );
     }
     right_x -= 24;
     let icon_y = (BAR_HEIGHT as i32 - 16) / 2;
+    let vol_col = if crate::drivers::audio::get_volume() == 0 {
+        COLOR_TEXT_MUTED
+    } else {
+        COLOR_TEXT_PRIMARY
+    };
     super::icons::render_icon_mask(
         target,
         right_x,
         icon_y,
         &super::icons::ICON_VOLUME_FULL,
-        COLOR_TEXT_PRIMARY,
+        vol_col,
     );
     right_x -= 24;
     let wifi_col = if network_ready() {
@@ -1140,10 +1140,10 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         Panel::Overview => (360, 326),
         Panel::TaskManager => (360, 326),
         Panel::Notifications | Panel::Clipboard => (360, 326),
-        Panel::Detail(_) => (342, 174),
+        Panel::Detail(_) => (376, 200),
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {
             let w = 340;
-            let h = 196;
+            let h = 212;
             return if width >= w && height >= h {
                 Rect::new(((width - w) / 2) as i32, ((height - h) / 2) as i32, w, h)
             } else {
@@ -1772,11 +1772,24 @@ pub fn render_panel(
                         );
                         let active = crate::kernel::preferences::power_profile() as usize == index;
                         tile(target, button, hovered(button), if active { accent } else { 0xFF312342 });
-                        text(target, button.x + 6, button.y + 8, label, COLOR_TEXT_PRIMARY, active);
+                        let weight = if active {
+                            crate::drivers::font::FontWeight::Bold
+                        } else {
+                            crate::drivers::font::FontWeight::Regular
+                        };
+                        let label_w = font::text_width(label, weight) as i32;
+                        text(
+                            target,
+                            button.x + (button.w as i32 - label_w) / 2,
+                            button.y + 7,
+                            label,
+                            COLOR_TEXT_PRIMARY,
+                            active,
+                        );
                     }
                     target.draw_text_styled(
                         x as usize,
-                        (y + 96) as usize,
+                        (y + 98) as usize,
                         if crate::kernel::cpu_power::available() {
                             "Hardware policy may be firmware limited"
                         } else {
@@ -1926,11 +1939,13 @@ pub fn render_panel(
         }
         Panel::Notifications => {
             text(target, x, y, "Notifications", COLOR_TEXT_PRIMARY, true);
+            let hint = "Backspace dismisses";
+            let hint_w = font::text_width(hint, FontWeight::Regular) as i32;
             text(
                 target,
-                area.right() - 126,
+                area.right() - 16 - hint_w,
                 y,
-                "Backspace dismisses latest",
+                hint,
                 COLOR_TEXT_MUTED,
                 false,
             );
@@ -1973,11 +1988,13 @@ pub fn render_panel(
         }
         Panel::Clipboard => {
             text(target, x, y, "Clipboard history", COLOR_TEXT_PRIMARY, true);
+            let hint = "Ctrl+Alt+V";
+            let hint_w = font::text_width(hint, FontWeight::Regular) as i32;
             text(
                 target,
-                area.right() - 122,
+                area.right() - 16 - hint_w,
                 y,
-                "Ctrl+Alt+V",
+                hint,
                 COLOR_TEXT_MUTED,
                 false,
             );
@@ -2011,6 +2028,132 @@ pub fn render_panel(
         }
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {}
     }
+}
+
+/// Full-screen animated shutdown / restart transition overlay.
+pub fn render_power_transition(
+    target: &mut Surface,
+    action: crate::kernel::power::Action,
+    step: usize,
+    total_steps: usize,
+) {
+    if !target.is_valid() || total_steps == 0 {
+        return;
+    }
+    let progress = (step + 1).min(total_steps);
+    let dim_alpha = 0x44 + (progress * 0x8C / total_steps) as u32;
+    let dim_color = (dim_alpha << 24) | 0x05_010B;
+    let total = target.height.saturating_mul(target.stride);
+    unsafe {
+        for i in 0..total {
+            let p = target.pixels.add(i);
+            *p = super::blend::blend_pixels(dim_color, *p);
+        }
+    }
+
+    let w = 420usize.min(target.width.saturating_sub(32));
+    let h = 188usize.min(target.height.saturating_sub(32));
+    let area = Rect::new(
+        ((target.width.saturating_sub(w)) / 2) as i32,
+        ((target.height.saturating_sub(h)) / 2) as i32,
+        w,
+        h,
+    );
+    frost_backdrop(target, area, 20);
+    render_rounded_glass_rect(
+        target,
+        area.x,
+        area.y,
+        area.w,
+        area.h,
+        20,
+        0xEA1B1028,
+        0xC09366DC,
+    );
+
+    let (title, subtitle, icon, icon_col) = match action {
+        crate::kernel::power::Action::Shutdown => (
+            "Shutting down Purple OS...",
+            "Syncing filesystems and powering off",
+            ShellIcon::Power,
+            0xFFFF9C88,
+        ),
+        crate::kernel::power::Action::Restart => (
+            "Restarting Purple OS...",
+            "Syncing filesystems and resetting system",
+            ShellIcon::Restart,
+            0xFF7CF0A8,
+        ),
+    };
+
+    shell_icon(
+        target,
+        icon,
+        area.x + (area.w as i32 - 28) / 2,
+        area.y + 22,
+        28,
+        icon_col,
+    );
+    let title_w = font::text_width(title, FontWeight::Bold) as i32;
+    text(
+        target,
+        area.x + (area.w as i32 - title_w) / 2,
+        area.y + 62,
+        title,
+        COLOR_TEXT_PRIMARY,
+        true,
+    );
+    let sub_w = font::text_width(subtitle, FontWeight::Regular) as i32;
+    text(
+        target,
+        area.x + (area.w as i32 - sub_w) / 2,
+        area.y + 88,
+        subtitle,
+        COLOR_TEXT_MUTED,
+        false,
+    );
+
+    // Rotating 8-dot spinner + smooth progress bar
+    const SPINNER: [(i32, i32); 8] = [
+        (0, -10),
+        (7, -7),
+        (10, 0),
+        (7, 7),
+        (0, 10),
+        (-7, 7),
+        (-10, 0),
+        (-7, -7),
+    ];
+    let sx = area.x + (area.w as i32) / 2;
+    let sy = area.y + 126;
+    for (idx, (dx, dy)) in SPINNER.iter().enumerate() {
+        let dist = (8 + idx - (step % 8)) % 8;
+        let alpha = match dist {
+            0 => 0xFF,
+            1 => 0xC8,
+            2 => 0x90,
+            _ => 0x42,
+        };
+        let dot_col = (alpha << 24) | (icon_col & 0x00FF_FFFF);
+        for oy in -2..=2 {
+            for ox in -2..=2 {
+                if ox * ox + oy * oy <= 4 {
+                    let px = sx + dx + ox;
+                    let py = sy + dy + oy;
+                    if px >= 0 && py >= 0 {
+                        target.blend_pixel(px as usize, py as usize, dot_col);
+                    }
+                }
+            }
+        }
+    }
+
+    let bar_w = w.saturating_sub(64);
+    let bar_x = area.x + 32;
+    let bar_y = area.bottom() - 28;
+    render_rounded_glass_rect(target, bar_x, bar_y, bar_w, 8, 4, 0x702F2344, 0x50A78BFA);
+    let fill_w = (bar_w * progress / total_steps).max(8);
+    render_rounded_glass_rect(target, bar_x, bar_y, fill_w, 8, 4, icon_col, icon_col);
 }
 
 fn clipped_text(

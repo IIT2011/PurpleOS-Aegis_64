@@ -1649,11 +1649,40 @@ pub fn service() {
         }
     }
     if let Some(action) = power {
+        const POWER_ANIM_STEPS: usize = 16;
+        for step in 0..POWER_ANIM_STEPS {
+            {
+                let mut compositor = COMPOSITOR.lock();
+                let engine = &mut *compositor;
+                let screen = Rect::new(0, 0, engine.width, engine.height);
+                engine.cursor.restore(&mut engine.back_buffer);
+                Wallpaper::restore_regions(&mut engine.back_buffer, &[screen]);
+                CompositorPipeline::render_scene(
+                    &mut engine.back_buffer,
+                    &engine.windows,
+                    &mut engine.cursor,
+                    engine.rendered_tick,
+                    &engine.dock,
+                    &engine.dock_lift,
+                    desktop::Panel::Closed,
+                    engine.active_workspace,
+                );
+                desktop::render_power_transition(
+                    &mut engine.back_buffer,
+                    action,
+                    step,
+                    POWER_ANIM_STEPS,
+                );
+                engine.present_frame(&[screen]);
+            }
+            crate::drivers::pit::delay_ms(35);
+        }
         if let Err(reason) = crate::kernel::power::execute(action) {
             crate::drivers::serial::print("Power: request cancelled: ");
             crate::drivers::serial::println(reason);
             let mut compositor = COMPOSITOR.lock();
             compositor.panel = desktop::Panel::PowerError(reason);
+            compositor.mark_scene_dirty();
             compositor.draw(false);
         }
     }

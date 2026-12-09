@@ -1,5 +1,6 @@
 pub mod apic;
 pub mod audio;
+pub mod battery;
 pub mod boot_splash;
 pub mod block_dev;
 pub mod dma;
