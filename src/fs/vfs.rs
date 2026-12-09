@@ -110,10 +110,20 @@ pub static VFS_DIRS: Spinlock<[VfsDir; 32]> = Spinlock::new(
 
 pub fn is_directory(path: &str) -> bool {
     let p = path.trim_start_matches('/').trim_end_matches('/');
+    if crate::kernel::posix::posix_geteuid() != 0
+        && p.starts_with("Users/")
+        && !user_path_belongs_to_current(p)
+    {
+        return false;
+    }
     if p.is_empty() {
         return true;
     }
-    if p == crate::kernel::accounts::local().home(&mut [0; 28]).trim_start_matches('/') {
+    if p == "Users" {
+        return true;
+    }
+    let mut home_buf = [0; 28];
+    if p == crate::kernel::accounts::local().home(&mut home_buf).trim_start_matches('/') {
         return true;
     }
     match p {
@@ -136,12 +146,6 @@ pub fn is_directory(path: &str) -> bool {
         | "System/Resources/Icons"
         | "System/Resources/Wallpapers"
         | "System/Libraries" => return true,
-        "Users"
-        | "Users/aegis"
-        | "Users/aegis/Applications"
-        | "Users/aegis/Desktop"
-        | "Users/aegis/Documents"
-        | "Users/Admin" => return true,
         "Recovery" => return true,
         _ => {}
     }
@@ -171,11 +175,33 @@ pub fn is_directory(path: &str) -> bool {
 }
 
 pub fn mkdir(path: &str) -> Result<(), &'static str> {
-    mkdir_owned(path, 0, 0)
+    mkdir_owned(
+        path,
+        crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16,
+        crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16,
+    )
+}
+
+pub fn touch(path: &str) -> Result<(), &'static str> {
+    check_path_access(path, 2)?;
+    let (mount, sub) = classify_path(path);
+    if mount != VfsMountType::RootPurpleFs { return Err("touch requires a persistent file path"); }
+    if !crate::kernel::storage::is_read_write() { return Err("Filesystem is mounted read-only"); }
+    let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    let gid = crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
+    let mode = if sub.starts_with("Users/") { 0o600 } else { 0o644 };
+    crate::kernel::storage::with_fs(|fs| fs.touch_owned(sub, uid, gid, mode))
+        .ok_or("No persistent filesystem mounted")?.map(|_| ())
 }
 
 pub(crate) fn mkdir_owned(path: &str, uid: u16, gid: u16) -> Result<(), &'static str> {
+    let mode = if path.trim_start_matches('/').starts_with("Users/") { 0o700 } else { 0o755 };
+    mkdir_owned_mode(path, uid, gid, mode)
+}
+
+pub(crate) fn mkdir_owned_mode(path: &str, uid: u16, gid: u16, mode: u16) -> Result<(), &'static str> {
     let p = path.trim_start_matches('/').trim_end_matches('/');
+    check_path_access(p, 3)?;
     if p.is_empty() {
         return Err("Cannot create root directory");
     }
@@ -184,7 +210,7 @@ pub(crate) fn mkdir_owned(path: &str, uid: u16, gid: u16) -> Result<(), &'static
     }
 
     // 1. If persistent storage filesystem is mounted, create persistent directory in PurpleFS on disk!
-    let disk_res = crate::kernel::storage::with_fs(|fs| fs.mkdir_owned(p, uid, gid));
+    let disk_res = crate::kernel::storage::with_fs(|fs| fs.mkdir_owned_mode(p, uid, gid, mode));
 
     match disk_res {
         Some(Ok(_ino)) => {
@@ -244,6 +270,7 @@ pub(crate) fn mkdir_owned(path: &str, uid: u16, gid: u16) -> Result<(), &'static
 
 pub fn rmdir(path: &str) -> Result<(), &'static str> {
     let p = path.trim_start_matches('/').trim_end_matches('/');
+    check_path_access(p, 3)?;
     if p.is_empty() {
         return Err("Cannot remove root directory");
     }
@@ -334,7 +361,76 @@ pub fn classify_path(path: &str) -> (VfsMountType, &str) {
     }
 }
 
+pub fn purplefs_metadata(path: &str) -> Option<crate::fs::purplefs_v2::PurpleFsMetadata> {
+    let (mount, sub) = classify_path(path);
+    if mount != VfsMountType::RootPurpleFs { return None; }
+    crate::kernel::storage::with_fs(|fs| fs.metadata(sub)).flatten()
+}
+
+fn user_path_belongs_to_current(clean: &str) -> bool {
+    let Some(rest) = clean.strip_prefix("Users/") else { return true; };
+    let Some((name, _)) = rest.split_once('/') else {
+        return rest == crate::kernel::accounts::local().name();
+    };
+    name == crate::kernel::accounts::local().name()
+}
+
+fn check_path_access(path: &str, needed: u16) -> Result<(), &'static str> {
+    let clean = path.trim_start_matches('/').trim_end_matches('/');
+    if clean.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err("Path traversal is not permitted");
+    }
+    let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    if uid == 0 { return Ok(()); }
+
+    if clean == "Users" {
+        return if needed & 2 == 0 { Ok(()) } else { Err("Users directory is read-only") };
+    }
+    if clean.starts_with("Users/") && !user_path_belongs_to_current(clean) {
+        return Err("Access to another profile is denied");
+    }
+
+    // A profile home is private as a namespace even when legacy inode modes
+    // were world-readable. This also protects files before mode migration.
+    if clean.starts_with("Users/") {
+        let mut home_buffer = [0; 28];
+        let home = crate::kernel::accounts::local().home(&mut home_buffer);
+        let is_home_tree = clean == home.trim_start_matches('/')
+            || clean.strip_prefix(home.trim_start_matches('/'))
+                .is_some_and(|tail| tail.starts_with('/'));
+        if !is_home_tree { return Err("Access to another profile is denied"); }
+    }
+
+    if clean == "tmp" || clean.starts_with("tmp/") {
+        return if 0o777 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
+    }
+    if matches!(clean, "dev/null" | "dev/zero" | "dev/console") {
+        return if 0o666 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
+    }
+    if ["ssd/", "hdd/", "usb/", "sdxc/", "sdhc/"]
+        .iter().any(|prefix| clean.starts_with(prefix))
+    {
+        return if 0o660 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
+    }
+    let metadata = purplefs_metadata(clean);
+    let mode = if let Some(metadata) = metadata {
+        let mode = metadata.mode;
+        let owner = metadata.uid == uid;
+        let group = metadata.gid == crate::kernel::posix::posix_getegid() as u16;
+        let bits = if owner { (mode >> 6) & 7 } else if group { (mode >> 3) & 7 } else { mode & 7 };
+        if bits & needed != needed { return Err("Filesystem permission denied"); }
+        return Ok(());
+    } else if clean.starts_with("Users/") {
+        0o700
+    } else {
+        0o755
+    };
+    if mode & needed != needed { return Err("Filesystem permission denied"); }
+    Ok(())
+}
+
 pub fn file_size(path: &str) -> Result<usize, &'static str> {
+    check_path_access(path, 4)?;
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::DevFs => {
@@ -402,37 +498,7 @@ pub fn file_size(path: &str) -> Result<usize, &'static str> {
         }
         VfsMountType::RootPurpleFs => {
             let res = crate::kernel::storage::with_fs(|fs| {
-                if let Some(ino) = fs.lookup(sub) {
-                    fs.get_file_size(ino)
-                } else if let Some(slash_pos) = sub.rfind('/') {
-                    let base_name = &sub[slash_pos + 1..];
-                    if let Some(ino) = fs.lookup(base_name) {
-                        fs.get_file_size(ino)
-                    } else {
-                        None
-                    }
-                } else {
-                    let mut found_ino = None;
-                    fs.list_files(|ino, _ftype, _fsize, name| {
-                        if found_ino.is_some() {
-                            return;
-                        }
-                        if name == sub
-                            || (name.ends_with(sub)
-                                && name
-                                    .as_bytes()
-                                    .get(name.len().saturating_sub(sub.len() + 1))
-                                    == Some(&b'/'))
-                        {
-                            found_ino = Some(ino);
-                        }
-                    });
-                    if let Some(ino) = found_ino {
-                        fs.get_file_size(ino)
-                    } else {
-                        None
-                    }
-                }
+                fs.lookup(sub).and_then(|ino| fs.get_file_size(ino))
             });
             match res {
                 Some(Some(len)) => Ok(len),
@@ -447,6 +513,7 @@ pub fn read(path: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
 }
 
 pub fn read_at(path: &str, offset: usize, buf: &mut [u8]) -> Result<usize, &'static str> {
+    check_path_access(path, 4)?;
     if buf.is_empty() {
         return Ok(0);
     }
@@ -495,74 +562,12 @@ pub fn read_at(path: &str, offset: usize, buf: &mut [u8]) -> Result<usize, &'sta
         | VfsMountType::SdhcDev => read_storage_node(path, buf),
         VfsMountType::RootPurpleFs => {
             let res = crate::kernel::storage::with_fs(|fs| {
-                if let Some(ino) = fs.lookup(sub) {
-                    fs.read_file_at(ino, offset, buf)
-                } else if let Some(slash_pos) = sub.rfind('/') {
-                    let base_name = &sub[slash_pos + 1..];
-                    if let Some(ino) = fs.lookup(base_name) {
-                        fs.read_file_at(ino, offset, buf)
-                    } else {
-                        0
-                    }
-                } else {
-                    let mut found_ino = None;
-                    fs.list_files(|ino, _ftype, _fsize, name| {
-                        if found_ino.is_some() {
-                            return;
-                        }
-                        if name == sub
-                            || (name.ends_with(sub)
-                                && name
-                                    .as_bytes()
-                                    .get(name.len().saturating_sub(sub.len() + 1))
-                                    == Some(&b'/'))
-                        {
-                            found_ino = Some(ino);
-                        }
-                    });
-                    if let Some(ino) = found_ino {
-                        fs.read_file_at(ino, offset, buf)
-                    } else {
-                        0
-                    }
-                }
+                fs.lookup(sub).map(|inode| fs.read_file_at(inode, offset, buf))
             });
             match res {
-                Some(len) if len > 0 => Ok(len),
-                Some(_) => {
-                    let exists = crate::kernel::storage::with_fs(|fs| {
-                        if fs.lookup(sub).is_some() {
-                            return true;
-                        }
-                        if let Some(p) = sub.rfind('/') {
-                            if fs.lookup(&sub[p + 1..]).is_some() {
-                                return true;
-                            }
-                        }
-                        let mut found = false;
-                        fs.list_files(|_ino, _ftype, _fsize, name| {
-                            if found {
-                                return;
-                            }
-                            if name == sub
-                                || (name.ends_with(sub)
-                                    && name
-                                        .as_bytes()
-                                        .get(name.len().saturating_sub(sub.len() + 1))
-                                        == Some(&b'/'))
-                            {
-                                found = true;
-                            }
-                        });
-                        found
-                    })
-                    .unwrap_or(false);
-                    if exists {
-                        Ok(0)
-                    } else {
-                        Err("File not found on filesystem")
-                    }
-                }
+                Some(Some(len)) if len > 0 => Ok(len),
+                Some(Some(_)) => Ok(0),
+                Some(None) => Err("File not found on filesystem"),
                 None => Err("No persistent filesystem mounted"),
             }
         }
@@ -574,7 +579,12 @@ pub fn write(path: &str, content: &[u8]) -> Result<usize, &'static str> {
 }
 
 pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'static str> {
+    check_path_access(path, 2)?;
     let (mount, sub) = classify_path(path);
+    if content.is_empty() && mount == VfsMountType::RootPurpleFs {
+        touch(path)?;
+        return Ok(0);
+    }
     match mount {
         VfsMountType::DevFs => write_devfs(sub, content),
         VfsMountType::ProcFs => Err("ProcFS is a read-only virtual filesystem"),
@@ -585,7 +595,9 @@ pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'st
         | VfsMountType::SdxcDev
         | VfsMountType::SdhcDev => write_storage_node(path, content),
         VfsMountType::RootPurpleFs => {
-            let res = crate::kernel::storage::with_fs(|fs| fs.write_file_at(sub, offset, content));
+            let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+            let gid = crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
+            let res = crate::kernel::storage::with_fs(|fs| fs.write_file_at_owned(sub, offset, content, uid, gid));
             match res {
                 Some(Ok(len)) => Ok(len),
                 Some(Err(e)) => Err(e),
@@ -596,6 +608,7 @@ pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'st
 }
 
 pub fn delete(path: &str) -> Result<(), &'static str> {
+    check_path_access(path, 2)?;
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::TmpFs => {
@@ -630,6 +643,45 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
         }
         _ => Err("Cannot delete node on this virtual filesystem"),
     }
+}
+
+/// Copy a regular PurpleFS file after applying the same identity checks as
+/// ordinary VFS reads/writes. The copied inode belongs to the active user.
+pub fn copy_file(src: &str, dst: &str) -> Result<usize, &'static str> {
+    check_path_access(src, 4)?;
+    check_path_access(dst, 2)?;
+    let (src_mount, src_name) = classify_path(src);
+    let (dst_mount, dst_name) = classify_path(dst);
+    if src_mount != VfsMountType::RootPurpleFs || dst_mount != VfsMountType::RootPurpleFs {
+        return Err("Persistent file copy requires PurpleFS paths");
+    }
+    if !crate::kernel::storage::is_read_write() { return Err("Filesystem is mounted read-only"); }
+    let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    let gid = crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
+    crate::kernel::storage::with_fs(|fs| fs.copy_file_owned(src_name, dst_name, uid, gid))
+        .ok_or("No persistent filesystem mounted")?
+}
+
+/// Rename a regular PurpleFS file after checking both source and destination.
+pub fn move_file(src: &str, dst: &str) -> Result<(), &'static str> {
+    check_path_access(src, 6)?;
+    check_path_access(dst, 2)?;
+    let (src_mount, src_name) = classify_path(src);
+    let (dst_mount, dst_name) = classify_path(dst);
+    if src_mount != VfsMountType::RootPurpleFs || dst_mount != VfsMountType::RootPurpleFs {
+        return Err("Persistent file move requires PurpleFS paths");
+    }
+    if !crate::kernel::storage::is_read_write() { return Err("Filesystem is mounted read-only"); }
+    crate::kernel::storage::with_fs(|fs| match fs.move_file(src_name, dst_name) {
+        Ok(()) => Ok(()),
+        Err("New name does not fit the existing directory entry") => {
+            fs.copy_file_owned(src_name, dst_name,
+                crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16,
+                crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16)?;
+            fs.delete_file(src_name)
+        }
+        Err(error) => Err(error),
+    }).ok_or("No persistent filesystem mounted")?
 }
 
 fn read_storage_node(path: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
@@ -1016,6 +1068,7 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
     path: &str,
     mut cb: F,
 ) -> Result<(), &'static str> {
+    check_path_access(path, 5)?;
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::DevFs => {
@@ -1149,13 +1202,11 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                         cb("Wallpapers", 0, true);
                     }
                     "Users" => {
-                        cb("Admin", 0, true);
-                        cb("aegis", 0, true);
-                    }
-                    "Users/aegis" => {
-                        cb("Applications", 0, true);
-                        cb("Desktop", 0, true);
-                        cb("Documents", 0, true);
+                        for index in 0..crate::kernel::accounts::profile_count() {
+                            if let Some(profile) = crate::kernel::accounts::profile(index) {
+                                cb(profile.name(), 0, true);
+                            }
+                        }
                     }
                     "Boot" => {
                         cb("EFI", 0, true);

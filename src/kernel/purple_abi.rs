@@ -820,7 +820,10 @@ pub fn dispatch_native_syscall(
                     if count == 0 || start.checked_add(count).is_none() {
                         return -EINVAL;
                     }
-                    gpu_3d.intel_submit_draw_triangles(count, start).err().unwrap_or(0)
+                    gpu_3d
+                        .intel_submit_draw_triangles(count, start)
+                        .err()
+                        .unwrap_or(0)
                 }
                 // Opcode 2: AMD sequential vertices (a2 = vertex_count).
                 2 => {
@@ -984,7 +987,8 @@ pub fn dispatch_native_syscall(
                 return e;
             }
             let chunk_len = len.min(crate::drivers::audio::HDA_DMA_BUFFER_SIZE);
-            let user_slice = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, chunk_len) };
+            let user_slice =
+                unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, chunk_len) };
             crate::drivers::audio::submit_pcm(user_slice) as i64
         }
 

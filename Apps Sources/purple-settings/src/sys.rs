@@ -38,6 +38,8 @@ pub struct SysTelemetry {
     pub apps_len: usize,
     pub storage_out: [u8; 1024],
     pub storage_len: usize,
+    pub storage_total_blocks: u64,
+    pub storage_free_blocks: u64,
     pub mount_out: [u8; 1024],
     pub mount_len: usize,
     pub cpu_out: [u8; 1024],
@@ -86,6 +88,8 @@ impl SysTelemetry {
             apps_len: 0,
             storage_out: [0; 1024],
             storage_len: 0,
+            storage_total_blocks: 0,
+            storage_free_blocks: 0,
             mount_out: [0; 1024],
             mount_len: 0,
             cpu_out: [0; 1024],
@@ -114,6 +118,10 @@ impl SysTelemetry {
         self.net_len = query_cmd(b"ifconfig", &mut self.net_out, &mut self.last_shell_err);
         self.apps_len = query_cmd(b"ls /System/Applications", &mut self.apps_out, &mut self.last_shell_err);
         self.storage_len = query_cmd(b"df", &mut self.storage_out, &mut self.last_shell_err);
+        self.storage_total_blocks =
+            parse_labeled_u64(&self.storage_out[..self.storage_len], b"Total Blocks:");
+        self.storage_free_blocks =
+            parse_labeled_u64(&self.storage_out[..self.storage_len], b"Free Blocks:");
         self.mount_len = query_cmd(b"mount", &mut self.mount_out, &mut self.last_shell_err);
         self.cpu_len = query_cmd(b"cpuinfo", &mut self.cpu_out, &mut self.last_shell_err);
         self.mem_len = query_cmd(b"mem", &mut self.mem_out, &mut self.last_shell_err);
@@ -235,4 +243,26 @@ fn parse_u32_prefix(bytes: &[u8]) -> Option<(u32, &[u8])> {
     } else {
         Some((val, &bytes[idx..]))
     }
+}
+
+fn parse_labeled_u64(text: &[u8], label: &[u8]) -> u64 {
+    let Some(position) = text.windows(label.len()).position(|window| window == label) else {
+        return 0;
+    };
+    let mut rest = &text[position + label.len()..];
+    while rest.first().is_some_and(u8::is_ascii_whitespace) {
+        rest = &rest[1..];
+    }
+    let mut value = 0u64;
+    let mut digits = 0;
+    for byte in rest {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u64::from(*byte - b'0'));
+        digits += 1;
+    }
+    if digits == 0 { 0 } else { value }
 }

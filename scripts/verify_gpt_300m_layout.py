@@ -213,12 +213,6 @@ def build_300m_gpt_image(image_path: str):
 
     # Format Partition 2 with PurpleFS v2
     files = {
-        "welcome.txt": (
-            "Welcome to Purple OS / Aegis64 Native Filesystem!\n"
-            "Architecture: x86-64 | Kernel: Aegis64\n"
-            "Filesystem: PurpleFS v2 Persistent Storage\n"
-        ),
-        "version.txt": "Aegis64 Kernel v0.4.0 (Stage 4B Safe Kernel Storage Integration)\n",
         "motd": "Purple OS: Correctness, Memory Safety, and Recoverability.\n"
     }
     pfs2_data = format_purplefs_v2(p2_blocks, "PurpleSystem", files)
@@ -310,7 +304,6 @@ def verify_with_qemu(image_path: str):
         "disk status\n",
         "filesystem status\n",
         "list files\n",
-        "peek welcome.txt\n",
         "aegisdetect\n",
         "help\n"
     ]
@@ -338,8 +331,6 @@ def verify_with_qemu(image_path: str):
         ("EFI System Partition Found", "Part 0: 'EFI System Partition' [2048..616447, 614400 sectors] PurpleFS=0"),
         ("PurpleFS v2 Partition Found", "Part 1: 'PurpleFS v2 Data' [616448..1228766, 612319 sectors] PurpleFS=1"),
         ("PurpleFS Mounted", "PurpleFS: Mounted volume 'PurpleSystem'"),
-        ("Seed welcome.txt Verified", "AegisDetect: Component 'welcome.txt' [TRUSTED] (SHA-256 verified, 132 bytes)"),
-        ("Seed version.txt Verified", "AegisDetect: Component 'version.txt' [TRUSTED] (SHA-256 verified, 65 bytes)"),
         ("Seed motd Verified", "AegisDetect: Component 'motd' [TRUSTED] (SHA-256 verified, 59 bytes)")
     ]
 

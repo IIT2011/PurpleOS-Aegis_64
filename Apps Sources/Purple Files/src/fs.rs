@@ -67,15 +67,9 @@ impl ZonePolicy {
 
     pub fn banner_text(self, root_rw: bool) -> &'static [u8] {
         match self {
-            Self::SystemProtected => {
-                b"AegisDetect: Protected OS files are read-only."
-            }
-            Self::KernelVirtual => {
-                b"Kernel VFS: Live introspection / devices are read-only."
-            }
-            Self::RootImmutable => {
-                b"System Root: Top-level OS directories are protected."
-            }
+            Self::SystemProtected => b"AegisDetect: Protected OS files are read-only.",
+            Self::KernelVirtual => b"Kernel VFS: Live introspection / devices are read-only.",
+            Self::RootImmutable => b"System Root: Top-level OS directories are protected.",
             Self::UserHome => {
                 if root_rw {
                     b"User Home (RW): Full file & folder operations enabled."
@@ -83,9 +77,7 @@ impl ZonePolicy {
                     b"Root is read-only: 'mkdir' works here; use /tmp for files."
                 }
             }
-            Self::TempRam => {
-                b"Temp Storage (/tmp): Full read-write file operations enabled."
-            }
+            Self::TempRam => b"Temp Storage (/tmp): Full read-write file operations enabled.",
         }
     }
 }
@@ -278,7 +270,10 @@ pub fn classify_name(name: &[u8], is_dir: bool) -> EntryKind {
     if is_dir {
         return EntryKind::Dir;
     }
-    if ends_with_ci(name, b".apapplication") || ends_with_ci(name, b".elf") || ends_with_ci(name, b".efi") {
+    if ends_with_ci(name, b".apapplication")
+        || ends_with_ci(name, b".elf")
+        || ends_with_ci(name, b".efi")
+    {
         return EntryKind::App;
     }
     if ends_with_ci(name, b".apdrv") {
@@ -542,6 +537,27 @@ pub fn run_shell(cmd: &[u8], out_buf: &mut [u8; 4096]) -> Option<usize> {
     }
 }
 
+pub fn extract_tar(path: &[u8], destination: &[u8]) -> Result<StackStr<96>, StackStr<96>> {
+    let mut command = StackStr::<240>::new();
+    let _ = command.push_str(b"archive extract ");
+    if !push_shell_arg(&mut command, path)
+        || !command.push_byte(b' ')
+        || !push_shell_arg(&mut command, destination)
+    {
+        return Err(StackStr::from_bytes(b"Archive path is too long"));
+    }
+    let mut output = [0; 4096];
+    let Some(length) = run_shell(command.as_bytes(), &mut output) else {
+        return Err(StackStr::from_bytes(b"Archive extraction is unavailable"));
+    };
+    let line = first_line_msg(&output[..length]);
+    if line.as_bytes().starts_with(b"Extracted ") {
+        Ok(line)
+    } else {
+        Err(line)
+    }
+}
+
 fn first_line_msg(bytes: &[u8]) -> StackStr<96> {
     let trimmed = trim_ws(bytes);
     let mut end = 0;
@@ -741,7 +757,8 @@ fn parse_ls_line(line: &[u8]) -> Option<FileEntry> {
     };
     entry.is_dir = is_dir;
     entry.name.set(clean);
-    entry.perms
+    entry
+        .perms
         .set(if is_dir { b"drwxr-xr-x" } else { b"-rw-r--r--" });
     entry.size_label = format_size(0, is_dir);
     entry.kind = classify_name(clean, is_dir);
@@ -779,7 +796,9 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
 pub fn mkdir(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
     let target = join_path(parent, name);
     if !classify_zone(target.as_bytes()).allows_dir_create() {
-        return Err(StackStr::from_bytes(b"Protected path: folders can only be created under /Users/aegis"));
+        return Err(StackStr::from_bytes(
+            b"Protected path: folders can only be created under /Users/aegis",
+        ));
     }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"mkdir ");
@@ -792,7 +811,9 @@ pub fn mkdir(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
 pub fn create_file(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
     let target = join_path(parent, name);
     if classify_zone(target.as_bytes()).is_read_only() {
-        return Err(StackStr::from_bytes(b"Protected system path: file creation blocked"));
+        return Err(StackStr::from_bytes(
+            b"Protected system path: file creation blocked",
+        ));
     }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"touch ");
@@ -804,7 +825,9 @@ pub fn create_file(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
 
 pub fn write_file(path: &[u8], text: &[u8]) -> Result<(), StackStr<96>> {
     if classify_zone(path).is_read_only() {
-        return Err(StackStr::from_bytes(b"Protected system path: write blocked"));
+        return Err(StackStr::from_bytes(
+            b"Protected system path: write blocked",
+        ));
     }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"write ");
@@ -824,7 +847,9 @@ pub fn write_file(path: &[u8], text: &[u8]) -> Result<(), StackStr<96>> {
 
 pub fn rename_or_move(src: &[u8], dst: &[u8]) -> Result<(), StackStr<96>> {
     if classify_zone(src).is_read_only() || classify_zone(dst).is_read_only() {
-        return Err(StackStr::from_bytes(b"Protected system path: move/rename blocked"));
+        return Err(StackStr::from_bytes(
+            b"Protected system path: move/rename blocked",
+        ));
     }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"mv ");
@@ -839,10 +864,17 @@ pub fn copy_item(src: &[u8], dst: &[u8], is_dir: bool) -> Result<(), StackStr<96
         return Err(StackStr::from_bytes(b"Directory copy is not supported"));
     }
     if classify_zone(dst).is_read_only() {
-        return Err(StackStr::from_bytes(b"Protected system destination: paste blocked"));
+        return Err(StackStr::from_bytes(
+            b"Protected system destination: paste blocked",
+        ));
     }
-    if src.starts_with(b"/dev/") || src.starts_with(b"/System/Kernel/") || src.starts_with(b"/Boot/") {
-        return Err(StackStr::from_bytes(b"Protected system source: copy blocked"));
+    if src.starts_with(b"/dev/")
+        || src.starts_with(b"/System/Kernel/")
+        || src.starts_with(b"/Boot/")
+    {
+        return Err(StackStr::from_bytes(
+            b"Protected system source: copy blocked",
+        ));
     }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(b"cp ");
@@ -853,11 +885,10 @@ pub fn copy_item(src: &[u8], dst: &[u8], is_dir: bool) -> Result<(), StackStr<96
 }
 
 pub fn delete_item(path: &[u8], is_dir: bool) -> Result<(), StackStr<96>> {
-    if classify_zone(path).is_read_only()
-        || path == b"/Users/aegis"
-        || path == b"/tmp"
-    {
-        return Err(StackStr::from_bytes(b"Protected system path: deletion blocked"));
+    if classify_zone(path).is_read_only() || path == b"/Users/aegis" || path == b"/tmp" {
+        return Err(StackStr::from_bytes(
+            b"Protected system path: deletion blocked",
+        ));
     }
     let mut cmd = StackStr::<240>::new();
     let _ = cmd.push_str(if is_dir { b"rmdir " } else { b"rm " });

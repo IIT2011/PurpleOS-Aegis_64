@@ -104,13 +104,16 @@ pub struct Window {
     pub is_focused: bool,
     pub is_minimized: bool,
     pub is_maximized: bool,
+    pub snap_state: u8,
     /// Native clients can opt into backdrop blur and per-pixel alpha.
     pub is_glass: bool,
     /// Client draws its own titlebar and window controls.
     pub is_csd: bool,
     pub is_visible: bool,
+    pub workspace: super::workspaces::WorkspaceId,
     pub surface: Surface,
     pub(crate) owner: Option<u32>,
+    pub(crate) app_id: Option<crate::kernel::app_runtime::AppId>,
     pub(crate) events: super::client::ClientEvents,
 
     // Saved geometry for maximize toggle
@@ -144,11 +147,14 @@ impl Window {
             is_focused: true,
             is_minimized: false,
             is_maximized: false,
+            snap_state: 0,
             is_glass: false,
             is_csd: false,
             is_visible: true,
+            workspace: super::workspaces::WorkspaceId::MAIN,
             surface,
             owner: None,
+            app_id: None,
             events: super::client::ClientEvents::new(),
             prev_x: x,
             prev_y: y,
@@ -353,10 +359,13 @@ impl Window {
         render_drop_shadow(dst, tot, SHADOW_MARGIN);
 
         // 2. Window Frame Border
+        let light = crate::kernel::preferences::desktop_light_theme();
+        let minimal = crate::kernel::preferences::desktop_minimal_theme();
+        let accent = crate::kernel::preferences::desktop_accent();
         let border_color = if self.is_focused {
-            COLOR_BORDER_ACTIVE
+            accent
         } else {
-            COLOR_BORDER_INACTIVE
+            if light { 0xFFB8AFC8 } else if minimal { 0xFF38343F } else { COLOR_BORDER_INACTIVE }
         };
         for edge in [
             Rect::new(tot.x, tot.y, tot.w, BORDER_WIDTH),
@@ -389,7 +398,11 @@ impl Window {
             TITLEBAR_HEIGHT,
         );
 
-        let tint = if self.is_focused {
+        let tint = if light {
+            if self.is_focused { 0xDDEBE3F5 } else { 0xDDE3DDEB }
+        } else if minimal {
+            if self.is_focused { 0xF1141119 } else { 0xE5101014 }
+        } else if self.is_focused {
             0xA83F2164
         } else {
             0xA7272033

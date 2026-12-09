@@ -911,3 +911,79 @@ pub fn shell_icon(dst: &mut Surface, icon: ShellIcon, x: i32, y: i32, size: usiz
         }
     }
 }
+
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub enum TablerAppIcon {
+    Terminal,
+    Files,
+    Monitor,
+    Code,
+    Settings,
+}
+
+pub fn official_vlc_icon(dst: &mut Surface, x: i32, y: i32, size: usize) {
+    const EDGE: usize = 64;
+    const IMAGE: &[u8; EDGE * EDGE * 4] = include_bytes!("../../assets/icons/vlc-official.rgba");
+    if size == 0 || !dst.is_valid() {
+        return;
+    }
+    for row in 0..size {
+        let py = y + row as i32;
+        if py < 0 || py as usize >= dst.height {
+            continue;
+        }
+        for col in 0..size {
+            let px = x + col as i32;
+            if px < 0 || px as usize >= dst.width {
+                continue;
+            }
+            let offset = ((row * EDGE / size) * EDGE + col * EDGE / size) * 4;
+            let color = u32::from_be_bytes([
+                IMAGE[offset + 3],
+                IMAGE[offset],
+                IMAGE[offset + 1],
+                IMAGE[offset + 2],
+            ]);
+            if IMAGE[offset + 3] != 0 {
+                dst.blend_pixel(px as usize, py as usize, color);
+            }
+        }
+    }
+}
+
+pub fn tabler_app_icon(
+    dst: &mut Surface,
+    icon: TablerAppIcon,
+    x: i32,
+    y: i32,
+    size: usize,
+    color: u32,
+) {
+    const EDGE: usize = 24;
+    const MASK_SIZE: usize = EDGE * EDGE;
+    const MASKS: &[u8; 5 * MASK_SIZE] = include_bytes!("../../assets/icons/tabler-apps.alpha");
+    if size == 0 || !dst.is_valid() {
+        return;
+    }
+    let start = icon as usize * MASK_SIZE;
+    for row in 0..size {
+        let py = y + row as i32;
+        if py < 0 || py as usize >= dst.height {
+            continue;
+        }
+        for col in 0..size {
+            let px = x + col as i32;
+            if px >= 0 && (px as usize) < dst.width {
+                let alpha = MASKS[start + (row * EDGE / size) * EDGE + col * EDGE / size];
+                if alpha != 0 {
+                    dst.blend_pixel(
+                        px as usize,
+                        py as usize,
+                        super::blend::scale_alpha(color, alpha),
+                    );
+                }
+            }
+        }
+    }
+}

@@ -120,7 +120,8 @@ pub fn init(mbi: Option<&MultibootInfo>) -> Result<(), &'static str> {
                             crate::drivers::serial::print_u64(rsdt.len() as u64);
                             crate::drivers::serial::println("");
                             for entry in payload.chunks_exact(4) {
-                                let address = u32::from_le_bytes(entry.try_into().unwrap()) as usize;
+                                let address =
+                                    u32::from_le_bytes(entry.try_into().unwrap()) as usize;
                                 if validated_table(address, b"FACP").is_some() {
                                     crate::kernel::power::init(address);
                                 }

@@ -1,6 +1,6 @@
 //! Purple Files UI state, layout, hit-testing, system protection guards, and Live Aero ARGB8888 renderer.
 
-use crate::abi::{BTN_LEFT, BTN_RIGHT};
+use crate::abi::{install_application, remove_application, BTN_LEFT, BTN_RIGHT};
 use crate::font;
 use crate::fs::{
     self, classify_zone, contains_ci, copy_item, create_file, delete_item, join_path, launch_app,
@@ -9,10 +9,10 @@ use crate::fs::{
 };
 use crate::gfx::{
     argb, draw_arrow_down, draw_arrow_left, draw_arrow_right, draw_arrow_up, draw_file_icon,
-    draw_folder_icon, draw_grid_glyph, draw_line_h, draw_line_v, draw_list_glyph,
-    draw_lock_glyph, draw_mac_window_buttons_right, draw_purple_files_logo, draw_refresh_glyph,
-    draw_shield_glyph, fill_rect, fill_rounded_rect, fill_rounded_rect_raw,
-    fill_rounded_rect_vgrad, rgb, stroke_rounded_rect,
+    draw_folder_icon, draw_grid_glyph, draw_line_h, draw_line_v, draw_list_glyph, draw_lock_glyph,
+    draw_mac_window_buttons_right, draw_purple_files_logo, draw_refresh_glyph, draw_shield_glyph,
+    fill_rect, fill_rounded_rect, fill_rounded_rect_raw, fill_rounded_rect_vgrad, rgb,
+    stroke_rounded_rect,
 };
 
 const TITLEBAR_H: i32 = 44;
@@ -100,11 +100,31 @@ struct SidebarPlace {
 }
 
 const PERSONAL_PLACES: [SidebarPlace; 5] = [
-    SidebarPlace { label: b"Home", path: b"/Users/aegis", protected: false },
-    SidebarPlace { label: b"Desktop", path: b"/Users/aegis/Desktop", protected: false },
-    SidebarPlace { label: b"Documents", path: b"/Users/aegis/Documents", protected: false },
-    SidebarPlace { label: b"Apps", path: b"/Users/aegis/Applications", protected: false },
-    SidebarPlace { label: b"Temp (/tmp)", path: b"/tmp", protected: false },
+    SidebarPlace {
+        label: b"Home",
+        path: b"/Users/aegis",
+        protected: false,
+    },
+    SidebarPlace {
+        label: b"Desktop",
+        path: b"/Users/aegis/Desktop",
+        protected: false,
+    },
+    SidebarPlace {
+        label: b"Documents",
+        path: b"/Users/aegis/Documents",
+        protected: false,
+    },
+    SidebarPlace {
+        label: b"Apps",
+        path: b"/Users/aegis/Applications",
+        protected: false,
+    },
+    SidebarPlace {
+        label: b"Temp (/tmp)",
+        path: b"/tmp",
+        protected: false,
+    },
 ];
 
 pub struct AppState {
@@ -166,6 +186,9 @@ pub struct AppState {
     tick: u64,
     last_click_idx: Option<usize>,
     last_click_tick: u64,
+    drag_source: Option<usize>,
+    drag_origin: (i32, i32),
+    drag_moved: bool,
 
     // Status message
     status_msg: StackStr<96>,
@@ -231,6 +254,9 @@ impl AppState {
             tick: 0,
             last_click_idx: None,
             last_click_tick: 0,
+            drag_source: None,
+            drag_origin: (0, 0),
+            drag_moved: false,
 
             status_msg: StackStr::from_bytes(b"Ready"),
             status_tone: StatusTone::Info,
@@ -393,6 +419,13 @@ impl AppState {
             .is_none_or(|ent| ent.is_protected || self.zone().is_read_only())
     }
 
+    fn selected_is_user_app(&self) -> bool {
+        self.cwd.as_bytes().ends_with(b"/A")
+            && self.selected_entry().is_some_and(|entry| {
+                !entry.is_dir && entry.ext_bytes().eq_ignore_ascii_case(b"apapplication")
+            })
+    }
+
     fn selected_is_editable_text(&self) -> bool {
         if let Some(ent) = self.selected_entry() {
             !ent.is_dir
@@ -453,12 +486,26 @@ impl AppState {
 
     fn do_copy(&mut self, cut: bool) {
         if let Some(ent) = self.selected_entry().copied() {
-            if cut && (ent.is_protected || !self.zone().allows_file_write(self.root_rw)) {
-                self.set_status(b"AegisDetect: Cannot cut protected or read-only system files", StatusTone::Warn);
+            if cut
+                && (ent.is_protected
+                    || self.selected_is_user_app()
+                    || !self.zone().allows_file_write(self.root_rw))
+            {
+                self.set_status(
+                    b"AegisDetect: Cannot cut protected or read-only system files",
+                    StatusTone::Warn,
+                );
                 return;
             }
-            if !cut && (ent.is_dir || self.cwd.as_bytes().starts_with(b"/dev") || self.cwd.as_bytes().starts_with(b"/System/Kernel")) {
-                self.set_status(b"AegisDetect: Copying directories, devices, or kernel binaries is blocked", StatusTone::Warn);
+            if !cut
+                && (ent.is_dir
+                    || self.cwd.as_bytes().starts_with(b"/dev")
+                    || self.cwd.as_bytes().starts_with(b"/System/Kernel"))
+            {
+                self.set_status(
+                    b"AegisDetect: Copying directories, devices, or kernel binaries is blocked",
+                    StatusTone::Warn,
+                );
                 return;
             }
             self.clip_op = if cut { ClipOp::Cut } else { ClipOp::Copy };
@@ -466,7 +513,11 @@ impl AppState {
             self.clip_name = ent.name;
             self.clip_is_dir = ent.is_dir;
             self.set_status(
-                if cut { b"Cut to clipboard (select destination & Paste)" } else { b"Copied to clipboard" },
+                if cut {
+                    b"Cut to clipboard (select destination & Paste)"
+                } else {
+                    b"Copied to clipboard"
+                },
                 StatusTone::Info,
             );
         }
@@ -478,7 +529,10 @@ impl AppState {
             return;
         }
         if !self.zone().allows_file_write(self.root_rw) {
-            self.set_status(b"Protected or read-only folder: Paste denied", StatusTone::Err);
+            self.set_status(
+                b"Protected or read-only folder: Paste denied",
+                StatusTone::Err,
+            );
             return;
         }
         let dst = join_path(self.cwd.as_bytes(), self.clip_name.as_bytes());
@@ -506,7 +560,10 @@ impl AppState {
         match kind {
             ModalKind::NewFolder => {
                 if !z.allows_dir_create() {
-                    self.set_status(b"AegisDetect: Folders can only be created under /Users/aegis", StatusTone::Warn);
+                    self.set_status(
+                        b"AegisDetect: Folders can only be created under /Users/aegis",
+                        StatusTone::Warn,
+                    );
                     return;
                 }
             }
@@ -522,29 +579,48 @@ impl AppState {
                 }
             }
             ModalKind::Rename => {
+                if self.selected_is_user_app() {
+                    self.set_status(b"Use Remove App to unregister installed applications", StatusTone::Warn);
+                    return;
+                }
                 if self.selected_is_protected() {
-                    self.set_status(b"AegisDetect: Protected or read-only item cannot be renamed", StatusTone::Warn);
+                    self.set_status(
+                        b"AegisDetect: Protected or read-only item cannot be renamed",
+                        StatusTone::Warn,
+                    );
                     return;
                 }
                 if !z.allows_file_write(self.root_rw) {
-                    self.set_status(b"Volume is mounted read-only: rename unavailable", StatusTone::Warn);
+                    self.set_status(
+                        b"Volume is mounted read-only: rename unavailable",
+                        StatusTone::Warn,
+                    );
                     return;
                 }
             }
             ModalKind::EditNote => {
                 if !self.selected_is_editable_text() {
-                    self.set_status(b"Only writable user/tmp text files can be edited", StatusTone::Warn);
+                    self.set_status(
+                        b"Only writable user/tmp text files can be edited",
+                        StatusTone::Warn,
+                    );
                     return;
                 }
             }
             ModalKind::ConfirmDelete => {
                 if self.selected_is_protected() {
-                    self.set_status(b"AegisDetect: Protected system items cannot be deleted", StatusTone::Err);
+                    self.set_status(
+                        b"AegisDetect: Protected system items cannot be deleted",
+                        StatusTone::Err,
+                    );
                     return;
                 }
                 if let Some(ent) = self.selected_entry() {
                     if !ent.is_dir && !z.allows_file_write(self.root_rw) {
-                        self.set_status(b"Volume is mounted read-only: delete files in /tmp or remount rw", StatusTone::Warn);
+                        self.set_status(
+                            b"Volume is mounted read-only: delete files in /tmp or remount rw",
+                            StatusTone::Warn,
+                        );
                         return;
                     }
                 }
@@ -630,15 +706,28 @@ impl AppState {
             ModalKind::ConfirmDelete => {
                 if let Some(ent) = self.selected_entry().copied() {
                     let target = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-                    let res = delete_item(target.as_bytes(), ent.is_dir);
-                    if res.is_ok() {
-                        self.selected = None;
+                    if self.selected_is_user_app() {
+                        let removed = remove_application(target.as_bytes());
+                        if removed {
+                            self.selected = None;
+                            self.set_status(b"Removed user-installed app", StatusTone::Ok);
+                        } else {
+                            self.set_status(
+                                b"App removal rejected; close it and check the volume",
+                                StatusTone::Err,
+                            );
+                        }
+                    } else {
+                        let res = delete_item(target.as_bytes(), ent.is_dir);
+                        if res.is_ok() {
+                            self.selected = None;
+                        }
+                        match res {
+                            Ok(()) => self.set_status(b"Deleted item", StatusTone::Ok),
+                            Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                        }
                     }
                     self.refresh();
-                    match res {
-                        Ok(()) => self.set_status(b"Deleted item", StatusTone::Ok),
-                        Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
-                    }
                 }
             }
             _ => {}
@@ -680,9 +769,29 @@ impl AppState {
         }
 
         let left_down = (buttons & BTN_LEFT) != 0 && (self.prev_buttons & BTN_LEFT) == 0;
+        let left_released = (buttons & BTN_LEFT) == 0 && (self.prev_buttons & BTN_LEFT) != 0;
         let right_down = (buttons & BTN_RIGHT) != 0 && (self.prev_buttons & BTN_RIGHT) == 0;
         let wheel = ((buttons >> 8) & 0xFF) as u8 as i8;
         self.prev_buttons = buttons;
+
+        if (buttons & BTN_LEFT) != 0 && self.drag_source.is_some() {
+            let dx = x - self.drag_origin.0;
+            let dy = y - self.drag_origin.1;
+            if dx * dx + dy * dy >= 36 {
+                self.drag_moved = true;
+                self.dirty = true;
+            }
+        }
+        if left_released {
+            if let Some(source) = self.drag_source.take() {
+                if self.drag_moved {
+                    if let Some(target) = self.hit_test_item(x, y) {
+                        self.drop_item_on_folder(source, target);
+                    }
+                }
+                self.drag_moved = false;
+            }
+        }
 
         if wheel != 0 && self.modal == ModalKind::None && self.max_scroll() > 0 {
             self.scroll_by((wheel as i32) * 36);
@@ -873,7 +982,12 @@ impl AppState {
 
         // 7. Canvas Scrollbar click
         let (cx, cy, cw, ch) = self.content_rect();
-        if self.max_scroll() > 0 && x >= cx + cw - SCROLLBAR_W && x < cx + cw && y >= cy && y < cy + ch {
+        if self.max_scroll() > 0
+            && x >= cx + cw - SCROLLBAR_W
+            && x < cx + cw
+            && y >= cy
+            && y < cy + ch
+        {
             if y < cy + ch / 2 {
                 self.scroll_by(-84);
             } else {
@@ -887,6 +1001,13 @@ impl AppState {
             let is_double = self.last_click_idx == Some(hit)
                 && self.tick.wrapping_sub(self.last_click_tick) < 35;
             self.selected = Some(hit);
+            self.drag_source = if self.selected_is_user_app() {
+                None
+            } else {
+                Some(hit)
+            };
+            self.drag_origin = (x, y);
+            self.drag_moved = false;
             self.last_click_idx = Some(hit);
             self.last_click_tick = self.tick;
             self.update_preview();
@@ -900,6 +1021,51 @@ impl AppState {
         }
     }
 
+    fn drop_item_on_folder(&mut self, source_view: usize, target_view: usize) {
+        if source_view == target_view
+            || source_view >= self.view_count
+            || target_view >= self.view_count
+        {
+            return;
+        }
+        let Some(source) = self.entries.get(self.view_indices[source_view]).copied() else {
+            return;
+        };
+        let Some(target) = self.entries.get(self.view_indices[target_view]).copied() else {
+            return;
+        };
+        if !target.is_dir {
+            return;
+        }
+        let source_path = join_path(self.cwd.as_bytes(), source.name.as_bytes());
+        if self.cwd.as_bytes().ends_with(b"/A")
+            && source.ext_bytes().eq_ignore_ascii_case(b"apapplication")
+        {
+            self.set_status(b"Use Remove App to unregister installed applications", StatusTone::Warn);
+            return;
+        }
+        let target_dir = join_path(self.cwd.as_bytes(), target.name.as_bytes());
+        let destination = join_path(target_dir.as_bytes(), source.name.as_bytes());
+        let writable = self.root_rw
+            && self.zone().allows_file_write(self.root_rw)
+            && classify_zone(destination.as_bytes()).allows_file_write(self.root_rw);
+        if source.is_protected || !writable {
+            self.set_status(
+                b"Protected or read-only destination: move blocked",
+                StatusTone::Warn,
+            );
+            return;
+        }
+        match rename_or_move(source_path.as_bytes(), destination.as_bytes()) {
+            Ok(()) => {
+                self.set_status(b"Moved item into folder", StatusTone::Ok);
+                self.refresh();
+            }
+            Err(error) => self.set_status(error.as_bytes(), StatusTone::Err),
+        }
+        self.dirty = true;
+    }
+
     fn on_right_click(&mut self, x: i32, y: i32) {
         if self.modal != ModalKind::None {
             return;
@@ -910,14 +1076,14 @@ impl AppState {
         }
         self.ctx_open = true;
         self.ctx_x = x.min(self.width - 178).max(8);
-        self.ctx_y = y.min(self.height - 252).max(TITLEBAR_H);
+        self.ctx_y = y.min(self.height - 272).max(TITLEBAR_H);
         self.dirty = true;
     }
 
     fn handle_context_menu_click(&mut self, x: i32, y: i32) -> bool {
         let mw = 170;
         let item_h = 26;
-        let items = 9;
+        let items = 10;
         let mh = items * item_h + 12;
         if x < self.ctx_x || x > self.ctx_x + mw || y < self.ctx_y || y > self.ctx_y + mh {
             return false;
@@ -934,6 +1100,45 @@ impl AppState {
             6 => self.open_modal(ModalKind::ConfirmDelete),
             7 => self.open_modal(ModalKind::NewFolder),
             8 => self.open_modal(ModalKind::NewFile),
+            9 => {
+                if let Some(entry) = self.selected_entry().copied() {
+                    if !entry.is_protected && self.zone().allows_file_write(self.root_rw) {
+                        let source = join_path(self.cwd.as_bytes(), entry.name.as_bytes());
+                        if entry.ext_bytes().eq_ignore_ascii_case(b"apapplication") {
+                            let installed_here = self.cwd.as_bytes().ends_with(b"/A");
+                            let success = if installed_here {
+                                remove_application(source.as_bytes())
+                            } else {
+                                install_application(source.as_bytes())
+                            };
+                            if success && installed_here {
+                                self.set_status(b"User app removed from the launcher", StatusTone::Ok);
+                            } else if success {
+                                self.set_status(
+                                    b"Verified app installed; open the Applications menu",
+                                    StatusTone::Ok,
+                                );
+                            } else {
+                                self.set_status(
+                                    b"Install rejected: check trust, size, and volume state",
+                                    StatusTone::Err,
+                                );
+                            }
+                        } else {
+                            match fs::extract_tar(source.as_bytes(), self.cwd.as_bytes()) {
+                                Ok(message) => self.set_status(message.as_bytes(), StatusTone::Ok),
+                                Err(error) => self.set_status(error.as_bytes(), StatusTone::Err),
+                            }
+                        }
+                        self.refresh();
+                    } else {
+                        self.set_status(
+                            b"Protected or read-only folder: extraction denied",
+                            StatusTone::Warn,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -1142,7 +1347,12 @@ impl AppState {
 
     fn hit_test_item(&self, mx: i32, my: i32) -> Option<usize> {
         let (cx, cy, cw, ch) = self.content_rect();
-        let usable_w = cw - if self.max_scroll() > 0 { SCROLLBAR_W } else { 0 };
+        let usable_w = cw
+            - if self.max_scroll() > 0 {
+                SCROLLBAR_W
+            } else {
+                0
+            };
         if mx < cx || mx >= cx + usable_w || my < cy || my >= cy + ch {
             return None;
         }
@@ -1214,10 +1424,28 @@ impl AppState {
             0,
             COL_BG_CANVAS,
         );
-        fill_rounded_rect_raw(buf, bw, bh, 0, bh - STATUSBAR_H, bw, STATUSBAR_H, 0, COL_BG_STATUS);
+        fill_rounded_rect_raw(
+            buf,
+            bw,
+            bh,
+            0,
+            bh - STATUSBAR_H,
+            bw,
+            STATUSBAR_H,
+            0,
+            COL_BG_STATUS,
+        );
 
         draw_line_h(buf, bw, bh, 0, TITLEBAR_H - 1, bw, COL_BORDER_SUBTLE);
-        draw_line_h(buf, bw, bh, 0, TITLEBAR_H + TOOLBAR_H - 1, bw, COL_BORDER_SUBTLE);
+        draw_line_h(
+            buf,
+            bw,
+            bh,
+            0,
+            TITLEBAR_H + TOOLBAR_H - 1,
+            bw,
+            COL_BORDER_SUBTLE,
+        );
         draw_line_v(
             buf,
             bw,
@@ -1268,7 +1496,11 @@ impl AppState {
             bh,
             177,
             22,
-            if can_back { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
+            if can_back {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
         );
 
         self.draw_nav_pill(buf, bw, bh, 194, 9, 26, 26, can_fwd);
@@ -1278,7 +1510,11 @@ impl AppState {
             bh,
             207,
             22,
-            if can_fwd { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
+            if can_fwd {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
         );
 
         self.draw_nav_pill(buf, bw, bh, 224, 9, 26, 26, can_up);
@@ -1288,7 +1524,11 @@ impl AppState {
             bh,
             237,
             22,
-            if can_up { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
+            if can_up {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
         );
 
         self.draw_nav_pill(buf, bw, bh, 254, 9, 26, 26, true);
@@ -1380,18 +1620,7 @@ impl AppState {
 
         self.draw_btn(buf, bw, bh, 12, ty, 82, 28, b"+ Folder", false, can_mkdir);
         self.draw_btn(buf, bw, bh, 100, ty, 72, 28, b"+ File", false, can_mkfile);
-        self.draw_btn(
-            buf,
-            bw,
-            bh,
-            178,
-            ty,
-            66,
-            28,
-            b"Paste",
-            can_paste,
-            can_paste,
-        );
+        self.draw_btn(buf, bw, bh, 178, ty, 66, 28, b"Paste", can_paste, can_paste);
         self.draw_btn(
             buf,
             bw,
@@ -1418,7 +1647,9 @@ impl AppState {
                 ZonePolicy::SystemProtected => (COL_PROTECT_AMBER, argb(0x45, 0xF5, 0x9E, 0x0B)),
                 ZonePolicy::KernelVirtual => (COL_KERNEL_CYAN, argb(0x40, 0x38, 0xBD, 0xF8)),
                 ZonePolicy::RootImmutable => (COL_TEXT_SECONDARY, argb(0x40, 0x94, 0xA3, 0xB8)),
-                ZonePolicy::UserHome if !self.root_rw => (COL_PROTECT_AMBER, argb(0x35, 0xF5, 0x9E, 0x0B)),
+                ZonePolicy::UserHome if !self.root_rw => {
+                    (COL_PROTECT_AMBER, argb(0x35, 0xF5, 0x9E, 0x0B))
+                }
                 _ => (COL_WRITABLE_GREEN, argb(0x38, 0x34, 0xD3, 0x99)),
             };
             let label = z.badge_text(self.root_rw);
@@ -1456,7 +1687,15 @@ impl AppState {
             SortBy::Type => b"Type",
         };
         self.draw_btn(buf, bw, bh, sort_x, ty, 88, 28, b"", false, true);
-        font::draw_str(buf, bw, bh, sort_x + 12, ty + 7, sort_label, COL_TEXT_PRIMARY);
+        font::draw_str(
+            buf,
+            bw,
+            bh,
+            sort_x + 12,
+            ty + 7,
+            sort_label,
+            COL_TEXT_PRIMARY,
+        );
         draw_line_v(buf, bw, bh, sort_x + 66, ty + 5, 18, COL_BORDER_SUBTLE);
         if self.sort_asc {
             draw_arrow_up(buf, bw, bh, sort_x + 77, ty + 14, COL_ACCENT_LIGHT);
@@ -1487,7 +1726,15 @@ impl AppState {
             },
         );
         if self.search_input.is_empty() {
-            font::draw_str(buf, bw, bh, search_x + 10, ty + 7, b"Search...", COL_TEXT_MUTED);
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                search_x + 10,
+                ty + 7,
+                b"Search...",
+                COL_TEXT_MUTED,
+            );
         } else {
             font::draw_str_truncated(
                 buf,
@@ -1499,7 +1746,15 @@ impl AppState {
                 search_w - 30,
                 COL_TEXT_PRIMARY,
             );
-            font::draw_str(buf, bw, bh, search_x + search_w - 16, ty + 7, b"x", COL_TEXT_MUTED);
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                search_x + search_w - 16,
+                ty + 7,
+                b"x",
+                COL_TEXT_MUTED,
+            );
         }
     }
 
@@ -1514,7 +1769,15 @@ impl AppState {
             (COL_PROTECT_AMBER, argb(0x2E, 0xF5, 0x9E, 0x0B))
         };
         fill_rect(buf, bw, bh, bx, by, bwidth, BANNER_H, bg);
-        draw_line_h(buf, bw, bh, bx, by + BANNER_H - 1, bwidth, COL_BORDER_SUBTLE);
+        draw_line_h(
+            buf,
+            bw,
+            bh,
+            bx,
+            by + BANNER_H - 1,
+            bwidth,
+            COL_BORDER_SUBTLE,
+        );
         draw_lock_glyph(buf, bw, bh, bx + 12, by + 8, accent);
         font::draw_str_truncated(
             buf,
@@ -1559,7 +1822,11 @@ impl AppState {
         stroke_rounded_rect(buf, bw, bh, x, y, w, h, 6, border);
         if !label.is_empty() {
             let tw = font::measure_str(label);
-            let col = if enabled { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED };
+            let col = if enabled {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            };
             font::draw_str(buf, bw, bh, x + (w - tw) / 2, y + 7, label, col);
         }
     }
@@ -1577,15 +1844,39 @@ impl AppState {
         // Bottom Volume & AegisDetect Status Card
         let card_y = bh - STATUSBAR_H - 50;
         if card_y > p_start + 150 {
-            fill_rounded_rect(buf, bw, bh, 10, card_y, SIDEBAR_W - 20, 42, 8, COL_BG_SURFACE);
-            stroke_rounded_rect(buf, bw, bh, 10, card_y, SIDEBAR_W - 20, 42, 8, COL_BORDER_SUBTLE);
+            fill_rounded_rect(
+                buf,
+                bw,
+                bh,
+                10,
+                card_y,
+                SIDEBAR_W - 20,
+                42,
+                8,
+                COL_BG_SURFACE,
+            );
+            stroke_rounded_rect(
+                buf,
+                bw,
+                bh,
+                10,
+                card_y,
+                SIDEBAR_W - 20,
+                42,
+                8,
+                COL_BORDER_SUBTLE,
+            );
             draw_shield_glyph(
                 buf,
                 bw,
                 bh,
                 18,
                 card_y + 9,
-                if self.root_rw { COL_WRITABLE_GREEN } else { COL_PROTECT_AMBER },
+                if self.root_rw {
+                    COL_WRITABLE_GREEN
+                } else {
+                    COL_PROTECT_AMBER
+                },
             );
             font::draw_str(
                 buf,
@@ -1593,10 +1884,22 @@ impl AppState {
                 bh,
                 32,
                 card_y + 6,
-                if self.root_rw { b"PurpleFS: RW" } else { b"PurpleFS: RO" },
+                if self.root_rw {
+                    b"PurpleFS: RW"
+                } else {
+                    b"PurpleFS: RO"
+                },
                 COL_TEXT_PRIMARY,
             );
-            font::draw_str(buf, bw, bh, 18, card_y + 22, b"AegisDetect Active", COL_TEXT_MUTED);
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                18,
+                card_y + 22,
+                b"AegisDetect Active",
+                COL_TEXT_MUTED,
+            );
         }
     }
 
@@ -1624,7 +1927,11 @@ impl AppState {
                 bh,
                 18,
                 py + 7,
-                if active { COL_TEXT_PRIMARY } else { COL_PROTECT_AMBER },
+                if active {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_PROTECT_AMBER
+                },
             );
         } else {
             fill_rounded_rect(
@@ -1636,7 +1943,11 @@ impl AppState {
                 8,
                 8,
                 3,
-                if active { COL_TEXT_PRIMARY } else { COL_ACCENT_LIGHT },
+                if active {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_ACCENT_LIGHT
+                },
             );
         }
         font::draw_str(
@@ -1646,7 +1957,11 @@ impl AppState {
             34,
             py + 5,
             place.label,
-            if active { COL_TEXT_PRIMARY } else { COL_TEXT_SECONDARY },
+            if active {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_SECONDARY
+            },
         );
     }
 
@@ -1682,7 +1997,8 @@ impl AppState {
                     return;
                 }
                 let clip_h = clip_bot - clip_top;
-                let vbuf = &mut buf[(clip_top as usize * bw as usize)..(clip_bot as usize * bw as usize)];
+                let vbuf =
+                    &mut buf[(clip_top as usize * bw as usize)..(clip_bot as usize * bw as usize)];
 
                 let pad = 14;
                 let cell_w = 114;
@@ -1706,8 +2022,28 @@ impl AppState {
                             == self.clip_path.as_bytes();
 
                     if is_sel {
-                        fill_rounded_rect(vbuf, bw, clip_h, ix, iy, cell_w, cell_h, 10, COL_BG_SELECTED);
-                        stroke_rounded_rect(vbuf, bw, clip_h, ix, iy, cell_w, cell_h, 10, COL_ACCENT_LIGHT);
+                        fill_rounded_rect(
+                            vbuf,
+                            bw,
+                            clip_h,
+                            ix,
+                            iy,
+                            cell_w,
+                            cell_h,
+                            10,
+                            COL_BG_SELECTED,
+                        );
+                        stroke_rounded_rect(
+                            vbuf,
+                            bw,
+                            clip_h,
+                            ix,
+                            iy,
+                            cell_w,
+                            cell_h,
+                            10,
+                            COL_ACCENT_LIGHT,
+                        );
                     } else if is_hov {
                         fill_rounded_rect(
                             vbuf,
@@ -1720,7 +2056,17 @@ impl AppState {
                             10,
                             COL_BG_SURFACE_HOVER,
                         );
-                        stroke_rounded_rect(vbuf, bw, clip_h, ix, iy, cell_w, cell_h, 10, COL_BORDER_SUBTLE);
+                        stroke_rounded_rect(
+                            vbuf,
+                            bw,
+                            clip_h,
+                            ix,
+                            iy,
+                            cell_w,
+                            cell_h,
+                            10,
+                            COL_BORDER_SUBTLE,
+                        );
                     }
 
                     let icon_x = ix + (cell_w - 48) / 2;
@@ -1747,7 +2093,11 @@ impl AppState {
                             clip_h,
                             ix + cell_w - 16,
                             iy + 8,
-                            if is_sel { COL_TEXT_PRIMARY } else { COL_PROTECT_AMBER },
+                            if is_sel {
+                                COL_TEXT_PRIMARY
+                            } else {
+                                COL_PROTECT_AMBER
+                            },
                         );
                     }
 
@@ -1762,7 +2112,11 @@ impl AppState {
                         iy + 68,
                         name,
                         cell_w - 12,
-                        if is_cut { COL_TEXT_MUTED } else { COL_TEXT_PRIMARY },
+                        if is_cut {
+                            COL_TEXT_MUTED
+                        } else {
+                            COL_TEXT_PRIMARY
+                        },
                     );
 
                     let sub = ent.size_label.as_bytes();
@@ -1774,7 +2128,11 @@ impl AppState {
                         ix + (cell_w - sw) / 2,
                         iy + 86,
                         sub,
-                        if is_sel { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
+                        if is_sel {
+                            COL_TEXT_PRIMARY
+                        } else {
+                            COL_TEXT_MUTED
+                        },
                     );
                 }
             }
@@ -1783,10 +2141,23 @@ impl AppState {
                 let size_x = cx + usable_w - 82;
                 let type_x = cx + usable_w - 160;
                 let perms_x = cx + usable_w - 258;
-                let lock_x = if show_perms { perms_x - 18 } else { type_x - 18 };
+                let lock_x = if show_perms {
+                    perms_x - 18
+                } else {
+                    type_x - 18
+                };
                 let name_max = (lock_x - (cx + 38) - 8).max(72);
 
-                fill_rect(buf, bw, bh, cx, cy, usable_w, 26, argb(0xA0, 0x1E, 0x18, 0x33));
+                fill_rect(
+                    buf,
+                    bw,
+                    bh,
+                    cx,
+                    cy,
+                    usable_w,
+                    26,
+                    argb(0xA0, 0x1E, 0x18, 0x33),
+                );
                 font::draw_str(buf, bw, bh, cx + 38, cy + 6, b"Name", COL_TEXT_MUTED);
                 if show_perms {
                     font::draw_str(buf, bw, bh, perms_x, cy + 6, b"Perms", COL_TEXT_MUTED);
@@ -1799,7 +2170,8 @@ impl AppState {
                 let clip_bot = (cy + ch).min(bh);
                 if clip_top < clip_bot {
                     let clip_h = clip_bot - clip_top;
-                    let vbuf = &mut buf[(clip_top as usize * bw as usize)..(clip_bot as usize * bw as usize)];
+                    let vbuf = &mut buf
+                        [(clip_top as usize * bw as usize)..(clip_bot as usize * bw as usize)];
 
                     let row_h = 30;
                     for vi in 0..self.view_count {
@@ -1812,7 +2184,17 @@ impl AppState {
                         let is_hov = self.hovered_item == Some(vi);
 
                         if is_sel {
-                            fill_rounded_rect(vbuf, bw, clip_h, cx + 6, ry + 1, usable_w - 12, row_h - 2, 6, COL_BG_SELECTED);
+                            fill_rounded_rect(
+                                vbuf,
+                                bw,
+                                clip_h,
+                                cx + 6,
+                                ry + 1,
+                                usable_w - 12,
+                                row_h - 2,
+                                6,
+                                COL_BG_SELECTED,
+                            );
                         } else if is_hov {
                             fill_rounded_rect(
                                 vbuf,
@@ -1826,13 +2208,31 @@ impl AppState {
                                 COL_BG_SURFACE_HOVER,
                             );
                         } else if vi % 2 == 1 {
-                            fill_rect(vbuf, bw, clip_h, cx + 6, ry + 1, usable_w - 12, row_h - 2, argb(0x28, 0xFF, 0xFF, 0xFF));
+                            fill_rect(
+                                vbuf,
+                                bw,
+                                clip_h,
+                                cx + 6,
+                                ry + 1,
+                                usable_w - 12,
+                                row_h - 2,
+                                argb(0x28, 0xFF, 0xFF, 0xFF),
+                            );
                         }
 
                         if ent.is_dir {
                             draw_folder_icon(vbuf, bw, clip_h, cx + 14, ry + 8, 16, is_sel);
                         } else {
-                            draw_file_icon(vbuf, bw, clip_h, cx + 14, ry + 7, 16, ent.badge_color(), b"");
+                            draw_file_icon(
+                                vbuf,
+                                bw,
+                                clip_h,
+                                cx + 14,
+                                ry + 7,
+                                16,
+                                ent.badge_color(),
+                                b"",
+                            );
                         }
 
                         font::draw_str_truncated(
@@ -1890,7 +2290,17 @@ impl AppState {
             let total_h = self.content_total_height(cw).max(ch);
             let thumb_h = ((ch * track_h) / total_h).clamp(24, track_h);
             let thumb_y = cy + 4 + ((self.scroll_y * (track_h - thumb_h)) / max_sc.max(1));
-            fill_rounded_rect(buf, bw, bh, sx, cy + 4, 6, track_h, 3, argb(0x40, 0x00, 0x00, 0x00));
+            fill_rounded_rect(
+                buf,
+                bw,
+                bh,
+                sx,
+                cy + 4,
+                6,
+                track_h,
+                3,
+                argb(0x40, 0x00, 0x00, 0x00),
+            );
             fill_rounded_rect(buf, bw, bh, sx, thumb_y, 6, thumb_h, 3, COL_BORDER_ACCENT);
         }
     }
@@ -1928,7 +2338,15 @@ impl AppState {
                 INSPECTOR_W - 24,
                 COL_TEXT_PRIMARY,
             );
-            font::draw_str(buf, bw, bh, ix + 12, iy + 90, ent.type_label(), COL_ACCENT_LIGHT);
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                ix + 12,
+                iy + 90,
+                ent.type_label(),
+                COL_ACCENT_LIGHT,
+            );
             font::draw_str(
                 buf,
                 bw,
@@ -1955,7 +2373,8 @@ impl AppState {
 
             // Action Grid (2 clean rows of 3)
             let can_mod = !ent.is_protected && self.zone().allows_file_write(self.root_rw);
-            let can_del = !ent.is_protected && (ent.is_dir || self.zone().allows_file_write(self.root_rw));
+            let can_del =
+                !ent.is_protected && (ent.is_dir || self.zone().allows_file_write(self.root_rw));
             let can_copy = !ent.is_dir
                 && !self.cwd.as_bytes().starts_with(b"/dev")
                 && !self.cwd.as_bytes().starts_with(b"/System/Kernel");
@@ -1972,7 +2391,18 @@ impl AppState {
             let by2 = iy + 170;
             self.draw_btn(buf, bw, bh, ix + 12, by1, 74, 26, open_lbl, false, true);
             self.draw_btn(buf, bw, bh, ix + 92, by1, 70, 26, b"Rename", false, can_mod);
-            self.draw_btn(buf, bw, bh, ix + 168, by1, 66, 26, b"Delete", false, can_del);
+            self.draw_btn(
+                buf,
+                bw,
+                bh,
+                ix + 168,
+                by1,
+                66,
+                26,
+                b"Delete",
+                false,
+                can_del,
+            );
 
             self.draw_btn(buf, bw, bh, ix + 12, by2, 74, 26, b"Copy", false, can_copy);
             self.draw_btn(buf, bw, bh, ix + 92, by2, 70, 26, b"Cut", false, can_mod);
@@ -1982,7 +2412,17 @@ impl AppState {
             let py = by2 + 36;
             let ph = ih - (py - iy) - 10;
             if ph > 48 {
-                fill_rounded_rect(buf, bw, bh, ix + 10, py, INSPECTOR_W - 20, ph, 8, COL_BG_SURFACE);
+                fill_rounded_rect(
+                    buf,
+                    bw,
+                    bh,
+                    ix + 10,
+                    py,
+                    INSPECTOR_W - 20,
+                    ph,
+                    8,
+                    COL_BG_SURFACE,
+                );
                 if self.preview_len > 0 {
                     let mut line_y = py + 8;
                     let mut pos = 0;
@@ -2030,11 +2470,51 @@ impl AppState {
                 }
             }
         } else {
-            font::draw_str(buf, bw, bh, ix + 24, iy + 24, b"Inspector", COL_TEXT_PRIMARY);
-            font::draw_str(buf, bw, bh, ix + 24, iy + 48, b"Select any file or", COL_TEXT_MUTED);
-            font::draw_str(buf, bw, bh, ix + 24, iy + 66, b"folder to view info,", COL_TEXT_MUTED);
-            font::draw_str(buf, bw, bh, ix + 24, iy + 84, b"security policy &", COL_TEXT_MUTED);
-            font::draw_str(buf, bw, bh, ix + 24, iy + 102, b"live text preview.", COL_TEXT_MUTED);
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                ix + 24,
+                iy + 24,
+                b"Inspector",
+                COL_TEXT_PRIMARY,
+            );
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                ix + 24,
+                iy + 48,
+                b"Select any file or",
+                COL_TEXT_MUTED,
+            );
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                ix + 24,
+                iy + 66,
+                b"folder to view info,",
+                COL_TEXT_MUTED,
+            );
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                ix + 24,
+                iy + 84,
+                b"security policy &",
+                COL_TEXT_MUTED,
+            );
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                ix + 24,
+                iy + 102,
+                b"live text preview.",
+                COL_TEXT_MUTED,
+            );
         }
     }
 
@@ -2043,7 +2523,15 @@ impl AppState {
         let mut count_str = StackStr::<24>::new();
         fs::push_u64(&mut count_str, self.view_count as u64);
         let _ = count_str.push_str(b" items");
-        font::draw_str(buf, bw, bh, 12, sy, count_str.as_bytes(), COL_TEXT_SECONDARY);
+        font::draw_str(
+            buf,
+            bw,
+            bh,
+            12,
+            sy,
+            count_str.as_bytes(),
+            COL_TEXT_SECONDARY,
+        );
 
         let mut msg_x = 94;
         if self.clip_op != ClipOp::None {
@@ -2074,27 +2562,71 @@ impl AppState {
     fn render_context_menu(&self, buf: &mut [u32], bw: i32, bh: i32) {
         let z = self.zone();
         let can_write = z.allows_file_write(self.root_rw);
-        let can_mod_sel = !self.selected_is_protected() && can_write;
+        let can_mod_sel =
+            !self.selected_is_protected() && !self.selected_is_user_app() && can_write;
         let can_del_sel = !self.selected_is_protected()
+            && !self.selected_is_user_app()
             && self.selected_entry().is_some_and(|e| e.is_dir || can_write);
 
-        let items: [(&[u8], bool, bool); 9] = [
+        let is_tar = self
+            .selected_entry()
+            .is_some_and(|entry| !entry.is_dir && entry.ext_bytes().eq_ignore_ascii_case(b"tar"));
+        let is_app_bundle = self.selected_entry().is_some_and(|entry| {
+            !entry.is_dir && entry.ext_bytes().eq_ignore_ascii_case(b"apapplication")
+        });
+        let selected_user_app = is_app_bundle && self.cwd.as_bytes().ends_with(b"/A");
+        let items: [(&[u8], bool, bool); 10] = [
             (b"Open / Launch", self.selected.is_some(), false),
             (b"Edit Note", self.selected_is_editable_text(), false),
             (b"Rename", can_mod_sel, false),
-            (b"Copy", self.selected.is_some() && !self.selected_entry().is_some_and(|e| e.is_dir), false),
+            (
+                b"Copy",
+                self.selected.is_some() && !self.selected_entry().is_some_and(|e| e.is_dir),
+                false,
+            ),
             (b"Cut", can_mod_sel, false),
             (b"Paste", can_write && self.clip_op != ClipOp::None, false),
             (b"Delete", can_del_sel, true),
             (b"New Folder", z.allows_dir_create(), false),
             (b"New File", can_write, false),
+            (
+                if selected_user_app {
+                    b"Remove App"
+                } else if is_app_bundle {
+                    b"Install App"
+                } else {
+                    b"Extract TAR Here"
+                },
+                ((is_tar || is_app_bundle) && can_write && !self.selected_is_protected()),
+                false,
+            ),
         ];
 
         let mw = 170;
         let item_h = 26;
         let mh = (items.len() as i32) * item_h + 12;
-        fill_rounded_rect(buf, bw, bh, self.ctx_x, self.ctx_y, mw, mh, 8, argb(0xF5, 0x22, 0x1B, 0x38));
-        stroke_rounded_rect(buf, bw, bh, self.ctx_x, self.ctx_y, mw, mh, 8, COL_BORDER_ACCENT);
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            self.ctx_x,
+            self.ctx_y,
+            mw,
+            mh,
+            8,
+            argb(0xF5, 0x22, 0x1B, 0x38),
+        );
+        stroke_rounded_rect(
+            buf,
+            bw,
+            bh,
+            self.ctx_x,
+            self.ctx_y,
+            mw,
+            mh,
+            8,
+            COL_BORDER_ACCENT,
+        );
 
         for (i, (label, enabled, danger)) in items.iter().enumerate() {
             let iy = self.ctx_y + 6 + (i as i32) * item_h;
@@ -2104,7 +2636,17 @@ impl AppState {
                 && self.mouse_y >= iy
                 && self.mouse_y < iy + item_h
             {
-                fill_rounded_rect(buf, bw, bh, self.ctx_x + 4, iy, mw - 8, item_h, 5, COL_BG_SELECTED);
+                fill_rounded_rect(
+                    buf,
+                    bw,
+                    bh,
+                    self.ctx_x + 4,
+                    iy,
+                    mw - 8,
+                    item_h,
+                    5,
+                    COL_BG_SELECTED,
+                );
             }
             let col = if !*enabled {
                 COL_TEXT_MUTED
@@ -2127,7 +2669,17 @@ impl AppState {
         let mx = (bw - mw) / 2;
         let my = (bh - mh) / 2;
 
-        fill_rounded_rect(buf, bw, bh, mx, my, mw, mh, 12, argb(0xF8, 0x22, 0x1B, 0x38));
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            mx,
+            my,
+            mw,
+            mh,
+            12,
+            argb(0xF8, 0x22, 0x1B, 0x38),
+        );
         stroke_rounded_rect(buf, bw, bh, mx, my, mw, mh, 12, COL_BORDER_ACCENT);
 
         let title: &[u8] = match self.modal {
@@ -2162,9 +2714,38 @@ impl AppState {
                 b"This action permanently removes the item.",
                 COL_TEXT_SECONDARY,
             );
-            self.draw_btn(buf, bw, bh, mx + mw - 184, my + mh - 42, 80, 28, b"Cancel", false, true);
-            fill_rounded_rect(buf, bw, bh, mx + mw - 96, my + mh - 42, 80, 28, 6, rgb(0xE1, 0x1D, 0x48));
-            font::draw_str(buf, bw, bh, mx + mw - 78, my + mh - 35, b"Delete", COL_TEXT_PRIMARY);
+            self.draw_btn(
+                buf,
+                bw,
+                bh,
+                mx + mw - 184,
+                my + mh - 42,
+                80,
+                28,
+                b"Cancel",
+                false,
+                true,
+            );
+            fill_rounded_rect(
+                buf,
+                bw,
+                bh,
+                mx + mw - 96,
+                my + mh - 42,
+                80,
+                28,
+                6,
+                rgb(0xE1, 0x1D, 0x48),
+            );
+            font::draw_str(
+                buf,
+                bw,
+                bh,
+                mx + mw - 78,
+                my + mh - 35,
+                b"Delete",
+                COL_TEXT_PRIMARY,
+            );
         } else {
             if self.modal == ModalKind::EditNote {
                 if let Some(ent) = self.selected_entry() {
@@ -2180,9 +2761,23 @@ impl AppState {
                     );
                 }
             }
-            let box_y = if self.modal == ModalKind::EditNote { my + 64 } else { my + 52 };
+            let box_y = if self.modal == ModalKind::EditNote {
+                my + 64
+            } else {
+                my + 52
+            };
             fill_rounded_rect(buf, bw, bh, mx + 18, box_y, mw - 36, 34, 7, COL_BG_CANVAS);
-            stroke_rounded_rect(buf, bw, bh, mx + 18, box_y, mw - 36, 34, 7, COL_BORDER_ACCENT);
+            stroke_rounded_rect(
+                buf,
+                bw,
+                bh,
+                mx + 18,
+                box_y,
+                mw - 36,
+                34,
+                7,
+                COL_BORDER_ACCENT,
+            );
             font::draw_str_truncated(
                 buf,
                 bw,
@@ -2193,8 +2788,30 @@ impl AppState {
                 mw - 56,
                 COL_TEXT_PRIMARY,
             );
-            self.draw_btn(buf, bw, bh, mx + mw - 184, my + mh - 42, 80, 28, b"Cancel", false, true);
-            self.draw_btn(buf, bw, bh, mx + mw - 96, my + mh - 42, 80, 28, b"Confirm", true, true);
+            self.draw_btn(
+                buf,
+                bw,
+                bh,
+                mx + mw - 184,
+                my + mh - 42,
+                80,
+                28,
+                b"Cancel",
+                false,
+                true,
+            );
+            self.draw_btn(
+                buf,
+                bw,
+                bh,
+                mx + mw - 96,
+                my + mh - 42,
+                80,
+                28,
+                b"Confirm",
+                true,
+                true,
+            );
         }
     }
 }

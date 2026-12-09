@@ -19,7 +19,8 @@ pub fn show() {
     let fb = address as *mut u32;
     let panel_height = (height * 34 / 100).clamp(150, height);
     let panel_top = height - panel_height;
-    draw_panel(fb, width, height, pitch, panel_top);
+    let (panel, accent) = splash_colors();
+    draw_panel(fb, width, height, pitch, panel_top, panel, accent);
 
     let padding = 24usize.min(width / 8);
     let logo_max_height = panel_height.saturating_sub(82).max(1);
@@ -43,12 +44,26 @@ pub fn show() {
     let spinner_x = width / 2;
     let spinner_y = logo_y + logo_height + 12 + 18;
     for phase in 0..18 {
-        draw_spinner(fb, width, height, pitch, spinner_x, spinner_y, phase);
+        draw_spinner(fb, width, height, pitch, spinner_x, spinner_y, phase, panel, accent);
         super::pit::delay_us_long(70_000);
     }
 }
 
-fn draw_panel(fb: *mut u32, width: usize, height: usize, pitch: usize, top: usize) {
+fn splash_colors() -> (u32, u32) {
+    let mut selected = [0; 4];
+    let variant = match crate::kernel::preferences::get(b"desktop.splash", &mut selected) {
+        Ok(Some(1)) if selected[0] == b'1' => 1,
+        Ok(Some(1)) if selected[0] == b'2' => 2,
+        _ => 0,
+    };
+    match variant {
+        1 => (0xFF071827, 0xFF38BDF8),
+        2 => (0xFF24101F, 0xFFF472B6),
+        _ => (PANEL, ACCENT),
+    }
+}
+
+fn draw_panel(fb: *mut u32, width: usize, height: usize, pitch: usize, top: usize, panel: u32, accent: u32) {
     let radius = 18usize.min(width / 2).min(height.saturating_sub(top));
     fill_rect(
         fb,
@@ -59,7 +74,7 @@ fn draw_panel(fb: *mut u32, width: usize, height: usize, pitch: usize, top: usiz
         top + radius,
         width,
         height - top - radius,
-        PANEL,
+        panel,
     );
     fill_rect(
         fb,
@@ -70,7 +85,7 @@ fn draw_panel(fb: *mut u32, width: usize, height: usize, pitch: usize, top: usiz
         top,
         width.saturating_sub(radius * 2),
         radius,
-        PANEL,
+        panel,
     );
     fill_circle(
         fb,
@@ -80,7 +95,7 @@ fn draw_panel(fb: *mut u32, width: usize, height: usize, pitch: usize, top: usiz
         radius,
         top + radius,
         radius,
-        PANEL,
+        panel,
     );
     fill_circle(
         fb,
@@ -90,9 +105,9 @@ fn draw_panel(fb: *mut u32, width: usize, height: usize, pitch: usize, top: usiz
         width.saturating_sub(radius + 1),
         top + radius,
         radius,
-        PANEL,
+        panel,
     );
-    fill_rect(fb, width, height, pitch, 0, top, width, 1, ACCENT);
+    fill_rect(fb, width, height, pitch, 0, top, width, 1, accent);
 }
 
 fn draw_logo(
@@ -129,6 +144,8 @@ fn draw_spinner(
     cx: usize,
     cy: usize,
     phase: usize,
+    panel: u32,
+    accent: u32,
 ) {
     let offsets: [(isize, isize); 12] = [
         (0, -16),
@@ -153,21 +170,21 @@ fn draw_spinner(
         cy.saturating_sub(22),
         44,
         44,
-        PANEL,
+        panel,
     );
     for i in 0..offsets.len() {
         let (ox, oy) = offsets[i];
         let alpha = 255usize.saturating_sub(((i + phase) % offsets.len()) * 17) as u32;
         let x = (cx as isize + ox).max(0) as usize;
         let y = (cy as isize + oy).max(0) as usize;
-        fill_circle(fb, width, height, pitch, x, y, 2, with_alpha(ACCENT, alpha));
+        fill_circle(fb, width, height, pitch, x, y, 2, with_alpha(accent, alpha, panel));
     }
 }
 
-fn with_alpha(color: u32, alpha: u32) -> u32 {
+fn with_alpha(color: u32, alpha: u32, panel: u32) -> u32 {
     let inv = 255 - alpha;
     let channel = |shift: u32| {
-        ((((color >> shift) & 255u32) * alpha + ((PANEL >> shift) & 255u32) * inv + 127) / 255)
+        ((((color >> shift) & 255u32) * alpha + ((panel >> shift) & 255u32) * inv + 127) / 255)
             << shift
     };
     channel(16) | channel(8) | channel(0)

@@ -1,0 +1,112 @@
+name: Build
+
+on:
+  pull_request:
+  # Runs on `main` save the turbo cache that pull requests start from (a pull
+  # request can only restore caches from its own runs and its base branch).
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v6
+        name: Install pnpm
+
+      # Only `rsvg-convert` is needed (PNG/PDF/EPS packages and preview images).
+      # `canvas` is merely an optional peer dependency of jsdom and is not installed.
+      - name: Install rsvg-convert
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
+          rsvg-convert --version
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - uses: actions/cache@v6
+        name: Setup pnpm cache
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Turbo's local cache: packages whose inputs did not change are restored
+      # instead of being rebuilt and retested. Keyed per commit, restored from the
+      # most recent entry.
+      - uses: actions/cache@v6
+        name: Setup turbo cache
+        with:
+          path: .turbo/cache
+          key: ${{ runner.os }}-turbo-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-turbo-
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Check formatting
+        run: pnpm run format:check
+
+      - name: Type-check build scripts
+        run: pnpm run typecheck:build
+
+      - name: Test build scripts
+        run: pnpm run test:build
+
+      - name: Build
+        env:
+          ICONS_LIMIT: 100
+        run: pnpm run build
+
+      # Entry points of the framework packages: files exist, Node resolves them,
+      # and nothing recorded in .build/package-contract.snapshot.json disappears.
+      - name: Check package contract
+        run: pnpm run test:contract
+
+      - name: Check image packages
+        env:
+          ICONS_LIMIT: 100
+        run: pnpm --filter @tabler/icons-png --filter @tabler/icons-pdf --filter @tabler/icons-eps run check
+
+      # The demo apps in test/test-* have no test script and import icons outside
+      # the ICONS_LIMIT subset, so only the packages and the two guard suites are
+      # selected. @tabler/icons-angular runs in headless Chrome via Karma, which
+      # is preinstalled on the runner.
+      - name: Test
+        env:
+          ICONS_LIMIT: 100
+        run: >-
+          pnpm exec turbo run test
+          --filter='./packages/*'
+          --filter=test-react-rsc
+          --filter=test-react-types
+
+      # Loads the packed packages from an install layout: every icon and every
+      # alias has to resolve through the `exports` map, which the unit tests do
+      # not cover.
+      - name: Smoke test packed packages
+        env:
+          ICONS_LIMIT: 100
+        run: pnpm exec turbo run smoke-test --filter='./packages/*'
+
+      # The cache is saved after the job; drop entries created more than a week
+      # ago so it does not grow with every change. Restored files keep their
+      # original modification time.
+      - name: Prune turbo cache
+        run: mkdir -p .turbo/cache && find .turbo/cache -type f -mtime +7 -delete

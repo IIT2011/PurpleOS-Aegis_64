@@ -75,3 +75,42 @@ APDRV logs identify the loaded module and its source package. Development kernel
 read embedded APDRV packages. The `signed-components` kernel reads packages from
 `/System/Drivers`. GPU category members are reported by module name. The
 summary counts packages and reports hardware skips separately from load failures.
+
+## 8. Purple Desktop compositor and preferences
+
+The desktop is a CPU-rendered scene owned by `src/compositor/`. The kernel
+compositor owns the framebuffer and window surfaces; native applications use
+the GUI syscall/ABI to create windows, submit events, and present pixels. The
+renderer remains available when experimental 3D acceleration is absent.
+
+The scene pipeline in `src/compositor/pipeline.rs` restores the cached,
+scaled wallpaper in damaged regions, draws optional desktop widgets below app
+windows, composites visible windows in z order, draws the top bar and dock,
+renders the active desktop panel, and draws the cursor. Window visibility is
+filtered by a four-value `WorkspaceId` (Main, Work, Media, Tools). The top bar
+shows a clickable chip for each workspace. Workspace-specific tint and star
+accents are applied while rendering the wallpaper cache; Main has no extra
+accent, and the selected wallpaper asset/preference remains unchanged.
+
+The dock reflects running applications, shows running indicators, and uses
+hover/lift animation unless Reduce Motion is active. The app menu groups
+system/productivity and media apps and includes a recent-running-app row. The
+focused window edge uses the selected accent while inactive edges are muted.
+Obsidian Minimal lowers glass/reflection effects; Aurora Amethyst uses a deep
+violet surface with restrained teal/pink accents. Lavender Light and Amethyst
+Dark are palette treatments over the same shell and wallpaper. Cursor rendering
+supports white, lavender, high-contrast, and larger variants. The optional
+compact desktop widget shows workspace, time, and memory information.
+
+Purple Settings is the global preference writer. Its GUI ABI preference calls
+read and update a bounded, versioned preference store in
+`src/kernel/preferences.rs`. The store loads from the active profile's
+`/Users/<user>/desktop.prefs`; writes are persisted through VFS when storage is
+writable and report session-only status when it is read-only. A preference
+generation counter causes the compositor to refresh its scene after visual
+settings change. Preference values are validated printable key/value records;
+they are configuration, not a secret store or authorization boundary.
+
+For concrete preference keys, visual behavior, keyboard controls, and known
+gaps see [Desktop visual architecture](docs/DESKTOP_VISUAL_ARCHITECTURE.md)
+and [Desktop feature foundations](docs/DESKTOP_FEATURE_FOUNDATIONS.md).

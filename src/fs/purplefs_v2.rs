@@ -25,6 +25,14 @@ pub struct PurpleFsV2<'a> {
     pub read_only: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct PurpleFsMetadata {
+    pub mode: u16,
+    pub uid: u16,
+    pub gid: u16,
+    pub size: usize,
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
@@ -237,6 +245,82 @@ impl<'a> PurpleFsV2<'a> {
         Some(size_bytes)
     }
 
+    pub fn metadata(&mut self, filename: &str) -> Option<PurpleFsMetadata> {
+        let inode = self.lookup(filename)?;
+        if inode == 0 || inode >= PFS2_MAX_INODES { return None; }
+        let block = 2 + inode / 32;
+        let offset = ((inode % 32) * 128) as usize;
+        let mut bytes = [0; PFS2_BLOCK_SIZE];
+        self.read_fs_block(block, &mut bytes).ok()?;
+        Some(PurpleFsMetadata {
+            mode: u16::from_le_bytes(bytes[offset..offset + 2].try_into().ok()?),
+            uid: u16::from_le_bytes(bytes[offset + 2..offset + 4].try_into().ok()?),
+            gid: u16::from_le_bytes(bytes[offset + 4..offset + 6].try_into().ok()?),
+            size: u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().ok()?) as usize,
+        })
+    }
+
+    pub fn set_owner(&mut self, filename: &str, uid: u16, gid: u16) -> Result<(), &'static str> {
+        if self.read_only { return Err("Filesystem is mounted read-only"); }
+        let inode = self.lookup(filename).ok_or("File not found")?;
+        let block = 2 + inode / 32;
+        let offset = ((inode % 32) * 128) as usize;
+        let mut bytes = [0; PFS2_BLOCK_SIZE];
+        self.read_fs_block(block, &mut bytes)?;
+        bytes[offset + 2..offset + 4].copy_from_slice(&uid.to_le_bytes());
+        bytes[offset + 4..offset + 6].copy_from_slice(&gid.to_le_bytes());
+        self.write_fs_block(block, &bytes)
+    }
+
+    pub fn set_mode(&mut self, filename: &str, mode: u16) -> Result<(), &'static str> {
+        if self.read_only { return Err("Filesystem is mounted read-only"); }
+        let inode = self.lookup(filename).ok_or("File not found")?;
+        let block = 2 + inode / 32;
+        let offset = ((inode % 32) * 128) as usize;
+        let mut bytes = [0; PFS2_BLOCK_SIZE];
+        self.read_fs_block(block, &mut bytes)?;
+        let kind = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) & 0xF000;
+        bytes[offset..offset + 2].copy_from_slice(&(kind | (mode & 0o7777)).to_le_bytes());
+        self.write_fs_block(block, &bytes)
+    }
+
+    pub fn chown_prefix(&mut self, prefix: &str, uid: u16, gid: u16) -> Result<usize, &'static str> {
+        if self.read_only { return Err("Filesystem is mounted read-only"); }
+        let mut directory = [0; PFS2_BLOCK_SIZE];
+        self.read_fs_block(PFS2_ROOT_DIR_BLOCK, &mut directory)?;
+        let mut offset = 0usize;
+        let mut changed = 0;
+        while offset + 8 <= directory.len() {
+            let inode = u32::from_le_bytes(directory[offset..offset + 4].try_into().unwrap());
+            let record_len = u16::from_le_bytes(directory[offset + 4..offset + 6].try_into().unwrap()) as usize;
+            let name_len = directory[offset + 6] as usize;
+            if record_len == 0 { break; }
+            if record_len < 8 || record_len % 4 != 0 || record_len > directory.len() - offset {
+                return Err("Invalid root directory entry");
+            }
+            if inode != 0 && name_len <= record_len - 8 {
+                let name = core::str::from_utf8(&directory[offset + 8..offset + 8 + name_len])
+                    .map_err(|_| "Invalid root directory name")?;
+                let child = name.strip_prefix(prefix).and_then(|tail| tail.strip_prefix('/')).is_some();
+                if (name == prefix || child) && inode < PFS2_MAX_INODES {
+                    let block = 2 + inode / 32;
+                    let inode_offset = ((inode % 32) * 128) as usize;
+                    let mut inode_data = [0; PFS2_BLOCK_SIZE];
+                    self.read_fs_block(block, &mut inode_data)?;
+                    inode_data[inode_offset + 2..inode_offset + 4].copy_from_slice(&uid.to_le_bytes());
+                    inode_data[inode_offset + 4..inode_offset + 6].copy_from_slice(&gid.to_le_bytes());
+                    let kind = u16::from_le_bytes(inode_data[inode_offset..inode_offset + 2].try_into().unwrap()) & 0xF000;
+                    let private_mode = if kind == 0x4000 { 0o700 } else { 0o600 };
+                    inode_data[inode_offset..inode_offset + 2].copy_from_slice(&(kind | private_mode).to_le_bytes());
+                    self.write_fs_block(block, &inode_data)?;
+                    changed += 1;
+                }
+            }
+            offset += record_len;
+        }
+        Ok(changed)
+    }
+
     pub fn read_file_at(&mut self, inode: u32, offset: usize, buf: &mut [u8]) -> usize {
         if inode == 0 || inode >= PFS2_MAX_INODES || buf.is_empty() {
             return 0;
@@ -390,6 +474,10 @@ impl<'a> PurpleFsV2<'a> {
     }
 
     pub fn touch(&mut self, filename: &str) -> Result<u32, &'static str> {
+        self.touch_owned(filename, 0, 0, 0o644)
+    }
+
+    pub fn touch_owned(&mut self, filename: &str, uid: u16, gid: u16, mode: u16) -> Result<u32, &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
@@ -419,8 +507,11 @@ impl<'a> PurpleFsV2<'a> {
 
         let new_ino = free_ino.ok_or("No free inodes available")?;
 
-        // Initialize new inode (Regular file, 0644, size 0)
-        inode_block[target_ino_off..target_ino_off + 2].copy_from_slice(&0x81A4u16.to_le_bytes());
+        // Initialize a regular inode with the creating profile's ownership.
+        inode_block[target_ino_off..target_ino_off + 2]
+            .copy_from_slice(&(0x8000u16 | (mode & 0o7777)).to_le_bytes());
+        inode_block[target_ino_off + 2..target_ino_off + 4].copy_from_slice(&uid.to_le_bytes());
+        inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
         inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&1u16.to_le_bytes()); // links=1
         inode_block[target_ino_off + 8..target_ino_off + 16].copy_from_slice(&0u64.to_le_bytes()); // size=0
         self.write_fs_block(target_blk, &inode_block)?;
@@ -465,6 +556,10 @@ impl<'a> PurpleFsV2<'a> {
     }
 
     pub fn mkdir_owned(&mut self, dirname: &str, uid: u16, gid: u16) -> Result<u32, &'static str> {
+        self.mkdir_owned_mode(dirname, uid, gid, 0o755)
+    }
+
+    pub fn mkdir_owned_mode(&mut self, dirname: &str, uid: u16, gid: u16, mode: u16) -> Result<u32, &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
@@ -502,7 +597,8 @@ impl<'a> PurpleFsV2<'a> {
         let new_ino = free_ino.ok_or("No free inodes available")?;
 
         // Initialize new directory inode (Directory, 0755, size PFS2_BLOCK_SIZE, links 2)
-        inode_block[target_ino_off..target_ino_off + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
+        inode_block[target_ino_off..target_ino_off + 2]
+            .copy_from_slice(&(0x4000u16 | (mode & 0o7777)).to_le_bytes());
         inode_block[target_ino_off + 2..target_ino_off + 4].copy_from_slice(&uid.to_le_bytes());
         inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
         inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&2u16.to_le_bytes()); // links=2
@@ -592,11 +688,47 @@ impl<'a> PurpleFsV2<'a> {
         self.write_file_at(filename, 0, content)
     }
 
+    fn allocate_file_block(
+        &mut self,
+        bitmap: &mut [u8; PFS2_BLOCK_SIZE],
+    ) -> Result<u32, &'static str> {
+        for block in PFS2_FIRST_DATA_BLOCK..self.journal_start {
+            let byte = (block / 8) as usize;
+            let bit = block % 8;
+            if byte < bitmap.len() && bitmap[byte] & (1 << bit) == 0 {
+                bitmap[byte] |= 1 << bit;
+                self.write_fs_block(1, bitmap)?;
+                return Ok(block);
+            }
+        }
+        Err("No free data blocks available")
+    }
+
+    fn allocate_pointer_block(
+        &mut self,
+        bitmap: &mut [u8; PFS2_BLOCK_SIZE],
+    ) -> Result<u32, &'static str> {
+        let block = self.allocate_file_block(bitmap)?;
+        self.write_fs_block(block, &[0; PFS2_BLOCK_SIZE])?;
+        Ok(block)
+    }
+
     pub fn write_file_at(
         &mut self,
         filename: &str,
         offset: usize,
         content: &[u8],
+    ) -> Result<usize, &'static str> {
+        self.write_file_at_owned(filename, offset, content, 0, 0)
+    }
+
+    pub fn write_file_at_owned(
+        &mut self,
+        filename: &str,
+        offset: usize,
+        content: &[u8],
+        uid: u16,
+        gid: u16,
     ) -> Result<usize, &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
@@ -604,13 +736,15 @@ impl<'a> PurpleFsV2<'a> {
         if content.is_empty() {
             return Ok(0);
         }
-        if offset >= PFS2_DIRECT_BLOCKS * PFS2_BLOCK_SIZE {
-            return Err("File write offset exceeds maximum direct block capacity (48 KiB)");
+        let end = offset.checked_add(content.len()).ok_or("File size overflow")?;
+        if end > PFS2_MAX_FILE_BLOCKS.saturating_mul(PFS2_BLOCK_SIZE) {
+            return Err("File exceeds PurpleFS indirect-addressing capacity");
         }
 
         let ino = match self.lookup(filename) {
             Some(i) => i,
-            None => self.touch(filename)?,
+            None => self.touch_owned(filename, uid, gid,
+                if filename.starts_with("Users/") { 0o600 } else { 0o644 })?,
         };
 
         let blk_idx = 2 + (ino / 32);
@@ -618,57 +752,99 @@ impl<'a> PurpleFsV2<'a> {
         let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
         self.read_fs_block(blk_idx, &mut inode_block)?;
 
-        let current_size =
+        let mut current_size =
             u64::from_le_bytes(inode_block[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
 
-        let mut bytes_written = 0usize;
+        if offset > current_size {
+            let zeros = [0u8; PFS2_BLOCK_SIZE];
+            while current_size < offset {
+                let chunk = (offset - current_size).min(PFS2_BLOCK_SIZE);
+                let written = self.write_file_at_owned(filename, current_size, &zeros[..chunk], uid, gid)?;
+                if written != chunk {
+                    return Err("Unable to allocate blocks for sparse file region");
+                }
+                current_size += written;
+            }
+            self.read_fs_block(blk_idx, &mut inode_block)?;
+        }
         let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
-        let mut bitmap_loaded = false;
+        self.read_fs_block(1, &mut bitmap)?;
+        let mut bytes_written = 0usize;
 
         while bytes_written < content.len() {
             let cur_pos = offset + bytes_written;
-            let block_idx = cur_pos / PFS2_BLOCK_SIZE;
-            if block_idx >= PFS2_DIRECT_BLOCKS {
-                break;
-            }
-            let off_in_block = cur_pos % PFS2_BLOCK_SIZE;
-            let avail_in_block = PFS2_BLOCK_SIZE - off_in_block;
-            let chunk_len = (content.len() - bytes_written).min(avail_in_block);
+            let logical = cur_pos / PFS2_BLOCK_SIZE;
+            let block_offset = cur_pos % PFS2_BLOCK_SIZE;
+            let chunk_len = (content.len() - bytes_written).min(PFS2_BLOCK_SIZE - block_offset);
+            let direct_base = ino_off + 0x2C;
 
-            let ptr_off = ino_off + 0x2C + (block_idx * 4);
-            let mut blk = u32::from_le_bytes(inode_block[ptr_off..ptr_off + 4].try_into().unwrap());
-
-            if blk == 0 {
-                if !bitmap_loaded {
-                    self.read_fs_block(1, &mut bitmap)?;
-                    bitmap_loaded = true;
+            let data_block = if logical < PFS2_DIRECT_BLOCKS {
+                let pointer = direct_base + logical * size_of::<u32>();
+                let mut block = u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap());
+                if block == 0 {
+                    block = self.allocate_file_block(&mut bitmap)?;
+                    inode_block[pointer..pointer + 4].copy_from_slice(&block.to_le_bytes());
                 }
-                let mut free_blk = None;
-                for b in PFS2_FIRST_DATA_BLOCK..self.journal_start {
-                    let byte_idx = (b / 8) as usize;
-                    let bit_idx = (b % 8) as usize;
-                    if byte_idx < PFS2_BLOCK_SIZE && (bitmap[byte_idx] & (1 << bit_idx)) == 0 {
-                        bitmap[byte_idx] |= 1 << bit_idx;
-                        free_blk = Some(b);
-                        break;
-                    }
+                block
+            } else if logical < PFS2_SINGLE_END {
+                let pointer_offset = ino_off + 0x5C;
+                let mut table = u32::from_le_bytes(inode_block[pointer_offset..pointer_offset + 4].try_into().unwrap());
+                if table == 0 {
+                    table = self.allocate_pointer_block(&mut bitmap)?;
+                    inode_block[pointer_offset..pointer_offset + 4].copy_from_slice(&table.to_le_bytes());
                 }
-                blk = free_blk.ok_or("No free data blocks available")?;
-                inode_block[ptr_off..ptr_off + 4].copy_from_slice(&blk.to_le_bytes());
-            }
+                let mut pointers = [0u8; PFS2_BLOCK_SIZE];
+                self.read_fs_block(table, &mut pointers)?;
+                let index = logical - PFS2_DIRECT_BLOCKS;
+                let pointer = index * size_of::<u32>();
+                let mut block = u32::from_le_bytes(pointers[pointer..pointer + 4].try_into().unwrap());
+                if block == 0 {
+                    block = self.allocate_file_block(&mut bitmap)?;
+                    pointers[pointer..pointer + 4].copy_from_slice(&block.to_le_bytes());
+                    self.write_fs_block(table, &pointers)?;
+                }
+                block
+            } else {
+                let root_offset = ino_off + 0x60;
+                let mut root = u32::from_le_bytes(inode_block[root_offset..root_offset + 4].try_into().unwrap());
+                if root == 0 {
+                    root = self.allocate_pointer_block(&mut bitmap)?;
+                    inode_block[root_offset..root_offset + 4].copy_from_slice(&root.to_le_bytes());
+                }
+                let index = logical - PFS2_SINGLE_END;
+                let group = index / PFS2_INDIRECT_POINTERS;
+                if group >= PFS2_INDIRECT_POINTERS {
+                    return Err("File exceeds double-indirect pointer range");
+                }
+                let root_pointer = group * size_of::<u32>();
+                let mut roots = [0u8; PFS2_BLOCK_SIZE];
+                self.read_fs_block(root, &mut roots)?;
+                let mut leaf = u32::from_le_bytes(roots[root_pointer..root_pointer + 4].try_into().unwrap());
+                if leaf == 0 {
+                    leaf = self.allocate_pointer_block(&mut bitmap)?;
+                    roots[root_pointer..root_pointer + 4].copy_from_slice(&leaf.to_le_bytes());
+                    self.write_fs_block(root, &roots)?;
+                }
+                let mut pointers = [0u8; PFS2_BLOCK_SIZE];
+                self.read_fs_block(leaf, &mut pointers)?;
+                let leaf_pointer = (index % PFS2_INDIRECT_POINTERS) * size_of::<u32>();
+                let mut block = u32::from_le_bytes(pointers[leaf_pointer..leaf_pointer + 4].try_into().unwrap());
+                if block == 0 {
+                    block = self.allocate_file_block(&mut bitmap)?;
+                    pointers[leaf_pointer..leaf_pointer + 4].copy_from_slice(&block.to_le_bytes());
+                    self.write_fs_block(leaf, &pointers)?;
+                }
+                block
+            };
 
-            let mut data_buf = [0u8; PFS2_BLOCK_SIZE];
-            if off_in_block > 0 || chunk_len < PFS2_BLOCK_SIZE {
-                let _ = self.read_fs_block(blk, &mut data_buf);
+            let mut data = [0u8; PFS2_BLOCK_SIZE];
+            if block_offset != 0 || chunk_len != PFS2_BLOCK_SIZE {
+                let _ = self.read_fs_block(data_block, &mut data);
             }
-            data_buf[off_in_block..off_in_block + chunk_len]
+            data[block_offset..block_offset + chunk_len]
                 .copy_from_slice(&content[bytes_written..bytes_written + chunk_len]);
-            self.write_fs_block(blk, &data_buf)?;
+            self.write_fs_block(data_block, &data)?;
             bytes_written += chunk_len;
-        }
-
-        if bitmap_loaded {
-            self.write_fs_block(1, &bitmap)?;
         }
 
         let new_size = current_size.max(offset + bytes_written);
@@ -679,6 +855,10 @@ impl<'a> PurpleFsV2<'a> {
     }
 
     pub fn copy_file(&mut self, src_name: &str, dst_name: &str) -> Result<usize, &'static str> {
+        self.copy_file_owned(src_name, dst_name, 0, 0)
+    }
+
+    pub fn copy_file_owned(&mut self, src_name: &str, dst_name: &str, uid: u16, gid: u16) -> Result<usize, &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
@@ -693,7 +873,7 @@ impl<'a> PurpleFsV2<'a> {
             if n == 0 {
                 break;
             }
-            self.write_file_at(dst_name, total_copied, &chunk_buf[..n])?;
+            self.write_file_at_owned(dst_name, total_copied, &chunk_buf[..n], uid, gid)?;
             total_copied += n;
         }
         Ok(total_copied)

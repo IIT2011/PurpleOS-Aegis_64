@@ -93,17 +93,17 @@ def main():
         ("rmdir testdir", "Directory 'testdir' removed"),
 
         # Group 4: File Viewing & Metadata
-        ("stat welcome.txt", "File:     /welcome.txt"),
-        ("cat welcome.txt", "Welcome to Purple OS"),
-        ("type welcome.txt", "Welcome to Purple OS"),
-        ("read welcome.txt", "Welcome to Purple OS"),
-        ("peek welcome.txt", "Welcome to Purple OS"),
-        ("head welcome.txt 1", "Welcome to Purple OS"),
-        ("tail welcome.txt 1", "Welcome to Purple OS"),
-        ("grep Welcome welcome.txt", "Welcome to Purple OS"),
-        ("find \"Welcome\" in welcome.txt", "Welcome to Purple OS"),
-        ("wc welcome.txt", "welcome.txt"),
-        ("dump welcome.txt", "Hexdump of /welcome.txt"),
+        ("stat motd", "File:     /motd"),
+        ("cat motd", "Message of the Day"),
+        ("type motd", "Message of the Day"),
+        ("read motd", "Message of the Day"),
+        ("peek motd", "Message of the Day"),
+        ("head motd 1", "Message of the Day"),
+        ("tail motd 1", "Message of the Day"),
+        ("grep Message motd", "Message of the Day"),
+        ("find \"Message\" in motd", "Message of the Day"),
+        ("wc motd", "motd"),
+        ("dump motd", "Hexdump of /motd"),
 
         # Group 5: File Operations & Redirection
         ("remount rw", "PurpleFS volume remounted READ-WRITE"),

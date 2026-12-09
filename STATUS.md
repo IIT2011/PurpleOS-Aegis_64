@@ -2,6 +2,31 @@
 
 ## December 9, 2026 update
 
+- The desktop visual pass now includes Obsidian Minimal and Aurora Amethyst
+  treatments, lavender light/amethyst dark palettes, workspace chips and
+  wallpaper accents, focused-window edges, optional clock/memory widget,
+  cursor presets, reduced motion, a categorized app menu, and a running-app
+  dock. QEMU screenshots at 1280x800 confirmed the desktop, app menu, visual
+  options, light palette, and widget. On the read-only review image, changes
+  correctly reported session-only; persistence across reboot on a writable
+  image remains to verify. See [visual architecture](docs/DESKTOP_VISUAL_ARCHITECTURE.md).
+- Desktop feature foundations now connect workspace management, preferences,
+  notifications, clipboard history, dock pins, focus mode, app rules, screenshot
+  capture, Purple Files operations, and signed-bundle catalog management to
+  existing compositor, VFS, and GUI ABI services. The 30-item feature map and
+  remaining limits are in [DESKTOP_FEATURE_FOUNDATIONS.md](docs/DESKTOP_FEATURE_FOUNDATIONS.md).
+- Purple Settings and Purple Files have been expanded around those native
+  services. The built Settings bundle and development filesystem image are
+  regenerated in the checkout. Tabler-derived open-source icon assets and the
+  official VLC icon asset/attribution are included in the source tree.
+- Kernel signing/build tooling now supports a single build, sign, verify, and
+  package command through `purpleos-aegis64`; the trust guide documents exact
+  signature input and output. Signing keys and passphrases remain external to
+  the repository.
+- Implemented user-facing foundations also include per-profile preferences and
+  lock configuration, CPU HWP power hints where supported, bounded TAR archive
+  extraction, and larger signed application bundles. Filesystem ACL isolation
+  between user homes remains unimplemented.
 - AegisX64 loads the kernel exclusively from `/System/Kernel/kernel.elf` on PurpleFS and verifies `kernel.sig` before handoff. QEMU rejected a missing kernel, an invalid signature, and direct `-kernel` boot. A development image signed with a disposable test key reached the shell.
 - Verified three and five vCPUs online in QEMU using 440FX and Q35 hardware profiles during PCI discovery testing. Boot and `lspci` now show PCI names and full function addresses. Unknown models fall back to a class or generic label and retain their raw IDs.
 - APDRV logs show module names and source packages, including GPU members, and count loaded, skipped, and failed packages separately.
