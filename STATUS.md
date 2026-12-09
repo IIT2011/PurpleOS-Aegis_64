@@ -46,7 +46,7 @@
 
 **Date:** 2026-12-06
 
-> Kernel build, signed boot trust, dock/CSD desktop UI, and negative signature-rejection tests below were verified on the current checkout; standalone tests that still pass `-kernel` must migrate to the packaged UEFI disk.
+> Kernel build, signed boot trust, dock/CSD desktop UI, and negative signature-rejection tests below were verified on the current checkout. CI now packages and boots a signed UEFI disk before running the POSIX guest checks.
 
 **Architecture:** Pure Bare-Metal Rust (`no_std`, `no_main`), Zero C/C++ Runtime Dependencies.  
 **Target:** `x86_64-unknown-none` with a separate `x86_64-unknown-uefi` disk loader.
@@ -90,14 +90,41 @@
 | **Pure Rust TCP/IP Stack** | Complete | `src/net/` | Full L2/L3/L4 protocol stack (Ethernet II, dynamic ARP, IPv4, ICMP echo ping, UDP, TCP) wired to NIC DMA rings. |
 | **Virtual File System (VFS)** | Complete | `src/fs/vfs.rs` | Unified namespace over `/` (PurpleFS), `/dev` (null, zero, console), `/proc` (version, meminfo, uptime, cpuinfo, tasks), `/tmp` (volatile RAM disk), and dedicated storage paths (`/ssd`, `/hdd`, `/usb`, `/sdxc`, `/sdhc`). |
 | **Dedicated Storage Paths** | Partial | `src/drivers/block_dev.rs` | `/hdd/hddN` and `/ssd/ssdN` paths generated for ATA PIO, AHCI, and NVMe devices; `/usb`, `/sdxc`, `/sdhc` inactive. |
-| **Desktop Compositor & Dock** | Complete | `src/compositor/` | 1024x768 ARGB8888 compositor, Live Aero glass, Inter font, clean native topbar (no fake global menus), CSD for Purple Files & Purple Settings, dock launcher (`terminal`, `purple.files`, `purple.settings`). |
+| **Desktop Compositor & Dock** | Complete | `src/compositor/` | 1024x768 software compositor with blur, alpha composition, and glass effects independent of 3D queue readiness; Inter font, native topbar, CSD, and dock launcher. |
 | **Per-Process Page Tables** | Complete | `src/kernel/task.rs`, `mm/vmm.rs` | Task `cr3` field, `spawn_user_task()` with private 4-level PML4, and dynamic CR3 reloading on context switch. |
 | **Inter-Process Comm (IPC)** | Complete | `src/kernel/ipc.rs` | Thread-safe 4096-byte ring-buffered UNIX-style Pipes (`Pipe`) and message channels. |
 | **POSIX Subsystem (IEEE 1003.1)** | Complete | `src/kernel/posix.rs`, `syscall.rs` | Linux x86_64 ABI syscalls (0..231), 32 per-task FDs (stdin=0, stdout=1, stderr=2), signal vector, astronomical RTC epoch, brk/mmap virtual memory, and wait4. Fork and execve return ENOSYS. 100% pure Rust `no_std`. |
 
 ---
 
-## 2. Verification Summary (2026-12-06)
+## December 9, 2026 Update
+
+### Review fixes
+
+- Moved preference disk writes out of the compositor lock and kept readers out
+  of the storage-I/O critical section. A nonblocking persistence gate makes
+  overlapping updates session-only instead of waiting on disk.
+- Moved PIN verification outside the compositor lock.
+- Power profile requests now broadcast a reschedule IPI so each online CPU
+  applies the HWP hint locally.
+- The software display fallback keeps blur, shadows, translucent fills, native
+  glass windows, and Settings effects active without a verified GPU queue.
+  Icon/image coverage is alpha blended separately so icons remain smooth.
+- Clarified the RDRAND salt fallback and that profile-specific home paths do
+  not provide filesystem isolation.
+- Made the legacy hashed MOTD/text baseline diagnostic rather than boot-critical,
+  excluded optional text and license files from newly signed component
+  manifests, and made the signing script rebuild the kernel before packaging.
+- CI now builds a transiently signed UEFI disk, boots it in QEMU, and runs the
+  POSIX guest checks. The signing key is generated for the CI job and is not
+  committed.
+- Real 3D command submission and rendering remain unverified; forcewake and
+  GGTT readback alone do not enable the visual effects.
+
+These changes have not yet been run through the CI workflow or a physical GPU
+queue verification.
+
+## Previous Verification Summary (2026-12-06)
 
 * **Compilation:**
   * `make build` builds the kernel ELF at `target/x86_64-unknown-none/debug/aegis64`. The UEFI loader and disk are built separately.

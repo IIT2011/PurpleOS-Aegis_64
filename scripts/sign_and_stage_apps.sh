@@ -12,6 +12,29 @@ if [[ ! -f "$CREATOR_KEY" ]]; then
     exit 1
 fi
 
+# Unlock and validate the Creator key before staging files or changing any
+# generated signing outputs. This catches bad env, file, and interactive input.
+if [[ -f "$CREATOR_PASS_FILE" ]]; then
+    if ! openssl pkey -in "$CREATOR_KEY" -passin "file:$CREATOR_PASS_FILE" -noout >/dev/null 2>&1; then
+        echo "Wrong passphrase!" >&2
+        exit 1
+    fi
+elif [[ -z "${AEGIS_CREATOR_KEY_PASSPHRASE:-}" ]]; then
+    IFS= read -r -s -p "Enter Creator key passphrase: " AEGIS_CREATOR_KEY_PASSPHRASE
+    printf '\n'
+    export AEGIS_CREATOR_KEY_PASSPHRASE
+    if ! openssl pkey -in "$CREATOR_KEY" -passin env:AEGIS_CREATOR_KEY_PASSPHRASE -noout >/dev/null 2>&1; then
+        echo "Wrong passphrase!" >&2
+        unset AEGIS_CREATOR_KEY_PASSPHRASE
+        exit 1
+    fi
+else
+    if ! openssl pkey -in "$CREATOR_KEY" -passin env:AEGIS_CREATOR_KEY_PASSPHRASE -noout >/dev/null 2>&1; then
+        echo "Wrong passphrase!" >&2
+        exit 1
+    fi
+fi
+
 TERM_PUB="$(openssl pkey -in "$KEY_DIR/terminal_publisher.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
 FILES_PUB="$(openssl pkey -in "$KEY_DIR/purple_files_publisher.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
 SETTINGS_PUB="$(openssl pkey -in "$KEY_DIR/purple_settings_publisher.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
@@ -29,16 +52,6 @@ vlc ${VLC_PUB:-b0de26cb9d3d192db8356e14a57217a3cd84bb0ed9fce882411a48aa0ee7de3f}
 purple.settings $SETTINGS_PUB 6 2
 EOF
 
-if [[ -z "${AEGIS_CREATOR_KEY_PASSPHRASE:-}" && ! -f "$CREATOR_PASS_FILE" ]]; then
-    IFS= read -r -s -p "Enter Creator key passphrase: " AEGIS_CREATOR_KEY_PASSPHRASE
-    echo ""
-    export AEGIS_CREATOR_KEY_PASSPHRASE
-    if ! openssl pkey -in "$CREATOR_KEY" -passin env:AEGIS_CREATOR_KEY_PASSPHRASE -noout >/dev/null 2>&1; then
-        echo "[ERROR] Wrong passphrase for $CREATOR_KEY (or unable to decode key)." >&2
-        exit 1
-    fi
-fi
-
 echo "Generating and signing build/cmd.dtbase..."
 AEGIS_CREATOR_PRIVATE_KEY="$CREATOR_KEY" python3 scripts/generate_cmd_dtbase.py build/cmd.dtbase
 
@@ -47,7 +60,7 @@ python3 scripts/package_gui_app.py sign-policy build/applications/trust.policy -
 
 echo "Building target/Aegisx64.efi and signing the disk kernel..."
 KERNEL=target/x86_64-unknown-none/debug/aegis64
-python3 scripts/build_aegis_efi.py --development --kernel "$KERNEL" --signing-key "$CREATOR_KEY" "$@"
+python3 scripts/build_aegis_efi.py --development --build-kernel --signing-key "$CREATOR_KEY" "$@"
 
 echo "Rebuilding build/disk.img with the signed /System/Kernel files..."
 python3 build/mkpfs2_disk build/disk.img --applications-dir build/applications \

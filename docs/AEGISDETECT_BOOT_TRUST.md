@@ -2,11 +2,11 @@
 
 AegisDetect initializes as soon as kernel serial logging is available. It verifies disk-backed command records, shell scripts, and APDRV packages before those inputs are applied or executed. The GUI runtime verifies application bundles against the Creator-signed publisher trust policy before launching them.
 
-Boot halts before external driver loading, desktop startup, and shell startup if the system volume is unavailable, a required component fails verification, or the required command database fails signature verification. At runtime an unsuccessful database reload clears the old database. `path.dtbase` is unsigned by design. Executables resolved through its search paths still require their own signatures.
+Boot halts before external driver loading, desktop startup, and shell startup if the system volume is unavailable, a signed required component fails verification, or the required command database fails signature verification. The legacy built-in hash baseline (including `motd`) is diagnostic only; missing optional text files do not block boot. At runtime an unsuccessful database reload clears the old database. `path.dtbase` is unsigned by design. Executables resolved through its search paths still require their own signatures.
 
 Scripts use a sibling `<filename>.sig` containing exactly 512 ASCII hex characters with no newline. Sign the ASCII tag `PurpleOS/SHELL-SCRIPT/v1`, one NUL byte, then the complete script bytes using the Creator RSA-2048 PKCS#1 v1.5 SHA-256 key.
 
-`build/mkpfs2_disk --signing-key <key>` creates a signed manifest of the seeded system files, excluding `path.dtbase`. The manifest covers compositor configuration and descriptors, fonts, icons, drivers, and the command database. Build the kernel with Cargo feature `signed-components` to require this manifest. Compiled-in components, including the compositor implementation and desktop artwork, are part of the kernel ELF.
+`build/mkpfs2_disk --signing-key <key>` creates a signed manifest of required seeded system components, excluding `path.dtbase` and optional text/documentation files such as `motd` and `LICENSE.txt`. The manifest covers compositor configuration and descriptors, fonts, icons, drivers, and the command database. Build the kernel with Cargo feature `signed-components` to require this manifest. Compiled-in components, including the compositor implementation and desktop artwork, are part of the kernel ELF.
 
 ## Native Secure Boot chain
 

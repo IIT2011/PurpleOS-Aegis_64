@@ -232,6 +232,19 @@ impl Surface {
         }
     }
 
+    /// Blend antialiased mask/image coverage even when translucent surfaces
+    /// are disabled by the software-rendering fallback.
+    #[inline(always)]
+    pub fn blend_pixel_coverage(&mut self, x: usize, y: usize, color: u32) {
+        if x < self.width && y < self.height && !self.pixels.is_null() {
+            unsafe {
+                let offset = y * self.stride + x;
+                let dst = *self.pixels.add(offset);
+                *self.pixels.add(offset) = super::blend::blend_pixels_coverage(color, dst);
+            }
+        }
+    }
+
     /// Fill a rectangle with a solid color, clipped to surface boundaries
     pub fn fill_rect(&mut self, rect: Rect, color: u32) {
         if !self.is_valid() || rect.w == 0 || rect.h == 0 {

@@ -6,6 +6,9 @@
 - From `Apps Sources/VLC`, run `cargo test --workspace --locked --offline --target x86_64-unknown-linux-gnu`. Run `bash 'Apps Sources/VLC/build.sh'` from the repository root to produce a native ELF.
 - In QEMU with a system disk attached in snapshot mode, run `launch terminal`, `launch purple.files`, and `launch purple.settings` in the serial shell. Then run `window list` to confirm all three windows opened. The installed signed VLC package can also be tested separately with `launch vlc`.
 - For Intel VFIO, use the host QEMU configuration that assigns the Iris Xe alongside Bochs VGA. The tested host PCI address was `00:02.0`. Run `gpu3d` in the guest and inspect the host serial output for `IGD ADL-P:` lines. Forcewake and GGTT entry readback are confirmed on `8086:46a6`. An aperture readback does not yet prove command execution. Command completion and pixel output have their own acceptance tests.
+- If `gpu3d` reports software rendering or no hardware queue, the desktop and
+  Settings app still render blur, shadows, and translucency through the CPU
+  compositor. Hardware 3D status is reported separately from those effects.
 
 > [!WARNING]
 > **Active Development Warning:**
@@ -15,14 +18,16 @@
 
 ## 1. Test & Build Commands
 
-Guest tests need the packaged UEFI disk. Older scripts that start QEMU with
-`-kernel` require migration to this boot path.
+Guest tests use a packaged UEFI disk. CI creates an ephemeral Creator key,
+builds and signs a disposable development image, packages the UEFI loader,
+then boots the disk in QEMU before running the POSIX guest checks.
 
 | Verification Target | Command | Expected Outcome |
 | :--- | :--- | :--- |
 | **Cargo Check** | `cargo check --target x86_64-unknown-none` | Exit code 0, 0 compilation errors. |
 | **Kernel Build** | `cargo build --target x86_64-unknown-none` | Produces `target/x86_64-unknown-none/debug/aegis64`. |
 | **Native UEFI Loader** | `rustc --edition=2021 --target x86_64-unknown-uefi -C panic=abort -o target/Aegisx64.efi boot/uefi/main.rs` | Produces the loader, separately from the kernel. |
+| **UEFI POSIX guest checks** | `python3 scripts/test_qemu_posix.py --disk build/ci-uefi.img` | Boots the packaged disk through OVMF and checks the POSIX shell output. Requires QEMU and OVMF. |
 | **APDRV Package Build** | `python scripts/build_apdrv.py` | Generates unsigned fixtures. Supply `--signing-key` to produce packages the kernel can authenticate. |
 | **QEMU Multi-Core Boot** | `make run-headless` with `UEFI_CODE`, `UEFI_VARS`, and a disk from the [boot trust guide](docs/AEGISDETECT_BOOT_TRUST.md) | AegisX64 verifies the kernel on PurpleFS, then the guest starts its CPUs and reaches the shell. |
 
