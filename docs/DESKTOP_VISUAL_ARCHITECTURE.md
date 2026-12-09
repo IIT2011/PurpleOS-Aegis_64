@@ -63,6 +63,10 @@ not a durable history of closed applications.
 - **Reduced motion:** disables dock lift and reflection animation. The Settings
   app also suppresses its animated blur when Reduce Motion is enabled. Saver
   power profile currently implies reduced motion as well.
+- **Software display fallback:** when no hardware 3D queue is ready, backdrop
+  blur, window shadows, translucent shell fills, native glass windows, and
+  Settings' own blur continue through CPU software composition. This display
+  path remains independent of hardware 3D readiness.
 
 ## Preferences and persistence
 
@@ -70,9 +74,11 @@ not a durable history of closed applications.
 The store is bounded to 40 entries, 32-byte keys, 64-byte printable values,
 and a 4096-byte file. It reads from the active profile's
 `/Users/<user>/desktop.prefs`. Settings updates the in-memory store first and
-then attempts a VFS write and storage sync. The ABI returns whether the update
-reached disk; Settings reports session-only changes when the volume is
-read-only. Invalid or malformed files are ignored and defaults are used.
+then attempts a VFS write and storage sync. Readers are not held behind that
+filesystem I/O. Persistence uses a nonblocking writer gate, so a concurrent
+update remains in memory and reports session-only instead of waiting behind a
+disk write. The ABI reports whether its update reached disk. Invalid or
+malformed files are ignored and defaults are used.
 
 The principal keys include:
 

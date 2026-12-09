@@ -17,6 +17,9 @@ __pycache__/
 build/*.exe
 build/*.img
 
+# Local OVMF firmware images (binary UEFI firmware and mutable NVRAM template)
+/firmware/uefi/*.fd
+
 # VLC source repository exception (per user directive)
 /vlc/
 vlc/

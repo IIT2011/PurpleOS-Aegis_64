@@ -278,6 +278,7 @@ pub enum DesktopAction {
     FocusWindow(usize),
     ShowPanel(Panel),
     Power(crate::kernel::power::Action),
+    SetPowerProfile(u8),
     LaunchApp(crate::kernel::app_runtime::AppId),
 }
 
@@ -2159,9 +2160,7 @@ pub fn panel_action(
                         30,
                     );
                     if button.contains(x, y) {
-                        let value = [b'0' + index as u8];
-                        let _ = crate::kernel::preferences::set(b"desktop.power.profile", &value);
-                        crate::kernel::cpu_power::apply(index as u8);
+                        return DesktopAction::SetPowerProfile(index as u8);
                     }
                 }
             }

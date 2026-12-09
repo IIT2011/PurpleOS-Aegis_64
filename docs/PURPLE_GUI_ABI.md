@@ -80,5 +80,6 @@ temporary `1234` PIN is installed; the desktop asks for it at login. Change it
 from Settings → Account & Trust. A salted PBKDF2-HMAC-SHA256 verifier is stored in
 a root-owned mode-0600 file under `/System/Configuration`; the PIN itself is never
 stored. Updating it replaces the persisted verifier. Persistent writable storage
-and CPU RDRAND support are required. This is not disk encryption. `Ctrl+Alt+L`
+is required. CPUs with RDRAND use it for the salt; older CPUs use a weaker
+timing-based fallback. This is not disk encryption. `Ctrl+Alt+L`
 locks the desktop, and the configured PIN followed by Enter unlocks it.

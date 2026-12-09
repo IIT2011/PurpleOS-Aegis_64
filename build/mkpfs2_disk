@@ -11,6 +11,15 @@ from kernel_signing import verify_kernel_metadata
 def crc32_gpt(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
+
+def is_optional_text_component(name: str) -> bool:
+    """Text and documentation files are not boot-critical signed components."""
+    basename = name.rsplit("/", 1)[-1].lower()
+    suffix = Path(basename).suffix
+    return basename in {"motd", "readme", "license", "copying"} or suffix in {
+        ".txt", ".text", ".md", ".markdown", ".rst"
+    }
+
 def format_purplefs_v2(total_blocks, label, files):
     data = bytearray(total_blocks * 4096)
 
@@ -342,7 +351,8 @@ Library = libcompositor.a
         manifest_path = "System/components.manifest"
         manifest = b"".join(
             f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode("ascii")
-            for name, data in sorted(files.items()) if name != "System/CLI/path.dtbase"
+            for name, data in sorted(files.items())
+            if name != "System/CLI/path.dtbase" and not is_optional_text_component(name)
         )
         signature = sign_payload_rsa(b"PurpleOS/COMPONENTS/v1\0" + manifest, signing_key)
         files[manifest_path] = manifest

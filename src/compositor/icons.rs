@@ -837,7 +837,7 @@ pub fn render_icon_mask<const W: usize, const H: usize>(
                 let eff_alpha = (cov * tint_a) / 255;
                 if eff_alpha > 0 {
                     let pixel = (eff_alpha << 24) | tint_rgb;
-                    target.blend_pixel(px as usize, py as usize, pixel);
+                    target.blend_pixel_coverage(px as usize, py as usize, pixel);
                 }
             }
         }
@@ -858,7 +858,7 @@ pub fn render_purple_mark(dst: &mut Surface, x: i32, y: i32) {
             && (py as usize) < dst.height
             && pixel[3] != 0
         {
-            dst.blend_pixel(
+            dst.blend_pixel_coverage(
                 px as usize,
                 py as usize,
                 u32::from_be_bytes([pixel[3], pixel[0], pixel[1], pixel[2]]),
@@ -901,7 +901,7 @@ pub fn shell_icon(dst: &mut Surface, icon: ShellIcon, x: i32, y: i32, size: usiz
             if px >= 0 && (px as usize) < dst.width {
                 let mask = MASKS[mask_row + col * EDGE / size];
                 if mask != 0 {
-                    dst.blend_pixel(
+                    dst.blend_pixel_coverage(
                         px as usize,
                         py as usize,
                         super::blend::scale_alpha(color, mask),
@@ -946,7 +946,7 @@ pub fn official_vlc_icon(dst: &mut Surface, x: i32, y: i32, size: usize) {
                 IMAGE[offset + 2],
             ]);
             if IMAGE[offset + 3] != 0 {
-                dst.blend_pixel(px as usize, py as usize, color);
+                dst.blend_pixel_coverage(px as usize, py as usize, color);
             }
         }
     }
@@ -977,7 +977,7 @@ pub fn tabler_app_icon(
             if px >= 0 && (px as usize) < dst.width {
                 let alpha = MASKS[start + (row * EDGE / size) * EDGE + col * EDGE / size];
                 if alpha != 0 {
-                    dst.blend_pixel(
+                    dst.blend_pixel_coverage(
                         px as usize,
                         py as usize,
                         super::blend::scale_alpha(color, alpha),

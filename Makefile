@@ -3,8 +3,8 @@
 TARGET ?= x86_64-unknown-none
 CARGO ?= cargo
 QEMU ?= qemu-system-x86_64
-UEFI_CODE ?= /usr/share/OVMF/OVMF_CODE.fd
-UEFI_VARS ?= /usr/share/OVMF/OVMF_VARS.fd
+UEFI_CODE ?= firmware/uefi/OVMF_CODE.4m.fd
+UEFI_VARS ?= firmware/uefi/OVMF_VARS.4m.fd
 DISK_IMG ?= build/aegis64-uefi.img
 
 KERNEL_BIN = target/$(TARGET)/debug/aegis64

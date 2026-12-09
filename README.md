@@ -78,6 +78,12 @@ See [Testing](TESTING.md) for the matching test.
 
 Use `gpu3d` in Purple Terminal to see the guest's current graphics status. See [Testing](TESTING.md) for the passthrough procedure and [Driver Support](docs/PURPLE_OS_DRIVER_SUPPORT_MATRIX.md) for the support matrix.
 
+When no verified hardware 3D queue is ready, Purple Desktop and Purple Settings
+keep blur, shadows, and translucent surfaces through the CPU software
+compositor. Intel and AMD command submission and rendered output are still in
+bring-up; forcewake or memory-aperture readback alone does not count as 3D
+acceleration.
+
 ---
 
 ## 3. APDRV v3 Native Module Subsystem

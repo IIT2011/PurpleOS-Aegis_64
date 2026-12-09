@@ -456,7 +456,8 @@ impl Window {
         let dst_x = self.x + BORDER_WIDTH as i32;
         let dst_y = self.y + (self.titlebar_height() + BORDER_WIDTH) as i32;
         let src_rect = Rect::new(0, 0, self.client_w, self.client_h);
-        if self.is_glass {
+        let glass = self.is_glass;
+        if glass {
             let area = Rect::new(dst_x, dst_y, self.client_w, self.client_h);
             frost_backdrop(dst, area, 0);
             let screen = Rect::new(0, 0, dst.width, dst.height);
@@ -476,6 +477,6 @@ impl Window {
                 }
             }
         }
-        dst.blit(&self.surface, src_rect, dst_x, dst_y, self.is_glass);
+        dst.blit(&self.surface, src_rect, dst_x, dst_y, glass);
     }
 }

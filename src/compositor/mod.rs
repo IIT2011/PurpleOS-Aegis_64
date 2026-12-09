@@ -88,6 +88,7 @@ pub struct CompositorEngine {
     panel: desktop::Panel,
     painted_panel: desktop::Panel,
     pending_power: Option<crate::kernel::power::Action>,
+    pending_power_profile: Option<u8>,
     pending_launch: Option<crate::kernel::app_runtime::AppId>,
     dock: desktop::Dock,
     dock_lift: [u8; desktop::DOCK_CAPACITY],
@@ -135,6 +136,7 @@ impl CompositorEngine {
             panel: desktop::Panel::Closed,
             painted_panel: desktop::Panel::Closed,
             pending_power: None,
+            pending_power_profile: None,
             pending_launch: None,
             dock: desktop::Dock::EMPTY,
             dock_lift: [0; desktop::DOCK_CAPACITY],
@@ -1034,6 +1036,10 @@ impl CompositorEngine {
                     self.pending_power = Some(action);
                     Some(Panel::PowerBusy)
                 }
+                DesktopAction::SetPowerProfile(profile) => {
+                    self.pending_power_profile = Some(profile);
+                    Some(self.panel)
+                }
                 DesktopAction::None if self.panel != Panel::Closed => Some(Panel::Closed),
                 DesktopAction::None => None,
             };
@@ -1626,8 +1632,15 @@ pub fn service() {
     compositor.reap_client_windows();
     compositor.draw(true);
     let power = compositor.pending_power.take();
+    let power_profile = compositor.pending_power_profile.take();
     let launch = compositor.pending_launch.take();
     drop(compositor);
+    if let Some(profile) = power_profile {
+        let value = [b'0' + profile.min(2)];
+        let _ = crate::kernel::preferences::set(b"desktop.power.profile", &value);
+        crate::kernel::cpu_power::apply(profile);
+        COMPOSITOR.lock().mark_scene_dirty();
+    }
     if let Some(id) = launch {
         if let Err(reason) = crate::kernel::app_runtime::launch(id.as_str()) {
             let mut compositor = COMPOSITOR.lock();

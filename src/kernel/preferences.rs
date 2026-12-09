@@ -4,7 +4,7 @@
 //! plain display preferences, never credentials or executable policy.
 
 use crate::sync::Spinlock;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAGIC: &[u8] = b"PURPLEPREFS1\n";
 const MAX_ENTRIES: usize = 40;
@@ -81,6 +81,17 @@ impl Store {
 }
 
 static STORE: Spinlock<Store> = Spinlock::new(Store::EMPTY);
+// A writer never waits here: Spinlock disables interrupts, which must not span
+// synchronous storage I/O. A concurrent update stays in memory and reports
+// session-only; a later update persists the complete current snapshot.
+static PERSISTING: AtomicBool = AtomicBool::new(false);
+
+struct PersistGuard;
+impl Drop for PersistGuard {
+    fn drop(&mut self) {
+        PERSISTING.store(false, Ordering::Release);
+    }
+}
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn generation() -> u64 { GENERATION.load(Ordering::Acquire) }
@@ -324,18 +335,26 @@ pub fn set(key: &[u8], value: &[u8]) -> Result<bool, &'static str> {
     if !valid_key(key) || !valid_value(value) {
         return Err("Invalid preference key or value");
     }
-    let mut store = STORE.lock();
-    let mut next = *store;
-    next.set(key, value)?;
+    {
+        let mut store = STORE.lock();
+        store.set(key, value)?;
+    }
+    GENERATION.fetch_add(1, Ordering::Release);
+    if PERSISTING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    let _persist = PersistGuard;
+    let snapshot = *STORE.lock();
     let mut encoded = [0; FILE_CAPACITY];
-    next.encode(&mut encoded)?;
-    *store = next;
+    snapshot.encode(&mut encoded)?;
     let mut path_buffer = [0; 64];
     let path = preference_path(&mut path_buffer);
     let written = matches!(
         crate::fs::vfs::write(path, &encoded),
         Ok(length) if length == encoded.len()
     ) && crate::kernel::storage::sync().is_ok();
-    GENERATION.fetch_add(1, Ordering::Release);
     Ok(written)
 }

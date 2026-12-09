@@ -9,6 +9,13 @@ use super::surface::{Rect, Surface};
 /// `out = src * alpha + dst * (1 - alpha)`
 #[inline(always)]
 pub fn blend_pixels(src: u32, dst: u32) -> u32 {
+    blend_pixels_coverage(src, dst)
+}
+
+/// SourceOver blend for mask coverage and image edges. Coverage alpha is
+/// antialiasing, not a translucent surface, so preserve it in software mode.
+#[inline(always)]
+pub fn blend_pixels_coverage(src: u32, dst: u32) -> u32 {
     let src_a = (src >> 24) & 0xFF;
     if src_a == 255 {
         return src;
