@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Build, Creator-sign, verify, and package a PurpleOS development UEFI image."""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+KERNEL = ROOT / "target/x86_64-unknown-none/debug/aegis64"
+
+
+def run_step(label, command, env, cwd=ROOT):
+    print(f"\n== {label} ==", flush=True)
+    print("$ " + shlex.join(str(part) for part in command), flush=True)
+    subprocess.run([str(part) for part in command], cwd=cwd, env=env, check=True)
+
+
+def settings_publisher_matches(key, policy):
+    der = subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER"])
+    ed25519_prefix = bytes.fromhex("302a300506032b6570032100")
+    if len(der) != len(ed25519_prefix) + 32 or not der.startswith(ed25519_prefix):
+        return False
+    expected = der[len(ed25519_prefix):].hex()
+    for line in policy.read_text(encoding="ascii").splitlines()[1:]:
+        fields = line.split()
+        if len(fields) == 4 and fields[0] == "purple.settings":
+            return fields[1] == expected
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-kernel", action="store_true", help="rebuild the workspace debug kernel")
+    parser.add_argument("--sign-and-verify", "--sign-verify", "--sign&verify",
+                        dest="sign_and_verify", action="store_true",
+                        help="Creator-sign the kernel and verify it before packaging")
+    parser.add_argument("--key", type=Path,
+                        default=Path(os.environ.get("CREATOR_KEY") or
+                                     os.environ.get("AEGIS_CREATOR_PRIVATE_KEY") or
+                                     Path.home() / ".purpleos-keys/creator_private_key.pem"),
+                        help="Creator private key (default: ~/.purpleos-keys/creator_private_key.pem)")
+    parser.add_argument("--publisher-key", type=Path,
+                        default=Path.home() / ".purpleos-keys/purple_settings_publisher.pem",
+                        help="Ed25519 publisher key used to rebuild Purple Settings")
+    parser.add_argument("--applications-dir", type=Path, default=Path("build/applications"))
+    parser.add_argument("--system-image", type=Path, default=Path("target/purpleos-aegis64-system.img"))
+    parser.add_argument("--uefi-image", type=Path, default=Path("target/purpleos-aegis64-uefi.img"))
+    parser.add_argument("--esp-image", type=Path, default=Path("target/purpleos-aegis64-esp.img"))
+    args = parser.parse_args()
+
+    if not args.build_kernel or not args.sign_and_verify:
+        parser.error("run the complete workflow with --build-kernel --sign-and-verify")
+
+    def rooted(path):
+        return path if path.is_absolute() else ROOT / path
+
+    key = rooted(args.key).resolve()
+    publisher_key = rooted(args.publisher_key).resolve()
+    applications = rooted(args.applications_dir).resolve()
+    system_image = rooted(args.system_image).resolve()
+    uefi_image = rooted(args.uefi_image).resolve()
+    esp_image = rooted(args.esp_image).resolve()
+    if not key.is_file():
+        parser.error(f"Creator key not found: {key}")
+    if not applications.is_dir():
+        parser.error(f"applications directory not found: {applications}")
+    if not publisher_key.is_file():
+        parser.error(f"Purple Settings publisher key not found: {publisher_key}")
+    trust_policy = applications / "trust.policy"
+    if not trust_policy.is_file() or not settings_publisher_matches(publisher_key, trust_policy):
+        parser.error("Purple Settings publisher key does not match its signed trust.policy entry")
+
+    env = os.environ.copy()
+    env.setdefault("RUSTC_BOOTSTRAP", "1")
+    python = sys.executable
+    app_source = ROOT / "Apps Sources/purple-settings"
+    generated_app_dir = ROOT / "target/generated-purple-settings"
+    app_env = env.copy()
+    app_env["PURPLE_OS_ROOT"] = str(ROOT)
+    app_env["PUBLISHER_KEY"] = str(publisher_key)
+    app_env["OUT_DIR"] = str(generated_app_dir)
+    try:
+        run_step("Build the updated Purple Settings application", [
+            "bash", app_source / "build.sh",
+        ], app_env, cwd=app_source)
+        generated_bundle = generated_app_dir / "purple.settings.apapplication"
+        source_bundle = app_source / "build/purple.settings.apapplication"
+        shutil.copy2(generated_bundle, source_bundle)
+        shutil.copy2(generated_bundle, applications / "purple.settings.apapplication")
+        run_step("Build, sign, and verify the current kernel", [
+            python, ROOT / "scripts/build_aegis_efi.py",
+            "--build-kernel", "--build-std", "--development",
+            "--signing-key", key,
+        ], env)
+        run_step("Package verified kernel and applications", [
+            python, ROOT / "build/mkpfs2_disk", system_image,
+            "--applications-dir", applications,
+            "--kernel", KERNEL,
+            "--kernel-signature", ROOT / "target/kernel.sig",
+        ], env)
+        run_step("Build the multiboot development UEFI disk", [
+            python, ROOT / "scripts/build_uefi_disk.py",
+            str(uefi_image), str(esp_image), "--development",
+            "--loader", ROOT / "target/Aegisx64.efi",
+            "--system-disk", system_image,
+        ], env)
+    except subprocess.CalledProcessError as exc:
+        print(f"\n[FAILED] Step exited with status {exc.returncode}; no success is reported.", file=sys.stderr)
+        return exc.returncode or 1
+
+    print("\n[OK] Kernel signature verified and UEFI image packaged.")
+    print(f"System disk: {system_image}")
+    print(f"UEFI disk:   {uefi_image}")
+    print("This development image permits Secure Boot to be off.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -16,6 +16,8 @@ pub const SYS_FREE: u64 = 0x1109;
 pub const SYS_SHELL_EXEC: u64 = 0x110A;
 pub const SYS_SHELL_PROMPT: u64 = 0x110B;
 pub const SYS_SET_GLASS: u64 = 0x110C;
+pub const SYS_INSTALL_APP: u64 = 0x1113;
+pub const SYS_REMOVE_APP: u64 = 0x1114;
 pub const SYS_YIELD: u64 = 24;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_EXIT: u64 = 60;
@@ -185,6 +187,26 @@ pub fn shell_exec(cmd: &[u8], out_buf: &mut [u8; 4096]) -> i64 {
             out_buf.as_mut_ptr() as u64,
         )
     }
+}
+
+/// Installs a publisher-authorized application bundle from the active user's home.
+pub fn install_application(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() >= 128 || path.iter().any(|byte| *byte == 0) {
+        return false;
+    }
+    let mut terminated = [0u8; 129];
+    terminated[..path.len()].copy_from_slice(path);
+    unsafe { syscall1(SYS_INSTALL_APP, terminated.as_ptr() as u64) == 0 }
+}
+
+/// Removes a per-user application bundle and its launcher registration.
+pub fn remove_application(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() >= 128 || path.iter().any(|byte| *byte == 0) {
+        return false;
+    }
+    let mut terminated = [0u8; 129];
+    terminated[..path.len()].copy_from_slice(path);
+    unsafe { syscall1(SYS_REMOVE_APP, terminated.as_ptr() as u64) == 0 }
 }
 
 /// Queries the current AegisShell prompt into a 96-byte buffer.

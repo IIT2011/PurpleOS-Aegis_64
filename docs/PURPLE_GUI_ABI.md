@@ -8,7 +8,7 @@ Purple Desktop owns the framebuffer. Native clients run in isolated x86-64 Ring 
 
 An unprotected debug kernel can opt into `development-sudo` for Terminal testing. The matching Terminal build prompts for a test password without echoing or recording it. It authenticates one invocation at a time. The broker accepts normal Terminal commands and explicit administrative handlers for identity, filesystem operations, network configuration, and command database and search path maintenance. Protected and release kernels reject builds with this feature enabled.
 
-To set the local account, pass a text file to `build/mkpfs2_disk --account-profile <file> --signing-key <creator-key>`. The file contains one record in the form `APACCOUNT1 <username> <uid> <gid>`. Use a nonzero UID and GID and a username of up to 21 ASCII letters, digits, hyphens, or underscores. The image builder signs the record, and the kernel verifies it before starting native apps. The account starts in `/Users/<username>`. Older images without a profile use `User` with UID and GID 1000.
+To configure local profiles, pass a text file to `build/mkpfs2_disk --account-profile <file> --signing-key <creator-key>`. The file starts with `APACCOUNT1`, followed by one `<username> <uid> <gid>` record per line (a single-line `APACCOUNT1 <username> <uid> <gid>` remains supported). Use nonzero, unique UIDs and GIDs, and unique usernames of up to 21 ASCII letters, digits, hyphens, or underscores. The image builder signs the complete file and the kernel verifies it before starting native apps. Settings can switch between the signed profiles, close other GUI apps, and load the selected profile's preferences and app catalog. Filesystem access is not yet isolated between profiles. Older images without a profile use `User` with UID and GID 1000.
 
 Build a freestanding, statically linked x86-64 ELF with entry symbol `_start` using `sdk/gui/purple_gui.ld`. Use `sdk/gui/purple_gui.h` for the C interface. The entry point starts with a 16-byte-aligned stack and cleared general registers. Query the ABI version and startup record with syscalls before using the desktop. The kernel preserves x87 and SSE state between userspace tasks. AVX, ELF TLS, dynamic libraries, and a hosted C runtime are outside ABI v1.
 
@@ -37,6 +37,18 @@ Use the x86-64 `syscall` instruction. The number is in RAX, the first three argu
 | 0x1108 | Nonzero byte count | Map zeroed, writable and nonexecutable memory |
 | 0x1109 | Mapping base | Free the entire mapping at that exact base |
 | 0x110c | Window handle, enabled (0 or 1) | Enable or disable live backdrop glass for an owned window |
+| 0x110e | NUL-terminated key, writable destination, capacity | Read a shared desktop preference; returns its byte length |
+| 0x110f | NUL-terminated key, value, byte length | Set a preference from Purple Settings; `0` means persisted, `1` means session-only |
+| 0x1110 | NUL-terminated title, NUL-terminated body, notification level (0–3) | Add a bounded notification; returns its ID |
+| 0x1111 | NUL-terminated text, private flag (0 or 1) | Add text to clipboard history; private text is discarded |
+| 0x1112 | Newest-first history index, writable output, capacity (up to 256) | Read an entry only while the calling app owns a focused window |
+| 0x1113 | NUL-terminated bundle path inside the current user's home | Purple Files installs a publisher-authorized GUI bundle; returns 0 on success |
+| 0x1114 | NUL-terminated installed bundle path inside the current user's home | Purple Files removes a stopped user app and its launcher registration |
+| 0x1115 | PIN byte pointer and length (4–12 ASCII digits) | Set a persistent per-profile desktop lock verifier; `purple.settings` only |
+| 0x1116 | None | Read signed profile count in high 32 bits and active index in low 32 bits; `purple.settings` only |
+| 0x1117 | Profile index | Switch signed profile; closes other native apps and reloads preferences/catalog; `purple.settings` only |
+
+Preference keys are ASCII names up to 32 bytes and values are printable ASCII up to 64 bytes. The kernel stores them outside the signed component manifest in `/Users/<local-user>/desktop.prefs`. Only the trusted `purple.settings` app can write global preferences; all GUI apps can read them. If the system filesystem is mounted read-only, a setting remains active for the current boot and the write call reports session-only status. This API is the shared settings base for appearance, dock, display, accessibility, shortcuts, and future desktop controls.
 
 Call `0x110a` is available to applications with the Shell capability (bit `0x04`). It accepts a command pointer, its byte length (up to 240 printable ASCII bytes), and a pointer to a writable 4096-byte output buffer. It returns the number of captured bytes or a negative errno. The kernel resolves each command through the authenticated command database and dispatches supported AegisShell builtins. The GUI shell supports help, navigation, text file reads, echo, and basic system status. The kernel supports up to four signed pipeline stages with supported stream commands. Output redirection with `>` and `>>` can replace or append to regular files in `/tmp/`. The kernel rejects input redirection, command chaining, background execution, and raw device reads.
 
@@ -48,6 +60,25 @@ Calls 24, 39, 60 and 231 provide yield, process ID and termination. The startup 
 
 The event record is four little-endian 32-bit words. The fields are kind, x, y and detail. Pointer events report signed client-relative x and y and the PS/2 button mask in detail. Key events place a cooked keyboard byte in x. Focus uses x=1 for gain and x=0 for loss. Resize uses width in x and height in y; query the current window size before submitting the next frame. The close request asks the app to close its window or exit, and has priority over queued input. Overflow indicates that older input was dropped. Motion with an identical button state may be coalesced.
 
-ABI v1 enables the GUI and optional Console and Shell capabilities for system-installed clients. It has no user-profile installation, filesystem or network capability, clipboard, IME, accessibility service, guest GPU API, or toolkit. Use the resource section for bundled assets and software-render content into the pixel buffer.
+ABI v1 enables the GUI and optional Console and Shell capabilities for system-installed clients, plus a Purple Files-only call for installing approved bundles into the current user's catalog. It has no general filesystem or network capability, IME, accessibility service, guest GPU API, or toolkit. Clipboard history reads are limited to the app that owns the focused window, and private text is rejected. Use the resource section for bundled assets and software-render content into the pixel buffer.
 
 Native windows are opaque by default. A client can call `0x110c` before its first presentation to enable live acrylic: the compositor blurs and tints the scene below the client area, then alpha-composites an ARGB8888 frame. Transparent client pixels reveal the glass; fully opaque pixels retain normal app rendering. The C helper is `purple_gui_set_glass`.
+
+Purple Files uses `0x1113` after the user chooses Install App from an
+`.apapplication` file's context menu. The source must be inside the current
+user's home. The kernel accepts only app IDs and Ed25519 publisher keys
+authorized by the Creator-signed system trust policy, verifies the signed
+bundle before copying it, and places it in a per-user catalog. Signed user bundles
+can use up to the PurpleFS volume capacity (128 MiB). User-installed overrides and removals
+never modify the signed system application files.
+`0x1114` removes a per-user application selected from the account's `/A`
+directory. It refuses to remove a running app and restores the system version
+from the launcher when a per-user override is removed.
+
+`0x1115` configures the per-profile desktop lock. On a profile's first boot, a
+temporary `1234` PIN is installed; the desktop asks for it at login. Change it
+from Settings → Account & Trust. A salted PBKDF2-HMAC-SHA256 verifier is stored in
+a root-owned mode-0600 file under `/System/Configuration`; the PIN itself is never
+stored. Updating it replaces the persisted verifier. Persistent writable storage
+and CPU RDRAND support are required. This is not disk encryption. `Ctrl+Alt+L`
+locks the desktop, and the configured PIN followed by Enter unlocks it.

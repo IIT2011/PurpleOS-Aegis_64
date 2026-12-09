@@ -16,6 +16,11 @@ pub const SYS_FREE: u64 = 0x1109;
 pub const SYS_SHELL_EXEC: u64 = 0x110A;
 pub const SYS_SHELL_PROMPT: u64 = 0x110B;
 pub const SYS_SET_GLASS: u64 = 0x110C;
+pub const SYS_PREFERENCE_GET: u64 = 0x110E;
+pub const SYS_PREFERENCE_SET: u64 = 0x110F;
+pub const SYS_DESKTOP_PIN_SET: u64 = 0x1115;
+pub const SYS_ACCOUNT_PROFILE_INFO: u64 = 0x1116;
+pub const SYS_ACCOUNT_PROFILE_SWITCH: u64 = 0x1117;
 pub const SYS_YIELD: u64 = 24;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_EXIT: u64 = 60;
@@ -156,6 +161,67 @@ pub fn close_window(handle: u64) -> i64 {
 
 pub fn set_glass(handle: u64, enabled: bool) -> i64 {
     unsafe { syscall2(SYS_SET_GLASS, handle, if enabled { 1 } else { 0 }) }
+}
+
+pub fn preference_get(key: &str, output: &mut [u8]) -> Result<usize, i64> {
+    if key.is_empty() || key.len() > 32 || output.len() > 64 {
+        return Err(EINVAL);
+    }
+    let mut key_buf = [0; 33];
+    key_buf[..key.len()].copy_from_slice(key.as_bytes());
+    let result = unsafe {
+        syscall3(
+            SYS_PREFERENCE_GET,
+            key_buf.as_ptr() as u64,
+            output.as_mut_ptr() as u64,
+            output.len() as u64,
+        )
+    };
+    if result < 0 { Err(result) } else { Ok(result as usize) }
+}
+
+/// Store user-visible settings. Returns `true` if written to disk, `false` if
+/// the current boot is using a read-only system volume.
+pub fn preference_set(key: &str, value: &[u8]) -> Result<bool, i64> {
+    if key.is_empty() || key.len() > 32 || value.len() > 64 {
+        return Err(EINVAL);
+    }
+    let mut key_buf = [0; 33];
+    key_buf[..key.len()].copy_from_slice(key.as_bytes());
+    let result = unsafe {
+        syscall3(
+            SYS_PREFERENCE_SET,
+            key_buf.as_ptr() as u64,
+            value.as_ptr() as u64,
+            value.len() as u64,
+        )
+    };
+    match result {
+        0 => Ok(true),
+        1 => Ok(false),
+        value if value < 0 => Err(value),
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn set_session_pin(pin: &[u8]) -> Result<(), i64> {
+    if !(4..=12).contains(&pin.len()) || !pin.iter().all(u8::is_ascii_digit) {
+        return Err(EINVAL);
+    }
+    let result = unsafe { syscall2(SYS_DESKTOP_PIN_SET, pin.as_ptr() as u64, pin.len() as u64) };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+pub fn account_profile_info() -> Result<(usize, usize), i64> {
+    let result = unsafe { syscall0(SYS_ACCOUNT_PROFILE_INFO) };
+    if result < 0 { return Err(result); }
+    let packed = result as u64;
+    Ok(((packed >> 32) as usize, packed as u32 as usize))
+}
+
+pub fn switch_account_profile(index: usize) -> Result<(), i64> {
+    let result = unsafe { syscall1(SYS_ACCOUNT_PROFILE_SWITCH, index as u64) };
+    if result < 0 { Err(result) } else { Ok(()) }
 }
 
 pub fn window_size(handle: u64) -> (u32, u32) {

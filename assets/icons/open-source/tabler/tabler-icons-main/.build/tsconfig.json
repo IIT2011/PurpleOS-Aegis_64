@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "strict": false,
+    "noEmit": true,
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "./*.mjs",
+    "../packages/*/build.mjs",
+    "../packages/*/package.recipe.mjs",
+    "../packages/icons-solidjs/build.js",
+    "../packages/icons-webfont/.build/*.mjs"
+  ]
+}

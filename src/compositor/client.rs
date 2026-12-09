@@ -79,6 +79,7 @@ impl CompositorEngine {
     pub(crate) fn create_client_window(
         &mut self,
         owner: Option<u32>,
+        app_id: &str,
         title: &str,
         width: usize,
         height: usize,
@@ -123,6 +124,11 @@ impl CompositorEngine {
         let x = ((self.width - width - FRAME) / 2 + offset).min(self.width - width - FRAME);
         let y = (top + (available_h - height) / 2 + offset)
             .min(self.height - height - titlebar - FRAME - 24);
+        if let Some(index) = crate::kernel::preferences::workspace_for_app(app_id) {
+            if let Some(workspace) = super::WorkspaceId::new(index) {
+                self.switch_workspace(workspace);
+            }
+        }
         let id = self.create_window_with_mode(title, x as i32, y as i32, width, height, is_csd)?;
         let window = self.get_window_mut(id)?;
         window.owner = owner;
@@ -159,15 +165,165 @@ impl CompositorEngine {
 
 pub fn keyboard(byte: u8, modifiers: u8) -> bool {
     let mut compositor = super::COMPOSITOR.lock();
-    if compositor.running && byte == b'\t' && modifiers & crate::drivers::keyboard::KBD_MOD_ALT != 0
-    {
-        if compositor.panel != super::desktop::Panel::Closed {
-            compositor.panel = super::desktop::Panel::Closed;
-        }
-        compositor.cycle_window_focus(modifiers & crate::drivers::keyboard::KBD_MOD_SHIFT != 0);
+    use super::desktop::{Launcher, Panel};
+    if !compositor.running {
+        return false;
+    }
+    if crate::kernel::desktop_lock::is_locked() {
+        crate::kernel::desktop_lock::key(byte);
+        compositor.mark_scene_dirty();
+        compositor.render_frame();
         return true;
     }
-    if !compositor.running || compositor.panel != super::desktop::Panel::Closed {
+    let shortcut = crate::kernel::desktop_services::resolve_shortcut(byte, modifiers);
+    match shortcut {
+        Some(crate::kernel::desktop_services::DesktopAction::LockSession) => {
+            if crate::kernel::desktop_lock::lock() {
+                compositor.panel = Panel::Closed;
+                compositor.mark_scene_dirty();
+                compositor.render_frame();
+            }
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::SwitchWorkspace(index)) => {
+            if let Some(workspace) = super::WorkspaceId::new(index) {
+                compositor.switch_workspace(workspace);
+            }
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::NextWindow)
+        | Some(crate::kernel::desktop_services::DesktopAction::PreviousWindow) => {
+            let reverse = matches!(
+                shortcut,
+                Some(crate::kernel::desktop_services::DesktopAction::PreviousWindow)
+            );
+            if compositor.panel != Panel::Closed {
+                compositor.panel = Panel::Closed;
+            }
+            compositor.cycle_window_focus(reverse);
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::Launcher)
+            if !compositor.panel.is_power() =>
+        {
+            compositor.panel = if matches!(compositor.panel, Panel::Applications(_)) {
+                Panel::Closed
+            } else {
+                Panel::Applications(Launcher::NEW)
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::Overview) => {
+            compositor.panel = if compositor.panel == Panel::Overview {
+                Panel::Closed
+            } else {
+                Panel::Overview
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ShowNotifications) => {
+            compositor.panel = if compositor.panel == Panel::Notifications {
+                Panel::Closed
+            } else {
+                Panel::Notifications
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ClipboardHistory) => {
+            compositor.panel = if compositor.panel == Panel::Clipboard {
+                Panel::Closed
+            } else {
+                Panel::Clipboard
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ToggleFocusMode) => {
+            let enabled = crate::kernel::desktop_services::toggle_focus_mode();
+            let _ = crate::kernel::desktop_services::notify(
+                if enabled {
+                    "Focus mode enabled"
+                } else {
+                    "Focus mode disabled"
+                },
+                if enabled {
+                    "Notifications are muted while you work."
+                } else {
+                    "Notifications are visible again."
+                },
+                crate::kernel::desktop_services::NotificationLevel::Info,
+            );
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::Screenshot) => {
+            let mut path = [0; 96];
+            match crate::kernel::screenshot::capture(&compositor.back_buffer, &mut path) {
+                Ok(length) => {
+                    if let Ok(path) = core::str::from_utf8(&path[..length]) {
+                        let _ = crate::kernel::desktop_services::notify(
+                            "Screenshot saved",
+                            path,
+                            crate::kernel::desktop_services::NotificationLevel::Success,
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = crate::kernel::desktop_services::notify(
+                        "Screenshot failed",
+                        error,
+                        crate::kernel::desktop_services::NotificationLevel::Error,
+                    );
+                }
+            }
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        _ => {}
+    }
+    if let Panel::Applications(mut launcher) = compositor.panel {
+        match byte {
+            27 => compositor.panel = Panel::Closed,
+            b'\r' | b'\n' => {
+                if let Some(id) = launcher.selected() {
+                    compositor.pending_launch = Some(id);
+                    compositor.panel = Panel::Closed;
+                }
+            }
+            _ => {
+                launcher.input(byte);
+                compositor.panel = Panel::Applications(launcher);
+            }
+        }
+        compositor.mark_scene_dirty();
+        return true;
+    }
+    if byte == 27
+        && matches!(
+            compositor.panel,
+            Panel::DockWindows(_, _)
+                | Panel::Overview
+                | Panel::TaskManager
+                | Panel::Notifications
+                | Panel::Clipboard
+        )
+    {
+        compositor.panel = Panel::Closed;
+        compositor.mark_scene_dirty();
+        return true;
+    }
+    if matches!(compositor.panel, Panel::Notifications) && matches!(byte, 8 | 127) {
+        let mut notifications = [crate::kernel::desktop_services::Notification::EMPTY; 1];
+        if crate::kernel::desktop_services::recent(&mut notifications) != 0 {
+            crate::kernel::desktop_services::dismiss(notifications[0].id);
+            compositor.mark_scene_dirty();
+        }
+        return true;
+    }
+    if compositor.panel != Panel::Closed {
         return false;
     }
     let Some(id) = compositor.focused_window_id else {
@@ -195,7 +351,13 @@ fn owned_window(
         .ok_or(-posix::EBADF)
 }
 
-pub fn create(owner: u32, name: u64, width: u64, height: u64) -> Result<i64, i64> {
+pub fn create(
+    owner: u32,
+    app_id: crate::kernel::app_runtime::AppId,
+    name: u64,
+    width: u64,
+    height: u64,
+) -> Result<i64, i64> {
     let mut title = [0; 64];
     let size = uaccess::copy_str_from_user(name, &mut title)?;
     let title = core::str::from_utf8(&title[..size]).map_err(|_| -posix::EINVAL)?;
@@ -204,10 +366,14 @@ pub fn create(owner: u32, name: u64, width: u64, height: u64) -> Result<i64, i64
     }
     let width = usize::try_from(width).map_err(|_| -posix::EINVAL)?;
     let height = usize::try_from(height).map_err(|_| -posix::EINVAL)?;
-    let id = super::COMPOSITOR
-        .lock()
-        .create_client_window(Some(owner), title, width, height, false)
+    let mut engine = super::COMPOSITOR.lock();
+    let id = engine
+        .create_client_window(Some(owner), app_id.as_str(), title, width, height, false)
         .ok_or(-posix::ENOSPC)?;
+    if let Some(window) = engine.get_window_mut(id) {
+        window.app_id = Some(app_id);
+    }
+    engine.mark_scene_dirty();
     Ok(id as i64)
 }
 

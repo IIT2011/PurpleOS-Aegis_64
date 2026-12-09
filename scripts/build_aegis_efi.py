@@ -2,34 +2,25 @@
 """Build the AegisX64 loader and sign the kernel for PurpleFS staging."""
 
 import argparse
-import hashlib
+import getpass
 import json
 import os
-import re
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
 from sign_cmddb import sign_payload_rsa
-
-
-SIGNATURE_DOMAIN = b"PurpleOS/UEFI-KERNEL/v1\0"
-
-
-def valid_creator_signature(modulus, payload, signature):
-    # SHA-256 DigestInfo and canonical RSA-2048 PKCS#1 v1.5 encoding.
-    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(payload).digest()
-    expected = b"\x00\x01" + b"\xff" * (256 - len(digest_info) - 3) + b"\x00" + digest_info
-    value = int.from_bytes(signature, "big")
-    return (modulus.bit_length() == 2048 and len(signature) == 256 and value < modulus
-            and pow(value, 65537, modulus).to_bytes(256, "big") == expected)
+from kernel_signing import SIGNATURE_DOMAIN, creator_modulus, kernel_entry_address, valid_creator_signature
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, default=Path("target/x86_64-unknown-none/debug/aegis64"))
+    parser.add_argument("--build-kernel", action="store_true",
+                        help="rebuild the debug kernel from current sources before signing it")
+    parser.add_argument("--kernel-feature", action="append", default=[],
+                        help="Cargo feature for --build-kernel; may be repeated")
     parser.add_argument("--output", type=Path, default=Path("target/Aegisx64.efi"))
     parser.add_argument("--signature-output", type=Path, default=Path("target/kernel.sig"),
                         help="output for the 8-byte entry address and 256-byte kernel signature")
@@ -40,30 +31,79 @@ def main():
     parser.add_argument("--development", action="store_true", help="allow Secure Boot to be off")
     signing = parser.add_mutually_exclusive_group(required=True)
     signing.add_argument("--signing-key", type=Path, help="offline Creator RSA private key")
-    signing.add_argument("--kernel-signature", type=Path, help="detached 256-byte Creator signature")
+    signing.add_argument("--kernel-signature", type=Path,
+                         help="detached 256-byte signature or 264-byte kernel.sig metadata")
     args = parser.parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[1]
+    if not args.kernel.is_absolute():
+        args.kernel = root / args.kernel
+    if not args.output.is_absolute():
+        args.output = root / args.output
+    if not args.signature_output.is_absolute():
+        args.signature_output = root / args.signature_output
+    if args.kernel_signature and not args.kernel_signature.is_absolute():
+        args.kernel_signature = root / args.kernel_signature
+    if args.signing_key and not args.signing_key.is_absolute():
+        args.signing_key = root / args.signing_key
+    if args.build_kernel and args.kernel.resolve() != (root / "target/x86_64-unknown-none/debug/aegis64").resolve():
+        parser.error("--build-kernel builds only the workspace debug kernel; use its default --kernel path")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     source = root / "boot/uefi/main.rs"
-    trust_anchor = (root / "src/crypto/creator.rs").read_text(encoding="ascii")
-    modulus = int.from_bytes(bytes(int(word, 16) for word in re.findall(r"0x([0-9a-f]{2})\b", trust_anchor)), "big")
+    modulus = creator_modulus(root)
+    if args.build_kernel:
+        command = ["cargo", "build", "--locked", "--target", "x86_64-unknown-none"]
+        if args.kernel_feature:
+            command += ["--features", ",".join(args.kernel_feature)]
+        kernel_env = os.environ.copy()
+        # The repository's Termux toolchain config uses Cargo build-std.
+        kernel_env.setdefault("RUSTC_BOOTSTRAP", "1")
+        subprocess.run(command, cwd=root, env=kernel_env, check=True)
     with TemporaryDirectory(dir=args.output.parent) as temp:
         kernel_bytes = args.kernel.read_bytes()
         kernel = Path(temp, "kernel.elf")
         kernel.write_bytes(kernel_bytes)
-        nm = shutil.which("rust-nm") or shutil.which("llvm-nm") or "nm"
-        symbols = subprocess.check_output([nm, "--defined-only", str(kernel)], text=True)
-        entries = [line.split()[0] for line in symbols.splitlines() if line.endswith(" T aegis_uefi_entry")]
-        if len(entries) != 1:
-            parser.error("the kernel must contain exactly one aegis_uefi_entry symbol")
-        entry_bytes = struct.pack("<Q", int(entries[0], 16))
+        try:
+            entry_bytes = kernel_entry_address(kernel)
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
         payload = SIGNATURE_DOMAIN + entry_bytes + kernel_bytes
         if args.signing_key:
-            signature = bytes.fromhex(sign_payload_rsa(payload, str(args.signing_key.resolve())))
+            try:
+                key_path = args.signing_key.resolve()
+                pass_file = key_path.parent / "creator_key.txt"
+                if not os.environ.get("AEGIS_CREATOR_KEY_PASSPHRASE") and not pass_file.is_file():
+                    openssl = shutil.which("openssl")
+                    if not openssl:
+                        parser.error("OpenSSL is required to sign the kernel")
+                    probe = subprocess.run([openssl, "pkey", "-in", str(key_path), "-noout"],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+                    if probe.returncode != 0:
+                        passphrase = getpass.getpass("Creator private key passphrase: ")
+                        os.environ["AEGIS_CREATOR_KEY_PASSPHRASE"] = passphrase
+                        check = subprocess.run([openssl, "pkey", "-in", str(key_path), "-passin",
+                                                "env:AEGIS_CREATOR_KEY_PASSPHRASE", "-noout"],
+                                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL)
+                        if check.returncode != 0:
+                            os.environ.pop("AEGIS_CREATOR_KEY_PASSPHRASE", None)
+                            parser.error("could not unlock the Creator private key; check the passphrase")
+                signature = bytes.fromhex(sign_payload_rsa(payload, str(key_path)))
+                os.environ.pop("AEGIS_CREATOR_KEY_PASSPHRASE", None)
+            except (OSError, RuntimeError) as exc:
+                parser.error(f"could not sign this kernel: {exc}")
         else:
-            signature = args.kernel_signature.read_bytes()
+            supplied = args.kernel_signature.read_bytes()
+            if len(supplied) == 264:
+                if supplied[:8] != entry_bytes:
+                    parser.error("the supplied signature metadata belongs to a different kernel entry point; rebuild and sign the current kernel")
+                signature = supplied[8:]
+            elif len(supplied) == 256:
+                signature = supplied
+            else:
+                parser.error("--kernel-signature must be a 256-byte detached signature or 264-byte kernel.sig metadata file")
         if not valid_creator_signature(modulus, payload, signature):
-            parser.error("kernel signature does not match the configured Creator public key")
+            parser.error("kernel signature does not match this exact kernel and the configured Creator public key; rebuild, then sign the resulting kernel")
         env = os.environ.copy()
         env.pop("AEGIS_ALLOW_INSECURE_UEFI", None)
         if args.development:

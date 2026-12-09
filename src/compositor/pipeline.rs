@@ -21,21 +21,24 @@ impl CompositorPipeline {
         windows: &[Option<Window>],
         cursor: &mut Cursor,
         animation_tick: u64,
-        dock_lift: &[u8; super::desktop::DOCK_NUM_ICONS],
+        dock: &super::desktop::Dock,
+        dock_lift: &[u8; super::desktop::DOCK_CAPACITY],
         panel: super::desktop::Panel,
+        workspace: super::workspaces::WorkspaceId,
     ) {
         if !target.is_valid() {
             return;
         }
 
         // Pass 1: Background-only wallpaper fitted to the active display surface
+        super::wallpaper::Wallpaper::set_active_workspace(workspace.index());
         super::wallpaper::Wallpaper::render_to_surface(target);
+        super::desktop::render_desktop_widgets(target, workspace);
 
         // Pass 2: Render Windows in Z-Order (ascending: lowest Z first, highest on top)
         Self::render_windows(target, windows);
 
         // Pass 3: Desktop Shell Layers (Purple Bar & Purple Dock with mirror reflection)
-        let open_apps = super::desktop::dock_open_state(windows);
         let active_title = windows
             .iter()
             .flatten()
@@ -44,14 +47,17 @@ impl CompositorPipeline {
         super::desktop::render_desktop_shell(
             target,
             animation_tick,
+            dock,
             dock_lift,
-            &open_apps,
+            windows,
             cursor,
             active_title,
+            panel,
+            workspace,
         );
 
         // Pass 4: Render Cursor Overlay on Top
-        super::desktop::render_panel(target, panel, cursor);
+        super::desktop::render_panel(target, panel, cursor, windows);
         cursor.draw(target);
     }
 

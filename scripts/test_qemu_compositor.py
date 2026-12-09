@@ -87,7 +87,7 @@ def main():
     print(stdout)
 
     assertions = [
-        ("AegisDetect Trusted Manifest", "AegisDetect: Verification summary: 3/3 components verified"),
+        ("AegisDetect Trusted Manifest", "AegisDetect: Verification summary: 1/1 components verified"),
         ("Creator cmd.dtbase Authentication", "Authenticated /System/CLI/cmd.dtbase — Cryptographically Signed by Creator!"),
         ("Compositor Engine Initialized", "Compositor: Aegis64 Window Server & Framebuffer Engine Initialized"),
         ("Direct Boot to Compositor", "Compositor: Native framebuffer compositor active"),

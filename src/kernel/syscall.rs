@@ -185,7 +185,7 @@ pub extern "C" fn syscall_dispatch(
     a6: u64,
 ) -> i64 {
     if let Some((id, native)) = crate::kernel::task::current_native() {
-        if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION && sys_no <= 0x110f {
+        if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION && sys_no <= 0x1117 {
             return crate::kernel::app_runtime::dispatch(id, native, sys_no, a1, a2, a3);
         }
     }

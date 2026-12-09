@@ -2,6 +2,13 @@
 
 The current renderer is CPU-based. Mode changes, damage-based presentation, and native GUI apps work through the framebuffer without relying on hardware 3D.
 
+> **Implementation note:** Sections 2–4 retain the original visual concept and
+> mockup as design history. They are not a pixel-accurate description of the
+> current shell geometry or every active feature. The current render order,
+> preference format, accessibility behavior, known limitations, and validation
+> state are documented in [Desktop visual architecture](DESKTOP_VISUAL_ARCHITECTURE.md)
+> and [Desktop feature foundations](DESKTOP_FEATURE_FOUNDATIONS.md).
+
 **Version:** 1.0.0  
 **Target:** PurpleOS / Aegis64 Pure Bare-Metal Rust Kernel (`x86_64-unknown-none`)  
 **Design Baseline:** Project Looking Glass (`lg3d-core`) Modernization  
@@ -109,3 +116,25 @@ The rendering pipeline executes within `src/compositor/pipeline.rs`:
 
 1. **`terminal.apapplication`**: Windowed terminal client encapsulating the preserved Aegis CUI engine, VT100 ANSI parser, readline, and command execution pipeline inside a GUI surface.
 2. **`sysmon.apapplication`**: System monitor application blitting real-time multi-core APIC telemetry, CPU utilization graphs, memory allocation meters, and compositor frame timings.
+
+---
+
+## 6. Current implementation status
+
+The desktop has evolved from the reference mockup. The shell uses clickable
+workspace chips in the top bar, a running-app dock and grouped app menu,
+workspace-aware wallpaper accents, focus-sensitive window edges, an optional
+workspace/time/memory widget, and configurable cursor and motion behavior.
+Purple Settings exposes Obsidian Minimal, Aurora Amethyst, Lavender Light,
+Amethyst Dark, cursor presets, the widget toggle, and Reduce Motion. The current
+wallpaper selection is not replaced by workspace accents.
+
+This is a software-composited implementation. The app-menu “recent” row is
+derived from running-window order; it does not persist closed-app history. The
+widget reports time and memory rather than CPU load or audio controls. Workspace
+scenes tint the selected wallpaper instead of maintaining separate wallpaper
+files. Preference persistence requires writable storage; read-only boots keep
+settings session-only. QEMU visual inspection at 1280x800 confirmed the menu,
+visual options, light palette, and optional widget. Broader automated interaction
+coverage, persistence across reboot on a writable disk, and physical display
+accessibility review remain future work.

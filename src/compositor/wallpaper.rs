@@ -2,6 +2,7 @@
 
 use super::surface::{Rect, Surface};
 use crate::sync::Spinlock;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 const RAW_MAGIC: &[u8; 8] = b"PWRAW001";
 const RAW_HEADER_SIZE: usize = 16;
@@ -9,10 +10,17 @@ const BYTES_PER_PIXEL: usize = 3;
 
 static WALLPAPER_ASSET: &[u8] = include_bytes!("../../assets/wallpapers/purple_nebula.pwraw");
 static WALLPAPER_CACHE: Spinlock<Option<Surface>> = Spinlock::new(None);
+static CACHED_VARIANT: AtomicU8 = AtomicU8::new(u8::MAX);
+static ACTIVE_WORKSPACE: AtomicU8 = AtomicU8::new(0);
+static CACHED_WORKSPACE: AtomicU8 = AtomicU8::new(u8::MAX);
 
 pub struct Wallpaper;
 
 impl Wallpaper {
+    pub fn set_active_workspace(workspace: u8) {
+        ACTIVE_WORKSPACE.store(workspace.min(3), Ordering::Relaxed);
+    }
+
     /// Render the wallpaper at the target surface's active display dimensions.
     pub fn render_to_surface(target: &mut Surface) {
         if !target.is_valid() {
@@ -25,9 +33,16 @@ impl Wallpaper {
 
     /// Restore the wallpaper beneath damaged desktop regions.
     pub fn restore_regions(target: &mut Surface, regions: &[Rect]) {
+        let variant = Self::selected_variant();
         let mut cache = WALLPAPER_CACHE.lock();
         let needs_redraw = match *cache {
-            Some(ref surface) => surface.width != target.width || surface.height != target.height,
+            Some(ref surface) => {
+                surface.width != target.width
+                    || surface.height != target.height
+                    || CACHED_VARIANT.load(Ordering::Relaxed) != variant
+                    || CACHED_WORKSPACE.load(Ordering::Relaxed)
+                        != ACTIVE_WORKSPACE.load(Ordering::Relaxed)
+            }
             None => true,
         };
 
@@ -37,8 +52,10 @@ impl Wallpaper {
             }
 
             if let Some(mut surface) = Surface::new(target.width, target.height) {
-                if Self::render_scaled(&mut surface) {
+                if Self::render_variant(&mut surface, variant) {
                     *cache = Some(surface);
+                    CACHED_VARIANT.store(variant, Ordering::Relaxed);
+                    CACHED_WORKSPACE.store(ACTIVE_WORKSPACE.load(Ordering::Relaxed), Ordering::Relaxed);
                 } else {
                     surface.destroy();
                 }
@@ -59,7 +76,7 @@ impl Wallpaper {
                     }
                 }
             }
-        } else if !Self::render_scaled(target) {
+        } else if !Self::render_variant(target, variant) {
             target.clear(super::pipeline::COLOR_ROOT_CANVAS);
         }
     }
@@ -67,8 +84,62 @@ impl Wallpaper {
     /// Scale with a center crop, preserving the wallpaper's aspect ratio.
     /// The target dimensions come from the active framebuffer, never a preset mode.
     pub fn render_scaled(target: &mut Surface) -> bool {
+        Self::render_variant(target, Self::selected_variant())
+    }
+
+    fn selected_variant() -> u8 {
+        let mut value = [0u8; 4];
+        let Ok(Some(length)) = crate::kernel::preferences::get(b"desktop.wallpaper", &mut value)
+        else {
+            return 0;
+        };
+        if length == 1 && (b'0'..=b'2').contains(&value[0]) {
+            value[0] - b'0'
+        } else {
+            0
+        }
+    }
+
+    fn render_variant(target: &mut Surface, variant: u8) -> bool {
         if !target.is_valid() {
             return false;
+        }
+
+        if variant != 0 {
+            let (top, bottom, accent) = if variant == 1 {
+                (0xFF080F2B, 0xFF1E3D66, 0xFF5E71C9)
+            } else {
+                (0xFF170A2D, 0xFF4A1643, 0xFFE45F8B)
+            };
+            let denom = target.height.saturating_sub(1).max(1);
+            for y in 0..target.height {
+                let t = y * 255 / denom;
+                for x in 0..target.width {
+                    let mut color = Self::mix(top, bottom, t);
+                    let wave = if variant == 1 {
+                        let phase = (x / 3 + y * 2 + (x / 17) * (y / 19)) % 256;
+                        phase.abs_diff(128)
+                    } else {
+                        let dx = x.abs_diff(target.width * 2 / 3);
+                        let dy = y.abs_diff(target.height / 3);
+                        255usize.saturating_sub(
+                            (dx + dy * 2).saturating_mul(255)
+                                / (target.width + target.height * 2).max(1),
+                        )
+                    };
+                    let strength = if variant == 1 {
+                        54usize.saturating_sub(wave / 3)
+                    } else {
+                        wave / 5
+                    };
+                    if strength > 0 {
+                        color = Self::mix(color, accent, strength.min(100) * 255 / 100);
+                    }
+                    target.set_pixel(x, y, color);
+                }
+            }
+            Self::apply_workspace_scene(target);
+            return true;
         }
 
         let Some((source_width, source_height, pixels)) = Self::asset() else {
@@ -126,7 +197,50 @@ impl Wallpaper {
             }
         }
 
+        Self::apply_workspace_scene(target);
         true
+    }
+
+    /// Keep the user's selected galaxy artwork intact, while giving each
+    /// workspace a restrained color atmosphere and its own tiny star cluster.
+    fn apply_workspace_scene(target: &mut Surface) {
+        let workspace = ACTIVE_WORKSPACE.load(Ordering::Relaxed).min(3) as usize;
+        if workspace == 0 || !target.is_valid() { return; }
+        let tint = [0, 0x124D79FF, 0x1239D6C7, 0x12EA69B5][workspace];
+        for y in 0..target.height {
+            for x in 0..target.width {
+                target.blend_pixel(x, y, tint);
+            }
+        }
+        let stars = match workspace {
+            1 => [(20, 24), (31, 39), (78, 20), (70, 72)],
+            2 => [(72, 22), (82, 34), (28, 69), (43, 78)],
+            _ => [(28, 20), (42, 29), (76, 58), (62, 76)],
+        };
+        let star_color = [0, 0xBFD5FFFF, 0xB7FFF4E8, 0xFFFFDDF1][workspace];
+        for (sx, sy) in stars {
+            let x = (target.width * sx / 100) as i32;
+            let y = (target.height * sy / 100) as i32;
+            for (dx, dy, alpha) in [(0, 0, 0xFFu32), (1, 0, 0x80), (-1, 0, 0x80), (0, 1, 0x80), (0, -1, 0x80)] {
+                let px = x + dx;
+                let py = y + dy;
+                if px >= 0 && py >= 0 {
+                    let color = (star_color & 0x00FF_FFFF) | (alpha << 24);
+                    target.blend_pixel(px as usize, py as usize, color);
+                }
+            }
+        }
+    }
+
+    fn mix(a: u32, b: u32, t: usize) -> u32 {
+        let t = t.min(255) as u32;
+        let mut out = 0xFF00_0000;
+        for shift in [16, 8, 0] {
+            let av = (a >> shift) & 255;
+            let bv = (b >> shift) & 255;
+            out |= (av * (255 - t) + bv * t) / 255 << shift;
+        }
+        out
     }
 
     fn asset() -> Option<(usize, usize, &'static [u8])> {

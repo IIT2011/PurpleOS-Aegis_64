@@ -120,6 +120,27 @@ available over serial. The system disk builder stages the bundled fonts on
 PurpleFS. The desktop uses compiled Inter Regular and Bold glyph coverage.
 Regenerate the coverage with `python scripts/generate_inter_font.py`.
 
+### Desktop capabilities and current limits
+
+The native desktop includes four named workspaces, a searchable app menu, a
+running-app dock, notifications, clipboard history, Focus Mode, window
+overview, screenshot capture, and per-app workspace rules. Purple Settings
+controls appearance, wallpaper, dock pins, accessibility, display, audio,
+power, app permissions, and user preferences. The desktop visual presets are
+**Obsidian Minimal** and **Aurora Amethyst**, with lavender light and amethyst
+dark modes, cursor choices, optional compact clock/memory widgets, and reduced
+motion. Workspaces add small color accents to the selected wallpaper; Main
+keeps the wallpaper unmodified. See [Desktop feature foundations](docs/DESKTOP_FEATURE_FOUNDATIONS.md)
+for the feature inventory and limitations, [Desktop visual architecture](docs/DESKTOP_VISUAL_ARCHITECTURE.md)
+for the compositor and settings data flow, and [Purple Desktop UI specification](docs/PURPLE_DESKTOP_UI_SPECIFICATION.md)
+for the design and implemented behavior.
+
+Settings are stored per profile in `/Users/<local-user>/desktop.prefs` when
+the filesystem is writable. A read-only boot keeps preference changes only for
+the current session. The desktop is rendered by the software compositor; the
+visual features do not require 3D acceleration. Hardware 3D and several device
+drivers remain in bring-up, and the OS remains under active development.
+
 ---
 
 ## 5. Dedicated Storage Hierarchy & VFS Namespace

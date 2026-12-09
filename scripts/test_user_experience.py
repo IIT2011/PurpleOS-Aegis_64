@@ -108,7 +108,7 @@ def main():
         ("cd /nonexistent_folder_abc", "Try to cd into a non-existent directory"),
         ("pwd", "Did cd allow entering a non-existent directory?"),
         ("cd /", "Return to root"),
-        ("cd welcome.txt", "Try to cd into a regular file 'cd welcome.txt'"),
+        ("cd motd", "Try to cd into a regular file 'cd motd'"),
         ("pwd", "Did cd allow entering a regular file?"),
         ("cd /", "Return to root"),
         ("cat /dev", "Try to cat a directory 'cat /dev'"),
