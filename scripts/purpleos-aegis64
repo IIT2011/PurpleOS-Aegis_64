@@ -33,19 +33,45 @@ def settings_publisher_matches(key, policy):
     return False
 
 
+def default_key(env_vars, candidates):
+    for var in env_vars:
+        value = os.environ.get(var)
+        if value:
+            return Path(value)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
 def main():
+    default_creator_key = default_key(
+        ("CREATOR_KEY", "AEGIS_CREATOR_PRIVATE_KEY"),
+        [
+            Path.home() / ".purpleos-keys/creator_private_key.pem",
+            ROOT / ".purpleos-keys/creator_private_key.pem",
+            ROOT / "keys/creator_private_key.pem",
+        ],
+    )
+    default_publisher_key = default_key(
+        (),
+        [
+            Path.home() / ".purpleos-keys/purple_settings_publisher.pem",
+            ROOT / ".purpleos-keys/purple_settings_publisher.pem",
+            ROOT / "keys/purple_settings_publisher.pem",
+        ],
+    )
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-kernel", action="store_true", help="rebuild the workspace debug kernel")
     parser.add_argument("--sign-and-verify", "--sign-verify", "--sign&verify",
                         dest="sign_and_verify", action="store_true",
                         help="Creator-sign the kernel and verify it before packaging")
     parser.add_argument("--key", type=Path,
-                        default=Path(os.environ.get("CREATOR_KEY") or
-                                     os.environ.get("AEGIS_CREATOR_PRIVATE_KEY") or
-                                     Path.home() / ".purpleos-keys/creator_private_key.pem"),
-                        help="Creator private key (default: ~/.purpleos-keys/creator_private_key.pem)")
+                        default=default_creator_key,
+                        help="Creator private key (defaults to ~/.purpleos-keys, .purpleos-keys/, or keys/)")
     parser.add_argument("--publisher-key", type=Path,
-                        default=Path.home() / ".purpleos-keys/purple_settings_publisher.pem",
+                        default=default_publisher_key,
                         help="Ed25519 publisher key used to rebuild Purple Settings")
     parser.add_argument("--applications-dir", type=Path, default=Path("build/applications"))
     parser.add_argument("--system-image", type=Path, default=Path("target/purpleos-aegis64-system.img"))

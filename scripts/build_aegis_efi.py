@@ -75,7 +75,8 @@ def main():
                     openssl = shutil.which("openssl")
                     if not openssl:
                         parser.error("OpenSSL is required to sign the kernel")
-                    probe = subprocess.run([openssl, "pkey", "-in", str(key_path), "-noout"],
+                    probe = subprocess.run([openssl, "pkey", "-in", str(key_path), "-passin",
+                                            "pass:", "-noout"],
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL)
                     if probe.returncode != 0:

@@ -160,6 +160,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     drivers::e1000::init();
     drivers::rtl8139::init();
     drivers::audio::init();
+    drivers::battery::init();
     if !mbi.is_some_and(drivers::video::has_boot_framebuffer) {
         drivers::gpu::init();
     }

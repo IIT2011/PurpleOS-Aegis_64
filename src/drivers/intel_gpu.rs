@@ -21,6 +21,16 @@ const MIN_APERTURE_BYTES: u64 = 128 * 1024 * 1024;
 const APERTURE_TEST_WORD: u32 = 0x5047_5454;
 // Start near the end of the first GiB of GPU address space.
 const SCRATCH_WINDOW_END: u64 = 1024 * 1024 * 1024;
+// Gen12 Blitter Command Streamer (BCS0) offsets (i915 intel_engine_regs.h / intel_gpu_commands.h)
+const BCS0_BASE: u64 = 0x22000;
+const RING_TAIL_OFF: u64 = 0x30;
+const RING_HEAD_OFF: u64 = 0x34;
+const RING_START_OFF: u64 = 0x38;
+const RING_CTL_OFF: u64 = 0x3C;
+const RING_HWS_PGA_GEN6_OFF: u64 = 0x2080;
+const MI_STORE_DWORD_IMM_GGTT: u32 = (0x20 << 23) | (1 << 22) | 2;
+const MI_FLUSH_DW_4DW: u32 = (0x26 << 23) | 2;
+const RING_COMPLETION_MARKER: u32 = 0xAE64_3D01;
 
 fn ggtt_table_bytes(graphics_control: u16) -> u64 {
     match (graphics_control >> 6) & 3 {
@@ -29,10 +39,10 @@ fn ggtt_table_bytes(graphics_control: u16) -> u64 {
     }
 }
 
-/// Probe the render power domain and GGTT while leaving DMA and queue state untouched.
-pub(super) fn init(device: &pci::PciDevice) -> bool {
+/// Probe the render power domain, GGTT, and BCS0 ring execution on Intel Iris Xe.
+pub(super) fn init(device: &pci::PciDevice) -> (bool, bool) {
     if device.device_id != ALDER_LAKE_P_IRIS_XE {
-        return false;
+        return (false, false);
     }
 
     let command = pci::read_config_u32(device.bus, device.slot, device.func, PCI_COMMAND) as u16;
@@ -72,6 +82,7 @@ pub(super) fn init(device: &pci::PciDevice) -> bool {
             serial::print_u64(table_bytes);
             serial::println("");
             let result = probe_render_wake(base - GGTT_BAR_OFFSET, command);
+            let mut ring_ok = false;
             match result {
                 Ok(()) => {
                     serial::println("IGD ADL-P: render forcewake acknowledged and released");
@@ -97,17 +108,148 @@ pub(super) fn init(device: &pci::PciDevice) -> bool {
                             serial::println(reason);
                         }
                     }
+                    match probe_bcs0_ring(base - GGTT_BAR_OFFSET, base, table_bytes) {
+                        Ok(()) => {
+                            ring_ok = true;
+                            serial::println(
+                                "IGD ADL-P: BCS0 ring execution verified (completion marker confirmed)",
+                            );
+                        }
+                        Err(reason) => {
+                            serial::print("IGD ADL-P: BCS0 ring submission unverified: ");
+                            serial::println(reason);
+                        }
+                    }
                 }
                 Err(reason) => {
                     serial::print("IGD ADL-P: render forcewake unavailable: ");
                     serial::println(reason);
                 }
             }
-            return result.is_ok();
+            return (result.is_ok(), ring_ok);
         }
     }
     serial::println("IGD ADL-P: PCI configuration does not describe a usable GGTT");
-    false
+    (false, false)
+}
+
+fn bcs_store_dword_packet(gpu_va: u32, marker: u32) -> [u32; 8] {
+    [
+        MI_STORE_DWORD_IMM_GGTT,
+        gpu_va,
+        0,
+        marker,
+        MI_FLUSH_DW_4DW,
+        0,
+        0,
+        0,
+    ]
+}
+
+fn probe_bcs0_ring(mmio: u64, table: u64, table_bytes: u64) -> Result<(), &'static str> {
+    let offsets = scratch_pte_range(table_bytes).ok_or("GGTT too small for BCS0 ring probe")?;
+    crate::mm::vmm::map_mmio_range(table + offsets.start, GPU_PAGE_BYTES as usize)?;
+    crate::mm::vmm::map_mmio_range(mmio + BCS0_BASE, 0x3000)?;
+    crate::mm::vmm::map_mmio_range(mmio + GGTT_INVALIDATE, 4)?;
+
+    let mut ring_off = None;
+    let mut hwsp_off = None;
+    for index in 0..GPU_PAGE_BYTES / GGTT_ENTRY_BYTES {
+        let offset = offsets.start + index * GGTT_ENTRY_BYTES;
+        let entry = unsafe { core::ptr::read_volatile((table + offset) as *const u64) };
+        if entry == u64::MAX || (entry & GGTT_PRESENT) != 0 {
+            continue;
+        }
+        if ring_off.is_none() {
+            ring_off = Some(offset);
+        } else {
+            hwsp_off = Some(offset);
+            break;
+        }
+    }
+    let (Some(ring_off), Some(hwsp_off)) = (ring_off, hwsp_off) else {
+        return Err("insufficient vacant GGTT PTEs for BCS0 ring");
+    };
+
+    let (ring_page, ring_phys) = unsafe { crate::drivers::dma::alloc_coherent(GPU_PAGE_BYTES as usize) }
+        .ok_or("could not allocate BCS0 ring page")?;
+    let Some((hwsp_page, hwsp_phys)) =
+        (unsafe { crate::drivers::dma::alloc_coherent(GPU_PAGE_BYTES as usize) })
+    else {
+        unsafe { crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize) };
+        return Err("could not allocate BCS0 HWSP page");
+    };
+
+    if ring_phys & !GGTT_ADDRESS_MASK != 0 || hwsp_phys & !GGTT_ADDRESS_MASK != 0 {
+        unsafe {
+            crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize);
+            crate::drivers::dma::free_coherent(hwsp_page, GPU_PAGE_BYTES as usize);
+        }
+        return Err("DMA page address out of GGTT range");
+    }
+
+    let ring_gpu_va = (ring_off / GGTT_ENTRY_BYTES * GPU_PAGE_BYTES) as u32;
+    let hwsp_gpu_va = (hwsp_off / GGTT_ENTRY_BYTES * GPU_PAGE_BYTES) as u32;
+    let ring_entry = (table + ring_off) as *mut u64;
+    let hwsp_entry = (table + hwsp_off) as *mut u64;
+    let orig_ring_pte = unsafe { core::ptr::read_volatile(ring_entry) };
+    let orig_hwsp_pte = unsafe { core::ptr::read_volatile(hwsp_entry) };
+
+    unsafe {
+        ring_page.write_bytes(0, GPU_PAGE_BYTES as usize);
+        hwsp_page.write_bytes(0, GPU_PAGE_BYTES as usize);
+        let packet = bcs_store_dword_packet(hwsp_gpu_va, RING_COMPLETION_MARKER);
+        let ring_words = core::slice::from_raw_parts_mut(ring_page as *mut u32, packet.len());
+        ring_words.copy_from_slice(&packet);
+        core::arch::x86_64::_mm_mfence();
+
+        core::ptr::write_volatile(ring_entry, ring_phys | GGTT_PRESENT);
+        core::ptr::write_volatile(hwsp_entry, hwsp_phys | GGTT_PRESENT);
+        core::ptr::write_volatile((mmio + GGTT_INVALIDATE) as *mut u32, 1);
+
+        let ctl = (mmio + BCS0_BASE + RING_CTL_OFF) as *mut u32;
+        let head = (mmio + BCS0_BASE + RING_HEAD_OFF) as *mut u32;
+        let tail = (mmio + BCS0_BASE + RING_TAIL_OFF) as *mut u32;
+        let start = (mmio + BCS0_BASE + RING_START_OFF) as *mut u32;
+        let hws = (mmio + BCS0_BASE + RING_HWS_PGA_GEN6_OFF) as *mut u32;
+
+        core::ptr::write_volatile(ctl, 0);
+        core::ptr::write_volatile(hws, hwsp_gpu_va);
+        core::ptr::write_volatile(head, 0);
+        core::ptr::write_volatile(tail, 0);
+        core::ptr::write_volatile(start, ring_gpu_va);
+        core::ptr::write_volatile(ctl, 1); // 4 KiB ring + valid bit
+        core::arch::x86_64::_mm_mfence();
+        core::ptr::write_volatile(tail, (packet.len() * 4) as u32);
+    }
+
+    let mut completed = false;
+    for _ in 0..WAKE_POLL_LIMIT {
+        if unsafe { core::ptr::read_volatile(hwsp_page as *const u32) } == RING_COMPLETION_MARKER {
+            completed = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    unsafe {
+        core::ptr::write_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *mut u32, 0);
+        core::ptr::write_volatile(ring_entry, orig_ring_pte);
+        core::ptr::write_volatile(hwsp_entry, orig_hwsp_pte);
+        core::ptr::write_volatile((mmio + GGTT_INVALIDATE) as *mut u32, 1);
+        let restored = core::ptr::read_volatile(ring_entry) == orig_ring_pte
+            && core::ptr::read_volatile(hwsp_entry) == orig_hwsp_pte;
+        if restored {
+            crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize);
+            crate::drivers::dma::free_coherent(hwsp_page, GPU_PAGE_BYTES as usize);
+        }
+    }
+
+    if completed {
+        Ok(())
+    } else {
+        Err("BCS0 completion marker timed out")
+    }
 }
 
 fn scratch_pte_range(table_bytes: u64) -> Option<core::ops::Range<u64>> {

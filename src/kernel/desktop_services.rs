@@ -117,6 +117,11 @@ pub fn toggle_focus_mode() -> bool {
 
 pub fn resolve_shortcut(key: u8, modifiers: u8) -> Option<DesktopAction> {
     let relevant = modifiers & (MOD_CTRL | MOD_ALT | MOD_SHIFT);
+    let normalized_key = if (relevant & MOD_CTRL) != 0 && (1..=26).contains(&key) {
+        b'a' + (key - 1)
+    } else {
+        key.to_ascii_lowercase()
+    };
     let mut launcher_key = [0; 1];
     let launcher_key =
         crate::kernel::preferences::get(b"desktop.shortcut.launcher", &mut launcher_key)
@@ -128,8 +133,8 @@ pub fn resolve_shortcut(key: u8, modifiers: u8) -> Option<DesktopAction> {
     DEFAULT_SHORTCUTS
         .iter()
         .find(|binding| {
-            let binding_key = configured_key(binding, launcher_key);
-            binding_key == key && binding.modifiers == relevant
+            let binding_key = configured_key(binding, launcher_key).to_ascii_lowercase();
+            binding_key == normalized_key && binding.modifiers == relevant
         })
         .map(|binding| binding.action)
 }

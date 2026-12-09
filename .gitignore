@@ -23,6 +23,7 @@ build/*.img
 # VLC source repository exception (per user directive)
 /vlc/
 vlc/
+/Reference/
 
 # Large raw disk images exceeding GitHub's 100 MB hard limit
 # (Preserved via aegis64-uefi.img.gz and aegis64-uefi.img.part_*)
@@ -31,6 +32,7 @@ build/aegis64-uefi-test.img
 
 # Security & Cryptographic Creator Keys (Strictly Local)
 keys/
+.purpleos-keys/
 *.key.txt
 *.key
 *.private.key

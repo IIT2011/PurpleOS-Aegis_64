@@ -396,10 +396,19 @@ pub fn init() {
         engine.gpu_type = AccelGpuType::Igd;
         engine.vendor_id = dev.vendor_id;
         engine.device_id = dev.device_id;
-        engine.forcewake_acked = super::intel_gpu::init(&dev);
-        crate::drivers::serial::println(
-            "GPU 3D: Intel detected; no verified graphics queue, using software rendering",
-        );
+        let (forcewake_acked, ring_verified) = super::intel_gpu::init(&dev);
+        engine.forcewake_acked = forcewake_acked;
+        engine.is_ready = ring_verified;
+        if ring_verified {
+            HARDWARE_3D_READY.store(true, Ordering::Release);
+            crate::drivers::serial::println(
+                "GPU 3D: Intel Gen12 BCS0 command queue verified online",
+            );
+        } else {
+            crate::drivers::serial::println(
+                "GPU 3D: Intel detected; no verified graphics queue, using software rendering",
+            );
+        }
         return;
     }
 

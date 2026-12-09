@@ -78,18 +78,16 @@ pub fn capture(surface: &Surface, path_output: &mut [u8]) -> Result<usize, &'sta
     let account = crate::kernel::accounts::local();
     let mut home_buffer = [0; 28];
     let home = account.home(&mut home_buffer).as_bytes();
-    let mut path = [0u8; 96];
-    let mut length = home.len();
-    path[..length].copy_from_slice(home);
-    for byte in b"/Desktop/Screenshot-" {
-        path[length] = *byte;
-        length += 1;
-    }
-    length += crate::fs::vfs::format_u64(crate::drivers::pit::get_ticks(), &mut path[length..]);
-    for byte in b".bmp" {
-        path[length] = *byte;
-        length += 1;
-    }
+    let ticks = crate::drivers::pit::get_ticks();
+    let mut tick_buf = [0u8; 20];
+    let tick_len = crate::fs::vfs::format_u64(ticks, &mut tick_buf);
+    let mut path = [0u8; 64];
+    let length = if home.len() + b"/Desktop/Screenshot-".len() + tick_len + b".bmp".len() <= 55 {
+        format_path(&mut path, home, b"/Desktop/Screenshot-", &tick_buf[..tick_len])
+    } else {
+        let short_len = crate::fs::vfs::format_u64(ticks % 1_000_000, &mut tick_buf);
+        format_path(&mut path, home, b"/Desktop/S-", &tick_buf[..short_len])
+    };
     let path_str = core::str::from_utf8(&path[..length]).map_err(|_| "Invalid screenshot path")?;
     crate::fs::vfs::write(path_str, &bytes)?;
     if path_output.len() < length {
@@ -97,4 +95,14 @@ pub fn capture(surface: &Surface, path_output: &mut [u8]) -> Result<usize, &'sta
     }
     path_output[..length].copy_from_slice(&path[..length]);
     Ok(length)
+}
+
+fn format_path(path: &mut [u8; 64], home: &[u8], prefix: &[u8], suffix_num: &[u8]) -> usize {
+    let mut length = 0;
+    for part in [home, prefix, suffix_num, b".bmp"] {
+        let count = part.len().min(path.len() - length);
+        path[length..length + count].copy_from_slice(&part[..count]);
+        length += count;
+    }
+    length
 }
