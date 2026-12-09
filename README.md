@@ -1,6 +1,6 @@
 # Purple OS / Aegis64
 
-> 3D GPU acceleration is difficult to implement and is progressing slowly because I’m developing Purple OS on my own.
+> 3D GPU acceleration is difficult to implement and is progressing slowly because I’m developing Purple OS on my own, though vibe-coded, it's slow.
 
 > [!WARNING]
 > **Active Development Warning:**
