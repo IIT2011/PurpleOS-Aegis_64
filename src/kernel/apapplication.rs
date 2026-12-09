@@ -135,4 +135,6 @@ impl<'a> Bundle<'a> {
         })
     }
 }
-pub const MAX_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
+// PurpleFS v2's bitmap currently addresses a 128 MiB volume. Bundle sizes are
+// bounded by that storage capacity rather than a separate small package cap.
+pub const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;

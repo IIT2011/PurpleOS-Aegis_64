@@ -6,6 +6,7 @@
 use super::surface::{Rect, Surface};
 
 const SIZE: usize = 24;
+const MAX_SIZE: usize = SIZE * 2;
 const ARROW: &[u8; SIZE * SIZE * 4] = include_bytes!("../../assets/cursors/zen/default.rgba");
 const GRAB: &[u8; SIZE * SIZE * 4] = include_bytes!("../../assets/cursors/zen/dnd-move.rgba");
 
@@ -15,7 +16,7 @@ pub struct Cursor {
     pub visible: bool,
     pub grabbing: bool,
     pub monochrome: bool,
-    saved_bg: [u32; SIZE * SIZE],
+    saved_bg: [u32; MAX_SIZE * MAX_SIZE],
     saved_x: i32,
     saved_y: i32,
     saved_w: usize,
@@ -31,7 +32,7 @@ impl Cursor {
             visible: true,
             grabbing: false,
             monochrome: false,
-            saved_bg: [0; SIZE * SIZE],
+            saved_bg: [0; MAX_SIZE * MAX_SIZE],
             saved_x: 0,
             saved_y: 0,
             saved_w: 0,
@@ -42,7 +43,9 @@ impl Cursor {
 
     pub fn bounds(&self) -> Rect {
         let (hot_x, hot_y) = if self.grabbing { (12, 12) } else { (1, 1) };
-        Rect::new(self.x - hot_x, self.y - hot_y, SIZE, SIZE)
+        let size = cursor_size();
+        let scale = (size / SIZE) as i32;
+        Rect::new(self.x - hot_x * scale, self.y - hot_y * scale, size, size)
     }
 
     pub fn saved_bounds(&self) -> Rect {
@@ -71,7 +74,7 @@ impl Cursor {
             for row in 0..copy_h {
                 let dst_row = (y1 + row) * dst.stride + x1;
                 for col in 0..copy_w {
-                    *dst.pixels.add(dst_row + col) = self.saved_bg[row * SIZE + col];
+                    *dst.pixels.add(dst_row + col) = self.saved_bg[row * MAX_SIZE + col];
                 }
             }
         }
@@ -101,17 +104,39 @@ impl Cursor {
         self.is_saved = true;
 
         let sprite = if self.grabbing { GRAB } else { ARROW };
+        let style = crate::kernel::preferences::desktop_cursor_style();
+        let scale = (cursor_size() / SIZE).max(1);
         for y in y1..y2 {
             for x in x1..x2 {
                 let pixel = unsafe { *dst.pixels.add(y * dst.stride + x) };
-                self.saved_bg[(y - y1) * SIZE + x - x1] = pixel;
-                let index =
-                    ((y as i32 - bounds.y) as usize * SIZE + (x as i32 - bounds.x) as usize) * 4;
-                let [r, g, b, a] = sprite[index..index + 4].try_into().unwrap();
-                if a != 0 {
-                    let color = u32::from_be_bytes([a, r, g, b]);
+                self.saved_bg[(y - y1) * MAX_SIZE + x - x1] = pixel;
+                let sx = (x as i32 - bounds.x) as usize / scale;
+                let sy = (y as i32 - bounds.y) as usize / scale;
+                let index = (sy * SIZE + sx) * 4;
+                let a = sprite[index + 3];
+                let mut alpha = a;
+                let mut color = match style {
+                    1 | 4 => 0xFFC9B4FF,
+                    2 => 0xFFFDFBFF,
+                    _ => 0xFFF7F5FF,
+                };
+                if style == 2 && a == 0 {
+                    let mut edge = false;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let nx = sx as i32 + dx;
+                            let ny = sy as i32 + dy;
+                            if nx >= 0 && ny >= 0 && nx < SIZE as i32 && ny < SIZE as i32 {
+                                edge |= sprite[(ny as usize * SIZE + nx as usize) * 4 + 3] > 96;
+                            }
+                        }
+                    }
+                    if edge { alpha = 230; color = 0xFF090811; }
+                }
+                if alpha != 0 {
+                    let color = (u32::from(alpha) << 24) | (color & 0x00FF_FFFF);
                     let color = if self.monochrome {
-                        (u32::from(a) << 24) | super::blend::gray_level(color) * 0x0001_0101
+                        (u32::from(alpha) << 24) | super::blend::gray_level(color) * 0x0001_0101
                     } else {
                         color
                     };
@@ -136,4 +161,8 @@ impl Cursor {
     pub fn rect(&self) -> Rect {
         self.bounds()
     }
+}
+
+fn cursor_size() -> usize {
+    if crate::kernel::preferences::desktop_cursor_style() >= 3 { MAX_SIZE } else { SIZE }
 }

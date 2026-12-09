@@ -184,6 +184,33 @@ where
     res
 }
 
+/// Run a kernel-authorized metadata update without changing the filesystem's
+/// normal read-only mount policy for other callers.
+pub fn with_fs_writable<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut PurpleFsV2) -> R,
+{
+    let st = STORAGE.lock();
+    if !st.fs_mounted {
+        return None;
+    }
+    let dev_idx = st.dev_index;
+    let start_lba = st.partition_start_lba;
+    let partition_sector_count = st.partition_sector_count;
+
+    let res = crate::drivers::block_dev::with_dev(dev_idx, |dev| {
+        if let Ok(mut fs) = PurpleFsV2::mount(dev, start_lba, partition_sector_count) {
+            fs.read_only = false;
+            Some(f(&mut fs))
+        } else {
+            None
+        }
+    })
+    .flatten();
+    drop(st);
+    res
+}
+
 pub fn sync() -> Result<(), &'static str> {
     with_fs(|fs| fs.sync()).unwrap_or(Err("No filesystem mounted"))
 }

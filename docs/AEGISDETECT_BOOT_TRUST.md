@@ -31,7 +31,9 @@ osslsigncode sign -h sha256 -certs efi.crt -key efi.key -in target/Aegisx64.efi 
 python scripts/build_uefi_disk.py --efi-signing-cert efi.crt
 ```
 
-For offline signing, pass `--kernel-signature` with a 256-byte binary signature over the ASCII tag `PurpleOS/UEFI-KERNEL/v1`, one NUL byte, the 8-byte little-endian address of `aegis_uefi_entry`, and the complete kernel ELF. The builder checks that the signature matches the configured Creator public key and writes the address followed by the signature to `target/kernel.sig`.
+The kernel signing command signs the exact ELF currently at the selected `--kernel` path. Rebuild the kernel before signing whenever kernel source or build options change. The resulting `target/kernel.sig` is 264 bytes: the 8-byte little-endian `aegis_uefi_entry` address followed by the 256-byte RSA signature. Both `build_aegis_efi.py` and `mkpfs2_disk` now verify the signature against the exact ELF and Creator public key; stale or mismatched signatures stop the build before an image is written. You may pass either a detached 256-byte signature or this 264-byte metadata file to `--kernel-signature`.
+
+For an offline signer, sign the payload consisting of the ASCII tag `PurpleOS/UEFI-KERNEL/v1`, one NUL byte, the 8-byte little-endian `aegis_uefi_entry` address, and the complete kernel ELF. Pass that 256-byte detached signature or the complete 264-byte metadata file to `--kernel-signature`.
 
 With a toolchain that provides `rust-src` and Cargo `-Z build-std`, pass
 `--build-std` to `build_aegis_efi.py` if prebuilt UEFI libraries are unavailable.
@@ -40,11 +42,22 @@ On Termux, with the Creator key in a private directory outside the checkout:
 ```sh
 keydir=~/.purpleos-keys
 key=creator_private_key.pem
-RUSTC_BOOTSTRAP=1 \
 python scripts/build_aegis_efi.py \
---build-std \
---signing-key "$keydir/$key"
+  --build-kernel \
+  --kernel-feature signed-components \
+  --build-std \
+  --signing-key "$keydir/$key"
 ```
+
+`--build-kernel` compiles the workspace debug kernel immediately before signing it. Omit `--kernel-feature signed-components` for a development kernel that will boot with Secure Boot disabled. Add `--development` when building that development loader.
+
+On Termux, `scripts/purpleos-aegis64` is installed as `$PREFIX/bin/purpleos-aegis64`. From the checkout, build, sign, verify, and package the development image with:
+
+```sh
+cd "$HOME/PurpleOS-Aegis_64" && purpleos-aegis64 --build-kernel --sign-and-verify
+```
+
+The command uses `CREATOR_KEY`, then `AEGIS_CREATOR_PRIVATE_KEY`, then `~/.purpleos-keys/creator_private_key.pem`. It prompts for an encrypted key's passphrase without echoing it. `--sign-and-verify` uses hyphens so the shell does not interpret `&` as a background operator. Outputs are written under `target/`.
 
 Keep private keys and passphrases outside Git. The application staging script
 uses the same private directory by default. Set `AEGIS_KEY_DIR` or `CREATOR_KEY`

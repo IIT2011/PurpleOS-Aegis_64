@@ -142,6 +142,9 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     if let Err(reason) = kernel::accounts::init() {
         security::aegis_detect::halt_boot(reason);
     }
+    kernel::desktop_lock::init();
+    kernel::preferences::init();
+    kernel::cpu_power::apply(kernel::preferences::power_profile());
     kernel::app_runtime::init();
     drivers::serial::println("Boot milestone: system trust checks complete");
 

@@ -75,7 +75,7 @@ def main():
             "cat /tmp/sysout.txt\n",
 
             # 6. Pipelines
-            "list files | grep txt\n",
+            "list files | grep motd\n",
             "list files | wc\n",
             "help | grep dir\n",
 
@@ -147,7 +147,7 @@ def main():
             ("Redirected Pure Rust Kernel", "Pure Rust Edition"),
 
             # Pipeline assertions
-            ("Pipeline Grep TXT", "welcome.txt"),
+            ("Pipeline Grep MOTD", "motd"),
             ("Pipeline Word Count", "bytes"),
             ("Pipeline Grep Help", "dir"),
 

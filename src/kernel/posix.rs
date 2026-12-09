@@ -1243,7 +1243,8 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
 
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
-    let caller_uid = s.current[cpu].map_or_else(|| super::accounts::local().uid, |index| s.tasks[index].uid);
+    let caller_uid =
+        s.current[cpu].map_or_else(|| super::accounts::local().uid, |index| s.tasks[index].uid);
     for i in 0..crate::kernel::task::MAX_TASKS {
         let t = &mut s.tasks[i];
         if t.id == pid as u32 && t.state != crate::kernel::task::TaskState::Unused {
@@ -1631,12 +1632,18 @@ pub fn posix_getppid() -> i64 {
 pub fn posix_getuid() -> i64 {
     let scheduler = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
-    i64::from(scheduler.current[cpu].map_or_else(|| super::accounts::local().uid, |index| scheduler.tasks[index].uid))
+    i64::from(scheduler.current[cpu].map_or_else(
+        || super::accounts::local().uid,
+        |index| scheduler.tasks[index].uid,
+    ))
 }
 pub fn posix_getgid() -> i64 {
     let scheduler = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
-    i64::from(scheduler.current[cpu].map_or_else(|| super::accounts::local().gid, |index| scheduler.tasks[index].gid))
+    i64::from(scheduler.current[cpu].map_or_else(
+        || super::accounts::local().gid,
+        |index| scheduler.tasks[index].gid,
+    ))
 }
 pub fn posix_geteuid() -> i64 {
     posix_getuid()
@@ -1652,9 +1659,10 @@ pub(crate) fn normal_home_child(path: &str) -> bool {
 fn path_child(path: &str, directory: &str) -> bool {
     path.strip_prefix(directory)
         .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|rest| rest.split('/').all(|part| {
-            !part.is_empty() && !matches!(part, "." | "..")
-        }))
+        .is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+        })
 }
 
 fn require_writable_path(path: &str) -> Result<(), i64> {
@@ -1682,8 +1690,11 @@ fn resolve_task_path<'a>(path: &str, buffer: &'a mut [u8; 128]) -> Result<&'a st
         match part {
             "" | "." => {}
             ".." => {
-                length = buffer[..length].iter().rposition(|&byte| byte == b'/')
-                    .unwrap_or(0).max(1);
+                length = buffer[..length]
+                    .iter()
+                    .rposition(|&byte| byte == b'/')
+                    .unwrap_or(0)
+                    .max(1);
             }
             name => {
                 let start = length + usize::from(length > 1);

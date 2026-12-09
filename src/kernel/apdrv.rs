@@ -362,7 +362,10 @@ fn load_gpu_bundle(image: &[u8], source: &str) -> Result<bool, &'static str> {
         return Err("Invalid GPU bundle size");
     }
     let (intel, amd) = payload.split_at(intel_len);
-    let members = [(intel, b"igd".as_slice(), 0x8086), (amd, b"amdrdn".as_slice(), 0x1002)];
+    let members = [
+        (intel, b"igd".as_slice(), 0x8086),
+        (amd, b"amdrdn".as_slice(), 0x1002),
+    ];
     let mut matched = [false; 2];
     for (index, &(member, name, vendor)) in members.iter().enumerate() {
         if member.len() < core::mem::size_of::<ApdrvHeader>() {
@@ -377,7 +380,8 @@ fn load_gpu_bundle(image: &[u8], source: &str) -> Result<bool, &'static str> {
             return Err("Invalid GPU bundle member");
         }
         crate::drivers::pci::for_each_device(|device| {
-            if device.class_id == 0x03 && device.vendor_id == vendor
+            if device.class_id == 0x03
+                && device.vendor_id == vendor
                 && (header.target_device == 0xffff || device.device_id == header.target_device)
             {
                 matched[index] = true;
@@ -395,7 +399,11 @@ fn load_gpu_bundle(image: &[u8], source: &str) -> Result<bool, &'static str> {
                 reason
             })?;
         } else {
-            crate::kprintln!("APDRV: skipped GPU member {} from {} (no matching PCI device)", name, source);
+            crate::kprintln!(
+                "APDRV: skipped GPU member {} from {} (no matching PCI device)",
+                name,
+                source
+            );
         }
     }
     Ok(matched.contains(&true))
@@ -415,7 +423,9 @@ pub fn load_matching_drivers() -> (usize, usize) {
             DriverCondition::Category(cat) if !crate::drivers::purple_detect::has_category(cat) => {
                 Some(cat.as_str())
             }
-            DriverCondition::PciDevice(v, d) if !crate::drivers::purple_detect::has_pci_device(v, d) => {
+            DriverCondition::PciDevice(v, d)
+                if !crate::drivers::purple_detect::has_pci_device(v, d) =>
+            {
                 Some("PCI device")
             }
             _ => None,
@@ -423,7 +433,11 @@ pub fn load_matching_drivers() -> (usize, usize) {
 
         if let Some(device) = missing {
             skipped += 1;
-            crate::kprintln!("APDRV: skipped {} (no matching {} hardware)", source, device);
+            crate::kprintln!(
+                "APDRV: skipped {} (no matching {} hardware)",
+                source,
+                device
+            );
             continue;
         }
         match drv.load(&source) {
@@ -443,7 +457,9 @@ pub fn load_matching_drivers() -> (usize, usize) {
 
     crate::kprintln!(
         "APDRV: boot packages: {} loaded, {} skipped, {} failed",
-        loaded, skipped, failed
+        loaded,
+        skipped,
+        failed
     );
 
     (loaded, skipped + failed)

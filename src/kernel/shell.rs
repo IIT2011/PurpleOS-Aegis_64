@@ -373,7 +373,11 @@ pub(crate) fn gui_prompt(owner: u32, output: &mut [u8; GUI_PROMPT_CAPACITY]) -> 
     let cwd = &shell.cwd[..shell.cwd_len];
     let account = super::accounts::local();
     let mut home = [0; 28];
-    let directory: &[u8] = if cwd == account.home(&mut home).as_bytes() { b"~" } else { cwd };
+    let directory: &[u8] = if cwd == account.home(&mut home).as_bytes() {
+        b"~"
+    } else {
+        cwd
+    };
     let mut used = 0;
     for part in [
         b"PurpleOS@" as &[u8],
@@ -407,13 +411,17 @@ pub(crate) fn gui_sudo_command(owner: u32, command: &str, output: &mut [u8]) -> 
     // Resolve aliases through the authenticated database before selecting a handler.
     let (name, arguments) = command.split_once(' ').unwrap_or((command, ""));
     let Some(record) = crate::kernel::cmddb::lookup(name) else {
-        return capture_gui_output(output, || serial::println("Command absent from signed cmd.dtbase."));
+        return capture_gui_output(output, || {
+            serial::println("Command absent from signed cmd.dtbase.")
+        });
     };
     let target = record.target();
     if matches!(target, "ring0:reboot" | "ring0:arp" | "ring3:control") {
         return capture_gui_output(output, || match target {
             "ring0:reboot" if arguments.trim().is_empty() => {
-                if let Err(reason) = crate::kernel::power::execute(crate::kernel::power::Action::Restart) {
+                if let Err(reason) =
+                    crate::kernel::power::execute(crate::kernel::power::Action::Restart)
+                {
                     serial::println(reason);
                 }
             }
@@ -452,10 +460,14 @@ pub(crate) fn gui_sudo_command(owner: u32, command: &str, output: &mut [u8]) -> 
         "ring0:jobs" => "jobs",
         "ring0:prompt" => "prompt",
         "ring0:ksym" => "ksym",
-        _ if gui_builtin(target).is_some() => return run_gui_command(&mut session.1, command, output),
-        _ => return capture_gui_output(output, || {
-            serial::println("This command has no development sudo handler.");
-        }),
+        _ if gui_builtin(target).is_some() => {
+            return run_gui_command(&mut session.1, command, output)
+        }
+        _ => {
+            return capture_gui_output(output, || {
+                serial::println("This command has no development sudo handler.");
+            })
+        }
     };
     let command = alloc::format!("{name} {arguments}");
     capture_gui_output(output, || session.1.execute_single(command.trim_end()))
@@ -482,10 +494,16 @@ fn gui_source(shell: &mut Shell, arguments: &str, output: &mut [u8]) -> usize {
             return Err("Script is empty or too large.");
         }
         let mut bytes = alloc::vec::Vec::new();
-        bytes.try_reserve_exact(size + 1).map_err(|_| "Not enough memory for script.")?;
+        bytes
+            .try_reserve_exact(size + 1)
+            .map_err(|_| "Not enough memory for script.")?;
         bytes.resize(size + 1, 0);
         if vfs::read(path, &mut bytes)? != size
-            || !aegis_detect::verify_control_file(path, b"PurpleOS/SHELL-SCRIPT/v1\0", &bytes[..size])
+            || !aegis_detect::verify_control_file(
+                path,
+                b"PurpleOS/SHELL-SCRIPT/v1\0",
+                &bytes[..size],
+            )
         {
             return Err("AegisDetect: Script rejected by signature policy.");
         }
@@ -498,11 +516,20 @@ fn gui_source(shell: &mut Shell, arguments: &str, output: &mut [u8]) -> usize {
     };
     let mut length = 0;
     for line in script.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with("rem ") {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("//")
+            || line.starts_with("rem ")
+        {
             continue;
         }
-        if !line.bytes().all(|byte| (b' '..=b'~').contains(&byte) && !b"&;<".contains(&byte)) {
-            length += capture_gui_output(&mut output[length..], || serial::println("Invalid script command."));
+        if !line
+            .bytes()
+            .all(|byte| (b' '..=b'~').contains(&byte) && !b"&;<".contains(&byte))
+        {
+            length += capture_gui_output(&mut output[length..], || {
+                serial::println("Invalid script command.")
+            });
             break;
         }
         length += run_gui_command(shell, line, &mut output[length..]);
@@ -517,13 +544,67 @@ fn gui_source(shell: &mut Shell, arguments: &str, output: &mut [u8]) -> usize {
 // Command database authentication alone does not grant access to admin builtins.
 fn gui_builtin(target: &str) -> Option<&'static str> {
     const BUILTINS: &[&str] = &[
-        "help", "cd", "pwd", "dir", "ls", "tree", "stat", "cat", "head", "tail", "grep", "wc",
-        "dump", "echo", "ver", "uname", "date", "time", "uptime", "mem", "whoami", "sysinfo",
-        "cpuinfo", "smp", "tasks", "disk", "disks", "df", "filesystem", "filesystems", "mount",
-        "list", "devices", "pci", "mouse", "gpu3d",
-        "modules", "calc", "seq", "fortune", "which", "peek", "view", "top", "bench",
-        "aegisdetect", "video", "compositor", "window", "ifconfig", "posix", "native",
-        "cmd", "path", "mkdir", "rmdir", "touch", "write", "copy", "move", "del",
+        "help",
+        "cd",
+        "pwd",
+        "dir",
+        "ls",
+        "tree",
+        "stat",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "wc",
+        "dump",
+        "echo",
+        "ver",
+        "uname",
+        "date",
+        "time",
+        "uptime",
+        "mem",
+        "whoami",
+        "sysinfo",
+        "cpuinfo",
+        "smp",
+        "tasks",
+        "disk",
+        "disks",
+        "df",
+        "filesystem",
+        "filesystems",
+        "mount",
+        "list",
+        "devices",
+        "pci",
+        "mouse",
+        "gpu3d",
+        "modules",
+        "calc",
+        "seq",
+        "fortune",
+        "which",
+        "peek",
+        "view",
+        "top",
+        "bench",
+        "aegisdetect",
+        "video",
+        "compositor",
+        "window",
+        "ifconfig",
+        "posix",
+        "native",
+        "cmd",
+        "path",
+        "mkdir",
+        "rmdir",
+        "touch",
+        "write",
+        "copy",
+        "move",
+        "del",
     ];
     let name = target.strip_prefix("ring0:")?;
     BUILTINS.iter().copied().find(|builtin| *builtin == name)
@@ -531,9 +612,12 @@ fn gui_builtin(target: &str) -> Option<&'static str> {
 
 fn is_gui_writable_path(path: &str) -> bool {
     super::posix::normal_home_child(path)
-        || path
-            .strip_prefix("/tmp/")
-            .is_some_and(|rest| !rest.is_empty() && !rest.split('/').any(|p| p.is_empty() || matches!(p, "." | "..")))
+        || path.strip_prefix("/tmp/").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest
+                    .split('/')
+                    .any(|p| p.is_empty() || matches!(p, "." | ".."))
+        })
 }
 
 fn is_gui_copy_blocked_source(path: &str) -> bool {
@@ -567,7 +651,10 @@ fn ensure_gui_parent(path: &str) -> Result<(), &'static str> {
     if path.len() > 55 {
         return Err("Path exceeds the 55-byte PurpleFS limit.");
     }
-    let parent = path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+    let parent = path
+        .rsplit_once('/')
+        .map(|(p, _)| if p.is_empty() { "/" } else { p })
+        .unwrap_or("/");
     if !crate::fs::vfs::is_directory(parent) {
         return Err("Parent directory does not exist.");
     }
@@ -625,9 +712,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             if !crate::kernel::storage::is_read_write() {
                 return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
             }
-            let clean = resolved.trim_start_matches('/');
-            crate::kernel::storage::with_fs(|fs| fs.touch(clean))
-                .ok_or("No persistent filesystem mounted.")??;
+            crate::fs::vfs::touch(resolved)?;
             Ok(true)
         }
         "write" => {
@@ -646,9 +731,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             if !crate::kernel::storage::is_read_write() {
                 return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
             }
-            let clean = resolved.trim_start_matches('/');
-            crate::kernel::storage::with_fs(|fs| fs.write_file(clean, content.as_bytes()))
-                .ok_or("No persistent filesystem mounted.")??;
+            crate::fs::vfs::write(resolved, content.as_bytes())?;
             Ok(true)
         }
         "del" => {
@@ -672,9 +755,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             if !crate::kernel::storage::is_read_write() {
                 return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
             }
-            let clean = resolved.trim_start_matches('/');
-            crate::kernel::storage::with_fs(|fs| fs.delete_file(clean))
-                .ok_or("No persistent filesystem mounted.")??;
+            crate::fs::vfs::delete(resolved)?;
             Ok(true)
         }
         "copy" => {
@@ -705,14 +786,12 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
                 if !crate::kernel::storage::is_read_write() {
                     return Err("Filesystem is mounted read-only (remount rw or copy to /tmp).");
                 }
-                let clean_src = resolved_src.trim_start_matches('/');
-                let clean_dst = resolved_dst.trim_start_matches('/');
-                crate::kernel::storage::with_fs(|fs| fs.copy_file(clean_src, clean_dst))
-                    .ok_or("No persistent filesystem mounted.")??;
+                crate::fs::vfs::copy_file(resolved_src, resolved_dst)?;
                 return Ok(true);
             }
             let mut data = alloc::vec::Vec::new();
-            data.try_reserve_exact(65536).map_err(|_| "Out of memory.")?;
+            data.try_reserve_exact(65536)
+                .map_err(|_| "Out of memory.")?;
             data.resize(65536, 0);
             let n = crate::fs::vfs::read(resolved_src, &mut data)?;
             if !crate::kernel::storage::is_read_write() {
@@ -751,27 +830,15 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
                 if !crate::kernel::storage::is_read_write() {
                     return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
                 }
-                let clean_src = resolved_src.trim_start_matches('/');
-                let clean_dst = resolved_dst.trim_start_matches('/');
-                let res = crate::kernel::storage::with_fs(|fs| {
-                    match fs.move_file(clean_src, clean_dst) {
-                        Ok(()) => Ok(()),
-                        Err("New name does not fit the existing directory entry") => {
-                            fs.copy_file(clean_src, clean_dst)?;
-                            fs.delete_file(clean_src)
-                        }
-                        Err(e) => Err(e),
-                    }
-                })
-                .ok_or("No persistent filesystem mounted.")?;
-                res?;
+                crate::fs::vfs::move_file(resolved_src, resolved_dst)?;
                 return Ok(true);
             }
             if !crate::kernel::storage::is_read_write() {
                 return Err("Filesystem is mounted read-only (remount rw or use /tmp).");
             }
             let mut data = alloc::vec::Vec::new();
-            data.try_reserve_exact(65536).map_err(|_| "Out of memory.")?;
+            data.try_reserve_exact(65536)
+                .map_err(|_| "Out of memory.")?;
             data.resize(65536, 0);
             let n = crate::fs::vfs::read(resolved_src, &mut data)?;
             crate::fs::vfs::write(resolved_dst, &data[..n])?;
@@ -815,7 +882,11 @@ fn gui_file_argument<'a>(builtin: &str, arguments: &'a str) -> Option<&'a str> {
         "cat" | "wc" | "dump" | "stat" | "peek" | "view" => words.next(),
         "head" | "tail" => {
             let first = words.next()?;
-            if first.starts_with("-n") { words.next() } else { Some(first) }
+            if first.starts_with("-n") {
+                words.next()
+            } else {
+                Some(first)
+            }
         }
         "grep" => words.nth(1),
         "find" => match words.nth(1)? {
@@ -856,6 +927,44 @@ fn gui_pipeline(
     };
 
     let trimmed_cmd = command.trim();
+    if let Some(arguments) = trimmed_cmd.strip_prefix("archive ") {
+        if redirection.is_some() || commands.contains('|') {
+            return Err("Archive extraction runs as a standalone command.");
+        }
+        let (operation, remaining) =
+            next_gui_arg(arguments).ok_or("Usage: archive extract <tar> <directory>")?;
+        if operation != "extract" {
+            return Err("Usage: archive extract <tar> <directory>");
+        }
+        let (source, remaining) =
+            next_gui_arg(remaining).ok_or("Usage: archive extract <tar> <directory>")?;
+        let (destination, remaining) =
+            next_gui_arg(remaining).ok_or("Usage: archive extract <tar> <directory>")?;
+        if !remaining.trim().is_empty() {
+            return Err("Expected one archive and one destination directory.");
+        }
+        let mut source_buf = [0; 128];
+        let mut destination_buf = [0; 128];
+        let source = shell.resolve_path(source, &mut source_buf);
+        let destination = shell.resolve_path(destination, &mut destination_buf);
+        if is_gui_copy_blocked_source(source) || !is_gui_writable_path(destination) {
+            return Err("Archive source or destination is protected.");
+        }
+        let count = super::archive::extract_tar(source, destination)?;
+        let mut result = [0; 48];
+        let prefix = b"Extracted ";
+        result[..prefix.len()].copy_from_slice(prefix);
+        let mut length = prefix.len();
+        length += crate::fs::vfs::format_u64(count as u64, &mut result[length..]);
+        let suffix = b" files successfully.\n";
+        result[length..length + suffix.len()].copy_from_slice(suffix);
+        length += suffix.len();
+        if output.len() < length {
+            return Err("Output buffer is too small.");
+        }
+        output[..length].copy_from_slice(&result[..length]);
+        return Ok(length);
+    }
     if let Some(app_id) = trimmed_cmd.strip_prefix("launch ") {
         let app_id = app_id.trim();
         let launcher = crate::kernel::app_runtime::launcher_for_id(app_id)
@@ -1265,8 +1374,6 @@ impl Shell {
             }
         } else {
             let known_files = [
-                "welcome.txt",
-                "version.txt",
                 "motd",
                 "cpu.apdrv",
                 "ram.apdrv",
@@ -2116,7 +2223,7 @@ impl Shell {
                     self.do_hexdump(target);
                 } else {
                     serial::println(
-                        "Usage: dump <file_or_device> (e.g. dump /ssd/ssd1, dump welcome.txt)",
+                        "Usage: dump <file_or_device> (e.g. dump /ssd/ssd1, dump motd)",
                     );
                 }
             }
@@ -3853,7 +3960,9 @@ impl Shell {
                 serial::print_u64(cur as u64);
             }
             serial::println("");
-            let Some(next) = cur.checked_add(step) else { break };
+            let Some(next) = cur.checked_add(step) else {
+                break;
+            };
             cur = next;
             count += 1;
         }
@@ -4628,11 +4737,19 @@ impl Shell {
 
     fn show_video(&self, mode_change: Option<(&str, &str)>) {
         if let Some((w_str, h_str)) = mode_change {
-            let Some(w) = w_str.parse::<usize>().ok().filter(|&v| (640..=1600).contains(&v) && v % 8 == 0) else {
+            let Some(w) = w_str
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| (640..=1600).contains(&v) && v % 8 == 0)
+            else {
                 serial::println("Invalid width (supported: 640..=1600, multiple of 8)");
                 return;
             };
-            let Some(h) = h_str.parse::<usize>().ok().filter(|&v| (480..=1080).contains(&v)) else {
+            let Some(h) = h_str
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| (480..=1080).contains(&v))
+            else {
                 serial::println("Invalid height (supported: 480..=1080)");
                 return;
             };
@@ -5432,7 +5549,9 @@ impl Shell {
                 Ok(bytes) => {
                     crate::kprintln!(
                         "Successfully copied '{}' to '{}' ({} bytes).",
-                        src, dst, bytes
+                        src,
+                        dst,
+                        bytes
                     );
                 }
                 Err(err) => {

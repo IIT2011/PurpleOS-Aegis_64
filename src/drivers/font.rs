@@ -112,10 +112,24 @@ pub fn get_glyph_alpha(c: u8, row: usize, col: usize, weight: FontWeight) -> u8 
             if col < left || col >= left + projected {
                 return 0;
             }
-            let source_x = ((2 * (col - left) + 1) * advance) / (2 * projected);
-            let source_y = ((2 * row + 1) * DESKTOP_HEIGHT) / (2 * FONT_HEIGHT);
-            let column = (source_x as isize - inter::Glyph::x_offset(0)) as usize;
-            return glyph.coverage[source_y].get(column).copied().unwrap_or(0);
+            // Integrate coverage over the console pixel so shrinking an outline
+            // cannot drop a thin stroke between two point samples.
+            let x0 = (col - left) * advance;
+            let x1 = x0 + advance;
+            let y0 = row * DESKTOP_HEIGHT;
+            let y1 = y0 + DESKTOP_HEIGHT;
+            let mut coverage = 0;
+            for y in y0 / FONT_HEIGHT..y1.div_ceil(FONT_HEIGHT) {
+                let dy = y1.min((y + 1) * FONT_HEIGHT) - y0.max(y * FONT_HEIGHT);
+                for x in x0 / projected..x1.div_ceil(projected) {
+                    let dx = x1.min((x + 1) * projected) - x0.max(x * projected);
+                    let column = (x as isize - inter::Glyph::x_offset(0)) as usize;
+                    let alpha = glyph.coverage[y].get(column).copied().unwrap_or(0);
+                    coverage += usize::from(alpha) * dx * dy;
+                }
+            }
+            let area = advance * DESKTOP_HEIGHT;
+            return ((coverage + area / 2) / area) as u8;
         }
     }
     let face = get_active_font();

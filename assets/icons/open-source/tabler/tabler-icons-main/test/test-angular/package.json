@@ -1,0 +1,31 @@
+{
+  "name": "test-angular",
+  "private": true,
+  "version": "3.36.0",
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm run clean && pnpm install && ng serve",
+    "build": "ng build",
+    "preview": "ng serve --configuration=production",
+    "clean": "rm -rf dist .angular"
+  },
+  "dependencies": {
+    "@angular/animations": "^22.3.0",
+    "@angular/common": "^22.3.0",
+    "@angular/compiler": "^22.3.0",
+    "@angular/core": "^22.3.0",
+    "@angular/platform-browser": "^22.3.0",
+    "@angular/platform-browser-dynamic": "^22.3.0",
+    "@tabler/icons-angular": "workspace:*",
+    "rxjs": "~7.8.2",
+    "tslib": "^2.9.1",
+    "zone.js": "~0.16.3"
+  },
+  "devDependencies": {
+    "@angular-devkit/build-angular": "^22.3.0",
+    "@angular/cli": "^22.3.0",
+    "@angular/compiler-cli": "^22.3.0",
+    "@types/node": "^20.19.43",
+    "typescript": "catalog:"
+  }
+}

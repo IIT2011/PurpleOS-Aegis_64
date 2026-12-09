@@ -23,7 +23,24 @@ enum purple_gui_call {
     PURPLE_GUI_UNMAP = 0x1109,
     PURPLE_GUI_SHELL_COMMAND = 0x110a,
     PURPLE_GUI_SHELL_PROMPT = 0x110b,
-    PURPLE_GUI_WINDOW_GLASS = 0x110c
+    PURPLE_GUI_WINDOW_GLASS = 0x110c,
+    PURPLE_GUI_PREFERENCE_GET = 0x110e,
+    PURPLE_GUI_PREFERENCE_SET = 0x110f,
+    PURPLE_GUI_NOTIFICATION_SEND = 0x1110,
+    PURPLE_GUI_CLIPBOARD_PUSH = 0x1111,
+    PURPLE_GUI_CLIPBOARD_GET = 0x1112,
+    PURPLE_GUI_INSTALL_APP = 0x1113,
+    PURPLE_GUI_REMOVE_APP = 0x1114,
+    PURPLE_GUI_DESKTOP_PIN_SET = 0x1115,
+    PURPLE_GUI_ACCOUNT_PROFILE_INFO = 0x1116,
+    PURPLE_GUI_ACCOUNT_PROFILE_SWITCH = 0x1117
+};
+
+enum purple_gui_notification_level {
+    PURPLE_GUI_NOTIFICATION_INFO = 0,
+    PURPLE_GUI_NOTIFICATION_SUCCESS = 1,
+    PURPLE_GUI_NOTIFICATION_WARNING = 2,
+    PURPLE_GUI_NOTIFICATION_ERROR = 3
 };
 
 enum purple_gui_event_kind {
@@ -83,6 +100,68 @@ static inline int64_t purple_gui_present(uint64_t window, const uint32_t *pixels
 static inline int64_t purple_gui_set_glass(uint64_t window, int enabled)
 {
     return purple_gui_syscall(PURPLE_GUI_WINDOW_GLASS, window, (uint64_t)!!enabled, 0);
+}
+
+/* Preference values are printable ASCII, at most 64 bytes. Read returns the
+ * value length; write returns 0 for disk-persisted and 1 for session-only. */
+static inline int64_t purple_gui_preference_get(const char *key, char *value, size_t capacity)
+{
+    return purple_gui_syscall(PURPLE_GUI_PREFERENCE_GET,
+                              (uintptr_t)key, (uintptr_t)value, capacity);
+}
+
+static inline int64_t purple_gui_preference_set(const char *key, const char *value, size_t length)
+{
+    return purple_gui_syscall(PURPLE_GUI_PREFERENCE_SET,
+                              (uintptr_t)key, (uintptr_t)value, length);
+}
+
+static inline int64_t purple_gui_notify(const char *title, const char *body, uint64_t level)
+{
+    return purple_gui_syscall(PURPLE_GUI_NOTIFICATION_SEND,
+                              (uintptr_t)title, (uintptr_t)body, level);
+}
+
+/* Private text is ignored by the shared history. */
+static inline int64_t purple_gui_clipboard_push(const char *text, int is_private)
+{
+    return purple_gui_syscall(PURPLE_GUI_CLIPBOARD_PUSH,
+                              (uintptr_t)text, (uint64_t)!!is_private, 0);
+}
+
+/* Reads history only while this app owns the focused window. */
+static inline int64_t purple_gui_clipboard_get(uint64_t newest_index, char *output, size_t capacity)
+{
+    return purple_gui_syscall(PURPLE_GUI_CLIPBOARD_GET,
+                              newest_index, (uintptr_t)output, capacity);
+}
+
+/* Install a signed, APTRUST1-authorized GUI app bundle from the active user's home. */
+static inline int64_t purple_gui_install_app(const char *home_bundle_path)
+{
+    return purple_gui_syscall(PURPLE_GUI_INSTALL_APP, (uintptr_t)home_bundle_path, 0, 0);
+}
+
+static inline int64_t purple_gui_remove_app(const char *home_bundle_path)
+{
+    return purple_gui_syscall(PURPLE_GUI_REMOVE_APP, (uintptr_t)home_bundle_path, 0, 0);
+}
+
+/* Configure a persistent 6 to 12 digit per-profile session PIN (purple.settings only). */
+static inline int64_t purple_gui_set_session_pin(const char *pin)
+{
+    return purple_gui_syscall(PURPLE_GUI_DESKTOP_PIN_SET, (uintptr_t)pin, 0, 0);
+}
+
+/* Information packs profile count in the high 32 bits and active index low. */
+static inline int64_t purple_gui_account_profile_info(void)
+{
+    return purple_gui_syscall(PURPLE_GUI_ACCOUNT_PROFILE_INFO, 0, 0, 0);
+}
+
+static inline int64_t purple_gui_account_profile_switch(uint64_t index)
+{
+    return purple_gui_syscall(PURPLE_GUI_ACCOUNT_PROFILE_SWITCH, index, 0, 0);
 }
 
 static inline int64_t purple_gui_poll(uint64_t window, struct purple_gui_event *event)

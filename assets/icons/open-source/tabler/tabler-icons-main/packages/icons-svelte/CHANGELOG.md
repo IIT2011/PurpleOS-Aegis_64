@@ -1,0 +1,63 @@
+# @tabler/icons-svelte
+
+## 3.56.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tabler/icons@3.56.0
+
+## 3.55.0
+
+### Patch Changes
+
+- Updated dependencies [[`a4b20d8`](https://github.com/tabler/tabler-icons/commit/a4b20d8a8238bf9a8695159eae02e1724e1a1f7a), [`273b383`](https://github.com/tabler/tabler-icons/commit/273b383392db26a84eca0046df405c438fae47fa), [`d000a7c`](https://github.com/tabler/tabler-icons/commit/d000a7c4df32b0da38454ffa597d992699ae59de)]:
+  - @tabler/icons@3.55.0
+
+## 3.54.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tabler/icons@3.54.0
+
+## 3.53.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tabler/icons@3.53.0
+
+## 3.52.0
+
+### Minor Changes
+
+- [#1727](https://github.com/tabler/tabler-icons/pull/1727) [`6e68709`](https://github.com/tabler/tabler-icons/commit/6e68709e20ad8878de0332c64fcfb32d24e2b304) - Added `icons-list` entry point to `@tabler/icons-svelte` and `@tabler/icons-svelte-runes`.
+
+### Patch Changes
+
+- [#1727](https://github.com/tabler/tabler-icons/pull/1727) [`6e68709`](https://github.com/tabler/tabler-icons/commit/6e68709e20ad8878de0332c64fcfb32d24e2b304) - Fixed `iconsList` and `defaultAttributes` in `@tabler/icons-svelte` being typed as `any` under `nodenext`.
+- Updated dependencies [[`e45f1c1`](https://github.com/tabler/tabler-icons/commit/e45f1c1d0cdc8d033a7143fb19dd3c437a79152d)]:
+  - @tabler/icons@3.52.0
+
+## 3.51.0
+
+### Patch Changes
+
+- Updated dependencies [[`1d35ae6`](https://github.com/tabler/tabler-icons/commit/1d35ae6181206c93ffd0f0f22e07df7fd39dca26)]:
+  - @tabler/icons@3.51.0
+
+## 3.50.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tabler/icons@3.50.0
+
+## 3.49.0
+
+### Patch Changes
+
+- [#1630](https://github.com/tabler/tabler-icons/pull/1630) [`6a24776`](https://github.com/tabler/tabler-icons/commit/6a247762e0b0bcbebdaf94318c388b18d9b73b25) - Add `default` export conditions and document per-icon imports
+- Updated dependencies [[`c3ca84f`](https://github.com/tabler/tabler-icons/commit/c3ca84f875a0c77bb2620127babe5a66d2714a01), [`c3ca84f`](https://github.com/tabler/tabler-icons/commit/c3ca84f875a0c77bb2620127babe5a66d2714a01), [`c3ca84f`](https://github.com/tabler/tabler-icons/commit/c3ca84f875a0c77bb2620127babe5a66d2714a01), [`c3ca84f`](https://github.com/tabler/tabler-icons/commit/c3ca84f875a0c77bb2620127babe5a66d2714a01), [`c3ca84f`](https://github.com/tabler/tabler-icons/commit/c3ca84f875a0c77bb2620127babe5a66d2714a01)]:
+  - @tabler/icons@3.49.0

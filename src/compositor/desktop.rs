@@ -10,6 +10,7 @@ use super::icons::{shell_icon, ShellIcon};
 use super::surface::{Rect, Surface};
 use super::window::Window;
 use crate::drivers::font::{self, FontWeight, DESKTOP_HEIGHT};
+use crate::kernel::app_runtime::{self, AppId};
 
 pub const COLOR_GLASS_BASE: u32 = 0xA9120724; // Sleek frosted acrylic glass
 pub const COLOR_GLASS_BORDER: u32 = 0x568C67C8; // Translucent neon violet border
@@ -20,7 +21,125 @@ pub const COLOR_CYAN_ACCENT: u32 = 0xFF38BDF8; // Electric cyan
 pub const COLOR_TEXT_PRIMARY: u32 = 0xFFF8FAFC;
 pub const COLOR_TEXT_MUTED: u32 = 0xFF94A3B8;
 
-pub const DOCK_NUM_ICONS: usize = 5;
+const PINNED: [DockItem; 4] = [
+    DockItem::Pinned("terminal"),
+    DockItem::Pinned("purple.files"),
+    DockItem::Monitor,
+    DockItem::Pinned("purple.settings"),
+];
+pub const DOCK_CAPACITY: usize = PINNED.len() + super::MAX_WINDOWS;
+const PANEL_ROWS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockItem {
+    Pinned(&'static str),
+    App(AppId),
+    Monitor,
+    Overflow,
+}
+
+impl DockItem {
+    pub fn app_id(&self) -> Option<&str> {
+        match self {
+            Self::Pinned(id) => Some(id),
+            Self::App(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn windows(self, windows: &[Option<Window>]) -> impl Iterator<Item = &Window> {
+        windows.iter().flatten().filter(move |window| {
+            window.is_visible
+                && window
+                    .app_id
+                    .is_some_and(|id| self == Self::Overflow || self.app_id() == Some(id.as_str()))
+        })
+    }
+
+    fn appearance(&self) -> (&str, super::icons::TablerAppIcon, u32) {
+        match self {
+            Self::Monitor => (
+                "System Monitor",
+                super::icons::TablerAppIcon::Monitor,
+                0xFF83B8FF,
+            ),
+            Self::Overflow => (
+                "Open Windows",
+                super::icons::TablerAppIcon::Code,
+                COLOR_NEON_VIOLET,
+            ),
+            _ => app_appearance(self.app_id().unwrap_or("")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dock {
+    items: [DockItem; DOCK_CAPACITY],
+    len: usize,
+}
+
+impl Dock {
+    pub const EMPTY: Self = Self {
+        items: [DockItem::Overflow; DOCK_CAPACITY],
+        len: 0,
+    };
+
+    pub fn collect(width: usize, windows: &[Option<Window>]) -> Self {
+        let capacity = (width.saturating_sub(DOCK_PADDING_H * 2 + EDGE_MARGIN * 2)
+            + DOCK_ICON_SPACING)
+            / (DOCK_ICON_SIZE + DOCK_ICON_SPACING);
+        let mut dock = Self::EMPTY;
+        dock.items[..PINNED.len()].copy_from_slice(&PINNED);
+        dock.len = PINNED.len();
+        let mut saved_pins = [0u8; 64];
+        if let Some(length) = crate::kernel::preferences::get(b"desktop.dock", &mut saved_pins)
+            .ok()
+            .flatten()
+        {
+            if let Ok(saved) = core::str::from_utf8(&saved_pins[..length]) {
+                for value in saved.split(',').filter(|id| !id.is_empty()) {
+                    let Some(id) = app_runtime::launcher_for_id(value) else {
+                        continue;
+                    };
+                    if dock.items[..dock.len]
+                        .iter()
+                        .all(|item| item.app_id() != Some(id.as_str()))
+                        && dock.len < capacity.min(DOCK_CAPACITY)
+                    {
+                        dock.items[dock.len] = DockItem::App(id);
+                        dock.len += 1;
+                    }
+                }
+            }
+        }
+        for id in windows
+            .iter()
+            .flatten()
+            .filter(|window| window.is_visible)
+            .filter_map(|window| window.app_id)
+        {
+            if dock.items[..dock.len]
+                .iter()
+                .all(|item| item.app_id() != Some(id.as_str()))
+                && dock.len < DOCK_CAPACITY
+            {
+                dock.items[dock.len] = DockItem::App(id);
+                dock.len += 1;
+            }
+        }
+        dock.items[PINNED.len()..dock.len].sort_unstable_by(|a, b| a.app_id().cmp(&b.app_id()));
+        if dock.len > capacity {
+            dock.len = capacity;
+            if capacity > 0 {
+                dock.items[capacity - 1] = DockItem::Overflow;
+            }
+        }
+        dock.items[dock.len..].fill(DockItem::Overflow);
+        dock
+    }
+}
+
 pub const DOCK_ICON_SIZE: usize = 40;
 pub const DOCK_ICON_SPACING: usize = 12;
 pub const DOCK_PADDING_H: usize = 18;
@@ -33,9 +152,6 @@ const BAR_ENTRANCE_TICKS: u64 = ANIMATION_HZ / 3;
 const LOGO_SIZE: usize = 20;
 const TRAY_WIDTH: usize = 240;
 const REFLECTION_HEIGHT: usize = 18;
-const DOCK_WIDTH: usize =
-    DOCK_PADDING_H * 2 + DOCK_NUM_ICONS * DOCK_ICON_SIZE + (DOCK_NUM_ICONS - 1) * DOCK_ICON_SPACING;
-
 fn bar_rect(width: usize, _tick: u64) -> Rect {
     Rect::new(0, 0, width, BAR_HEIGHT)
 }
@@ -44,16 +160,20 @@ fn logo_rect(_bar: Rect) -> Rect {
     Rect::new(0, 0, 40, BAR_HEIGHT)
 }
 
-fn dock_rect(width: usize, height: usize) -> Option<Rect> {
-    if width < DOCK_WIDTH + EDGE_MARGIN * 2
+fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
+    if count == 0 {
+        return None;
+    }
+    let dock_width = DOCK_PADDING_H * 2 + count * DOCK_ICON_SIZE + (count - 1) * DOCK_ICON_SPACING;
+    if width < dock_width + EDGE_MARGIN * 2
         || height < BAR_HEIGHT + DOCK_HEIGHT + REFLECTION_HEIGHT + EDGE_MARGIN * 2
     {
         return None;
     }
     Some(Rect::new(
-        ((width - DOCK_WIDTH) / 2) as i32,
+        ((width - dock_width) / 2) as i32,
         (height - DOCK_HEIGHT - REFLECTION_HEIGHT) as i32,
-        DOCK_WIDTH,
+        dock_width,
         DOCK_HEIGHT,
     ))
 }
@@ -69,12 +189,37 @@ fn dock_icon(dock: Rect, index: usize, lift: u8) -> Rect {
     )
 }
 
+fn workspace_color(index: usize) -> u32 {
+    [0xFFAC7AFF, 0xFF6F8FFF, 0xFF59C8C2, 0xFFED83BB][index.min(3)]
+}
+
+fn workspace_chip_width(index: usize) -> usize {
+    font::text_width(super::workspaces::WORKSPACES[index], FontWeight::Regular) + 16
+}
+
+pub fn hovered_dock_icon(
+    width: usize,
+    height: usize,
+    layout: &Dock,
+    lift: &[u8; DOCK_CAPACITY],
+    cursor: &Cursor,
+) -> Option<usize> {
+    if !cursor.visible {
+        return None;
+    }
+    let dock = dock_rect(width, height, layout.len)?;
+    lift[..layout.len]
+        .iter()
+        .enumerate()
+        .position(|(index, &offset)| dock_icon(dock, index, offset).contains(cursor.x, cursor.y))
+}
+
 /// Areas that can change when only desktop chrome is visible.
-pub fn animated_regions(width: usize, height: usize) -> [Rect; 2] {
+pub fn animated_regions(width: usize, height: usize, layout: &Dock) -> [Rect; 2] {
     let top = Rect::new(0, 0, width, BAR_HEIGHT);
-    let bottom = dock_rect(width, height).map_or(Rect::new(0, 0, 0, 0), |dock| {
+    let bottom = dock_rect(width, height, layout.len).map_or(Rect::new(0, 0, 0, 0), |dock| {
         let margin = 2;
-        let label_margin = 72;
+        let label_margin = 120;
         let above = DESKTOP_HEIGHT + DOCK_LIFT as usize + 12;
         Rect::new(
             dock.x - label_margin,
@@ -90,13 +235,15 @@ pub fn update_dock_lift(
     width: usize,
     height: usize,
     cursor: &Cursor,
-    lift: &mut [u8; DOCK_NUM_ICONS],
+    layout: &Dock,
+    lift: &mut [u8; DOCK_CAPACITY],
     elapsed: u8,
 ) {
-    let Some(dock) = dock_rect(width, height) else {
+    let reduce_motion = crate::kernel::preferences::accessibility_flags().0;
+    let Some(dock) = dock_rect(width, height, layout.len) else {
         return;
     };
-    for (index, offset) in lift.iter_mut().enumerate() {
+    for (index, offset) in lift[..layout.len].iter_mut().enumerate() {
         let base = dock_icon(dock, index, 0);
         let hover_area = Rect::new(
             base.x,
@@ -105,9 +252,17 @@ pub fn update_dock_lift(
             base.h + DOCK_LIFT as usize,
         );
         *offset = if cursor.visible && hover_area.contains(cursor.x, cursor.y) {
-            offset.saturating_add(elapsed).min(DOCK_LIFT)
+            if reduce_motion {
+                0
+            } else {
+                offset.saturating_add(elapsed).min(DOCK_LIFT)
+            }
         } else {
-            offset.saturating_sub(elapsed)
+            if reduce_motion {
+                0
+            } else {
+                offset.saturating_sub(elapsed)
+            }
         };
     }
 }
@@ -117,7 +272,10 @@ pub enum DesktopAction {
     None,
     PurpleLogoClick,
     TrayClick,
-    DockIconClick(usize),
+    DockIconClick(DockItem),
+    SwitchWorkspace(super::workspaces::WorkspaceId),
+    StopTask(u32),
+    FocusWindow(usize),
     ShowPanel(Panel),
     Power(crate::kernel::power::Action),
     LaunchApp(crate::kernel::app_runtime::AppId),
@@ -240,7 +398,12 @@ fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
 }
 
 /// Render the macOS-style Global Application Bar across the top of the display
-fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&str>) {
+fn render_purple_bar(
+    target: &mut Surface,
+    anim_tick: u64,
+    active_app: Option<&str>,
+    workspace: super::workspaces::WorkspaceId,
+) {
     if !target.is_valid()
         || target.width < LOGO_SIZE + EDGE_MARGIN * 2
         || target.height < BAR_HEIGHT
@@ -249,9 +412,14 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
     }
 
     let bar = bar_rect(target.width, anim_tick);
+    let glass_color = crate::kernel::preferences::desktop_glass_color();
 
     // 1. Frosted acrylic glass panel spanning x = 0..target.width, y = 0..BAR_HEIGHT
-    frost_backdrop(target, bar, 8);
+    let light = crate::kernel::preferences::desktop_light_theme();
+    let minimal = crate::kernel::preferences::desktop_minimal_theme();
+    if !minimal {
+        frost_backdrop(target, bar, 8);
+    }
     for py in 0..BAR_HEIGHT {
         let border_tint = if py == 0 {
             0x20FFFFFF // Subtle specular sheen line at top
@@ -264,7 +432,8 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
             let row_ptr = target.pixels.add(py * target.stride);
             for px in 0..target.width {
                 let p = row_ptr.add(px);
-                let mut c = super::blend::blend_pixels(0xDC120824, *p);
+                let base = if light { 0xE8F1ECFA } else { glass_color };
+                let mut c = super::blend::blend_pixels(base, *p);
                 if border_tint != 0 {
                     c = super::blend::blend_pixels(border_tint, c);
                 }
@@ -277,19 +446,8 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
     super::icons::render_purple_mark(target, 10, 3);
 
     // 3. Active Application Title in System Font (Inter) — native top bar without fake global menus
-    let app_name = match active_app {
-        Some(title) if title.contains("VLC") || title.contains("vlc") => "VLC",
-        Some(title) if title.contains("Terminal") => "Terminal",
-        Some(title) if title.contains("Files") => "Purple Files",
-        Some(title) if title.contains("Monitor") || title.contains("Resources") => "Activity Monitor",
-        Some(title) if title.contains("Settings") => "Purple Settings",
-        Some(title) if !title.is_empty() => title,
-        _ => "Purple OS",
-    };
-
-    let text_y = (BAR_HEIGHT.saturating_sub(font::DESKTOP_HEIGHT)) / 2; // (28 - 20) / 2 = 4
-    let cur_x = 42;
-    target.draw_text_bold(cur_x, text_y, app_name, COLOR_TEXT_PRIMARY, 0, true);
+    let app_name = active_app_label(active_app);
+    let text_y = (BAR_HEIGHT.saturating_sub(font::DESKTOP_HEIGHT)) / 2;
 
     // 4. Right Side macOS Status Items (Clock, Control Center, Battery, Volume, WiFi)
     let mut right_x = target.width as i32 - 12;
@@ -301,86 +459,218 @@ fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&s
 
     let mut clock_buf = [0u8; 32];
     let mut len = 0;
-    for b in dow.bytes() { clock_buf[len] = b; len += 1; }
-    clock_buf[len] = b' '; len += 1;
-    if time.day >= 10 { clock_buf[len] = b'0' + (time.day / 10); len += 1; }
-    clock_buf[len] = b'0' + (time.day % 10); len += 1;
-    clock_buf[len] = b' '; len += 1;
-    for b in mon.bytes() { clock_buf[len] = b; len += 1; }
-    clock_buf[len] = b' '; len += 1;
+    for b in dow.bytes() {
+        clock_buf[len] = b;
+        len += 1;
+    }
+    clock_buf[len] = b' ';
+    len += 1;
+    if time.day >= 10 {
+        clock_buf[len] = b'0' + (time.day / 10);
+        len += 1;
+    }
+    clock_buf[len] = b'0' + (time.day % 10);
+    len += 1;
+    clock_buf[len] = b' ';
+    len += 1;
+    for b in mon.bytes() {
+        clock_buf[len] = b;
+        len += 1;
+    }
+    clock_buf[len] = b' ';
+    len += 1;
 
     let colon_idx = len + 2;
-    clock_buf[len] = b'0' + (time.hour / 10) % 10; len += 1;
-    clock_buf[len] = b'0' + (time.hour % 10); len += 1;
-    clock_buf[len] = b':'; len += 1;
-    clock_buf[len] = b'0' + (time.minute / 10) % 10; len += 1;
-    clock_buf[len] = b'0' + (time.minute % 10); len += 1;
+    clock_buf[len] = b'0' + (time.hour / 10) % 10;
+    len += 1;
+    clock_buf[len] = b'0' + (time.hour % 10);
+    len += 1;
+    clock_buf[len] = b':';
+    len += 1;
+    clock_buf[len] = b'0' + (time.minute / 10) % 10;
+    len += 1;
+    clock_buf[len] = b'0' + (time.minute % 10);
+    len += 1;
 
     let full_text = core::str::from_utf8(&clock_buf[..len]).unwrap_or("");
     let clock_w = font::text_width(full_text, FontWeight::Regular) as i32;
     right_x -= clock_w;
     let clock_x = right_x;
+    render_rounded_glass_rect(
+        target,
+        clock_x - 7,
+        2,
+        clock_w as usize + 14,
+        24,
+        10,
+        if light { 0x249944DD } else { 0x289933EA },
+        if light { 0x389944DD } else { 0x409C60E8 },
+    );
 
     let blink = (anim_tick / (ANIMATION_HZ / 2)) % 2 != 0;
     if blink && !full_text.is_empty() && colon_idx < full_text.len() {
         let prefix = &full_text[..colon_idx];
         let colon_end = font::text_width(&full_text[..colon_idx + 1], FontWeight::Regular);
-        target.draw_text(clock_x as usize, text_y, prefix, COLOR_TEXT_PRIMARY, 0, true);
-        target.draw_text(clock_x as usize + colon_end, text_y, &full_text[colon_idx + 1..], COLOR_TEXT_PRIMARY, 0, true);
+        target.draw_text(
+            clock_x as usize,
+            text_y,
+            prefix,
+            if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
+            0,
+            true,
+        );
+        target.draw_text(
+            clock_x as usize + colon_end,
+            text_y,
+            &full_text[colon_idx + 1..],
+            if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
+            0,
+            true,
+        );
     } else {
-        target.draw_text(clock_x as usize, text_y, full_text, COLOR_TEXT_PRIMARY, 0, true);
+        target.draw_text(
+            clock_x as usize,
+            text_y,
+            full_text,
+            if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
+            0,
+            true,
+        );
     }
 
-    // 4b. Control Center Icon (Chevron)
     right_x -= 22;
     shell_icon(target, ShellIcon::Chevron, right_x, 5, 18, COLOR_TEXT_MUTED);
-
-    // 4c. Battery indicator (mini battery graphic at y = 9)
     right_x -= 30;
     let bat_y = (BAR_HEIGHT as i32 - 10) / 2;
     for by in 0..10 {
-        let py = (bat_y + by) as usize;
         for bx in 0..20 {
-            let px = (right_x + bx) as usize;
             let is_border = by == 0 || by == 9 || bx == 0 || bx == 19;
             let is_fill = bx >= 2 && bx <= 16 && by >= 2 && by <= 7;
             if is_border {
-                target.blend_pixel(px, py, 0xA0E2E8F0);
+                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, 0xA0E2E8F0);
             } else if is_fill {
-                target.blend_pixel(px, py, 0xE034D399); // Crisp Emerald 100% battery
+                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, 0xE034D399);
             }
         }
     }
-    // Battery terminal nipple
     for ny in 3..7 {
         target.blend_pixel((right_x + 20) as usize, (bat_y + ny) as usize, 0xA0E2E8F0);
     }
-
-    // 4d. Volume icon (16x16)
     right_x -= 24;
     let icon_y = (BAR_HEIGHT as i32 - 16) / 2;
-    super::icons::render_icon_mask(target, right_x, icon_y, &super::icons::ICON_VOLUME_FULL, COLOR_TEXT_PRIMARY);
-
-    // 4e. WiFi icon (16x16)
+    super::icons::render_icon_mask(
+        target,
+        right_x,
+        icon_y,
+        &super::icons::ICON_VOLUME_FULL,
+        COLOR_TEXT_PRIMARY,
+    );
     right_x -= 24;
-    let wifi_col = if network_ready() { 0xFF38BDF8 } else { COLOR_TEXT_MUTED };
-    super::icons::render_icon_mask(target, right_x, icon_y, &super::icons::ICON_WIFI_FULL, wifi_col);
+    let wifi_col = if network_ready() {
+        0xFF38BDF8
+    } else {
+        COLOR_TEXT_MUTED
+    };
+    super::icons::render_icon_mask(
+        target,
+        right_x,
+        icon_y,
+        &super::icons::ICON_WIFI_FULL,
+        wifi_col,
+    );
+
+    let top_text = if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY };
+    target.draw_text_styled(
+        42,
+        text_y,
+        app_name,
+        top_text,
+        0,
+        true,
+        (right_x - 8).max(0) as usize,
+        FontWeight::Bold,
+    );
+    let workspace_x = 52 + font::text_width(app_name, FontWeight::Bold) as i32;
+    if workspace_x + 12 < right_x - 8 {
+        let mut chip_x = workspace_x + 10;
+        for index in 0..super::workspaces::WORKSPACE_COUNT as usize {
+            let name = super::workspaces::WORKSPACES[index];
+            let chip_w = workspace_chip_width(index);
+            if chip_x + chip_w as i32 >= right_x - 8 { break; }
+            let active = workspace.index() as usize == index;
+            let color = workspace_color(index);
+            render_rounded_glass_rect(
+                target,
+                chip_x,
+                4,
+                chip_w,
+                20,
+                8,
+                if active { scale_alpha(color, 64) } else { 0x1AFFFFFF },
+                if active { scale_alpha(color, 176) } else { 0x25FFFFFF },
+            );
+            target.draw_text_styled(
+                chip_x as usize + 8,
+                text_y,
+                name,
+                if active { top_text } else if light { 0xFF61576D } else { COLOR_TEXT_MUTED },
+                0,
+                true,
+                (right_x - 8).max(0) as usize,
+                if active { FontWeight::Bold } else { FontWeight::Regular },
+            );
+            chip_x += chip_w as i32 + 4;
+        }
+        if crate::kernel::desktop_services::focus_mode_enabled() {
+            let focus_x = chip_x + 4;
+            if focus_x + 44 < right_x - 8 {
+                target.draw_text_styled(
+                    focus_x as usize,
+                    text_y,
+                    "Focus",
+                    crate::kernel::preferences::desktop_accent(),
+                    0,
+                    true,
+                    (right_x - 8) as usize,
+                    FontWeight::Bold,
+                );
+            }
+        }
+    }
+}
+
+fn active_app_label(active_app: Option<&str>) -> &str {
+    match active_app {
+        Some(title) if title.contains("VLC") || title.contains("vlc") => "VLC",
+        Some(title) if title.contains("Terminal") => "Terminal",
+        Some(title) if title.contains("Files") => "Purple Files",
+        Some(title) if title.contains("Monitor") || title.contains("Resources") => {
+            "Activity Monitor"
+        }
+        Some(title) if title.contains("Settings") => "Purple Settings",
+        Some(title) if !title.is_empty() => title,
+        _ => "Purple OS",
+    }
 }
 
 /// Render the refined Purple Dock at the bottom of the screen
 fn render_purple_dock(
     target: &mut Surface,
-    lift: &[u8; DOCK_NUM_ICONS],
-    open_apps: &[bool; DOCK_NUM_ICONS],
+    layout: &Dock,
+    lift: &[u8; DOCK_CAPACITY],
+    windows: &[Option<Window>],
     cursor: &Cursor,
+    show_tooltip: bool,
 ) {
     if !target.is_valid() {
         return;
     }
-    let Some(dock) = dock_rect(target.width, target.height) else {
+    let Some(dock) = dock_rect(target.width, target.height, layout.len) else {
         return;
     };
-    frost_backdrop(target, dock, 22);
+    let minimal = crate::kernel::preferences::desktop_minimal_theme();
+    let light = crate::kernel::preferences::desktop_light_theme();
+    if !minimal { frost_backdrop(target, dock, 22); }
     render_rounded_glass_rect(
         target,
         dock.x,
@@ -388,10 +678,10 @@ fn render_purple_dock(
         dock.w,
         dock.h,
         22,
-        COLOR_GLASS_BASE,
-        COLOR_GLASS_BORDER,
+        if light { 0xEAF5F0FC } else if minimal { 0xF0111117 } else { COLOR_GLASS_BASE },
+        if light { 0x806D51A2 } else if minimal { 0x685A36A8 } else { COLOR_GLASS_BORDER },
     );
-    for (i, offset) in lift.iter().copied().enumerate() {
+    for (i, offset) in lift[..layout.len].iter().copied().enumerate() {
         let icon = dock_icon(dock, i, offset);
         let (ix, iy) = (icon.x, icon.y);
         if offset != 0 {
@@ -408,7 +698,8 @@ fn render_purple_dock(
             );
         }
 
-        let (_, glyph, accent) = APPS[i];
+        let item = layout.items[i];
+        let (_, glyph, accent) = item.appearance();
         let base = interpolate_color(0xFF191120, accent, 1, 5);
         render_rounded_glass_rect(
             target,
@@ -421,90 +712,152 @@ fn render_purple_dock(
             scale_alpha(accent, 120),
         );
         let inset = (DOCK_ICON_SIZE as i32 - 24) / 2;
-        shell_icon(target, glyph, ix + inset, iy + inset, 24, accent);
-        if open_apps[i] {
-            let indicator_width = 16usize;
-            let indicator_height = 4usize;
-            let indicator_x = ix + (icon.w as i32 - indicator_width as i32) / 2;
-            let indicator_y = dock.bottom() - indicator_height as i32 - 3;
+        if item.app_id() == Some("vlc") {
+            super::icons::official_vlc_icon(target, ix + inset, iy + inset, 24);
+        } else {
+            super::icons::tabler_app_icon(target, glyph, ix + inset, iy + inset, 24, accent);
+        }
+        let mut open = false;
+        let mut visible = false;
+        let mut focused = false;
+        for window in item.windows(windows) {
+            open = true;
+            visible |= !window.is_minimized;
+            focused |= window.is_focused && !window.is_minimized;
+        }
+        if open {
+            let width = if focused {
+                18
+            } else if visible {
+                6
+            } else {
+                12
+            };
+            let x = ix + (icon.w - width) as i32 / 2;
+            let y = dock.bottom() - 7;
+            let color = if focused { COLOR_TEXT_PRIMARY } else { accent };
             render_rounded_glass_rect(
                 target,
-                indicator_x,
-                indicator_y,
-                indicator_width,
-                indicator_height,
+                x,
+                y,
+                width,
+                4,
                 2,
-                accent,
-                accent,
+                if visible { color } else { 0xFF21152E },
+                color,
             );
         }
     }
 
     // 4. Inverted mirror reflection pass below dock (Looking Glass heritage)
-    render_dock_reflection(target, dock);
+    if !minimal && !crate::kernel::preferences::accessibility_flags().0 {
+        render_dock_reflection(target, dock);
+    }
 
-    if let Some((index, icon)) = lift
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, offset)| (index, dock_icon(dock, index, offset)))
-        .find(|(_, icon)| icon.contains(cursor.x, cursor.y))
-    {
-        let label = APPS[index].0;
+    if !show_tooltip {
+        return;
+    }
+    if let Some(index) = hovered_dock_icon(target.width, target.height, layout, lift, cursor) {
+        let icon = dock_icon(dock, index, lift[index]);
+        let (label, _, _) = layout.items[index].appearance();
         let label_width = font::text_width(label, FontWeight::Regular);
-        let width = label_width + 20;
+        let width = (label_width + 20).min(224);
         let height = DESKTOP_HEIGHT + 6;
         let x = (icon.x + (icon.w as i32 - width as i32) / 2)
             .clamp(0, target.width.saturating_sub(width) as i32);
         let y = icon.y - height as i32 - 5;
         tile(target, Rect::new(x, y, width, height), false, 0xF51D142B);
-        text(target, x + 10, y + 3, label, COLOR_TEXT_PRIMARY, false);
+        clipped_text(
+            target,
+            x + 10,
+            y + 3,
+            width - 20,
+            label,
+            FontWeight::Regular,
+        );
     }
 }
 
-const DOCK_KEYS: [&[u8]; DOCK_NUM_ICONS] = [b"terminal", b"files", b"monitor", b"code", b"settings"];
-
-pub fn window_matches_dock(window: &Window, index: usize) -> bool {
-    let Some(key) = DOCK_KEYS.get(index) else {
-        return false;
-    };
-    let title = window.title_str().as_bytes();
-    title
-        .windows(key.len())
-        .any(|part| part.eq_ignore_ascii_case(key))
-}
-
-/// Render the complete desktop shell overlay in correct scene pass order
-pub fn dock_open_state(windows: &[Option<Window>]) -> [bool; DOCK_NUM_ICONS] {
-    let mut open = [false; DOCK_NUM_ICONS];
-    for window in windows
-        .iter()
-        .flatten()
-        .filter(|window| window.owner.is_some())
-    {
-        for index in 0..DOCK_NUM_ICONS {
-            if window_matches_dock(window, index) {
-                open[index] = true;
-            }
-        }
-    }
-    open
-}
-
-pub fn render_top_bar(target: &mut Surface, tick: u64, active_app: Option<&str>) {
-    render_purple_bar(target, tick, active_app);
+pub fn render_top_bar(
+    target: &mut Surface,
+    tick: u64,
+    active_app: Option<&str>,
+    workspace: super::workspaces::WorkspaceId,
+) {
+    render_purple_bar(target, tick, active_app, workspace);
 }
 
 pub fn render_desktop_shell(
     target: &mut Surface,
     tick: u64,
-    lift: &[u8; DOCK_NUM_ICONS],
-    open_apps: &[bool; DOCK_NUM_ICONS],
+    layout: &Dock,
+    lift: &[u8; DOCK_CAPACITY],
+    windows: &[Option<Window>],
     cursor: &Cursor,
     active_app: Option<&str>,
+    panel: Panel,
+    workspace: super::workspaces::WorkspaceId,
 ) {
-    render_purple_bar(target, tick, active_app);
-    render_purple_dock(target, lift, open_apps, cursor);
+    render_purple_bar(target, tick, active_app, workspace);
+    render_purple_dock(
+        target,
+        layout,
+        lift,
+        windows,
+        cursor,
+        !matches!(panel, Panel::DockWindows(_, _)),
+    );
+}
+
+/// Optional compact desktop information card, drawn under windows so it never
+/// steals focus or obscures application content.
+pub fn render_desktop_widgets(target: &mut Surface, workspace: super::workspaces::WorkspaceId) {
+    if !crate::kernel::preferences::desktop_widgets_enabled() || target.width < 240 || target.height < 150 {
+        return;
+    }
+    let rect = Rect::new(18, BAR_HEIGHT as i32 + 16, 190, 76);
+    frost_backdrop(target, rect, 14);
+    let light = crate::kernel::preferences::desktop_light_theme();
+    render_rounded_glass_rect(
+        target, rect.x, rect.y, rect.w, rect.h, 14,
+        if light { 0xDDF7F2FF } else { 0xC9191127 },
+        if light { 0x806D51A2 } else { 0x568C67C8 },
+    );
+    let primary = if light { 0xFF231A31 } else { COLOR_TEXT_PRIMARY };
+    let secondary = if light { 0xFF645A70 } else { COLOR_TEXT_MUTED };
+    text(target, rect.x + 12, rect.y + 8, workspace.name(), secondary, true);
+    let time = crate::drivers::rtc::get_time();
+    let clock = [
+        b'0' + time.hour / 10,
+        b'0' + time.hour % 10,
+        b':',
+        b'0' + time.minute / 10,
+        b'0' + time.minute % 10,
+    ];
+    if let Ok(clock) = core::str::from_utf8(&clock) {
+        target.draw_text_styled(
+            (rect.x + 12) as usize,
+            (rect.y + 29) as usize,
+            clock,
+            primary,
+            0,
+            true,
+            (rect.right() - 10) as usize,
+            FontWeight::Bold,
+        );
+    }
+    let total = crate::mm::pmm::total_frames_count();
+    let used = total.saturating_sub(crate::mm::pmm::free_frames_count());
+    let mut memory = [0u8; 28];
+    let prefix = b"RAM ";
+    memory[..prefix.len()].copy_from_slice(prefix);
+    let mut len = prefix.len();
+    len += crate::fs::vfs::format_u64((used / 256) as u64, &mut memory[len..]);
+    memory[len..len + 4].copy_from_slice(b" MiB");
+    len += 4;
+    if let Ok(value) = core::str::from_utf8(&memory[..len]) {
+        text(target, rect.x + 72, rect.y + 53, value, secondary, false);
+    }
 }
 
 /// Decode pointer input using the geometry shown in the last presented frame.
@@ -514,7 +867,10 @@ pub fn hit_test(
     width: usize,
     height: usize,
     tick: u64,
-    lift: &[u8; DOCK_NUM_ICONS],
+    active_app: Option<&str>,
+    _workspace: super::workspaces::WorkspaceId,
+    layout: &Dock,
+    lift: &[u8; DOCK_CAPACITY],
 ) -> DesktopAction {
     let bar = bar_rect(width, tick);
     if logo_rect(bar).contains(x, y) {
@@ -523,10 +879,22 @@ pub fn hit_test(
     if tray_rect(bar).contains(x, y) {
         return DesktopAction::TrayClick;
     }
-    if let Some(dock) = dock_rect(width, height) {
-        for (index, offset) in lift.iter().copied().enumerate() {
+    let app_name = active_app_label(active_app);
+    let workspace_x = 52 + font::text_width(app_name, FontWeight::Bold) as i32;
+    let mut chip_x = workspace_x + 10;
+    for index in 0..super::workspaces::WORKSPACE_COUNT as usize {
+        let width = workspace_chip_width(index);
+        if Rect::new(chip_x, 4, width, 20).contains(x, y) {
+            if let Some(target) = super::workspaces::WorkspaceId::new(index as u8) {
+                return DesktopAction::SwitchWorkspace(target);
+            }
+        }
+        chip_x += width as i32 + 4;
+    }
+    if let Some(dock) = dock_rect(width, height, layout.len) {
+        for (index, offset) in lift[..layout.len].iter().copied().enumerate() {
             if dock_icon(dock, index, offset).contains(x, y) {
-                return DesktopAction::DockIconClick(index);
+                return DesktopAction::DockIconClick(layout.items[index]);
             }
         }
     }
@@ -582,14 +950,18 @@ fn month_name(month: u8) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Closed,
-    Applications(usize),
+    Applications(Launcher),
+    DockWindows(DockItem, usize),
     AppError(&'static str),
     QuickSettings,
     Detail(QuickItem),
-    DockInfo(usize),
     Power,
     PowerBusy,
     PowerError(&'static str),
+    Overview,
+    TaskManager,
+    Notifications,
+    Clipboard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,17 +971,100 @@ pub enum QuickItem {
     Power,
     Settings,
     Resources,
+    Volume,
+    PowerProfile,
 }
 
-const APPS: [(&str, ShellIcon, u32); DOCK_NUM_ICONS] = [
-    ("Terminal", ShellIcon::Terminal, 0xFF63DFC9),
-    ("Files", ShellIcon::Files, 0xFFFFC078),
-    ("System Monitor", ShellIcon::Resources, 0xFF83B8FF),
-    ("Code Studio", ShellIcon::Code, 0xFFFFA5D4),
-    ("Settings", ShellIcon::Settings, 0xFFCBB0FF),
-];
+fn app_appearance(id: &str) -> (&str, super::icons::TablerAppIcon, u32) {
+    match id {
+        "terminal" => (
+            "Purple Terminal",
+            super::icons::TablerAppIcon::Terminal,
+            0xFF63DFC9,
+        ),
+        "purple.files" => (
+            "Purple Files",
+            super::icons::TablerAppIcon::Files,
+            0xFFFFC078,
+        ),
+        "purple.settings" => (
+            "Purple Settings",
+            super::icons::TablerAppIcon::Settings,
+            COLOR_NEON_VIOLET,
+        ),
+        "vlc" => (
+            "VLC Media Player",
+            super::icons::TablerAppIcon::Monitor,
+            0xFFFF9E44,
+        ),
+        _ => (id, super::icons::TablerAppIcon::Code, COLOR_NEON_VIOLET),
+    }
+}
 
-const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 5] = [
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launcher {
+    query: [u8; 32],
+    len: usize,
+    page: usize,
+    selection: usize,
+}
+
+impl Launcher {
+    pub const NEW: Self = Self {
+        query: [0; 32],
+        len: 0,
+        page: 0,
+        selection: 0,
+    };
+
+    fn results(self) -> ([Option<AppId>; PANEL_ROWS], bool) {
+        let query = &self.query[..self.len];
+        let contains = |value: &str| {
+            query.is_empty()
+                || value
+                    .as_bytes()
+                    .windows(query.len())
+                    .any(|part| part.eq_ignore_ascii_case(query))
+        };
+        let mut matches = app_runtime::launchers()
+            .filter(|id| contains(id.as_str()) || contains(app_appearance(id.as_str()).0))
+            .skip(self.page * PANEL_ROWS);
+        let rows = core::array::from_fn(|_| matches.next());
+        (rows, matches.next().is_some())
+    }
+
+    pub fn selected(self) -> Option<AppId> {
+        self.results().0[self.selection]
+    }
+
+    pub fn input(&mut self, byte: u8) {
+        match byte {
+            b'\t' => {
+                let (rows, more) = self.results();
+                if rows.get(self.selection + 1).is_some_and(Option::is_some) {
+                    self.selection += 1;
+                } else {
+                    self.page = if more { self.page + 1 } else { 0 };
+                    self.selection = 0;
+                }
+                return;
+            }
+            8 | 127 if self.len > 0 => {
+                self.len -= 1;
+                self.query[self.len] = 0;
+            }
+            b' '..=b'~' if self.len < self.query.len() => {
+                self.query[self.len] = byte;
+                self.len += 1;
+            }
+            _ => return,
+        }
+        self.page = 0;
+        self.selection = 0;
+    }
+}
+
+const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 7] = [
     (
         QuickItem::Wifi,
         "Wi-Fi",
@@ -640,10 +1095,24 @@ const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 5] = [
     ),
     (
         QuickItem::Resources,
-        "System Monitor",
+        "Monitor",
         ShellIcon::Resources,
-        "Memory usage",
+        "Memory",
         0xFF63DFC9,
+    ),
+    (
+        QuickItem::Volume,
+        "Sound",
+        ShellIcon::Settings,
+        "Volume",
+        0xFF72D6E8,
+    ),
+    (
+        QuickItem::PowerProfile,
+        "Profile",
+        ShellIcon::Power,
+        "Balanced",
+        0xFFF6C177,
     ),
 ];
 
@@ -652,12 +1121,7 @@ fn network_ready() -> bool {
 }
 
 fn tray_rect(bar: Rect) -> Rect {
-    Rect::new(
-        bar.right() - TRAY_WIDTH as i32,
-        0,
-        TRAY_WIDTH,
-        BAR_HEIGHT,
-    )
+    Rect::new(bar.right() - TRAY_WIDTH as i32, 0, TRAY_WIDTH, BAR_HEIGHT)
 }
 
 pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
@@ -665,9 +1129,16 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
     let y = bar.bottom() + 4;
     let (w, h) = match panel {
         Panel::Closed => return Rect::new(0, 0, 0, 0),
-        Panel::Applications(_) => (300, 314),
+        Panel::Applications(launcher) => {
+            let rows = launcher.results().0.iter().flatten().count().max(1);
+            (374, 230 + 46 * rows)
+        }
+        Panel::DockWindows(_, _) => (330, 326),
         Panel::AppError(_) => (376, 88),
-        Panel::QuickSettings => (342, 270),
+        Panel::QuickSettings => (342, 348),
+        Panel::Overview => (360, 326),
+        Panel::TaskManager => (360, 326),
+        Panel::Notifications | Panel::Clipboard => (360, 326),
         Panel::Detail(_) => (342, 174),
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {
             let w = 340;
@@ -678,14 +1149,13 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
                 Rect::new(0, 0, 0, 0)
             };
         }
-        Panel::DockInfo(_) => (224, 76),
     };
     if bar.w < w || height < y as usize + h {
         return Rect::new(0, 0, 0, 0);
     }
     match panel {
         Panel::Applications(_) | Panel::AppError(_) => Rect::new(4, y, w, h),
-        Panel::DockInfo(_) => {
+        Panel::DockWindows(_, _) => {
             let bottom = DOCK_HEIGHT + REFLECTION_HEIGHT + h + 14;
             if height < y as usize + bottom {
                 return Rect::new(0, 0, 0, 0);
@@ -697,6 +1167,7 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
 }
 
 fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
+    let high_contrast = crate::kernel::preferences::accessibility_flags().1;
     render_rounded_glass_rect(
         target,
         rect.x,
@@ -704,12 +1175,28 @@ fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
         rect.w,
         rect.h,
         13,
-        if hover { 0xD6473364 } else { fill },
-        0x705E4B79,
+        if high_contrast {
+            0xF0181024
+        } else if hover {
+            0xD6473364
+        } else {
+            fill
+        },
+        if high_contrast {
+            0xFFFFFFFF
+        } else {
+            0x705E4B79
+        },
     );
 }
 
 fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
+    let color = if crate::kernel::preferences::accessibility_flags().1 && color == COLOR_TEXT_MUTED
+    {
+        COLOR_TEXT_PRIMARY
+    } else {
+        color
+    };
     let ux = x.max(0) as usize;
     let uy = y.max(0) as usize;
     if bold {
@@ -719,10 +1206,35 @@ fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: boo
     }
 }
 
-fn app_row(panel: Rect, index: usize) -> Rect {
+pub(crate) fn render_lock_screen(target: &mut Surface) {
+    let bounds = Rect::new(0, 0, target.width, target.height);
+    super::Wallpaper::restore_regions(target, &[bounds]);
+    let w = 360usize.min(target.width.saturating_sub(32));
+    let h = 208usize.min(target.height.saturating_sub(32));
+    let x = ((target.width.saturating_sub(w)) / 2) as i32;
+    let y = ((target.height.saturating_sub(h)) / 2) as i32;
+    let card = Rect::new(x, y, w, h);
+    target.fill_rect(card, 0xF3201830);
+    target.fill_rect(Rect::new(x, y, w, 1), 0xFF9B6CFF);
+    target.fill_rect(Rect::new(x, y + h as i32 - 1, w, 1), 0xFF9B6CFF);
+    target.fill_rect(Rect::new(x, y, 1, h), 0xFF9B6CFF);
+    target.fill_rect(Rect::new(x + w as i32 - 1, y, 1, h), 0xFF9B6CFF);
+    text(target, x + 28, y + 28, "PurpleOS is locked", COLOR_TEXT_PRIMARY, true);
+    let user = crate::kernel::accounts::local();
+    text(target, x + 28, y + 62, user.name(), COLOR_TEXT_MUTED, false);
+    let count = crate::kernel::desktop_lock::input_len().min(12);
+    let mut dots = [b' '; 12];
+    dots[..count].fill(b'*');
+    let dots = core::str::from_utf8(&dots[..count.max(1)]).unwrap_or("");
+    text(target, x + 28, y + 98, dots, COLOR_TEXT_PRIMARY, true);
+    text(target, x + 28, y + 136, "Type your session PIN, then press Enter", COLOR_TEXT_MUTED, false);
+    text(target, x + 28, y + 168, "Ctrl+Alt+L locks the desktop", COLOR_TEXT_MUTED, false);
+}
+
+fn list_row(panel: Rect, index: usize, top: i32) -> Rect {
     Rect::new(
         panel.x + 12,
-        panel.y + 47 + index as i32 * 46,
+        panel.y + top + index as i32 * 46,
         panel.w - 24,
         41,
     )
@@ -739,12 +1251,7 @@ fn app_pages(panel: Rect) -> [Rect; 2] {
 fn quick_tile(panel: Rect, index: usize) -> Rect {
     let column = (panel.w - 43) / 2;
     let x = panel.x + 16 + (index % 2 * (column + 11)) as i32;
-    Rect::new(
-        x,
-        panel.y + 66 + (index / 2) as i32 * 64,
-        if index == 4 { panel.w - 32 } else { column },
-        55,
-    )
+    Rect::new(x, panel.y + 66 + (index / 2) as i32 * 64, column, 55)
 }
 
 fn detail_back(panel: Rect) -> Rect {
@@ -875,7 +1382,12 @@ fn render_power(target: &mut Surface, panel: Panel, area: Rect, cursor: &Cursor)
     }
 }
 
-pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
+pub fn render_panel(
+    target: &mut Surface,
+    panel: Panel,
+    cursor: &Cursor,
+    windows: &[Option<Window>],
+) {
     let area = panel_region(target.width, target.height, panel);
     if area.w == 0 {
         return;
@@ -885,77 +1397,197 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
         return;
     }
     let hovered = |rect: Rect| rect.contains(cursor.x, cursor.y);
-    frost_backdrop(target, area, 18);
+    let profile = crate::kernel::preferences::power_profile();
+    let saver = profile == 0;
+    if !saver {
+        frost_backdrop(target, area, if profile == 2 { 26 } else { 18 });
+    }
     render_rounded_glass_rect(
-        target, area.x, area.y, area.w, area.h, 18, 0xC021162E, 0xA4705692,
+        target,
+        area.x,
+        area.y,
+        area.w,
+        area.h,
+        18,
+        if saver { 0xF51A1126 } else { 0xC021162E },
+        0xA4705692,
     );
     let x = area.x + 16;
     let y = area.y + 14;
     match panel {
         Panel::Closed => {}
-        Panel::Applications(page) => {
+        Panel::Applications(launcher) => {
             text(target, x, y, "Applications", COLOR_TEXT_PRIMARY, true);
-            let (entries, more) = crate::kernel::app_runtime::launcher_page::<5>(page);
+            let search = Rect::new(x - 4, y + 25, area.w - 24, 30);
+            tile(target, search, true, 0xFF261B36);
+            let query = core::str::from_utf8(&launcher.query[..launcher.len]).unwrap_or("");
+            if query.is_empty() {
+                text(
+                    target,
+                    x + 6,
+                    y + 30,
+                    "Type to search",
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+            } else {
+                clipped_text(
+                    target,
+                    x + 6,
+                    y + 30,
+                    search.w - 20,
+                    query,
+                    FontWeight::Regular,
+                );
+            }
+            let (entries, more) = launcher.results();
             if entries[0].is_none() {
+                let message = if query.is_empty() {
+                    "No installed applications"
+                } else {
+                    "No matching applications"
+                };
+                text(target, x, y + 147, message, COLOR_TEXT_MUTED, false);
+            }
+            text(target, x, y + 62, "Recently used", COLOR_TEXT_MUTED, true);
+            let mut recent: [Option<&Window>; 3] = [None; 3];
+            for window in windows.iter().flatten().filter(|w| w.is_visible && !w.is_minimized) {
+                let mut at = 3;
+                for index in 0..3 {
+                    if recent[index].is_none_or(|old| window.z_order > old.z_order) { at = index; break; }
+                }
+                if at < 3 {
+                    for index in (at + 1..3).rev() { recent[index] = recent[index - 1]; }
+                    recent[at] = Some(window);
+                }
+            }
+            let recent_w = (area.w - 32) / 3;
+            if recent.iter().all(Option::is_none) {
+                let rect = Rect::new(x - 4, y + 78, area.w - 24, 36);
+                tile(target, rect, false, 0xFF261B36);
+                text(target, rect.x + 10, rect.y + 11, "Launch an app to see it here", COLOR_TEXT_MUTED, false);
+            }
+            for (index, window) in recent.iter().enumerate() {
+                if window.is_none() { continue; }
+                let rect = Rect::new(x - 4 + index as i32 * (recent_w as i32 + 4), y + 78, recent_w, 48);
+                tile(target, rect, hovered(rect), 0xFF261B36);
+                if let Some(window) = window {
+                    let name = if let Some(id) = window.app_id {
+                        match id.as_str() {
+                            "terminal" => "Purple Terminal",
+                            "purple.files" => "Purple Files",
+                            "purple.settings" => "Purple Settings",
+                            "vlc" => "VLC Media Player",
+                            _ => window.title_str(),
+                        }
+                    } else { window.title_str() };
+                    let accent = window.app_id.map(|id| app_appearance(id.as_str()).2).unwrap_or(COLOR_NEON_VIOLET);
+                    if let Some(id) = window.app_id {
+                        if id.as_str() == "vlc" { super::icons::official_vlc_icon(target, rect.x + 7, rect.y + 10, 26); }
+                        else { let (_, glyph, _) = app_appearance(id.as_str()); super::icons::tabler_app_icon(target, glyph, rect.x + 7, rect.y + 10, 26, accent); }
+                    }
+                    clipped_text(target, rect.x + 38, rect.y + 16, rect.w - 42, name, FontWeight::Bold);
+                }
+            }
+            text(target, x, y + 135, "System & productivity", COLOR_TEXT_MUTED, true);
+            text(target, x + 218, y + 135, "Media", 0xFF9E88C5, true);
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(entry) = entry {
+                    let row = list_row(area, index, 186);
+                    tile(target, row, hovered(row), 0xFF261B36);
+                    if index == launcher.selection {
+                        target.fill_rect(
+                            Rect::new(row.x + 3, row.y + 9, 2, row.h - 18),
+                            COLOR_NEON_VIOLET,
+                        );
+                    }
+                    let (label, icon, color) = app_appearance(entry.as_str());
+                    if entry.as_str() == "vlc" {
+                        super::icons::official_vlc_icon(target, row.x + 8, row.y + 7, 27);
+                    } else {
+                        super::icons::tabler_app_icon(
+                            target,
+                            icon,
+                            row.x + 8,
+                            row.y + 7,
+                            27,
+                            color,
+                        );
+                    }
+                    clipped_text(
+                        target,
+                        row.x + 40,
+                        row.y + 12,
+                        row.w - 48,
+                        label,
+                        FontWeight::Bold,
+                    );
+                    let category = if entry.as_str() == "vlc" { "MEDIA" } else { "SYSTEM" };
+                    let category_w = font::text_width(category, FontWeight::Regular);
+                    target.draw_text_styled(
+                        (row.right() - category_w as i32 - 12).max(0) as usize,
+                        (row.y + 14).max(0) as usize,
+                        category,
+                        COLOR_TEXT_MUTED,
+                        0,
+                        true,
+                        (row.right() - 7).max(0) as usize,
+                        FontWeight::Regular,
+                    );
+                }
+            }
+            if launcher.page == 0 && !more && entries[0].is_some() {
                 text(
                     target,
                     x,
-                    y + 36,
-                    "No installed applications",
+                    area.bottom() - 30,
+                    "Tab to select    Enter to open",
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+            } else {
+                render_page_buttons(target, area, launcher.page, more, cursor);
+            }
+        }
+        Panel::DockWindows(item, page) => {
+            clipped_text(
+                target,
+                x,
+                y,
+                area.w - 32,
+                item.appearance().0,
+                FontWeight::Bold,
+            );
+            let mut list = item.windows(windows).skip(page * PANEL_ROWS);
+            for (index, window) in list.by_ref().take(PANEL_ROWS).enumerate() {
+                let row = list_row(area, index, 47);
+                tile(target, row, hovered(row), 0xFF261B36);
+                let status = if window.is_minimized {
+                    "Minimized"
+                } else if window.is_focused {
+                    "Focused"
+                } else {
+                    ""
+                };
+                let title_y = row.y + if status.is_empty() { 12 } else { 2 };
+                clipped_text(
+                    target,
+                    row.x + 10,
+                    title_y,
+                    row.w - 20,
+                    window.title_str(),
+                    FontWeight::Bold,
+                );
+                text(
+                    target,
+                    row.x + 10,
+                    row.y + 20,
+                    status,
                     COLOR_TEXT_MUTED,
                     false,
                 );
             }
-            for (index, entry) in entries.iter().enumerate() {
-                if let Some(entry) = entry {
-                    let row = app_row(area, index);
-                    tile(target, row, hovered(row), 0xFF261B36);
-                    let id = entry.as_str();
-                    let (icon, icon_col, label) = if id.eq_ignore_ascii_case("terminal") {
-                        (ShellIcon::Terminal, 0xFF8BE9FD, "Purple Terminal")
-                    } else if id.eq_ignore_ascii_case("purple.files") {
-                        (ShellIcon::Files, 0xFFFFC078, "Purple Files")
-                    } else if id.eq_ignore_ascii_case("purple.settings") {
-                        (ShellIcon::Settings, COLOR_NEON_VIOLET, "Purple Settings")
-                    } else if id.eq_ignore_ascii_case("vlc") {
-                        (ShellIcon::Resources, 0xFFFF9E44, "VLC Media Player")
-                    } else {
-                        (ShellIcon::Code, COLOR_NEON_VIOLET, id)
-                    };
-                    shell_icon(
-                        target,
-                        icon,
-                        row.x + 9,
-                        row.y + 10,
-                        21,
-                        icon_col,
-                    );
-                    text(
-                        target,
-                        row.x + 40,
-                        row.y + 12,
-                        label,
-                        COLOR_TEXT_PRIMARY,
-                        true,
-                    );
-                }
-            }
-            let pages = app_pages(area);
-            for (button, enabled, label) in
-                [(pages[0], page > 0, "Previous"), (pages[1], more, "Next")]
-            {
-                if enabled {
-                    tile(target, button, hovered(button), 0xFF261B36);
-                    text(
-                        target,
-                        button.x + 9,
-                        button.y + 5,
-                        label,
-                        COLOR_TEXT_PRIMARY,
-                        false,
-                    );
-                }
-            }
+            render_page_buttons(target, area, page, list.next().is_some(), cursor);
         }
         Panel::AppError(error) => {
             text(
@@ -976,27 +1608,40 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
                 "No network adapter"
             };
             text(target, x, y + 21, status, COLOR_TEXT_MUTED, false);
-            for (index, (_, label, icon, subtitle, accent)) in
+            for (index, (item, label, icon, subtitle, accent)) in
                 QUICK_ITEMS.iter().copied().enumerate()
             {
                 let row = quick_tile(area, index);
                 tile(target, row, hovered(row), 0xFF2D203F);
                 shell_icon(target, icon, row.x + 10, row.y + 16, 22, accent);
-                text(
-                    target,
-                    row.x + 40,
-                    row.y + 8,
+                let subtitle = if item == QuickItem::PowerProfile {
+                    match crate::kernel::preferences::power_profile() {
+                        0 => "Saver",
+                        2 => "Performance",
+                        _ => "Balanced",
+                    }
+                } else {
+                    subtitle
+                };
+                target.draw_text_styled(
+                    (row.x + 40) as usize,
+                    (row.y + 8) as usize,
                     label,
                     COLOR_TEXT_PRIMARY,
+                    0,
                     true,
+                    (row.right() - 8) as usize,
+                    crate::drivers::font::FontWeight::Bold,
                 );
-                text(
-                    target,
-                    row.x + 40,
-                    row.y + 28,
+                target.draw_text_styled(
+                    (row.x + 40) as usize,
+                    (row.y + 28) as usize,
                     subtitle,
                     COLOR_TEXT_MUTED,
-                    false,
+                    0,
+                    true,
+                    (row.right() - 8) as usize,
+                    crate::drivers::font::FontWeight::Regular,
                 );
             }
         }
@@ -1082,6 +1727,67 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
                     let filled = used.saturating_mul(meter).checked_div(total).unwrap_or(0);
                     target.fill_rect(Rect::new(x, y + 65, filled, 6), accent);
                 }
+                QuickItem::Volume => {
+                    let volume = crate::drivers::audio::get_volume();
+                    let mut label = [0; 32];
+                    let prefix = b"Output volume: ";
+                    label[..prefix.len()].copy_from_slice(prefix);
+                    let mut len = prefix.len();
+                    len += crate::fs::vfs::format_u64(volume as u64, &mut label[len..]);
+                    label[len] = b'%';
+                    len += 1;
+                    if let Ok(value) = core::str::from_utf8(&label[..len]) {
+                        text(target, x, y + 36, value, COLOR_TEXT_PRIMARY, true);
+                    }
+                    let meter = Rect::new(x, y + 68, area.w - 32, 8);
+                    target.fill_rect(meter, 0xFF463854);
+                    target.fill_rect(
+                        Rect::new(meter.x, meter.y, meter.w * volume as usize / 100, meter.h),
+                        accent,
+                    );
+                    text(
+                        target,
+                        x,
+                        y + 92,
+                        if crate::drivers::audio::is_available() {
+                            "Audio device ready"
+                        } else {
+                            "Software volume control"
+                        },
+                        COLOR_TEXT_MUTED,
+                        false,
+                    );
+                }
+                QuickItem::PowerProfile => {
+                    text(target, x, y + 34, if crate::kernel::cpu_power::available() { "CPU energy/performance policy" } else { "CPU power policy unavailable" }, COLOR_TEXT_MUTED, false);
+                    let labels = ["Saver", "Balanced", "Performance"];
+                    let width = (area.w - 40) / 3;
+                    for (index, label) in labels.iter().enumerate() {
+                        let button = Rect::new(
+                            x + index as i32 * (width as i32 + 4),
+                            y + 58,
+                            width,
+                            30,
+                        );
+                        let active = crate::kernel::preferences::power_profile() as usize == index;
+                        tile(target, button, hovered(button), if active { accent } else { 0xFF312342 });
+                        text(target, button.x + 6, button.y + 8, label, COLOR_TEXT_PRIMARY, active);
+                    }
+                    target.draw_text_styled(
+                        x as usize,
+                        (y + 96) as usize,
+                        if crate::kernel::cpu_power::available() {
+                            "Hardware policy may be firmware limited"
+                        } else {
+                            "Intel HWP controls unavailable"
+                        },
+                        COLOR_TEXT_MUTED,
+                        0,
+                        true,
+                        (area.right() - 16) as usize,
+                        crate::drivers::font::FontWeight::Regular,
+                    );
+                }
             }
             let back = detail_back(area);
             tile(target, back, hovered(back), 0xFF312342);
@@ -1094,56 +1800,331 @@ pub fn render_panel(target: &mut Surface, panel: Panel, cursor: &Cursor) {
                 false,
             );
         }
-        Panel::DockInfo(index) => {
-            let (label, icon, accent) = APPS[index];
-            shell_icon(target, icon, x, y + 9, 24, accent);
-            text(target, x + 37, y + 3, label, COLOR_TEXT_PRIMARY, true);
+        Panel::Overview => {
+            text(target, x, y, "Window overview", COLOR_TEXT_PRIMARY, true);
+            let mut row = 0;
+            for window in windows
+                .iter()
+                .flatten()
+                .filter(|w| w.is_visible && !w.is_minimized)
+            {
+                if row == PANEL_ROWS {
+                    break;
+                }
+                let item = list_row(area, row, 42);
+                tile(target, item, hovered(item), 0xFF261B36);
+                clipped_text(
+                    target,
+                    item.x + 10,
+                    item.y + 12,
+                    item.w - 20,
+                    window.title_str(),
+                    FontWeight::Bold,
+                );
+                row += 1;
+            }
+            if row == 0 {
+                text(
+                    target,
+                    x,
+                    y + 44,
+                    "No open windows",
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+            }
+        }
+        Panel::TaskManager => {
             text(
                 target,
-                x + 37,
-                y + 25,
-                "Not installed",
+                x,
+                y,
+                "System Monitor & Tasks",
+                COLOR_TEXT_PRIMARY,
+                true,
+            );
+            let total = crate::mm::pmm::total_frames_count();
+            let used = total.saturating_sub(crate::mm::pmm::free_frames_count());
+            let mut memory = [0; 40];
+            let prefix = b"Memory used: ";
+            memory[..prefix.len()].copy_from_slice(prefix);
+            let mut memory_len = prefix.len();
+            memory_len +=
+                crate::fs::vfs::format_u64((used / 256) as u64, &mut memory[memory_len..]);
+            let suffix = b" MiB";
+            memory[memory_len..memory_len + suffix.len()].copy_from_slice(suffix);
+            memory_len += suffix.len();
+            if let Ok(value) = core::str::from_utf8(&memory[..memory_len]) {
+                text(target, x, y + 22, value, COLOR_TEXT_MUTED, false);
+            }
+            let mut tasks = [crate::kernel::task::NativeTaskInfo::EMPTY; 5];
+            let count = crate::kernel::task::native_snapshot(&mut tasks);
+            if count == 0 {
+                text(
+                    target,
+                    x,
+                    y + 48,
+                    "No running GUI applications",
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+            }
+            for (index, task) in tasks[..count].iter().enumerate() {
+                let row = list_row(area, index, 48);
+                tile(target, row, hovered(row), 0xFF261B36);
+                let title = task.app_id.as_ref().map_or("Application", |id| id.as_str());
+                clipped_text(
+                    target,
+                    row.x + 10,
+                    row.y + 4,
+                    row.w - 90,
+                    title,
+                    FontWeight::Bold,
+                );
+                let status = match task.state {
+                    crate::kernel::task::TaskState::Running => "Running",
+                    crate::kernel::task::TaskState::Ready => "Ready",
+                    crate::kernel::task::TaskState::Sleeping => "Sleeping",
+                    crate::kernel::task::TaskState::Blocked => "Blocked",
+                    _ => "Stopped",
+                };
+                let mut id_text = [0; 24];
+                let prefix = b"PID ";
+                id_text[..prefix.len()].copy_from_slice(prefix);
+                let mut len = prefix.len();
+                len += crate::fs::vfs::format_u64(task.id as u64, &mut id_text[len..]);
+                if let Ok(id_label) = core::str::from_utf8(&id_text[..len]) {
+                    text(
+                        target,
+                        row.x + 10,
+                        row.y + 22,
+                        id_label,
+                        COLOR_TEXT_MUTED,
+                        false,
+                    );
+                }
+                text(
+                    target,
+                    row.x + 78,
+                    row.y + 22,
+                    status,
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+                let stop = Rect::new(row.right() - 72, row.y + 8, 60, 25);
+                tile(target, stop, hovered(stop), 0xFF542D42);
+                text(
+                    target,
+                    stop.x + 12,
+                    stop.y + 5,
+                    "Stop",
+                    COLOR_TEXT_PRIMARY,
+                    false,
+                );
+            }
+        }
+        Panel::Notifications => {
+            text(target, x, y, "Notifications", COLOR_TEXT_PRIMARY, true);
+            text(
+                target,
+                area.right() - 126,
+                y,
+                "Backspace dismisses latest",
                 COLOR_TEXT_MUTED,
                 false,
             );
+            let mut entries = [crate::kernel::desktop_services::Notification::EMPTY; 5];
+            let count = crate::kernel::desktop_services::recent(&mut entries);
+            if count == 0 {
+                text(
+                    target,
+                    x,
+                    y + 48,
+                    if crate::kernel::desktop_services::focus_mode_enabled() {
+                        "Routine notifications hidden in Focus Mode"
+                    } else {
+                        "You're all caught up"
+                    },
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+            }
+            for (index, note) in entries[..count].iter().enumerate() {
+                let row = list_row(area, index, 48);
+                tile(target, row, hovered(row), 0xFF261B36);
+                clipped_text(
+                    target,
+                    row.x + 10,
+                    row.y + 5,
+                    row.w - 20,
+                    note.title(),
+                    FontWeight::Bold,
+                );
+                clipped_text(
+                    target,
+                    row.x + 10,
+                    row.y + 22,
+                    row.w - 20,
+                    note.body(),
+                    FontWeight::Regular,
+                );
+            }
+        }
+        Panel::Clipboard => {
+            text(target, x, y, "Clipboard history", COLOR_TEXT_PRIMARY, true);
+            text(
+                target,
+                area.right() - 122,
+                y,
+                "Ctrl+Alt+V",
+                COLOR_TEXT_MUTED,
+                false,
+            );
+            let mut count = 0;
+            for index in 0..5 {
+                let Some(item) = crate::kernel::desktop_services::clipboard_get(index) else {
+                    break;
+                };
+                let row = list_row(area, index, 42);
+                tile(target, row, hovered(row), 0xFF261B36);
+                clipped_text(
+                    target,
+                    row.x + 10,
+                    row.y + 12,
+                    row.w - 20,
+                    item.as_str(),
+                    FontWeight::Regular,
+                );
+                count += 1;
+            }
+            if count == 0 {
+                text(
+                    target,
+                    x,
+                    y + 48,
+                    "Clipboard history is empty",
+                    COLOR_TEXT_MUTED,
+                    false,
+                );
+            }
         }
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {}
     }
 }
 
-pub fn dock_app_id(index: usize) -> Option<&'static str> {
-    match index {
-        0 => Some("terminal"),
-        1 => Some("purple.files"),
-        3 => Some("code.studio"),
-        4 => Some("purple.settings"),
-        _ => None,
+fn clipped_text(
+    target: &mut Surface,
+    x: i32,
+    y: i32,
+    width: usize,
+    label: &str,
+    weight: FontWeight,
+) {
+    if x >= 0 && y >= 0 {
+        target.draw_text_styled(
+            x as usize,
+            y as usize,
+            label,
+            COLOR_TEXT_PRIMARY,
+            0,
+            true,
+            x as usize + width,
+            weight,
+        );
     }
 }
 
-pub fn app_panel(index: usize) -> Panel {
-    match index {
-        2 => Panel::Detail(QuickItem::Resources),
-        _ => Panel::DockInfo(index),
+fn render_page_buttons(target: &mut Surface, area: Rect, page: usize, more: bool, cursor: &Cursor) {
+    let [previous, next] = app_pages(area);
+    for (button, enabled, label) in [(previous, page > 0, "Previous"), (next, more, "Next")] {
+        if enabled {
+            tile(
+                target,
+                button,
+                button.contains(cursor.x, cursor.y),
+                0xFF261B36,
+            );
+            text(
+                target,
+                button.x + 9,
+                button.y + 5,
+                label,
+                COLOR_TEXT_PRIMARY,
+                false,
+            );
+        }
+    }
+}
+
+pub fn window_panel(item: DockItem, page: usize, windows: &[Option<Window>]) -> Panel {
+    let count = item.windows(windows).count();
+    if count == 0 {
+        Panel::Closed
+    } else {
+        Panel::DockWindows(item, page.min((count - 1) / PANEL_ROWS))
+    }
+}
+
+fn clicked_page(area: Rect, page: usize, more: bool, x: i32, y: i32) -> Option<usize> {
+    let [previous, next] = app_pages(area);
+    if page > 0 && previous.contains(x, y) {
+        Some(page - 1)
+    } else if more && next.contains(x, y) {
+        Some(page + 1)
+    } else {
+        None
     }
 }
 
 /// A click inside a popup is always consumed, including its background.
-pub fn panel_action(panel: Panel, area: Rect, x: i32, y: i32) -> DesktopAction {
+pub fn panel_action(
+    panel: Panel,
+    area: Rect,
+    x: i32,
+    y: i32,
+    windows: &[Option<Window>],
+) -> DesktopAction {
     match panel {
-        Panel::Applications(page) => {
-            let (entries, more) = crate::kernel::app_runtime::launcher_page::<5>(page);
+        Panel::Applications(mut launcher) => {
+            let recent_w = (area.w - 32) / 3;
+            for index in 0..3 {
+                let rect = Rect::new(area.x + 12 + index as i32 * (recent_w as i32 + 4), area.y + 92, recent_w, 48);
+                if rect.contains(x, y) {
+                    let mut recent: [Option<&Window>; 3] = [None; 3];
+                    for window in windows.iter().flatten().filter(|w| w.is_visible && !w.is_minimized) {
+                        let mut at = 3;
+                        for slot in 0..3 {
+                            if recent[slot].is_none_or(|old| window.z_order > old.z_order) { at = slot; break; }
+                        }
+                        if at < 3 {
+                            for slot in (at + 1..3).rev() { recent[slot] = recent[slot - 1]; }
+                            recent[at] = Some(window);
+                        }
+                    }
+                    if let Some(window) = recent[index] { return DesktopAction::FocusWindow(window.id); }
+                }
+            }
+            let (entries, more) = launcher.results();
             for (index, entry) in entries.into_iter().enumerate() {
-                if let Some(entry) = entry.filter(|_| app_row(area, index).contains(x, y)) {
+                if let Some(entry) = entry.filter(|_| list_row(area, index, 186).contains(x, y)) {
                     return DesktopAction::LaunchApp(entry);
                 }
             }
-            let buttons = app_pages(area);
-            if page > 0 && buttons[0].contains(x, y) {
-                return DesktopAction::ShowPanel(Panel::Applications(page - 1));
+            if let Some(page) = clicked_page(area, launcher.page, more, x, y) {
+                launcher.page = page;
+                launcher.selection = 0;
+                return DesktopAction::ShowPanel(Panel::Applications(launcher));
             }
-            if more && buttons[1].contains(x, y) {
-                return DesktopAction::ShowPanel(Panel::Applications(page + 1));
+        }
+        Panel::DockWindows(item, page) => {
+            let mut list = item.windows(windows).skip(page * PANEL_ROWS);
+            for (index, window) in list.by_ref().take(PANEL_ROWS).enumerate() {
+                if list_row(area, index, 47).contains(x, y) {
+                    return DesktopAction::FocusWindow(window.id);
+                }
+            }
+            if let Some(page) = clicked_page(area, page, list.next().is_some(), x, y) {
+                return DesktopAction::ShowPanel(Panel::DockWindows(item, page));
             }
         }
         Panel::QuickSettings => {
@@ -1158,11 +2139,74 @@ pub fn panel_action(panel: Panel, area: Rect, x: i32, y: i32) -> DesktopAction {
                 });
             }
         }
-        Panel::Detail(_) => {
+        Panel::Detail(item) => {
             if detail_back(area).contains(x, y) {
                 return DesktopAction::ShowPanel(Panel::QuickSettings);
             }
+            if item == QuickItem::Volume {
+                let track = Rect::new(area.x + 16, area.y + 82, area.w - 32, 12);
+                if track.contains(x, y) {
+                    let volume = ((x - track.x) as usize * 100 / track.w.max(1)).min(100) as u8;
+                    crate::drivers::audio::set_volume(volume);
+                }
+            } else if item == QuickItem::PowerProfile {
+                let width = (area.w - 40) / 3;
+                for index in 0..3 {
+                    let button = Rect::new(
+                        area.x + 16 + index as i32 * (width as i32 + 4),
+                        area.y + 58,
+                        width,
+                        30,
+                    );
+                    if button.contains(x, y) {
+                        let value = [b'0' + index as u8];
+                        let _ = crate::kernel::preferences::set(b"desktop.power.profile", &value);
+                        crate::kernel::cpu_power::apply(index as u8);
+                    }
+                }
+            }
         }
+        Panel::Overview => {
+            for (index, window) in windows
+                .iter()
+                .flatten()
+                .filter(|w| w.is_visible && !w.is_minimized)
+                .enumerate()
+            {
+                if index < PANEL_ROWS && list_row(area, index, 42).contains(x, y) {
+                    return DesktopAction::FocusWindow(window.id);
+                }
+            }
+        }
+        Panel::TaskManager => {
+            let mut tasks = [crate::kernel::task::NativeTaskInfo::EMPTY; 5];
+            let count = crate::kernel::task::native_snapshot(&mut tasks);
+            for (index, task) in tasks[..count].iter().enumerate() {
+                let row = list_row(area, index, 42);
+                if !row.contains(x, y) {
+                    continue;
+                }
+                let stop = Rect::new(row.right() - 72, row.y + 8, 60, 25);
+                if stop.contains(x, y) {
+                    return DesktopAction::StopTask(task.id);
+                }
+                if let Some(window) = windows.iter().flatten().find(|window| {
+                    window.owner == Some(task.id) && window.is_visible && !window.is_minimized
+                }) {
+                    return DesktopAction::FocusWindow(window.id);
+                }
+            }
+        }
+        Panel::Notifications => {
+            let mut entries = [crate::kernel::desktop_services::Notification::EMPTY; 5];
+            let count = crate::kernel::desktop_services::recent(&mut entries);
+            for (index, note) in entries[..count].iter().enumerate() {
+                if list_row(area, index, 42).contains(x, y) {
+                    crate::kernel::desktop_services::mark_read(note.id);
+                }
+            }
+        }
+        Panel::Clipboard => {}
         Panel::Power | Panel::PowerError(_) => {
             use crate::kernel::power::Action;
             if power_cancel(area).contains(x, y) {

@@ -58,6 +58,22 @@ impl SimdState {
 #[derive(Clone, Copy)]
 pub struct NativeContext {
     pub capabilities: u32,
+    pub app_id: crate::kernel::app_runtime::AppId,
+}
+
+#[derive(Clone, Copy)]
+pub struct NativeTaskInfo {
+    pub id: u32,
+    pub app_id: Option<crate::kernel::app_runtime::AppId>,
+    pub state: TaskState,
+}
+
+impl NativeTaskInfo {
+    pub const EMPTY: Self = Self {
+        id: 0,
+        app_id: None,
+        state: TaskState::Unused,
+    };
 }
 
 pub(crate) const NATIVE_MAPPINGS: usize = 512;
@@ -629,6 +645,19 @@ pub fn current_native() -> Option<(u32, NativeContext)> {
     Some((task.id, task.native?))
 }
 
+pub fn set_current_account(uid: u16, gid: u16, home: &str) {
+    let cpu = get_current_cpu();
+    let mut scheduler = SCHED.lock();
+    let Some(index) = scheduler.current[cpu] else { return; };
+    let task = &mut scheduler.tasks[index];
+    task.uid = uid;
+    task.gid = gid;
+    task.cwd.fill(0);
+    let length = home.len().min(task.cwd.len() - 1);
+    task.cwd[..length].copy_from_slice(&home.as_bytes()[..length]);
+    task.cwd_len = length;
+}
+
 pub fn native_alive(id: u32) -> bool {
     SCHED.lock().tasks.iter().any(|task| {
         task.id == id
@@ -709,6 +738,45 @@ pub fn kill(task_id: u32) -> Result<(), &'static str> {
         }
     }
     Err("Task not found")
+}
+
+/// Terminate an application task without exposing kernel worker tasks to the UI.
+pub fn kill_native(task_id: u32) -> Result<(), &'static str> {
+    if task_id == 0 {
+        return Err("Invalid application task");
+    }
+    let mut scheduler = SCHED.lock();
+    let Some(task) = scheduler.tasks.iter_mut().find(|task| {
+        task.id == task_id
+            && task.native.is_some()
+            && !matches!(task.state, TaskState::Unused | TaskState::Terminated)
+    }) else {
+        return Err("Application task not found");
+    };
+    task.state = TaskState::Terminated;
+    drop(scheduler);
+    crate::kernel::smp::broadcast_resched();
+    Ok(())
+}
+
+pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
+    let scheduler = SCHED.lock();
+    let mut count = 0;
+    for task in scheduler.tasks.iter() {
+        if let Some(native) = task.native {
+            if !matches!(task.state, TaskState::Unused | TaskState::Terminated)
+                && count < output.len()
+            {
+                output[count] = NativeTaskInfo {
+                    id: task.id,
+                    app_id: Some(native.app_id),
+                    state: task.state,
+                };
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {

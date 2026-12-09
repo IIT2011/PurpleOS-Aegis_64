@@ -3,6 +3,10 @@ import sys
 import os
 import struct
 import zlib
+from pathlib import Path
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts")))
+from kernel_signing import verify_kernel_metadata
 
 def crc32_gpt(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
@@ -242,8 +246,6 @@ Library = libcompositor.a
 """
 
     files = {
-        "welcome.txt": b"Welcome to Purple OS / Aegis64 Native Filesystem!\n",
-        "version.txt": b"Aegis64 Kernel v0.4.0 (Stage 4B Safe Kernel Storage Integration)\n",
         "motd": b"Message of the Day: Aegis64 Pure Rust Operational.\n",
         "System/CLI/cmd.dtbase": cmd_dtbase_data,
         "System/CLI/path.dtbase": path_dtbase_data,
@@ -298,18 +300,15 @@ Library = libcompositor.a
     if (kernel is None) != (kernel_signature is None):
         raise ValueError("Supply both the kernel ELF and its signature metadata")
     if kernel is not None:
-        from pathlib import Path
         kernel_bytes = Path(kernel).read_bytes()
         signature_bytes = Path(kernel_signature).read_bytes()
         if not 64 <= len(kernel_bytes) <= 64 * 1024 * 1024 or kernel_bytes[:4] != b"\x7fELF":
             raise ValueError("Invalid kernel ELF")
-        if len(signature_bytes) != 264:
-            raise ValueError("Kernel signature metadata must be 264 bytes")
+        verify_kernel_metadata(Path(__file__).resolve().parents[1], kernel, kernel_bytes, signature_bytes)
         files["System/Kernel/kernel.elf"] = kernel_bytes
         files["System/Kernel/kernel.sig"] = signature_bytes
 
     if applications_dir:
-        from pathlib import Path
         application_sources = Path(applications_dir)
         for name in ("trust.policy", "trust.policy.sig"):
             files[f"System/Applications/{name}"] = (application_sources / name).read_bytes()
@@ -317,8 +316,6 @@ Library = libcompositor.a
             files[f"System/Applications/{bundle.name}"] = bundle.read_bytes()
 
     if https_roots:
-        from pathlib import Path
-
         bundle = Path(https_roots)
         system_path = "System/Network/https-roots.pem"
         files[system_path] = bundle.read_bytes()
@@ -329,7 +326,6 @@ Library = libcompositor.a
 
     if signing_key:
         import hashlib
-        from pathlib import Path
 
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
         from sign_cmddb import sign_payload_rsa

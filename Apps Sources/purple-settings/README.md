@@ -13,13 +13,16 @@ Heavyweight native freestanding Rust (`x86_64-unknown-none`) Settings applicatio
   1. **System & About**: Kernel/ABI metadata, PID (`39`), live `tasks` / `devices` / `native` telemetry.
   2. **Appearance & Blur**: Theme presets, Live Aero toggle (`0x110C`), Blur Radius slider, Glass Opacity slider, Accent color swatches, Reduced Motion toggle.
   3. **Display & Compositor**: Resolution & UI scale presets, Frame pacing, Night Light warmth slider, live `compositor` / `video` telemetry.
-  4. **Account & Security**: Local account home (`/Users/<username>` via `0x110B`), `trust.policy` & Creator signature status, capability matrix, lock timeout.
+  4. **Account & Security**: Creator-signed profile switching, private per-profile home (`/Users/<username>`), `trust.policy` status, capability matrix, and an optional persistent session PIN.
   5. **Network**: Live `ifconfig` viewer, Wi-Fi / Ethernet / USB Tethering toggles, DNS & Proxy settings.
   6. **Storage**: PurpleFS breakdown chart & `/System/Applications` + home directory inspection.
-  7. **Apps & Permissions**: Installed `.apapplication` viewer with capability & priority badges.
-  8. **Input & Keyboard**: Repeat rate, pointer speed, natural scroll, and an interactive **Live Key & Pointer Tester**.
+  7. **Apps & Permissions**: Installed `.apapplication` viewer with capability & priority badges, dock pinning, and workspace rules for VLC, Terminal, Purple Files, and Settings.
+  8. **Input & Keyboard**: Rebindable desktop action keys with their built-in modifier combinations, plus an interactive **Live Key & Pointer Tester**.
   9. **Developer & ABI**: 256 MiB / 512-mapping arena monitor, `0x110A` command tester, and **Heavy Blur Stress Benchmark**.
 - **Global Settings Search** & **Right-Side macOS-Style Circular Window Controls**.
+- **Shared appearance preferences**: theme, accent, glass, blur, grain, and Night Light choices are restored on launch and saved after the pointer is released. Read-only system volumes keep changes for the current session and report that status.
+- **Desktop visuals**: Obsidian Minimal and Aurora Amethyst presets, lavender light and amethyst dark modes, per-workspace cosmic color accents over the existing wallpaper, workspace chips, cursor themes, optional memory widgets, and reduced motion are available from Appearance & Blur. Scroll in that page for theme, cursor, and widget options. The app menu shows recent running apps and separates system tools from media apps.
+- **Session lock**: A new profile starts with temporary PIN `1234` and prompts for it at login. Change it from Account & Trust, then press `Ctrl+Alt+L` to lock the desktop. Enter the PIN and press Enter to unlock. A salted PBKDF2-HMAC-SHA256 verifier is stored in root-owned mode-0600 system configuration; the PIN itself is never stored. Persistent writable storage is required to set or change it; CPUs without RDRAND use a timing-based salt fallback.
 
 ## Building & Packaging
 

@@ -1,0 +1,20 @@
+{
+  "name": "@lucide/rollup-plugins",
+  "version": "1.0.0",
+  "description": "A internal used package with a collection of rollup plugins used to build the Lucide icon library packages.",
+  "main": "plugins.js",
+  "module": "plugins.js",
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@rollup/plugin-node-resolve": "catalog:",
+    "@rollup/plugin-replace": "catalog:",
+    "esbuild": "catalog:",
+    "rollup": "catalog:",
+    "rollup-plugin-esbuild": "catalog:",
+    "rollup-plugin-license": "catalog:",
+    "rollup-plugin-summary": "catalog:",
+    "rollup-plugin-visualizer": "catalog:"
+  }
+}
