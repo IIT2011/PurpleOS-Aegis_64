@@ -1,17 +1,55 @@
 #!/usr/bin/env python3
+import argparse
+import shutil
 import subprocess
+import tempfile
 import time
 import sys
+from pathlib import Path
 
 def main():
-    print("=== Launching QEMU to Validate Aegis64 POSIX.1-2024 Compliance & Hardening ===")
+    parser = argparse.ArgumentParser(description="Run the POSIX guest suite through the UEFI disk boot path")
+    parser.add_argument("--disk", type=Path, default=Path("build/ci-uefi.img"))
+    parser.add_argument("--ovmf-code", type=Path)
+    parser.add_argument("--ovmf-vars", type=Path)
+    args = parser.parse_args()
+    if not args.disk.is_file():
+        parser.error("UEFI disk image must exist")
+
+    code = args.ovmf_code
+    vars_image = args.ovmf_vars
+    if code is None or vars_image is None:
+        pairs = [
+            (Path("/usr/share/OVMF/OVMF_CODE.fd"), Path("/usr/share/OVMF/OVMF_VARS.fd")),
+            (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
+            (Path("/usr/share/OVMF/x64/OVMF_CODE.fd"), Path("/usr/share/OVMF/x64/OVMF_VARS.fd")),
+            (Path("/usr/share/OVMF/x64/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/x64/OVMF_VARS_4M.fd")),
+            (Path("/usr/share/edk2/x64/OVMF_CODE.fd"), Path("/usr/share/edk2/x64/OVMF_VARS.fd")),
+            (Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"), Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")),
+        ]
+        found = next(((c, v) for c, v in pairs if c.is_file() and v.is_file()), None)
+        if found is None:
+            parser.error("could not locate a matching OVMF code/vars pair; pass --ovmf-code and --ovmf-vars")
+        code = code or found[0]
+        vars_image = vars_image or found[1]
+    if not code.is_file() or not vars_image.is_file():
+        parser.error("OVMF code and vars images must exist")
+
+    print("=== Launching UEFI QEMU to Validate Aegis64 POSIX.1-2024 ===")
+    temp = tempfile.TemporaryDirectory(prefix="purpleos-posix-")
+    vars_copy = Path(temp.name) / "OVMF_VARS.fd"
+    shutil.copyfile(args.ovmf_vars, vars_copy)
     cmd = [
         "qemu-system-x86_64",
-        "-kernel", "target/kernel.elf",
+        "-machine", "q35",
+        "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
+        "-drive", f"if=pflash,unit=1,format=raw,file={vars_copy}",
+        "-drive", f"file={args.disk},format=raw,index=0,media=disk",
         "-serial", "stdio",
         "-display", "none",
         "-m", "256M",
-        "-no-reboot"
+        "-smp", "4",
+        "-no-reboot",
     ]
 
     import threading
@@ -19,7 +57,7 @@ def main():
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
         bufsize=0
     )
@@ -31,8 +69,22 @@ def main():
     t = threading.Thread(target=read_stdout, daemon=True)
     t.start()
 
-    # Allow kernel to initialize and print prompt
-    time.sleep(2.5)
+    # Wait for the signed UEFI disk boot to reach the shell before sending input.
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if "aegis64@purple:~$" in "".join(captured_chunks):
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    if "aegis64@purple:~$" not in "".join(captured_chunks):
+        proc.terminate()
+        proc.wait(timeout=5)
+        t.join(timeout=2)
+        print("=== UEFI boot failed before the AegisShell prompt ===")
+        print("".join(captured_chunks))
+        temp.cleanup()
+        sys.exit(1)
 
     commands = [
         ("posix status\n", 0.6),
@@ -55,6 +107,8 @@ def main():
         proc.kill()
 
     stdout = "".join(captured_chunks)
+    t.join(timeout=2)
+    temp.cleanup()
 
     print("=== Captured Kernel & Shell POSIX Output ===")
     print(stdout)

@@ -7,13 +7,13 @@ Heavyweight native freestanding Rust (`x86_64-unknown-none`) Settings applicatio
 ## Features
 
 - **Dual-Layer Live Blur Engine**:
-  - Compositor **Live Aero Glass (`0x110C`)** with translucent `ARGB8888` surfaces.
-  - Real-time **3-pass separable box/Gaussian blur** (`0..24px` radius) + frosted noise grain + animated aurora backdrop + Night Light color temperature tinting, all rendered in pure integer `no_std` Rust into `0x1108` offscreen buffers.
+  - Compositor **Live Aero Glass (`0x110C`)** with translucent `ARGB8888` surfaces rendered by the software compositor when hardware 3D is unavailable.
+  - **3-pass separable box/Gaussian blur** (`0..24px` radius), frosted grain, animated aurora, and Night Light color temperature tinting render in the CPU fallback.
 - **9 Full Settings Categories**:
   1. **System & About**: Kernel/ABI metadata, PID (`39`), live `tasks` / `devices` / `native` telemetry.
   2. **Appearance & Blur**: Theme presets, Live Aero toggle (`0x110C`), Blur Radius slider, Glass Opacity slider, Accent color swatches, Reduced Motion toggle.
   3. **Display & Compositor**: Resolution & UI scale presets, Frame pacing, Night Light warmth slider, live `compositor` / `video` telemetry.
-  4. **Account & Security**: Creator-signed profile switching, private per-profile home (`/Users/<username>`), `trust.policy` status, capability matrix, and an optional persistent session PIN.
+  4. **Account & Security**: Creator-signed profile switching, profile-specific home paths (`/Users/<username>`), `trust.policy` status, capability matrix, and a persistent session PIN. Filesystem access is not isolated between profiles.
   5. **Network**: Live `ifconfig` viewer, Wi-Fi / Ethernet / USB Tethering toggles, DNS & Proxy settings.
   6. **Storage**: PurpleFS breakdown chart & `/System/Applications` + home directory inspection.
   7. **Apps & Permissions**: Installed `.apapplication` viewer with capability & priority badges, dock pinning, and workspace rules for VLC, Terminal, Purple Files, and Settings.
@@ -22,7 +22,7 @@ Heavyweight native freestanding Rust (`x86_64-unknown-none`) Settings applicatio
 - **Global Settings Search** & **Right-Side macOS-Style Circular Window Controls**.
 - **Shared appearance preferences**: theme, accent, glass, blur, grain, and Night Light choices are restored on launch and saved after the pointer is released. Read-only system volumes keep changes for the current session and report that status.
 - **Desktop visuals**: Obsidian Minimal and Aurora Amethyst presets, lavender light and amethyst dark modes, per-workspace cosmic color accents over the existing wallpaper, workspace chips, cursor themes, optional memory widgets, and reduced motion are available from Appearance & Blur. Scroll in that page for theme, cursor, and widget options. The app menu shows recent running apps and separates system tools from media apps.
-- **Session lock**: A new profile starts with temporary PIN `1234` and prompts for it at login. Change it from Account & Trust, then press `Ctrl+Alt+L` to lock the desktop. Enter the PIN and press Enter to unlock. A salted PBKDF2-HMAC-SHA256 verifier is stored in root-owned mode-0600 system configuration; the PIN itself is never stored. Persistent writable storage is required to set or change it; CPUs without RDRAND use a timing-based salt fallback.
+- **Session lock**: A new profile starts with temporary PIN `1234` and prompts for it at login. Change it from Account & Trust, then press `Ctrl+Alt+L` to lock the desktop. Enter the PIN and press Enter to unlock. A salted PBKDF2-HMAC-SHA256 verifier is stored in root-owned mode-0600 system configuration; the PIN itself is never stored. Persistent writable storage is required to set or change it; CPUs without RDRAND use a weaker timing-based salt fallback.
 
 ## Building & Packaging
 

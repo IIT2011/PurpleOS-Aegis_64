@@ -247,6 +247,7 @@ pub fn get_online_count() -> u32 {
 }
 
 fn on_resched_ipi(_frame: &mut crate::arch::x86_64::idt::InterruptFrame) {
+    crate::kernel::cpu_power::apply_current();
     crate::kernel::task::schedule();
 }
 

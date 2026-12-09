@@ -13,8 +13,8 @@
 //!   independence and zero license conflicts.
 
 use super::gpu_ring::{self, RingError};
-use crate::drivers::dma::alloc_coherent;
 use crate::sync::Spinlock;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /* =========================================================================
  * 1. INTEL GRAPHICS DRIVER ("igd") 3D CONSTANTS & COMMANDS
@@ -377,9 +377,12 @@ impl Gpu3dEngine {
 }
 
 pub static GPU_3D: Spinlock<Gpu3dEngine> = Spinlock::new(Gpu3dEngine::new());
+static HARDWARE_3D_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
+    HARDWARE_3D_READY.store(false, Ordering::Release);
     let mut engine = GPU_3D.lock();
+    engine.is_ready = false;
 
     // 1. Scan PCI for Intel HD / Iris Graphics ("igd", PCI Vendor 0x8086, Class 0x03)
     let mut intel_dev = None;
@@ -418,8 +421,10 @@ pub fn init() {
         return;
     }
 
-    // 3. Scan PCI for NVIDIA Graphics ("nvgd", PCI Vendor 0x10DE, Class 0x03)
-    // Note: nvgd is suitable for daily 3D acceleration (desktop, UI, 3D apps), not high-end gaming for now.
+    // 3. Scan PCI for NVIDIA Graphics ("nvgd", PCI Vendor 0x10DE, Class 0x03).
+    // Detection alone is not queue initialization: do not enable bus mastering
+    // or advertise acceleration until the channel, memory context, and fences
+    // have all been initialized and verified.
     let mut nv_dev = None;
     crate::drivers::pci::for_each_device(|dev| {
         if dev.vendor_id == NVIDIA_PCI_VENDOR && dev.class_id == 0x03 {
@@ -428,25 +433,12 @@ pub fn init() {
     });
 
     if let Some(dev) = nv_dev {
-        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
-        let (ring_ptr, ring_phys) =
-            unsafe { alloc_coherent(RING_BUFFER_BYTES) }.unwrap_or((core::ptr::null_mut(), 0));
-        let mmio = dev.bar_addr_64(0);
         engine.gpu_type = AccelGpuType::Nvgd;
         engine.vendor_id = NVIDIA_PCI_VENDOR;
         engine.device_id = dev.device_id;
-        engine.mmio_base = mmio as usize;
-        if mmio != 0 {
-            let _ = crate::mm::vmm::map_mmio_range(mmio, 65536);
-        }
-        engine.ring_buffer = ring_ptr as *mut u32;
-        engine.ring_phys = ring_phys;
-        engine.is_ready = true;
-        crate::drivers::serial::print(
-            "GPU 3D: nvgd (NVIDIA Graphics Driver - Daily 3D Accel) online (PCI 10DE:",
-        );
+        crate::drivers::serial::print("GPU 3D: NVIDIA detected (PCI 10DE:");
         crate::drivers::serial::print_hex(dev.device_id as u64);
-        crate::drivers::serial::println(", NV9097 Class FIFO Active)");
+        crate::drivers::serial::println("); no verified command queue, software rendering active");
         return;
     }
 
@@ -456,5 +448,5 @@ pub fn init() {
 }
 
 pub fn is_available() -> bool {
-    GPU_3D.lock().is_ready
+    HARDWARE_3D_READY.load(Ordering::Acquire)
 }

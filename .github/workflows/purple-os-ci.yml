@@ -35,7 +35,7 @@ jobs:
       - name: Install QEMU and Binutils
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 binutils
+          sudo apt-get install -y qemu-system-x86 binutils ovmf openssl
 
       - name: Cargo Check
         run: cargo check --target x86_64-unknown-none
@@ -43,11 +43,61 @@ jobs:
       - name: Cargo Build
         run: cargo build --target x86_64-unknown-none
 
+      - name: Create an ephemeral CI signing identity
+        run: |
+          mkdir -p target
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out target/ci-creator.pem
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          key = Path("target/ci-creator.pem")
+          output = subprocess.check_output(
+              ["openssl", "rsa", "-in", str(key), "-noout", "-modulus"],
+              text=True,
+              stderr=subprocess.DEVNULL,
+          ).strip().split("=", 1)[1]
+          modulus = bytes.fromhex(output)
+          if len(modulus) != 256:
+              raise SystemExit("CI key is not RSA-2048")
+          rows = [", ".join(f"0x{byte:02x}" for byte in modulus[i:i + 16]) for i in range(0, 256, 16)]
+          replacement = "pub const CREATOR_RSA_MODULUS: [u8; 256] = [\n    " + ",\n    ".join(rows) + ",\n];"
+          path = Path("src/crypto/creator.rs")
+          source = path.read_text(encoding="ascii")
+          updated, count = re.subn(
+              r"pub const CREATOR_RSA_MODULUS: \[u8; 256\] = \[.*?\];",
+              replacement,
+              source,
+              count=1,
+              flags=re.S,
+          )
+          if count != 1:
+              raise SystemExit("could not replace the Creator modulus for this isolated CI run")
+          path.write_text(updated, encoding="ascii")
+          PY
+          AEGIS_CREATOR_PRIVATE_KEY="$PWD/target/ci-creator.pem" python3 scripts/generate_cmd_dtbase.py build/cmd.dtbase
+
+      - name: Build and package a signed UEFI test disk
+        run: |
+          python3 scripts/build_aegis_efi.py --build-kernel --development --signing-key target/ci-creator.pem
+          python3 build/mkpfs2_disk build/ci-system.img \
+            --signing-key target/ci-creator.pem \
+            --kernel target/x86_64-unknown-none/debug/aegis64 \
+            --kernel-signature target/kernel.sig
+          python3 scripts/build_uefi_disk.py --development \
+            --loader target/Aegisx64.efi \
+            --system-disk build/ci-system.img \
+            build/ci-uefi.img
+
       - name: Check protected kernel configuration
         run: cargo check --locked --target x86_64-unknown-none --features signed-components
 
       - name: Compile the native UEFI loader
         run: rustc --edition=2021 --target x86_64-unknown-uefi -C panic=abort -C opt-level=2 -o target/Aegisx64.efi boot/uefi/main.rs
+
+      - name: UEFI boot and POSIX guest verification
+        run: python3 scripts/test_qemu_posix.py --disk build/ci-uefi.img
 
       - name: Verify direct kernel boot is rejected
         run: |
