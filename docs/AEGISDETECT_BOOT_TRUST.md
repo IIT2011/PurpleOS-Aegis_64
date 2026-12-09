@@ -57,7 +57,7 @@ On Termux, `scripts/purpleos-aegis64` is installed as `$PREFIX/bin/purpleos-aegi
 cd "$HOME/PurpleOS-Aegis_64" && purpleos-aegis64 --build-kernel --sign-and-verify
 ```
 
-The command uses `CREATOR_KEY`, then `AEGIS_CREATOR_PRIVATE_KEY`, then `~/.purpleos-keys/creator_private_key.pem`. It prompts for an encrypted key's passphrase without echoing it. `--sign-and-verify` uses hyphens so the shell does not interpret `&` as a background operator. Outputs are written under `target/`.
+The command uses `CREATOR_KEY`, then `AEGIS_CREATOR_PRIVATE_KEY`, then `~/.purpleos-keys/creator_private_key.pem`, falling back to `<repo>/.purpleos-keys/creator_private_key.pem` and `<repo>/keys/creator_private_key.pem`. It probes encryption non-interactively (`-passin pass:`) so an encrypted key's passphrase is only prompted once without echoing it. `--sign-and-verify` uses hyphens so the shell does not interpret `&` as a background operator. Outputs are written under `target/`.
 
 Keep private keys and passphrases outside Git. The application staging script
 uses the same private directory by default. Set `AEGIS_KEY_DIR` or `CREATOR_KEY`
