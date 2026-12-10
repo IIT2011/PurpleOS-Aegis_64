@@ -42,6 +42,16 @@ static ARP_RX: AtomicU64 = AtomicU64::new(0);
 static ICMP_RX: AtomicU64 = AtomicU64::new(0);
 static UDP_RX: AtomicU64 = AtomicU64::new(0);
 static TCP_RX: AtomicU64 = AtomicU64::new(0);
+static LOOPBACK_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+pub fn loopback_packet_count() -> u64 {
+    LOOPBACK_PACKETS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_loopback_ip(ip: [u8; 4]) -> bool {
+    ip[0] == 127
+}
 
 pub fn get_stats() -> NetStats {
     NetStats {
@@ -417,11 +427,50 @@ pub fn ping(target_ip: [u8; 4]) -> Result<u64, &'static str> {
     let _ping_guard = PingGuard;
     let config = *NET_CONFIG.lock();
     let my_ip = config.ip;
+
+    // Native Loopback Interface (lo0: 127.0.0.0/8 or local own-IP)
+    if is_loopback_ip(target_ip) || (my_ip != [0; 4] && target_ip == my_ip) {
+        let start_ticks = crate::drivers::pit::get_ticks();
+        let src_ip = if is_loopback_ip(target_ip) { target_ip } else { my_ip };
+        let mut icmp_pkt = [0u8; 16];
+        icmp_pkt[0] = 8; // Echo Request
+        icmp_pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        icmp_pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
+        icmp_pkt[8..16].copy_from_slice(b"AEGIS64!");
+        let cksum = ipv4::compute_checksum(&icmp_pkt);
+        icmp_pkt[2..4].copy_from_slice(&cksum.to_be_bytes());
+
+        let mut ip_pkt = [0u8; 36];
+        ip_pkt[0] = 0x45;
+        ip_pkt[2..4].copy_from_slice(&36u16.to_be_bytes());
+        ip_pkt[8] = 64;
+        ip_pkt[9] = 1; // ICMP
+        ip_pkt[12..16].copy_from_slice(&src_ip);
+        ip_pkt[16..20].copy_from_slice(&target_ip);
+        let ip_cksum = ipv4::compute_checksum(&ip_pkt[..20]);
+        ip_pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+        ip_pkt[20..36].copy_from_slice(&icmp_pkt);
+
+        if ipv4::compute_checksum(&ip_pkt[..20]) != 0 || ipv4::compute_checksum(&ip_pkt[20..36]) != 0 {
+            return Err("Loopback packet checksum verification failed");
+        }
+        TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        TX_BYTES.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+        RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        RX_BYTES.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+        ICMP_RX.fetch_add(1, Ordering::Relaxed);
+        LOOPBACK_PACKETS.fetch_add(1, Ordering::Relaxed);
+        let elapsed_ms = crate::drivers::pit::ticks_to_millis(
+            crate::drivers::pit::get_ticks().saturating_sub(start_ticks),
+        );
+        return Ok(elapsed_ms);
+    }
+
     if my_ip == [0; 4] {
         return Err("Configure an IPv4 address before sending packets");
     }
-    if !unicast(target_ip) || target_ip == my_ip {
-        return Err("Loopback routing is not implemented");
+    if !unicast(target_ip) {
+        return Err("Destination IPv4 address is not unicast");
     }
 
     let my_mac = match get_my_mac() {

@@ -212,6 +212,11 @@ AegisShell 2.5 provides a complete terminal environment combining the ergonomics
 | — | `arp` | `show arp` | Displays kernel dynamic ARP table entries |
 | — | `ping <ip>` | `ping to <ip>` | Transmits ICMP Echo packets through pure Rust network stack |
 | — | `posix [status\|test]` | `show posix` | Displays POSIX subsystem status & runs 8-test validation suite |
+| — | `memdiag` | — | Displays heap pressure, peak allocation, fragmentation, and PMM stats |
+| — | `kevents` | — | Displays live kernel event ring (`SEC_AUDIT`, `FS_WRITE`, `FS_DELETE`, etc.) |
+| — | `secaudit` | — | Displays security audit event ring (`CAP_DROP`, `CAP_DENIED`) |
+| — | `syshealth` | — | Displays boot phase timing, active tasks, network/security health report |
+| — | `ipcstat` | — | Displays active IPC channels, queued messages, and active POSIX pipes |
 | — | `reboot` / `restart` | `restart system` | Reboots machine via 8042 keyboard controller |
 
 ---

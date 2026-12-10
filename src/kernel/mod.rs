@@ -9,6 +9,8 @@ pub mod cmddb;
 pub mod cpu_power;
 pub mod desktop_services;
 pub mod desktop_lock;
+pub mod events;
+pub mod health;
 pub mod ipc;
 pub mod ksym;
 pub mod pathdb;

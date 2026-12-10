@@ -42,7 +42,7 @@ use crate::sync::Spinlock;
  * 1. NATIVE SYSTEM CALL NUMBERS (PurpleOS Custom Native ABI: 0x1000 - 0x10AF)
  * ========================================================================= */
 pub const SYS_PURPLE_BASE: u64 = 0x1000;
-pub const SYS_PURPLE_MAX: u64 = 0x10AF;
+pub const SYS_PURPLE_MAX: u64 = 0x10B4;
 
 // Category 1: Linear Framebuffer & 2D/3D GPU Acceleration (0x1000..0x101F)
 pub const SYS_PURPLE_FB_GET_INFO: u64 = 0x1000;
@@ -132,6 +132,22 @@ pub const SYS_PURPLE_TASK_LIST: u64 = 0x10A3;
 pub const SYS_PURPLE_SEC_CAP_DROP: u64 = 0x10A4;
 pub const SYS_PURPLE_SEC_CAP_GET: u64 = 0x10A5;
 
+// Category 11: Kernel Events, Security Audit, Health Watchdog & IPC Stats (0x10B0..0x10B4)
+pub const SYS_PURPLE_EVENT_POLL: u64 = 0x10B0;
+pub const SYS_PURPLE_EVENT_SUB: u64 = 0x10B1;
+pub const SYS_PURPLE_SEC_AUDIT_READ: u64 = 0x10B2;
+pub const SYS_PURPLE_HEALTH_CHECK: u64 = 0x10B3;
+pub const SYS_PURPLE_IPC_STATS: u64 = 0x10B4;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct PurpleIpcStats {
+    pub active_channels: u32,
+    pub queued_messages: u32,
+    pub active_pipes: u32,
+    pub reserved: u32,
+}
+
 /* =========================================================================
  * 2. NATIVE SANDBOX CAPABILITIES
  * ========================================================================= */
@@ -217,7 +233,7 @@ pub struct PurpleAudioCaps {
 
 pub const PURPLE_CHAN_MAX_MSG_LEN: usize = 256;
 pub const PURPLE_CHAN_QUEUE_CAP: usize = 16;
-pub const PURPLE_MAX_CHANNELS: usize = 32;
+pub const PURPLE_MAX_CHANNELS: usize = 16;
 pub const PURPLE_MAX_SHM_REGIONS: usize = 16;
 pub const PURPLE_SHM_MAX_PAGES: usize = 256;
 pub const ETH_MIN_FRAME_LEN: usize = 14;
@@ -444,40 +460,8 @@ impl PurpleChannel {
     }
 }
 
-static CHANNELS: Spinlock<[PurpleChannel; PURPLE_MAX_CHANNELS]> = Spinlock::new([
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-    PurpleChannel::empty(),
-]);
+static CHANNELS: Spinlock<[PurpleChannel; PURPLE_MAX_CHANNELS]> =
+    Spinlock::new([const { PurpleChannel::empty() }; PURPLE_MAX_CHANNELS]);
 
 // Network Telemetry
 static NET_STATS: Spinlock<PurpleNetStats> = Spinlock::new(PurpleNetStats {
@@ -510,13 +494,24 @@ fn current_task_id() -> u32 {
 
 fn current_task_has_cap(cap: u64) -> bool {
     let cpu_id = task::get_current_cpu();
-    let s = SCHED.lock();
-    let idx = match s.current[cpu_id] {
-        Some(idx) => idx,
-        None => return false,
+    let (allowed, tid) = {
+        let s = SCHED.lock();
+        let idx = match s.current[cpu_id] {
+            Some(idx) => idx,
+            None => return false,
+        };
+        let current = &s.tasks[idx];
+        ((current.cap_mask & cap) == cap, current.id)
     };
-    let current = &s.tasks[idx];
-    (current.cap_mask & cap) == cap
+    if !allowed {
+        crate::crypto::audit::record(
+            crate::crypto::audit::AuditKind::CapDenied,
+            tid,
+            cap,
+            "cap_denied",
+        );
+    }
+    allowed
 }
 
 pub fn safe_copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
@@ -2112,9 +2107,22 @@ pub fn dispatch_native_syscall(
 
         SYS_PURPLE_SEC_CAP_DROP => {
             let cpu_id = task::get_current_cpu();
-            let mut s = SCHED.lock();
-            if let Some(idx) = s.current[cpu_id] {
-                s.tasks[idx].cap_mask &= !a1;
+            let tid_opt = {
+                let mut s = SCHED.lock();
+                if let Some(idx) = s.current[cpu_id] {
+                    s.tasks[idx].cap_mask &= !a1;
+                    Some(s.tasks[idx].id)
+                } else {
+                    None
+                }
+            };
+            if let Some(tid) = tid_opt {
+                crate::crypto::audit::record(
+                    crate::crypto::audit::AuditKind::CapDrop,
+                    tid,
+                    a1,
+                    "cap_drop",
+                );
                 0
             } else {
                 -ESRCH
@@ -2128,6 +2136,109 @@ pub fn dispatch_native_syscall(
                 s.tasks[idx].cap_mask as i64
             } else {
                 -ESRCH
+            }
+        }
+
+        SYS_PURPLE_EVENT_POLL => {
+            // a1 = last_seq, a2 = user_ptr to [KernelEvent; max], a3 = max_count
+            if a2 == 0 || a3 == 0 {
+                return -EINVAL;
+            }
+            let max_count = (a3 as usize).min(32);
+            let tid = task::get_current_task_id();
+            let mask = crate::kernel::events::mask_for(tid);
+            let mut kbuf = [crate::kernel::events::KernelEvent::EMPTY; 32];
+            let count = crate::kernel::events::poll_since(a1, mask, &mut kbuf[..max_count]);
+            if count > 0 {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        kbuf.as_ptr() as *const u8,
+                        count * core::mem::size_of::<crate::kernel::events::KernelEvent>(),
+                    )
+                };
+                if let Err(e) = safe_copy_to_user(bytes, a2) {
+                    return e;
+                }
+            }
+            count as i64
+        }
+
+        SYS_PURPLE_EVENT_SUB => {
+            let tid = task::get_current_task_id();
+            crate::kernel::events::subscribe(tid, a1 as u32);
+            0
+        }
+
+        SYS_PURPLE_SEC_AUDIT_READ => {
+            // a1 = user_ptr to [AuditEntry; max], a2 = max_count
+            if a1 == 0 || a2 == 0 {
+                return -EINVAL;
+            }
+            let max_count = (a2 as usize).min(32);
+            let mut kbuf = [crate::crypto::audit::AuditEntry::EMPTY; 32];
+            let count = crate::crypto::audit::read_recent(&mut kbuf[..max_count]);
+            if count > 0 {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        kbuf.as_ptr() as *const u8,
+                        count * core::mem::size_of::<crate::crypto::audit::AuditEntry>(),
+                    )
+                };
+                if let Err(e) = safe_copy_to_user(bytes, a1) {
+                    return e;
+                }
+            }
+            count as i64
+        }
+
+        SYS_PURPLE_HEALTH_CHECK => {
+            if a1 == 0 {
+                return -EINVAL;
+            }
+            let report = crate::kernel::health::collect_report();
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &report as *const _ as *const u8,
+                    core::mem::size_of::<crate::kernel::health::SystemHealthReport>(),
+                )
+            };
+            match safe_copy_to_user(bytes, a1) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        SYS_PURPLE_IPC_STATS => {
+            if a1 == 0 {
+                return -EINVAL;
+            }
+            let (active_channels, queued_messages) = {
+                let ch = CHANNELS.lock();
+                let mut active = 0u32;
+                let mut queued = 0u32;
+                for c in ch.iter() {
+                    if c.active {
+                        active += 1;
+                        queued += c.count as u32;
+                    }
+                }
+                (active, queued)
+            };
+            let stats = PurpleIpcStats {
+                active_channels,
+                queued_messages,
+                active_pipes: crate::kernel::ipc::active_pipe_count() as u32,
+                reserved: 0,
+            };
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &stats as *const _ as *const u8,
+                    core::mem::size_of::<PurpleIpcStats>(),
+                )
+            };
+            match safe_copy_to_user(bytes, a1) {
+                Ok(()) => 0,
+                Err(e) => e,
             }
         }
 
@@ -2406,6 +2517,113 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         passed += 1;
     } else {
         serial::println("[FAILED: Sandbox capability failure]");
+    }
+
+    // Test 11: Memory Pressure & Heap Fragmentation Diagnostics
+    total += 1;
+    serial::print("[NATIVE TEST 11/16] Heap Pressure & Fragmentation Diagnostics... ");
+    let hdiag = crate::mm::heap::diagnostics();
+    if hdiag.total_bytes > 0
+        && hdiag.peak_allocated_bytes >= hdiag.allocated_bytes
+        && hdiag.fragmentation_pct <= 100
+    {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 12: Unified Kernel Event & FS Watch Bus
+    total += 1;
+    serial::print("[NATIVE TEST 12/16] Kernel Event Bus & VFS Notifications... ");
+    let base_seq = crate::kernel::events::latest_seq();
+    let _ = dispatch_native_syscall(
+        SYS_PURPLE_EVENT_SUB,
+        crate::kernel::events::EVENT_ALL as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+    let _ = crate::fs::vfs::write("/tmp/.ev_test", b"ev");
+    let _ = crate::fs::vfs::delete("/tmp/.ev_test");
+    let mut evs = [crate::kernel::events::KernelEvent::EMPTY; 8];
+    let ev_n = dispatch_native_syscall(
+        SYS_PURPLE_EVENT_POLL,
+        base_seq,
+        &raw mut evs as u64,
+        8,
+        0,
+        0,
+        0,
+    );
+    let bad_ev = dispatch_native_syscall(SYS_PURPLE_EVENT_POLL, 0, 0, 0, 0, 0, 0);
+    if ev_n >= 2 && bad_ev == -EINVAL {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 13: Security Audit Ring Buffer
+    total += 1;
+    serial::print("[NATIVE TEST 13/16] Security Audit Ring & Invalid Arg Guard... ");
+    let mut audits = [crate::crypto::audit::AuditEntry::EMPTY; 8];
+    let aud_n = dispatch_native_syscall(
+        SYS_PURPLE_SEC_AUDIT_READ,
+        &raw mut audits as u64,
+        8,
+        0,
+        0,
+        0,
+        0,
+    );
+    let bad_aud = dispatch_native_syscall(SYS_PURPLE_SEC_AUDIT_READ, 0, 0, 0, 0, 0, 0);
+    if aud_n >= 1 && bad_aud == -EINVAL {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 14: Native Loopback Interface (127.0.0.1)
+    total += 1;
+    serial::print("[NATIVE TEST 14/16] Native Loopback Interface (127.0.0.1)... ");
+    let before_lo = crate::net::loopback_packet_count();
+    let ping_res = crate::net::ping([127, 0, 0, 1]);
+    let after_lo = crate::net::loopback_packet_count();
+    if ping_res.is_ok() && after_lo > before_lo {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 15: Subsystem Health Watchdog & Boot Timings
+    total += 1;
+    serial::print("[NATIVE TEST 15/16] System Health Watchdog & Null Guard... ");
+    let mut hrep = crate::kernel::health::SystemHealthReport::default();
+    let hres = dispatch_native_syscall(SYS_PURPLE_HEALTH_CHECK, &raw mut hrep as u64, 0, 0, 0, 0, 0);
+    let bad_h = dispatch_native_syscall(SYS_PURPLE_HEALTH_CHECK, 0, 0, 0, 0, 0, 0);
+    if hres == 0 && hrep.heap_total > 0 && bad_h == -EINVAL {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 16: IPC Diagnostics & Null Guard
+    total += 1;
+    serial::print("[NATIVE TEST 16/16] IPC Channel/Pipe Stats & Null Guard... ");
+    let mut ipc_st = PurpleIpcStats::default();
+    let ires = dispatch_native_syscall(SYS_PURPLE_IPC_STATS, &raw mut ipc_st as u64, 0, 0, 0, 0, 0);
+    let bad_i = dispatch_native_syscall(SYS_PURPLE_IPC_STATS, 0, 0, 0, 0, 0, 0);
+    if ires == 0 && bad_i == -EINVAL {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
     }
 
     serial::println("-------------------------------------------------------");
