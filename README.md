@@ -40,12 +40,14 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 ### Key Subsystems
 
 - **Pure Bare-Metal Rust:** Built entirely in Rust 2021 Edition for `x86_64-unknown-none` with custom memory allocators, interrupt service routines, and hardware drivers.
-- **Physical Memory Management (PMM):** Dual 128 KiB bitmap allocator managing 4 GiB of physical address space in 4 KiB frames with UEFI memory map parsing and reserved hardware regions.
-- **Virtual Memory Management (VMM):** 4-level paging (`PML4`, `PDPT`, `PD`, `PT`) supporting 2 MiB huge page splitting, canonical address validation, and strict $W \oplus X$ (Write XOR Execute) memory protection with supervisor `CR0.WP` enforcement.
-- **Symmetric Multiprocessing (SMP):** ACPI MADT topology discovery, real-mode AP trampoline bootstrap (`smp_trampoline.s`), INIT/SIPI inter-processor interrupts, and per-CPU runqueues, verified with 3, 4, and 5 QEMU vCPUs.
-- **Preemptive Multi-Core Scheduler (AegisSched_64):** four priority tiers (`IDLE`, `LOW`, `NORMAL`, `HIGH`), per-CPU task queues, time-slice quantums driven by 100 Hz Local APIC timer ticks, and hardware context switching.
-- **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. Manifest coverage is limited to the entries defined in `src/security/aegis_detect.rs`.
-- **Native Filesystem (PurpleFS v2):** GPT-backed volumes with 4096-byte blocks, directory entries, direct-block writes, and reads through singly indirect blocks. PurpleFS v3 is a design in progress and has no mount support.
+- **Physical Memory Management (PMM):** Dual 128 KiB bitmap allocator managing 4 GiB of physical address space in 4 KiB frames with UEFI memory map parsing, ACPI `SRAT` NUMA node awareness (`src/mm/numa.rs`), and lazy heap-backed `zram` RLE page compression (`src/mm/zram.rs`).
+- **Virtual Memory Management (VMM):** 4-level paging (`PML4`, `PDPT`, `PD`, `PT`) supporting 2 MiB huge pages (`map_huge_page_2m`), canonical address validation, and strict $W \oplus X$ (Write XOR Execute) memory protection with supervisor `CR0.WP` enforcement.
+- **Symmetric Multiprocessing (SMP):** ACPI MADT topology discovery, real-mode AP trampoline bootstrap (`smp_trampoline.s`), INIT/SIPI inter-processor interrupts, cache-affine work-stealing across online cores, and `hlt()` idle power management (`AegisShell::run` sleeps via `task::sleep(1)` when idle).
+- **Topology-Aware Multi-Core Scheduler (AegisSched_64 & `topology_sched`):** Four priority tiers (`IDLE`, `LOW`, `NORMAL`, `HIGH`), `CPUID.1AH` hybrid P-core/E-core and `CPUID.0BH` SMT/LLC topology discovery (`src/kernel/topology_sched.rs`), and live-swappable `sched-ext`-style policies (`Balanced`, `GamingLowLatency`, `ThroughputBatch`, `PowerSave`).
+- **Advanced Kernel Subsystems:** Lockless Read-Copy-Update (`src/sync/rcu.rs`), `io_uring`-style async SQ/CQ ring & registered DMA buffers (`src/kernel/io_ring.rs`), verified sandboxed in-kernel eBPF bytecode VM (`src/kernel/ebpf.rs`), VMX/SVM hypervisor & ACPI `DMAR` VT-d IOMMU isolation (`src/kernel/hypervisor.rs`, `src/drivers/iommu.rs`), cgroup/namespace container limits (`src/kernel/containers.rs`), and live kernel patching + watchdog + `kdump` panic snapshots (`src/kernel/livepatch.rs`).
+- **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. After boot verification passes, `src/main.rs` promotes PurpleFS to writable mode for persistent PIN enrollment and user preferences.
+- **UEFI Loader (`boot/uefi/main.rs`):** Verifies the signed kernel on PurpleFS and loads ELF segments at `0x101000`, with automatic high-memory staging and post-`ExitBootServices` relocation if Boot Services occupy `0x800000+`.
+- **Native Filesystem (PurpleFS v2):** GPT-backed volumes with 4096-byte blocks, directory entries, journaled durability, direct-block writes, and reads through singly indirect blocks. PurpleFS v3 is a design in progress and has no mount support.
 - **Fast Hardware Syscalls:** MSR-based `SYSCALL`/`SYSRET` handler (`EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`) with user pointer validation.
 
 ---
@@ -132,7 +134,12 @@ The native desktop includes four named workspaces, a searchable app menu, a
 running-app dock, notifications, clipboard history, Focus Mode, window
 overview, screenshot capture, and per-app workspace rules. Purple Settings
 controls appearance, wallpaper, dock pins, accessibility, display, audio,
-power, app permissions, and user preferences. The desktop visual presets are
+power, app permissions, and user preferences. **Purple Monitor** (`purple.monitor`,
+in `Apps Sources/purple-monitor`) provides a native Live Aero glass System Monitor
+& Task Manager launched from the Dock, featuring dynamic refresh-rate (`X` FPS)
+damped animations, 270-degree radial gauges, 60-sample scrolling sparklines,
+per-core P/E topology bars, searchable/sortable process management (Pause,
+Resume, End Task), and live `sched-ext` scheduler policy switching. The desktop visual presets are
 **Obsidian Minimal** and **Aurora Amethyst**, with lavender light and amethyst
 dark modes, cursor choices, optional compact clock/memory widgets, and reduced
 motion. Workspaces add small color accents to the selected wallpaper; Main
