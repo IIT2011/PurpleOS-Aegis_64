@@ -25,6 +25,7 @@ pub mod stream;
 pub mod aout;
 pub mod vout;
 pub mod player;
+pub mod playlist;
 pub mod hw_accel;
 
 pub use tick::VlcTick;

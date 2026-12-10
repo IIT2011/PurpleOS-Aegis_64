@@ -156,6 +156,7 @@ pub struct Gpu3dEngine {
     pub bcs_ring_phys: u64,
     pub bcs_ring_tail: usize,
     pub forcewake_acked: bool,
+    pub bcs_probe_verified: bool,
     pub is_ready: bool,
     pub submitted_batches: u64,
     amd_ring: Option<AmdRingRegisters>,
@@ -178,6 +179,7 @@ impl Gpu3dEngine {
             bcs_ring_phys: 0,
             bcs_ring_tail: 0,
             forcewake_acked: false,
+            bcs_probe_verified: false,
             is_ready: false,
             submitted_batches: 0,
             amd_ring: None,
@@ -383,6 +385,7 @@ pub fn init() {
     HARDWARE_3D_READY.store(false, Ordering::Release);
     let mut engine = GPU_3D.lock();
     engine.is_ready = false;
+    engine.bcs_probe_verified = false;
 
     // 1. Scan PCI for Intel HD / Iris Graphics ("igd", PCI Vendor 0x8086, Class 0x03)
     let mut intel_dev = None;
@@ -398,11 +401,14 @@ pub fn init() {
         engine.device_id = dev.device_id;
         let (forcewake_acked, ring_verified) = super::intel_gpu::init(&dev);
         engine.forcewake_acked = forcewake_acked;
-        engine.is_ready = ring_verified;
+        engine.bcs_probe_verified = ring_verified;
+        // `intel_gpu::init` only runs a one-shot diagnostic probe and tears
+        // down the temporary BCS0 ring; keep `is_ready` false until a
+        // persistent MMIO + ring context is bound for command submission.
+        engine.is_ready = false;
         if ring_verified {
-            HARDWARE_3D_READY.store(true, Ordering::Release);
             crate::drivers::serial::println(
-                "GPU 3D: Intel Gen12 BCS0 command queue verified online",
+                "GPU 3D: Intel Gen12 BCS0 probe verified; no persistent graphics queue, using software rendering",
             );
         } else {
             crate::drivers::serial::println(

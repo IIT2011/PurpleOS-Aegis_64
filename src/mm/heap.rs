@@ -198,20 +198,39 @@ unsafe impl GlobalAlloc for LockedHeap {
 #[global_allocator]
 pub static GLOBAL_ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// Initializes 2 MiB Kernel Dynamic Heap from Physical Frame Allocator
+/// Initializes 8 MiB Kernel Dynamic Heap (with 2 MiB fallback) from PMM
 pub fn init() {
-    // Allocate 512 contiguous 4 KiB frames (2 MiB heap pool)
-    if let Some(heap_phys) = crate::mm::pmm::alloc_frames(512) {
-        let heap_size = 512 * 4096;
+    let (frames, label) = if let Some(phys) = crate::mm::pmm::alloc_frames(2048) {
+        (Some((phys, 2048)), "8 MiB")
+    } else if let Some(phys) = crate::mm::pmm::alloc_frames(512) {
+        (Some((phys, 512)), "2 MiB")
+    } else {
+        (None, "0 MiB")
+    };
+    if let Some((heap_phys, count)) = frames {
+        let heap_size = count * 4096;
         unsafe {
             GLOBAL_ALLOCATOR.lock().init(heap_phys as usize, heap_size);
         }
-        crate::drivers::serial::print("Heap: Initialized 2 MiB Kernel Dynamic Heap at 0x");
+        crate::drivers::serial::print("Heap: Initialized ");
+        crate::drivers::serial::print(label);
+        crate::drivers::serial::print(" Kernel Dynamic Heap at 0x");
         crate::drivers::serial::print_hex(heap_phys as u64);
         crate::drivers::serial::println(" (Address-Ordered Free-List with Coalescing)");
     } else {
         crate::drivers::serial::println("Heap: FAILED to allocate frames for dynamic heap!");
     }
+}
+
+pub fn free_block_count() -> usize {
+    let h = GLOBAL_ALLOCATOR.lock();
+    let mut count = 0usize;
+    let mut curr = h.head;
+    while !curr.is_null() && count < 65536 {
+        count += 1;
+        curr = unsafe { (*curr).next };
+    }
+    count
 }
 
 pub fn get_status() -> (usize, usize) {

@@ -117,10 +117,8 @@ The icon and font sources used by the shell are listed in
   disk; the last visual QEMU inspection used a read-only image and confirmed
   session-only status.
 - Expand QEMU interaction coverage for all appearance and accessibility
-  controls, all workspace transitions, dock/app-menu navigation, and window
-  focus styling at multiple framebuffer sizes.
-- Consider a durable recently-used-app history if product behavior should
-  include closed apps; the current menu intentionally reflects running apps.
+  controls, dock/app-menu navigation, Global Application Bar dropdowns, and
+  window focus/animation styling at multiple framebuffer sizes.
 - Validate contrast and cursor sizing on physical displays and additional
   resolutions. Current visual inspection was on a 1280x800 QEMU framebuffer.
 - Hardware 3D acceleration is separate work; the current desktop renderer is

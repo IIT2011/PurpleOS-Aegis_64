@@ -14,14 +14,24 @@
 use crate::drivers::block_dev::BlockDevice;
 use crate::sync::Spinlock;
 
-pub const MAX_TMPFS_FILES: usize = 8;
+pub const MAX_TMPFS_FILES: usize = 32;
 pub const MAX_TMPFS_SIZE: usize = 4096;
 
+#[derive(Clone, Copy)]
 struct TmpEntry {
     name: [u8; 32],
     data: [u8; MAX_TMPFS_SIZE],
     len: usize,
     in_use: bool,
+}
+
+impl TmpEntry {
+    const EMPTY: Self = Self {
+        name: [0; 32],
+        data: [0; MAX_TMPFS_SIZE],
+        len: 0,
+        in_use: false,
+    };
 }
 
 struct TmpFs {
@@ -31,56 +41,7 @@ struct TmpFs {
 impl TmpFs {
     const fn new() -> Self {
         Self {
-            entries: [
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-                TmpEntry {
-                    name: [0; 32],
-                    data: [0; MAX_TMPFS_SIZE],
-                    len: 0,
-                    in_use: false,
-                },
-            ],
+            entries: [TmpEntry::EMPTY; MAX_TMPFS_FILES],
         }
     }
 }
@@ -434,9 +395,13 @@ pub fn file_size(path: &str) -> Result<usize, &'static str> {
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::DevFs => {
-            if sub == "null" || sub == "zero" || sub == "console" {
+            if sub == "null" || sub == "zero" || sub == "console" || sub == "full" || sub == "urandom" || sub == "random" {
                 Ok(0)
-            } else if sub == "compositor" {
+            } else if sub == "kmsg" {
+                Ok(crate::drivers::serial::kmsg_len())
+            } else if sub == "rtc0" {
+                Ok(24)
+            } else if sub == "compositor" || sub == "storage" {
                 Ok(256)
             } else if sub == "fb0" {
                 let v = crate::drivers::video::VIDEO.lock();
@@ -460,7 +425,7 @@ pub fn file_size(path: &str) -> Result<usize, &'static str> {
             }
         }
         VfsMountType::ProcFs => {
-            let mut buf = [0u8; 1024];
+            let mut buf = [0u8; 2048];
             read_procfs(sub, &mut buf)
         }
         VfsMountType::TmpFs => {
@@ -519,9 +484,15 @@ pub fn read_at(path: &str, offset: usize, buf: &mut [u8]) -> Result<usize, &'sta
     }
     let (mount, sub) = classify_path(path);
     match mount {
-        VfsMountType::DevFs => read_devfs(sub, buf),
+        VfsMountType::DevFs => {
+            if sub == "kmsg" {
+                Ok(crate::drivers::serial::read_kmsg(offset, buf))
+            } else {
+                read_devfs(sub, buf)
+            }
+        }
         VfsMountType::ProcFs => {
-            let mut scratch = [0u8; 1024];
+            let mut scratch = [0u8; 2048];
             let total = read_procfs(sub, &mut scratch)?;
             if offset >= total {
                 return Ok(0);
@@ -645,6 +616,112 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Truncate or zero-extend a regular file on TmpFS or PurpleFS.
+pub fn truncate(path: &str, new_len: usize) -> Result<(), &'static str> {
+    check_path_access(path, 2)?;
+    let (mount, sub) = classify_path(path);
+    match mount {
+        VfsMountType::TmpFs => {
+            if new_len > MAX_TMPFS_SIZE {
+                return Err("File too large for /tmp (max 4KB)");
+            }
+            let mut tmp = TMPFS.lock();
+            for entry in tmp.entries.iter_mut() {
+                if entry.in_use {
+                    let name_len = entry
+                        .name
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.name.len());
+                    if let Ok(n) = core::str::from_utf8(&entry.name[..name_len]) {
+                        if n == sub {
+                            if new_len > entry.len {
+                                entry.data[entry.len..new_len].fill(0);
+                            } else if new_len < entry.len {
+                                entry.data[new_len..entry.len].fill(0);
+                            }
+                            entry.len = new_len;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err("File not found in /tmp")
+        }
+        VfsMountType::RootPurpleFs => {
+            if !crate::kernel::storage::is_read_write() {
+                return Err("Filesystem is mounted read-only");
+            }
+            let cur_size = file_size(path)?;
+            if new_len == 0 {
+                return write(path, &[]).map(|_| ());
+            }
+            if new_len <= cur_size {
+                let mut buf = alloc::vec![0u8; new_len];
+                let _ = read_at(path, 0, &mut buf)?;
+                write(path, &buf).map(|_| ())
+            } else {
+                let mut zeros = [0u8; 512];
+                let mut pos = cur_size;
+                while pos < new_len {
+                    let chunk = (new_len - pos).min(zeros.len());
+                    zeros[..chunk].fill(0);
+                    write_at(path, pos, &zeros[..chunk])?;
+                    pos += chunk;
+                }
+                Ok(())
+            }
+        }
+        _ => Err("Truncate not supported on virtual filesystem"),
+    }
+}
+
+/// Rename a file within TmpFS or PurpleFS.
+pub fn rename_node(src: &str, dst: &str) -> Result<(), &'static str> {
+    check_path_access(src, 6)?;
+    check_path_access(dst, 2)?;
+    let (src_mount, src_name) = classify_path(src);
+    let (dst_mount, dst_name) = classify_path(dst);
+    match (src_mount, dst_mount) {
+        (VfsMountType::TmpFs, VfsMountType::TmpFs) => {
+            if dst_name.is_empty() || dst_name.len() >= 64 {
+                return Err("Invalid filename for /tmp");
+            }
+            let mut tmp = TMPFS.lock();
+            let mut src_idx = None;
+            let mut dst_idx = None;
+            for (idx, entry) in tmp.entries.iter().enumerate() {
+                if entry.in_use {
+                    let name_len = entry
+                        .name
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.name.len());
+                    if let Ok(n) = core::str::from_utf8(&entry.name[..name_len]) {
+                        if n == src_name {
+                            src_idx = Some(idx);
+                        } else if n == dst_name {
+                            dst_idx = Some(idx);
+                        }
+                    }
+                }
+            }
+            let s_idx = src_idx.ok_or("Source not found in /tmp")?;
+            if let Some(d_idx) = dst_idx {
+                tmp.entries[d_idx].in_use = false;
+                tmp.entries[d_idx].name.fill(0);
+                tmp.entries[d_idx].data.fill(0);
+                tmp.entries[d_idx].len = 0;
+            }
+            tmp.entries[s_idx].name.fill(0);
+            tmp.entries[s_idx].name[..dst_name.len()].copy_from_slice(dst_name.as_bytes());
+            Ok(())
+        }
+        (VfsMountType::RootPurpleFs, VfsMountType::RootPurpleFs) => move_file(src, dst),
+        _ => Err("Cross-filesystem rename not supported"),
+    }
+}
+
 /// Copy a regular PurpleFS file after applying the same identity checks as
 /// ordinary VFS reads/writes. The copied inode belongs to the active user.
 pub fn copy_file(src: &str, dst: &str) -> Result<usize, &'static str> {
@@ -722,10 +799,37 @@ fn write_storage_node(_path: &str, _content: &[u8]) -> Result<usize, &'static st
 
 fn read_devfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
     match name {
-        "null" => Ok(0),
+        "null" | "full" => Ok(0),
         "zero" => {
             buf.fill(0);
             Ok(buf.len())
+        }
+        "urandom" | "random" => {
+            crate::crypto::fill_random(buf);
+            Ok(buf.len())
+        }
+        "kmsg" => Ok(crate::drivers::serial::read_kmsg(0, buf)),
+        "rtc0" => {
+            let t = crate::drivers::rtc::get_time();
+            let mut tmp = [0u8; 32];
+            let mut pos = 0usize;
+            let mut push = |s: &[u8]| {
+                let n = s.len().min(tmp.len() - pos);
+                tmp[pos..pos + n].copy_from_slice(&s[..n]);
+                pos += n;
+            };
+            let mut num = [0u8; 8];
+            let n = format_u64(t.year as u64, &mut num);
+            push(&num[..n]);
+            push(b"-");
+            push(&[b'0' + (t.month / 10) % 10, b'0' + t.month % 10, b'-']);
+            push(&[b'0' + (t.day / 10) % 10, b'0' + t.day % 10, b' ']);
+            push(&[b'0' + (t.hour / 10) % 10, b'0' + t.hour % 10, b':']);
+            push(&[b'0' + (t.minute / 10) % 10, b'0' + t.minute % 10, b':']);
+            push(&[b'0' + (t.second / 10) % 10, b'0' + t.second % 10, b'\n']);
+            let len = pos.min(buf.len());
+            buf[..len].copy_from_slice(&tmp[..len]);
+            Ok(len)
         }
         "console" => Ok(0),
         "compositor" => {
@@ -820,7 +924,8 @@ fn read_devfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
 fn write_devfs(name: &str, content: &[u8]) -> Result<usize, &'static str> {
     match name {
         "null" | "zero" => Ok(content.len()),
-        "console" => {
+        "full" => Err("No space left on device"),
+        "console" | "kmsg" => {
             if let Ok(s) = core::str::from_utf8(content) {
                 crate::drivers::serial::print(s);
             }
@@ -904,6 +1009,133 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
                 write_str(s);
             }
             write_str("\n");
+            Ok(written)
+        }
+        "mounts" => {
+            write_str("purplefs / purplefs rw 0 0\n");
+            write_str("devfs /dev devfs rw 0 0\n");
+            write_str("procfs /proc procfs ro 0 0\n");
+            write_str("tmpfs /tmp tmpfs rw 0 0\n");
+            crate::drivers::block_dev::for_each_dev(|_idx, canon, _dev| {
+                write_str("blkdev ");
+                write_str(canon);
+                write_str(" raw ro 0 0\n");
+            });
+            Ok(written)
+        }
+        "filesystems" => {
+            write_str("purplefs_v2\npurplefs_v3\nfat32\next2\niso9660\ntmpfs\nprocfs\ndevfs\n");
+            Ok(written)
+        }
+        "partitions" => {
+            write_str("major minor  #blocks  name\n");
+            crate::drivers::block_dev::for_each_dev(|idx, canon, dev| {
+                let mut nb = [0u8; 20];
+                let il = format_u64(idx as u64, &mut nb);
+                if let Ok(s) = core::str::from_utf8(&nb[..il]) {
+                    write_str("  8     ");
+                    write_str(s);
+                    write_str("    ");
+                }
+                let kb = dev.total_blocks().saturating_mul(dev.block_size() as u64) / 1024;
+                let kl = format_u64(kb, &mut nb);
+                if let Ok(s) = core::str::from_utf8(&nb[..kl]) {
+                    write_str(s);
+                    write_str("  ");
+                }
+                write_str(canon);
+                write_str("\n");
+            });
+            Ok(written)
+        }
+        "heap" => {
+            let (alloc_b, total_b) = crate::mm::heap::get_status();
+            let blocks = crate::mm::heap::free_block_count();
+            let mut nb = [0u8; 20];
+            write_str("HeapTotal: ");
+            let l = format_u64(total_b as u64, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nHeapUsed:  ");
+            let l = format_u64(alloc_b as u64, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nFreeNodes: ");
+            let l = format_u64(blocks as u64, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\n");
+            Ok(written)
+        }
+        "gpu3d" => {
+            let st = crate::drivers::gpu3d::get_stats();
+            let mut nb = [0u8; 20];
+            write_str("Engine: Aegis3D Q16.16 Pipeline\nFrames: ");
+            let l = format_u64(st.frames_rendered, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nDraws:  ");
+            let l = format_u64(st.draw_calls, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nTris:   ");
+            let l = format_u64(st.tris_rasterized, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nPixels: ");
+            let l = format_u64(st.pixels_shaded, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\n");
+            Ok(written)
+        }
+        "battery" => {
+            let st = crate::drivers::battery::status();
+            write_str(if crate::drivers::battery::ec_present() { "EC: present\n" } else { "EC: absent\n" });
+            write_str(if st.ac_online { "AC: online\n" } else { "AC: offline\n" });
+            write_str(if st.present { "Battery: present\n" } else { "Battery: absent\n" });
+            Ok(written)
+        }
+        "stat" => {
+            let ticks = crate::drivers::pit::get_ticks();
+            let cpus = crate::kernel::smp::get_online_count();
+            let mut nb = [0u8; 20];
+            write_str("cpus ");
+            let l = format_u64(cpus as u64, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nticks ");
+            let l = format_u64(ticks, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\n");
+            Ok(written)
+        }
+        "net" => {
+            let cfg = *crate::net::NET_CONFIG.lock();
+            let mut nb = [0u8; 16];
+            let mut write_ip = |label: &str, ip: [u8; 4]| {
+                write_str(label);
+                for (i, &b) in ip.iter().enumerate() {
+                    if i > 0 { write_str("."); }
+                    let l = format_u64(b as u64, &mut nb);
+                    if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+                }
+                write_str("\n");
+            };
+            write_ip("IP:      ", cfg.ip);
+            write_ip("Subnet:  ", cfg.subnet);
+            write_ip("Gateway: ", cfg.gateway);
+            if let Some(dns) = cfg.dns { write_ip("DNS:     ", dns); }
+            Ok(written)
+        }
+        "pci" => {
+            let mut hb = [0u8; 16];
+            crate::drivers::pci::for_each_device(|dev| {
+                let lv = format_hex(dev.vendor_id as u64, &mut hb);
+                for _ in lv..4 { write_str("0"); }
+                if let Ok(s) = core::str::from_utf8(&hb[..lv]) { write_str(s); }
+                write_str(":");
+                let ld = format_hex(dev.device_id as u64, &mut hb);
+                for _ in ld..4 { write_str("0"); }
+                if let Ok(s) = core::str::from_utf8(&hb[..ld]) { write_str(s); }
+                write_str(" ");
+                write_str(dev.vendor_name());
+                write_str(" ");
+                write_str(dev.model_name());
+                write_str("\n");
+            });
             Ok(written)
         }
         "tasks" => {
@@ -1036,7 +1268,7 @@ fn write_tmpfs(
         }
     }
 
-    let idx = slot.ok_or("TmpFS full (maximum 8 files)")?;
+    let idx = slot.ok_or("TmpFS full (maximum 32 files)")?;
     let entry = &mut tmp.entries[idx];
     let start = offset.unwrap_or(entry.len);
     if redirect && content.len() > MAX_TMPFS_SIZE - start {
@@ -1074,7 +1306,12 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
         VfsMountType::DevFs => {
             cb("null", 0, false);
             cb("zero", 0, false);
+            cb("full", 0, false);
+            cb("urandom", 0, false);
+            cb("random", 0, false);
             cb("console", 0, false);
+            cb("kmsg", crate::drivers::serial::kmsg_len(), false);
+            cb("rtc0", 24, false);
             cb("compositor", 256, false);
             if let Some((_width, height, pitch, bits_per_pixel, _address)) =
                 crate::drivers::video::get_fb_info()
@@ -1098,6 +1335,15 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
             cb("uptime", 32, false);
             cb("cpuinfo", 64, false);
             cb("tasks", 256, false);
+            cb("mounts", 160, false);
+            cb("filesystems", 80, false);
+            cb("partitions", 128, false);
+            cb("heap", 96, false);
+            cb("gpu3d", 128, false);
+            cb("battery", 64, false);
+            cb("stat", 64, false);
+            cb("net", 128, false);
+            cb("pci", 512, false);
             Ok(())
         }
         VfsMountType::TmpFs => {

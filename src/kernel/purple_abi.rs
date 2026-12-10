@@ -584,7 +584,7 @@ pub fn dispatch_native_syscall(
     a3: u64,
     a4: u64,
     a5: u64,
-    _a6: u64,
+    a6: u64,
 ) -> i64 {
     match sys_no {
         /* =====================================================================
@@ -804,78 +804,224 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_GPU_SUBMIT_3D => {
-            if !current_task_has_cap(PURPLE_CAP_DIRECT_GPU) {
-                return -EPERM;
-            }
-            let mut gpu_3d = crate::drivers::gpu_accel::GPU_3D.lock();
-            if !gpu_3d.is_ready {
-                return -ENODEV;
-            }
-            match a1 {
-                // Opcode 1: Intel draw triangles (a2 = vertex_count, a3 = start_vertex)
-                1 => {
-                    let (Ok(count), Ok(start)) = (u32::try_from(a2), u32::try_from(a3)) else {
-                        return -EINVAL;
-                    };
-                    if count == 0 || start.checked_add(count).is_none() {
-                        return -EINVAL;
-                    }
-                    gpu_3d
-                        .intel_submit_draw_triangles(count, start)
-                        .err()
-                        .unwrap_or(0)
+            if a1 >= 0x10 {
+                let allowed = !is_caller_user()
+                    || current_task_has_cap(PURPLE_CAP_DIRECT_GPU)
+                    || crate::kernel::task::current_native().is_some();
+                if !allowed {
+                    return -EPERM;
                 }
-                // Opcode 2: AMD sequential vertices (a2 = vertex_count).
-                2 => {
-                    let Ok(count) = u32::try_from(a2) else {
-                        return -EINVAL;
-                    };
-                    if count == 0 {
-                        return -EINVAL;
-                    }
-                    gpu_3d.amd_submit_pm4_draw(count).err().unwrap_or(0)
-                }
-                // Opcode 3: NVIDIA Pushbuffer draw (a2 = vertex_count)
-                3 => match gpu_3d.nvgd_submit_pushbuffer_draw(a2 as u32) {
-                    Ok(()) => 0,
-                    Err(_) => -EINVAL,
-                },
-                // Opcode 4: Raw DWORD batch buffer stream (a2 = user_ptr, a3 = dword_count)
-                4 => {
-                    if gpu_3d.gpu_type != crate::drivers::gpu_accel::AccelGpuType::Nvgd {
-                        return -EOPNOTSUPP;
-                    }
-                    let count = a3 as usize;
-                    if count == 0 || count > 1024 {
-                        return -EINVAL;
-                    }
-                    let mut batch = [0u32; 256];
-                    let mut offset = 0usize;
-                    while offset < count {
-                        let chunk = (count - offset).min(batch.len());
-                        let user_src = match a2.checked_add((offset * 4) as u64) {
-                            Some(addr) => addr,
-                            None => return -EOVERFLOW,
-                        };
-                        let slice = unsafe {
+                match a1 {
+                    // Opcode 0x10: Render Aegis3D scene into user-provided ARGB8888 buffer (a2 = *RenderSceneParams)
+                    0x10 => {
+                        let mut params = crate::drivers::gpu3d::RenderSceneParams::default();
+                        let p_slice = unsafe {
                             core::slice::from_raw_parts_mut(
-                                batch.as_mut_ptr() as *mut u8,
-                                chunk * 4,
+                                &mut params as *mut crate::drivers::gpu3d::RenderSceneParams
+                                    as *mut u8,
+                                core::mem::size_of::<crate::drivers::gpu3d::RenderSceneParams>(),
                             )
                         };
-                        if let Err(e) = safe_copy_from_user(user_src, slice) {
+                        if let Err(e) = safe_copy_from_user(a2, p_slice) {
                             return e;
                         }
-                        for i in 0..chunk {
-                            unsafe { gpu_3d.write_dword(batch[i]) };
+                        if !(32..=800).contains(&params.width)
+                            || !(32..=600).contains(&params.height)
+                        {
+                            return -EINVAL;
                         }
-                        offset += chunk;
+                        let byte_len = (params.width as usize) * (params.height as usize) * 4;
+                        if is_caller_user() {
+                            if let Err(e) = uaccess::validate_user_range(params.target_ptr, byte_len, true) {
+                                return e;
+                            }
+                        } else if params.target_ptr == 0 {
+                            return -EFAULT;
+                        }
+                        let copy_res = crate::drivers::gpu3d::with_rendered_scene(&params, |pixels| {
+                            let bytes = unsafe {
+                                core::slice::from_raw_parts(pixels.as_ptr() as *const u8, byte_len)
+                            };
+                            safe_copy_to_user(bytes, params.target_ptr)
+                        });
+                        match copy_res {
+                            Ok(()) => {
+                                crate::drivers::gpu_accel::GPU_3D.lock().submitted_batches += 1;
+                                0
+                            }
+                            Err(e) => e,
+                        }
                     }
-                    gpu_3d.ring_doorbell();
-                    gpu_3d.submitted_batches += 1;
-                    0
+                    // Opcode 0x11: Query Aegis3D pipeline telemetry (a2 = *mut Purple3dStats)
+                    0x11 => {
+                        let stats = crate::drivers::gpu3d::get_stats();
+                        let slice = unsafe {
+                            core::slice::from_raw_parts(
+                                &stats as *const crate::drivers::gpu3d::Purple3dStats as *const u8,
+                                core::mem::size_of::<crate::drivers::gpu3d::Purple3dStats>(),
+                            )
+                        };
+                        match safe_copy_to_user(slice, a2) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    // Opcode 0x12: Custom user Vertex3D + u16 index mesh render
+                    0x12 => {
+                        let mut params = crate::drivers::gpu3d::RenderSceneParams::default();
+                        let p_slice = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                &mut params as *mut crate::drivers::gpu3d::RenderSceneParams
+                                    as *mut u8,
+                                core::mem::size_of::<crate::drivers::gpu3d::RenderSceneParams>(),
+                            )
+                        };
+                        if let Err(e) = safe_copy_from_user(a2, p_slice) {
+                            return e;
+                        }
+                        if !(32..=800).contains(&params.width)
+                            || !(32..=600).contains(&params.height)
+                            || !(3..=4096).contains(&a4)
+                            || !(3..=12288).contains(&a6)
+                            || a6 % 3 != 0
+                        {
+                            return -EINVAL;
+                        }
+                        let byte_len = (params.width as usize) * (params.height as usize) * 4;
+                        if is_caller_user() {
+                            if let Err(e) = uaccess::validate_user_range(params.target_ptr, byte_len, true) {
+                                return e;
+                            }
+                        } else if params.target_ptr == 0 {
+                            return -EFAULT;
+                        }
+                        let mut verts = alloc::vec![
+                            crate::drivers::gpu3d::Vertex3D::new(
+                                crate::drivers::gpu3d::Vec3::ZERO,
+                                crate::drivers::gpu3d::Vec3::ZERO,
+                                0,
+                                0,
+                                0,
+                            );
+                            a4 as usize
+                        ];
+                        let v_bytes = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                verts.as_mut_ptr() as *mut u8,
+                                verts.len() * core::mem::size_of::<crate::drivers::gpu3d::Vertex3D>(),
+                            )
+                        };
+                        if let Err(e) = safe_copy_from_user(a3, v_bytes) {
+                            return e;
+                        }
+                        let mut indices = alloc::vec![0u16; a6 as usize];
+                        let i_bytes = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                indices.as_mut_ptr() as *mut u8,
+                                indices.len() * core::mem::size_of::<u16>(),
+                            )
+                        };
+                        if let Err(e) = safe_copy_from_user(a5, i_bytes) {
+                            return e;
+                        }
+                        let copy_res = crate::drivers::gpu3d::with_rendered_custom(
+                            &params,
+                            &verts,
+                            &indices,
+                            |pixels| {
+                                let bytes = unsafe {
+                                    core::slice::from_raw_parts(
+                                        pixels.as_ptr() as *const u8,
+                                        byte_len,
+                                    )
+                                };
+                                safe_copy_to_user(bytes, params.target_ptr)
+                            },
+                        );
+                        match copy_res {
+                            Ok(()) => {
+                                crate::drivers::gpu_accel::GPU_3D.lock().submitted_batches += 1;
+                                0
+                            }
+                            Err(e) => e,
+                        }
+                    }
+                    _ => -EINVAL,
                 }
-                _ => -EINVAL,
+            } else {
+                if !current_task_has_cap(PURPLE_CAP_DIRECT_GPU) {
+                    return -EPERM;
+                }
+                let mut gpu_3d = crate::drivers::gpu_accel::GPU_3D.lock();
+                if !gpu_3d.is_ready {
+                    return -ENODEV;
+                }
+                match a1 {
+                    // Opcode 1: Intel draw triangles (a2 = vertex_count, a3 = start_vertex)
+                    1 => {
+                        let (Ok(count), Ok(start)) = (u32::try_from(a2), u32::try_from(a3)) else {
+                            return -EINVAL;
+                        };
+                        if count == 0 || start.checked_add(count).is_none() {
+                            return -EINVAL;
+                        }
+                        gpu_3d
+                            .intel_submit_draw_triangles(count, start)
+                            .err()
+                            .unwrap_or(0)
+                    }
+                    // Opcode 2: AMD sequential vertices (a2 = vertex_count).
+                    2 => {
+                        let Ok(count) = u32::try_from(a2) else {
+                            return -EINVAL;
+                        };
+                        if count == 0 {
+                            return -EINVAL;
+                        }
+                        gpu_3d.amd_submit_pm4_draw(count).err().unwrap_or(0)
+                    }
+                    // Opcode 3: NVIDIA Pushbuffer draw (a2 = vertex_count)
+                    3 => match gpu_3d.nvgd_submit_pushbuffer_draw(a2 as u32) {
+                        Ok(()) => 0,
+                        Err(_) => -EINVAL,
+                    },
+                    // Opcode 4: Raw DWORD batch buffer stream (a2 = user_ptr, a3 = dword_count)
+                    4 => {
+                        if gpu_3d.gpu_type != crate::drivers::gpu_accel::AccelGpuType::Nvgd {
+                            return -EOPNOTSUPP;
+                        }
+                        let count = a3 as usize;
+                        if count == 0 || count > 1024 {
+                            return -EINVAL;
+                        }
+                        let mut batch = [0u32; 256];
+                        let mut offset = 0usize;
+                        while offset < count {
+                            let chunk = (count - offset).min(batch.len());
+                            let user_src = match a2.checked_add((offset * 4) as u64) {
+                                Some(addr) => addr,
+                                None => return -EOVERFLOW,
+                            };
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    batch.as_mut_ptr() as *mut u8,
+                                    chunk * 4,
+                                )
+                            };
+                            if let Err(e) = safe_copy_from_user(user_src, slice) {
+                                return e;
+                            }
+                            for i in 0..chunk {
+                                unsafe { gpu_3d.write_dword(batch[i]) };
+                            }
+                            offset += chunk;
+                        }
+                        gpu_3d.ring_doorbell();
+                        gpu_3d.submitted_batches += 1;
+                        0
+                    }
+                    _ => -EINVAL,
+                }
             }
         }
 
@@ -883,6 +1029,7 @@ pub fn dispatch_native_syscall(
             let gpu = crate::drivers::gpu::GPU.lock();
             let gpu_3d = crate::drivers::gpu_accel::GPU_3D.lock();
             let mut flags = if gpu.is_ready { 0x01 } else { 0 }; // 0x01: 2D linear framebuffer
+            flags |= 0x04; // 0x04: Aegis3D Unified 3D Pipeline Active
             let vendor_id;
             let device_id;
             let mut name = [0u8; 32];
@@ -900,7 +1047,7 @@ pub fn dispatch_native_syscall(
             } else {
                 vendor_id = gpu.vendor_id;
                 device_id = gpu.device_id;
-                let dev_name = b"PurpleOS framebuffer";
+                let dev_name = b"PurpleOS Aegis3D + FB";
                 name[..dev_name.len()].copy_from_slice(dev_name);
             }
             drop(gpu_3d);

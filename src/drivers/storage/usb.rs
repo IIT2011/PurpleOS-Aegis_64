@@ -6,7 +6,9 @@
 //!
 //! Maps attached USB Mass Storage LUNs to `/usb/usb1`, `/usb/usb2`, ...
 
-use crate::drivers::block_dev::{BlockDevice, StorageCategory, BLOCK_DEV_ERR_IO, BLOCK_DEV_OK};
+use crate::drivers::block_dev::{
+    BlockDevice, StorageCategory, BLOCK_DEV_ERR_BOUNDS, BLOCK_DEV_ERR_IO, BLOCK_DEV_OK,
+};
 
 pub const USB_BOT_CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" LE
 pub const USB_BOT_CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" LE
@@ -76,6 +78,20 @@ impl CommandBlockWrapper {
         }
     }
 
+    pub fn scsi_test_unit_ready(tag: u32, lun: u8) -> Self {
+        let mut cb = [0u8; 16];
+        cb[0] = SCSI_TEST_UNIT_READY;
+        Self {
+            signature: USB_BOT_CBW_SIGNATURE.to_le(),
+            tag: tag.to_le(),
+            data_transfer_length: 0,
+            flags: CBW_FLAG_DATA_OUT,
+            lun: lun & 0x0F,
+            cb_length: 6,
+            cb,
+        }
+    }
+
     pub fn scsi_read_capacity10(tag: u32, lun: u8) -> Self {
         let mut cb = [0u8; 16];
         cb[0] = SCSI_READ_CAPACITY_10;
@@ -126,6 +142,10 @@ pub struct UsbMassStorageDevice {
 }
 
 impl UsbMassStorageDevice {
+    pub const fn empty() -> Self {
+        Self::new("usb-msc", 0)
+    }
+
     pub const fn new(name: &'static str, total_sectors: u64) -> Self {
         Self {
             name,
@@ -138,12 +158,20 @@ impl UsbMassStorageDevice {
         }
     }
 
+    pub fn configure(&mut self, name: &'static str, slot_id: u8, lun: u8, total_sectors: u64, block_size: u32) {
+        self.name = name;
+        self.slot_id = slot_id;
+        self.lun = lun;
+        self.total_sectors = total_sectors;
+        self.block_size = block_size;
+        self.connected = true;
+    }
+
     pub fn set_connected(&mut self, conn: bool) {
         self.connected = conn;
     }
 
-    pub fn transfer_with_bot<T: UsbBulkTransport>(
-        &mut self,
+    pub fn transfer_with_bot_transport<T: UsbBulkTransport>(
         transport: &mut T,
         cbw: &CommandBlockWrapper,
         data_in: Option<&mut [u8]>,
@@ -168,10 +196,82 @@ impl UsbMassStorageDevice {
         }
     }
 
+    pub fn transfer_with_bot<T: UsbBulkTransport>(
+        &mut self,
+        transport: &mut T,
+        cbw: &CommandBlockWrapper,
+        data_in: Option<&mut [u8]>,
+        data_out: Option<&[u8]>,
+    ) -> Result<(), ()> {
+        Self::transfer_with_bot_transport(transport, cbw, data_in, data_out)
+    }
+
     fn alloc_tag(&mut self) -> u32 {
         let tag = self.next_tag;
         self.next_tag = self.next_tag.wrapping_add(1).max(1);
         tag
+    }
+
+    fn validate_io(&self, lba: u64, count: u32, buf_len: usize) -> Result<usize, i32> {
+        if !self.connected || self.slot_id == 0 || self.block_size == 0 {
+            return Err(BLOCK_DEV_ERR_IO);
+        }
+        let block_size = self.block_size as usize;
+        let total_bytes = (count as usize)
+            .checked_mul(block_size)
+            .ok_or(BLOCK_DEV_ERR_BOUNDS)?;
+        let last_lba = lba.checked_add(u64::from(count.saturating_sub(1)));
+        if buf_len < total_bytes || last_lba.is_none_or(|end| end > u32::MAX as u64) {
+            return Err(BLOCK_DEV_ERR_BOUNDS);
+        }
+        if self.total_sectors > 0
+            && lba
+                .checked_add(u64::from(count))
+                .is_none_or(|end| end > self.total_sectors)
+        {
+            return Err(BLOCK_DEV_ERR_BOUNDS);
+        }
+        Ok(block_size)
+    }
+
+    fn transfer_chunks(
+        &mut self,
+        lba: u64,
+        count: u32,
+        buf_len: usize,
+        mut transfer: impl FnMut(u8, u32, u32, u16, u32, usize, usize) -> Result<(), ()>,
+    ) -> i32 {
+        if count == 0 {
+            return BLOCK_DEV_OK;
+        }
+        let block_size = match self.validate_io(lba, count, buf_len) {
+            Ok(bs) => bs,
+            Err(code) => return code,
+        };
+        let max_blocks = (4096 / block_size).max(1).min(u16::MAX as usize);
+        let mut done = 0usize;
+        while done < count as usize {
+            let chunk = (count as usize - done).min(max_blocks);
+            let cur_lba = (lba + done as u64) as u32;
+            let tag = self.alloc_tag();
+            let byte_off = done * block_size;
+            let byte_len = chunk * block_size;
+            if transfer(
+                self.lun,
+                tag,
+                cur_lba,
+                chunk as u16,
+                self.block_size,
+                byte_off,
+                byte_len,
+            )
+            .is_err()
+            {
+                return BLOCK_DEV_ERR_IO;
+            }
+            done += chunk;
+        }
+        BLOCK_DEV_OK
     }
 }
 
@@ -193,48 +293,29 @@ impl BlockDevice for UsbMassStorageDevice {
     }
 
     fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
-        if count == 0 {
-            return BLOCK_DEV_OK;
-        }
-        if !self.connected
-            || self.slot_id == 0
-            || lba > u32::MAX as u64
-            || count > u16::MAX as u32
-            || buf.len() < (count as usize) * (self.block_size as usize)
-        {
-            return BLOCK_DEV_ERR_IO;
-        }
-        let _cbw = CommandBlockWrapper::scsi_read10(
-            self.alloc_tag(),
-            self.lun,
-            lba as u32,
-            count as u16,
-            self.block_size,
-        );
-        // Active xHCI Bulk EP transfer hook binds here once MSC endpoints are enumerated.
-        BLOCK_DEV_ERR_IO
+        let slot_id = self.slot_id;
+        self.transfer_chunks(lba, count, buf.len(), |lun, tag, cur_lba, blocks, bs, off, len| {
+            let cbw = CommandBlockWrapper::scsi_read10(tag, lun, cur_lba, blocks, bs);
+            crate::drivers::usb::msc_bot_transfer(
+                slot_id,
+                &cbw,
+                Some(&mut buf[off..off + len]),
+                None,
+            )
+        })
     }
 
     fn write_blocks(&mut self, lba: u64, count: u32, buf: &[u8]) -> i32 {
-        if count == 0 {
-            return BLOCK_DEV_OK;
-        }
-        if !self.connected
-            || self.slot_id == 0
-            || lba > u32::MAX as u64
-            || count > u16::MAX as u32
-            || buf.len() < (count as usize) * (self.block_size as usize)
-        {
-            return BLOCK_DEV_ERR_IO;
-        }
-        let _cbw = CommandBlockWrapper::scsi_write10(
-            self.alloc_tag(),
-            self.lun,
-            lba as u32,
-            count as u16,
-            self.block_size,
-        );
-        BLOCK_DEV_ERR_IO
+        let slot_id = self.slot_id;
+        self.transfer_chunks(lba, count, buf.len(), |lun, tag, cur_lba, blocks, bs, off, len| {
+            let cbw = CommandBlockWrapper::scsi_write10(tag, lun, cur_lba, blocks, bs);
+            crate::drivers::usb::msc_bot_transfer(
+                slot_id,
+                &cbw,
+                None,
+                Some(&buf[off..off + len]),
+            )
+        })
     }
 }
 

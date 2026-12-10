@@ -53,12 +53,18 @@ impl core::fmt::Display for FourCC {
 }
 
 // Audio FourCCs
+pub const VLC_CODEC_U8: FourCC = FourCC::new(b'u', b'8', b' ', b' ');
+pub const VLC_CODEC_S8: FourCC = FourCC::new(b's', b'8', b' ', b' ');
 pub const VLC_CODEC_S16L: FourCC = FourCC::new(b's', b'1', b'6', b'l');
 pub const VLC_CODEC_S16B: FourCC = FourCC::new(b's', b'1', b'6', b'b');
 pub const VLC_CODEC_U16L: FourCC = FourCC::new(b'u', b'1', b'6', b'l');
 pub const VLC_CODEC_U16B: FourCC = FourCC::new(b'u', b'1', b'6', b'b');
+pub const VLC_CODEC_S24L: FourCC = FourCC::new(b's', b'2', b'4', b'l');
 pub const VLC_CODEC_S32L: FourCC = FourCC::new(b's', b'3', b'2', b'l');
+pub const VLC_CODEC_S32B: FourCC = FourCC::new(b's', b'3', b'2', b'b');
 pub const VLC_CODEC_F32L: FourCC = FourCC::new(b'f', b'3', b'2', b'l');
+pub const VLC_CODEC_MULAW: FourCC = FourCC::new(b'm', b'l', b'a', b'w');
+pub const VLC_CODEC_ALAW: FourCC = FourCC::new(b'a', b'l', b'a', b'w');
 pub const VLC_CODEC_MPGA: FourCC = FourCC::new(b'm', b'p', b'g', b'a');
 pub const VLC_CODEC_MP3: FourCC  = FourCC::new(b'm', b'p', b'3', b' ');
 pub const VLC_CODEC_FLAC: FourCC = FourCC::new(b'f', b'l', b'a', b'c');
