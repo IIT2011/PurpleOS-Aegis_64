@@ -124,11 +124,6 @@ impl CompositorEngine {
         let x = ((self.width - width - FRAME) / 2 + offset).min(self.width - width - FRAME);
         let y = (top + (available_h - height) / 2 + offset)
             .min(self.height - height - titlebar - FRAME - 24);
-        if let Some(index) = crate::kernel::preferences::workspace_for_app(app_id) {
-            if let Some(workspace) = super::WorkspaceId::new(index) {
-                self.switch_workspace(workspace);
-            }
-        }
         let id = self.create_window_with_mode(title, x as i32, y as i32, width, height, is_csd)?;
         let window = self.get_window_mut(id)?;
         window.owner = owner;
@@ -194,12 +189,6 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
                 compositor.panel = Panel::Closed;
                 compositor.mark_scene_dirty();
                 compositor.render_frame();
-            }
-            return true;
-        }
-        Some(crate::kernel::desktop_services::DesktopAction::SwitchWorkspace(index)) => {
-            if let Some(workspace) = super::WorkspaceId::new(index) {
-                compositor.switch_workspace(workspace);
             }
             return true;
         }

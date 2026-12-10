@@ -92,7 +92,6 @@ The principal keys include:
 | `desktop.wallpaper` | Selected wallpaper index. |
 | `desktop.splash` | Boot-splash palette selection. |
 | `desktop.dock` | Saved dock pin state. |
-| `desktop.ws.<app-id>` | Optional default workspace for an app. |
 | `desktop.hk.*` | Desktop action shortcut bindings. |
 
 Preference data is ordinary user configuration. It is not encrypted and does
@@ -102,7 +101,7 @@ PINs, signing credentials, or other secrets in this file.
 ## Related desktop services
 
 The same desktop foundations include bounded notifications and clipboard
-history, dock pinning, Focus Mode, app workspace rules, shortcut preferences,
+history, dock pinning, Focus Mode, shortcut preferences,
 display/audio controls, task and memory telemetry, screenshot capture, and
 profile-aware preference loading. The app catalog continues to enforce the
 existing signed-bundle trust policy. See
