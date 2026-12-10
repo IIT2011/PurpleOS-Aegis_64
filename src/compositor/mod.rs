@@ -19,7 +19,6 @@ pub mod pipeline;
 pub mod surface;
 pub mod wallpaper;
 pub mod window;
-pub mod workspaces;
 
 pub use cursor::Cursor;
 pub use desktop::DesktopAction;
@@ -27,7 +26,6 @@ pub use pipeline::CompositorPipeline;
 pub use surface::{DamageTracker, Rect, Surface};
 pub use wallpaper::Wallpaper;
 pub use window::{ResizeEdge, Window, WindowHitArea, MAX_WINDOWS};
-pub use workspaces::{WorkspaceId, WORKSPACES, WORKSPACE_COUNT};
 
 use crate::drivers::video::{self, VIDEO};
 use crate::sync::Spinlock;
@@ -72,7 +70,6 @@ pub struct CompositorEngine {
     pub drag_offset_y: i32,
     resize_gesture: Option<ResizeGesture>,
     pub focused_window_id: Option<usize>,
-    pub active_workspace: WorkspaceId,
     pub highest_z: usize,
     pub frame_count: u64,
     animation_start: u64,
@@ -123,7 +120,6 @@ impl CompositorEngine {
             drag_offset_y: 0,
             resize_gesture: None,
             focused_window_id: None,
-            active_workspace: WorkspaceId::MAIN,
             highest_z: 0,
             frame_count: 0,
             animation_start: 0,
@@ -382,7 +378,6 @@ impl CompositorEngine {
             height,
         )?;
         win.is_csd = is_csd;
-        win.workspace = self.active_workspace;
         self.bump_z();
         self.highest_z = self.highest_z.saturating_add(1);
         win.z_order = self.highest_z;
@@ -404,89 +399,6 @@ impl CompositorEngine {
         }
 
         Some(id)
-    }
-
-    /// Switch the visible desktop and restore focus to the top window there.
-    pub fn switch_workspace(&mut self, workspace: WorkspaceId) -> bool {
-        if workspace == self.active_workspace {
-            return false;
-        }
-        self.active_workspace = workspace;
-        self.focused_window_id = None;
-        for win in self.windows.iter_mut().flatten() {
-            if win.is_focused {
-                win.client_event([client::EVENT_FOCUS, 0, 0, 0]);
-            }
-            win.is_focused = false;
-            win.is_visible = win.workspace == workspace;
-        }
-        let mut top = None;
-        let mut top_z = 0;
-        for win in self.windows.iter().flatten() {
-            if win.is_visible && !win.is_minimized && win.z_order >= top_z {
-                top = Some(win.id);
-                top_z = win.z_order;
-            }
-        }
-        if let Some(id) = top {
-            if let Some(win) = self.get_window_mut(id) {
-                win.is_focused = true;
-                win.client_event([client::EVENT_FOCUS, 1, 0, 0]);
-            }
-            self.focused_window_id = Some(id);
-        }
-        self.panel = desktop::Panel::Closed;
-        self.painted_panel = desktop::Panel::Closed;
-        self.dock = desktop::Dock::collect(self.width, &self.windows);
-        self.dock_lift.fill(0);
-        self.scene_dirty = true;
-        if self.running {
-            self.render_frame();
-        }
-        true
-    }
-
-    /// Move a window to another workspace. Moving the focused window away
-    /// selects the top remaining window on the current workspace.
-    pub fn move_window_to_workspace(&mut self, id: usize, workspace: WorkspaceId) -> bool {
-        let active_workspace = self.active_workspace;
-        let (was_focused, is_visible) = {
-            let Some(win) = self.get_window_mut(id) else {
-                return false;
-            };
-            if win.workspace == workspace {
-                return false;
-            }
-            let was_focused = win.is_focused;
-            win.workspace = workspace;
-            win.is_visible = workspace == active_workspace;
-            if was_focused && !win.is_visible {
-                win.is_focused = false;
-                win.client_event([client::EVENT_FOCUS, 0, 0, 0]);
-            }
-            (was_focused, win.is_visible)
-        };
-        if was_focused && !is_visible {
-            self.focused_window_id = None;
-            let mut top = None;
-            let mut top_z = 0;
-            for candidate in self.windows.iter().flatten() {
-                if candidate.is_visible && !candidate.is_minimized && candidate.z_order >= top_z {
-                    top = Some(candidate.id);
-                    top_z = candidate.z_order;
-                }
-            }
-            if let Some(next) = top {
-                self.focus_window(next);
-            }
-        } else if is_visible {
-            self.focus_window(id);
-        }
-        self.scene_dirty = true;
-        if self.running {
-            self.render_frame();
-        }
-        true
     }
 
     /// Close and destroy a window by ID
@@ -953,7 +865,6 @@ impl CompositorEngine {
                     self.focused_window_id
                         .and_then(|id| self.windows.iter().flatten().find(|window| window.id == id))
                         .map(Window::title_str),
-                    self.active_workspace,
                     &self.dock,
                     &self.dock_lift,
                 )
@@ -1005,10 +916,6 @@ impl CompositorEngine {
                     } else {
                         Some(Panel::AppError("This application is not installed"))
                     }
-                }
-                DesktopAction::SwitchWorkspace(workspace) => {
-                    self.switch_workspace(workspace);
-                    return;
                 }
                 DesktopAction::StopTask(id) => {
                     let focused_owner = self
@@ -1204,7 +1111,6 @@ impl CompositorEngine {
             return;
         }
 
-        Wallpaper::set_active_workspace(self.active_workspace.index());
         let preference_generation = crate::kernel::preferences::generation();
         if preference_generation != self.preference_generation {
             self.preference_generation = preference_generation;
@@ -1455,7 +1361,6 @@ impl CompositorEngine {
                 &mut self.back_buffer,
                 tick,
                 active_title,
-                self.active_workspace,
             );
             self.cursor.draw(&mut self.back_buffer);
             self.present_frame(&[bar, previous_pointer, self.cursor.bounds()]);
@@ -1481,7 +1386,6 @@ impl CompositorEngine {
                 &self.cursor,
                 active_title,
                 self.panel,
-                self.active_workspace,
             );
             desktop::render_panel(
                 &mut self.back_buffer,
@@ -1507,7 +1411,6 @@ impl CompositorEngine {
                 &self.dock,
                 &effective_lift,
                 self.panel,
-                self.active_workspace,
             );
             if crate::kernel::desktop_lock::is_locked() {
                 desktop::render_lock_screen(&mut self.back_buffer);
@@ -1765,7 +1668,6 @@ pub fn service() {
                     &engine.dock,
                     &engine.dock_lift,
                     desktop::Panel::Closed,
-                    engine.active_workspace,
                 );
                 desktop::render_power_transition(
                     &mut engine.back_buffer,
