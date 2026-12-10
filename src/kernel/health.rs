@@ -1,0 +1,108 @@
+//! Boot Phase Timing & System-Wide Health Watchdog.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+#[repr(usize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BootPhase {
+    CoreInit = 0,
+    MemoryInit = 1,
+    DriversInit = 2,
+    StorageMount = 3,
+    NetworkInit = 4,
+    CompositorInit = 5,
+    ShellReady = 6,
+}
+
+pub const BOOT_PHASE_NAMES: [&str; 7] = [
+    "CoreInit",
+    "MemoryInit",
+    "DriversInit",
+    "StorageMount",
+    "NetworkInit",
+    "CompositorInit",
+    "ShellReady",
+];
+
+static BOOT_PHASE_MS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+pub fn mark_boot_phase(phase: BootPhase) {
+    let ms = crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
+    BOOT_PHASE_MS[phase as usize].store(ms, Ordering::Relaxed);
+}
+
+pub fn boot_timings_ms() -> [u64; 7] {
+    [
+        BOOT_PHASE_MS[0].load(Ordering::Relaxed),
+        BOOT_PHASE_MS[1].load(Ordering::Relaxed),
+        BOOT_PHASE_MS[2].load(Ordering::Relaxed),
+        BOOT_PHASE_MS[3].load(Ordering::Relaxed),
+        BOOT_PHASE_MS[4].load(Ordering::Relaxed),
+        BOOT_PHASE_MS[5].load(Ordering::Relaxed),
+        BOOT_PHASE_MS[6].load(Ordering::Relaxed),
+    ]
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct SystemHealthReport {
+    pub uptime_ms: u64,
+    pub heap_allocated: u64,
+    pub heap_total: u64,
+    pub heap_frag_pct: u8,
+    pub heap_pressure: u8,
+    pub pmm_free_bytes: u64,
+    pub pmm_total_bytes: u64,
+    pub active_tasks: u32,
+    pub net_rx_packets: u64,
+    pub net_tx_packets: u64,
+    pub loopback_packets: u64,
+    pub sec_audit_total: u64,
+    pub sec_denials: u64,
+    pub event_seq: u64,
+    pub overall_status: u8,
+    pub boot_phases_ms: [u64; 7],
+}
+
+pub fn collect_report() -> SystemHealthReport {
+    let heap = crate::mm::heap::diagnostics();
+    let pmm_free_bytes = (crate::mm::pmm::free_frames_count() as u64) * 4096;
+    let pmm_total_bytes = (crate::mm::pmm::total_frames_count() as u64) * 4096;
+    let net_stats = crate::net::get_stats();
+    let (sec_audit_total, sec_denials) = crate::crypto::audit::stats();
+    let active_tasks = crate::kernel::task::active_task_count() as u32;
+    let overall_status = if heap.pressure >= 2 || pmm_free_bytes < 512 * 1024 {
+        2
+    } else if heap.pressure == 1 || sec_denials > 0 {
+        1
+    } else {
+        0
+    };
+
+    SystemHealthReport {
+        uptime_ms: crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks()),
+        heap_allocated: heap.allocated_bytes as u64,
+        heap_total: heap.total_bytes as u64,
+        heap_frag_pct: heap.fragmentation_pct,
+        heap_pressure: heap.pressure,
+        pmm_free_bytes,
+        pmm_total_bytes,
+        active_tasks,
+        net_rx_packets: net_stats.rx_packets,
+        net_tx_packets: net_stats.tx_packets,
+        loopback_packets: crate::net::loopback_packet_count(),
+        sec_audit_total,
+        sec_denials,
+        event_seq: crate::kernel::events::latest_seq(),
+        overall_status,
+        boot_phases_ms: boot_timings_ms(),
+    }
+}

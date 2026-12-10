@@ -111,6 +111,8 @@ pub struct Task {
     pub sig_mask: u64,
     pub sig_handlers: [u64; 64],
     pub cap_mask: u64,
+    pub cpu_ticks: u64,
+    pub syscall_count: u64,
     pub native: Option<NativeContext>,
     pub(crate) native_heap: alloc::vec::Vec<(u64, u64)>,
     simd: SimdState,
@@ -159,6 +161,8 @@ impl Task {
             sig_mask: 0,
             sig_handlers: [0; 64],
             cap_mask: 0,
+            cpu_ticks: 0,
+            syscall_count: 0,
             native: None,
             native_heap: alloc::vec::Vec::new(),
             simd: SimdState::initial(),
@@ -905,6 +909,7 @@ pub fn timer_tick() {
     let cpu_id = get_current_cpu();
     let mut needs_sched = false;
     if let Some(cur_idx) = s.current[cpu_id] {
+        s.tasks[cur_idx].cpu_ticks = s.tasks[cur_idx].cpu_ticks.saturating_add(1);
         if s.tasks[cur_idx].ticks_remaining > 0 {
             s.tasks[cur_idx].ticks_remaining -= 1;
         }
@@ -917,4 +922,9 @@ pub fn timer_tick() {
     if needs_sched {
         schedule();
     }
+}
+
+pub fn active_task_count() -> usize {
+    let s = SCHED.lock();
+    s.tasks.iter().filter(|t| t.state != TaskState::Unused).count()
 }

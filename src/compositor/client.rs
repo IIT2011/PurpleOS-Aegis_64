@@ -79,7 +79,7 @@ impl CompositorEngine {
     pub(crate) fn create_client_window(
         &mut self,
         owner: Option<u32>,
-        app_id: &str,
+        _app_id: &str,
         title: &str,
         width: usize,
         height: usize,
