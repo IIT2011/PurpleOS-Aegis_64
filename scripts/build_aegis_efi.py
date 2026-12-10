@@ -89,8 +89,10 @@ def main():
                         if check.returncode != 0:
                             os.environ.pop("AEGIS_CREATOR_KEY_PASSPHRASE", None)
                             parser.error("could not unlock the Creator private key; check the passphrase")
-                signature = bytes.fromhex(sign_payload_rsa(payload, str(key_path)))
-                os.environ.pop("AEGIS_CREATOR_KEY_PASSPHRASE", None)
+                try:
+                    signature = bytes.fromhex(sign_payload_rsa(payload, str(key_path)))
+                finally:
+                    os.environ.pop("AEGIS_CREATOR_KEY_PASSPHRASE", None)
             except (OSError, RuntimeError) as exc:
                 parser.error(f"could not sign this kernel: {exc}")
         else:

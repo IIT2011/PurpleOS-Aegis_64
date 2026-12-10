@@ -18,10 +18,14 @@ struct FreeListNode {
     next: *mut FreeListNode,
 }
 
+const ALLOC_MAGIC: usize = 0xAE61_54EA_D000_BEEF;
+
 #[repr(C, align(16))]
 struct AllocHeader {
+    magic: usize,
     block_start: usize,
     total_size: usize,
+    _pad: usize,
 }
 
 #[repr(u8)]
@@ -49,6 +53,8 @@ pub struct HeapDiagnostics {
 
 pub struct Heap {
     head: *mut FreeListNode,
+    heap_start: usize,
+    heap_end: usize,
     pub total_bytes: usize,
     pub allocated_bytes: usize,
     pub peak_allocated_bytes: usize,
@@ -63,6 +69,8 @@ impl Heap {
     pub const fn empty() -> Self {
         Self {
             head: null_mut(),
+            heap_start: 0,
+            heap_end: 0,
             total_bytes: 0,
             allocated_bytes: 0,
             peak_allocated_bytes: 0,
@@ -75,14 +83,19 @@ impl Heap {
     /// Initializes heap with a memory region [start, start + size)
     pub unsafe fn init(&mut self, start: usize, size: usize) {
         // Align start address to 16 bytes
-        let aligned_start = (start + 15) & !15;
-        let aligned_size = (start + size).saturating_sub(aligned_start);
+        let Some(aligned_start) = start.checked_add(15).map(|v| v & !15) else {
+            return;
+        };
+        let end = start.saturating_add(size);
+        let aligned_size = end.saturating_sub(aligned_start);
 
         if aligned_size >= core::mem::size_of::<FreeListNode>() {
             let node = aligned_start as *mut FreeListNode;
             (*node).size = aligned_size;
             (*node).next = null_mut();
             self.head = node;
+            self.heap_start = aligned_start;
+            self.heap_end = aligned_start.saturating_add(aligned_size);
             self.total_bytes = aligned_size;
             self.allocated_bytes = 0;
         }
@@ -108,8 +121,16 @@ impl Heap {
         while !curr.is_null() {
             unsafe {
                 let curr_addr = curr as usize;
-                let payload_start = (curr_addr + header_size + (align - 1)) & !(align - 1);
-                let needed_size = (payload_start - curr_addr) + size;
+                let Some(hdr_end) = curr_addr.checked_add(header_size) else {
+                    break;
+                };
+                let Some(align_up) = hdr_end.checked_add(align - 1) else {
+                    break;
+                };
+                let payload_start = align_up & !(align - 1);
+                let Some(needed_size) = (payload_start - curr_addr).checked_add(size) else {
+                    break;
+                };
 
                 if (*curr).size >= needed_size {
                     let total_block_size = (*curr).size;
@@ -129,8 +150,10 @@ impl Heap {
 
                         let actual_carved = needed_size;
                         let hdr = (payload_start - header_size) as *mut AllocHeader;
+                        (*hdr).magic = ALLOC_MAGIC;
                         (*hdr).block_start = curr_addr;
                         (*hdr).total_size = actual_carved;
+                        (*hdr)._pad = 0;
                         self.allocated_bytes += actual_carved;
                     } else {
                         // Consume whole block
@@ -142,8 +165,10 @@ impl Heap {
 
                         let actual_carved = total_block_size;
                         let hdr = (payload_start - header_size) as *mut AllocHeader;
+                        (*hdr).magic = ALLOC_MAGIC;
                         (*hdr).block_start = curr_addr;
                         (*hdr).total_size = actual_carved;
+                        (*hdr)._pad = 0;
                         self.allocated_bytes += actual_carved;
                     }
 
@@ -170,9 +195,23 @@ impl Heap {
 
         unsafe {
             let header_size = core::mem::size_of::<AllocHeader>();
-            let hdr = (ptr as usize - header_size) as *const AllocHeader;
+            let ptr_addr = ptr as usize;
+            if ptr_addr < self.heap_start.saturating_add(header_size) || ptr_addr >= self.heap_end {
+                return;
+            }
+            let hdr = (ptr_addr - header_size) as *mut AllocHeader;
+            if (*hdr).magic != ALLOC_MAGIC {
+                return;
+            }
             let block_start = (*hdr).block_start;
             let block_size = (*hdr).total_size;
+            if block_start < self.heap_start
+                || block_size < MIN_ALLOC_SIZE
+                || block_start.saturating_add(block_size) > self.heap_end
+            {
+                return;
+            }
+            (*hdr).magic = 0;
 
             self.allocated_bytes = self.allocated_bytes.saturating_sub(block_size);
             self.free_count = self.free_count.saturating_add(1);

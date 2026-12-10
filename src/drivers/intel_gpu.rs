@@ -234,6 +234,15 @@ fn probe_bcs0_ring(mmio: u64, table: u64, table_bytes: u64) -> Result<(), &'stat
 
     unsafe {
         core::ptr::write_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *mut u32, 0);
+        for _ in 0..20_000 {
+            let head = core::ptr::read_volatile((mmio + BCS0_BASE + RING_HEAD_OFF) as *const u32) & 0x1F_FFFC;
+            let tail = core::ptr::read_volatile((mmio + BCS0_BASE + RING_TAIL_OFF) as *const u32) & 0x1F_FFFC;
+            let ctl = core::ptr::read_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *const u32);
+            if head == tail && (ctl & 1) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
         core::ptr::write_volatile(ring_entry, orig_ring_pte);
         core::ptr::write_volatile(hwsp_entry, orig_hwsp_pte);
         core::ptr::write_volatile((mmio + GGTT_INVALIDATE) as *mut u32, 1);

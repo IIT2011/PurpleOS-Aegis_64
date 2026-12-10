@@ -69,8 +69,10 @@ impl RamfsDriver {
                 node.size = 0;
                 node.name = [0; RAMFS_MAX_NAME];
                 let bytes = name.as_bytes();
-                let len = bytes.len().min(RAMFS_MAX_NAME - 1);
-                node.name[..len].copy_from_slice(&bytes[..len]);
+                if bytes.len() >= RAMFS_MAX_NAME {
+                    return Err("Filename too long for RAMFS");
+                }
+                node.name[..bytes.len()].copy_from_slice(bytes);
                 st.count += 1;
                 return Ok(i);
             }
@@ -87,8 +89,11 @@ impl RamfsDriver {
                     .unwrap_or("")
                     .trim_matches('\0');
                 if node_name == name {
-                    let len = data.len().min(RAMFS_NODE_CAPACITY);
-                    node.data[..len].copy_from_slice(&data[..len]);
+                    if data.len() > RAMFS_NODE_CAPACITY {
+                        return Err("File exceeds RAMFS node capacity");
+                    }
+                    let len = data.len();
+                    node.data[..len].copy_from_slice(data);
                     node.size = len;
                     return Ok(len);
                 }

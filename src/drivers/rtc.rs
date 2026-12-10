@@ -42,7 +42,9 @@ pub fn init() {
 pub fn get_time() -> WallTime {
     unsafe {
         // Wait until RTC update in progress (bit 7 of reg 0x0A) is clear
-        while (read_cmos(0x0A) & 0x80) != 0 {
+        let mut timeout = 100_000u32;
+        while (read_cmos(0x0A) & 0x80) != 0 && timeout > 0 {
+            timeout -= 1;
             core::hint::spin_loop();
         }
 

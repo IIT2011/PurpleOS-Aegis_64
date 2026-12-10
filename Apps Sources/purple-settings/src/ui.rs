@@ -660,7 +660,7 @@ impl SettingsApp {
                         self.dirty = true;
                         return;
                     }
-                    if y >= top + 210 && y <= top + 238 {
+                    if y >= top + 196 && y <= top + 222 {
                         self.content_scroll = 0;
                         self.dirty = true;
                     }
@@ -1823,7 +1823,7 @@ impl SettingsApp {
 
     fn page_apps(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {
         let max_bottom = bh - STATUSBAR_H - 8;
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 258, 12, COL_CARD, COL_BORDER);
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 184, 12, COL_CARD, COL_BORDER);
         font::draw_str(
             buf,
             bw,
@@ -1856,13 +1856,14 @@ impl SettingsApp {
             self.dock_vlc,
         );
 
-        let task_h = (max_bottom - (top + 192)).max(56);
+        let task_top = top + 194;
+        let task_h = (max_bottom - task_top).max(56);
         draw_frosted_card(
             buf,
             bw,
             bh,
             cx,
-            top + 192,
+            task_top,
             cw,
             task_h,
             12,
@@ -1874,7 +1875,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 16,
-            top + 278,
+            task_top + 12,
             b"Active Kernel & Ring 3 Tasks (tasks)",
             COL_TEXT,
         );
@@ -1883,9 +1884,9 @@ impl SettingsApp {
             bw,
             bh,
             cx + 16,
-            top + 300,
+            task_top + 34,
             cw - 32,
-            top + 234 + task_h - 6,
+            task_top + task_h - 8,
             &self.telemetry.tasks_out[..self.telemetry.tasks_len],
             COL_SUB,
         );

@@ -66,6 +66,9 @@ extern "C" {
 }
 
 pub fn set_gate(num: usize, base: u64, sel: u16, flags: u8, ist: u8) {
+    if num >= 256 {
+        return;
+    }
     unsafe {
         IDT[num].offset_low = (base & 0xFFFF) as u16;
         IDT[num].selector = sel;
@@ -78,6 +81,9 @@ pub fn set_gate(num: usize, base: u64, sel: u16, flags: u8, ist: u8) {
 }
 
 pub fn register_handler(num: usize, handler: HandlerFn) {
+    if num >= 256 {
+        return;
+    }
     unsafe {
         HANDLERS[num] = Some(handler);
     }
@@ -155,12 +161,32 @@ pub extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) {
             crate::drivers::serial::print(" ERR 0x");
             crate::drivers::serial::print_hex(frame.err_code);
             crate::drivers::serial::println("");
+            let tid = crate::kernel::task::get_current_task_id();
+            crate::kernel::events::emit(
+                crate::kernel::events::EVENT_PROC_EXIT,
+                tid,
+                int_no as u64,
+                frame.rip,
+                EXCEPTION_MESSAGES[int_no],
+            );
             crate::kernel::syscall::prepare_user_entry();
-            crate::kernel::task::exit();
+            crate::kernel::task::exit_with_code(128 + int_no as i32);
         }
 
         // Kernel panic
         let panic_cpu = crate::kernel::smp::get_cpu_id();
+        let mut cr2: u64;
+        unsafe {
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
+        }
+        crate::kernel::livepatch::record_kdump(
+            panic_cpu as u32,
+            frame.int_no,
+            frame.err_code,
+            frame.rip,
+            frame.rsp,
+            cr2,
+        );
         crate::kernel::smp::broadcast_halt();
         crate::drivers::serial::println("=================================================");
         crate::drivers::serial::print("!!! KERNEL PANIC ON CPU #");

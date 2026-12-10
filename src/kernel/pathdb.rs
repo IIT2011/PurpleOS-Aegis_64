@@ -204,10 +204,13 @@ pub fn add_path(p: &str) -> Result<(), &'static str> {
     if table.count >= MAX_SEARCH_PATHS {
         return Err("Maximum search paths reached");
     }
+    let b = clean.as_bytes();
+    if b.len() > MAX_PATH_LEN {
+        return Err("Search path exceeds maximum length");
+    }
     let idx = table.count;
     table.paths[idx] = PathEntry::empty();
-    let b = clean.as_bytes();
-    let len = b.len().min(MAX_PATH_LEN);
+    let len = b.len();
     table.paths[idx].path[..len].copy_from_slice(&b[..len]);
     table.paths[idx].len = len as u8;
     table.count += 1;

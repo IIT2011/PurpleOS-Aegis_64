@@ -386,8 +386,10 @@ pub(crate) fn gui_prompt(owner: u32, output: &mut [u8; GUI_PROMPT_CAPACITY]) -> 
         directory,
         b"$ ",
     ] {
-        output[used..used + part.len()].copy_from_slice(part);
-        used += part.len();
+        let avail = output.len().saturating_sub(used);
+        let take = part.len().min(avail);
+        output[used..used + take].copy_from_slice(&part[..take]);
+        used += take;
     }
     used
 }
@@ -899,7 +901,8 @@ fn gui_file_argument<'a>(builtin: &str, arguments: &'a str) -> Option<&'a str> {
     let mut words = arguments.split_ascii_whitespace();
     match builtin {
         "cat" | "wc" | "dump" | "stat" | "peek" | "view" | "sort" | "uniq" | "rev" | "tac"
-        | "nl" | "sha256sum" | "crc32" | "strings" => words.next(),
+        | "nl" | "sha256sum" | "crc32" | "strings" | "diff" | "cmp" => words.next(),
+        "base64" | "cut" => words.find(|w| !w.starts_with('-')),
         "head" | "tail" => {
             let first = words.next()?;
             if first.starts_with("-n") {
@@ -971,14 +974,15 @@ fn gui_pipeline(
             return Err("Archive source or destination is protected.");
         }
         let count = super::archive::extract_tar(source, destination)?;
-        let mut result = [0; 48];
+        let mut result = [0; 64];
         let prefix = b"Extracted ";
         result[..prefix.len()].copy_from_slice(prefix);
         let mut length = prefix.len();
         length += crate::fs::vfs::format_u64(count as u64, &mut result[length..]);
         let suffix = b" files successfully.\n";
-        result[length..length + suffix.len()].copy_from_slice(suffix);
-        length += suffix.len();
+        let take = suffix.len().min(result.len().saturating_sub(length));
+        result[length..length + take].copy_from_slice(&suffix[..take]);
+        length += take;
         if output.len() < length {
             return Err("Output buffer is too small.");
         }
@@ -1690,7 +1694,9 @@ impl Shell {
                 if let Ok(cmd_str) = core::str::from_utf8(&line_buf[..cmd_len]) {
                     let trimmed = cmd_str.trim();
                     if !trimmed.is_empty() {
-                        self.history_push(trimmed);
+                        if trimmed != "!!" && !(trimmed.starts_with('!') && trimmed.len() > 1 && trimmed.as_bytes()[1].is_ascii_digit()) {
+                            self.history_push(trimmed);
+                        }
                         self.execute(trimmed);
                     }
                 }
@@ -1903,9 +1909,14 @@ impl Shell {
                 let mut buf = [0u8; 128];
                 buf[..last_len].copy_from_slice(&self.history_buf[last_idx][..last_len]);
                 if let Ok(cmd_str) = core::str::from_utf8(&buf[..last_len]) {
+                    let expanded = cmd_str.trim();
+                    if expanded == "!!" || (expanded.starts_with('!') && expanded.len() > 1 && expanded.as_bytes()[1].is_ascii_digit()) {
+                        serial::println("!!: Refusing recursive history expansion.");
+                        return;
+                    }
                     serial::print("Executing: ");
-                    serial::println(cmd_str);
-                    self.execute(cmd_str);
+                    serial::println(expanded);
+                    self.execute(expanded);
                 }
             } else {
                 serial::println("!!: No previous command in history.");
@@ -1925,11 +1936,16 @@ impl Shell {
                     let mut buf = [0u8; 128];
                     buf[..len].copy_from_slice(&self.history_buf[idx][..len]);
                     if let Ok(cmd_str) = core::str::from_utf8(&buf[..len]) {
+                        let expanded = cmd_str.trim();
+                        if expanded == "!!" || (expanded.starts_with('!') && expanded.len() > 1 && expanded.as_bytes()[1].is_ascii_digit()) {
+                            serial::println("!: Refusing recursive history expansion.");
+                            return;
+                        }
                         serial::print("Executing (");
                         serial::print_u64(num as u64);
                         serial::print("): ");
-                        serial::println(cmd_str);
-                        self.execute(cmd_str);
+                        serial::println(expanded);
+                        self.execute(expanded);
                         return;
                     }
                 }
@@ -1938,32 +1954,26 @@ impl Shell {
             return;
         }
 
-        // Semicolon chaining ";"
-        if line.contains(';') {
-            for sub in line.split(';') {
-                let sub_trimmed = sub.trim();
-                if !sub_trimmed.is_empty() {
-                    self.execute_chain(sub_trimmed);
-                }
+        // Semicolon chaining ";" and Logical AND chaining "&&"
+        for sub in line.split(';') {
+            let sub_trimmed = sub.trim();
+            if sub_trimmed.is_empty() {
+                continue;
             }
-            return;
-        }
-
-        // Logical AND chaining "&&"
-        if line.contains("&&") {
-            for sub in line.split("&&") {
-                let sub_trimmed = sub.trim();
-                if !sub_trimmed.is_empty() {
-                    self.execute_chain(sub_trimmed);
-                    if self.last_exit_code != 0 {
-                        break;
+            if sub_trimmed.contains("&&") {
+                for and_sub in sub_trimmed.split("&&") {
+                    let and_trimmed = and_sub.trim();
+                    if !and_trimmed.is_empty() {
+                        self.execute_chain(and_trimmed);
+                        if self.last_exit_code != 0 {
+                            break;
+                        }
                     }
                 }
+            } else {
+                self.execute_chain(sub_trimmed);
             }
-            return;
         }
-
-        self.execute_chain(line);
     }
 
     fn execute_chain(&mut self, line: &str) {
@@ -2444,17 +2454,16 @@ impl Shell {
                     return;
                 }
 
-                let prefix = if has_to {
-                    cmd.len() + 1 + 3 + filename.len()
+                let rest = line[cmd.len()..].trim_start();
+                let rest = if has_to {
+                    rest.strip_prefix("to").unwrap_or(rest).trim_start()
                 } else {
-                    cmd.len() + 1 + filename.len()
+                    rest
                 };
-
-                let content = if line.len() > prefix {
-                    line[prefix..].trim_start()
-                } else {
-                    ""
-                };
+                let content = rest
+                    .strip_prefix(filename)
+                    .unwrap_or("")
+                    .trim_start();
 
                 self.do_write(filename, content);
             }
@@ -2466,16 +2475,16 @@ impl Shell {
                 if has_to {
                     filename = parts.next().unwrap_or("");
                 }
-                let prefix = if has_to {
-                    cmd.len() + 1 + 3 + filename.len()
+                let rest = line[cmd.len()..].trim_start();
+                let rest = if has_to {
+                    rest.strip_prefix("to").unwrap_or(rest).trim_start()
                 } else {
-                    cmd.len() + 1 + filename.len()
+                    rest
                 };
-                let content = if line.len() > prefix {
-                    line[prefix..].trim_start()
-                } else {
-                    ""
-                };
+                let content = rest
+                    .strip_prefix(filename)
+                    .unwrap_or("")
+                    .trim_start();
                 self.do_append(filename, content);
             }
 
@@ -3214,7 +3223,7 @@ impl Shell {
                 serial::print(" = ");
                 if result < 0 {
                     serial::print("-");
-                    serial::print_u64((-result) as u64);
+                    serial::print_u64(result.unsigned_abs());
                 } else {
                     serial::print_u64(result as u64);
                 }
@@ -3293,19 +3302,7 @@ impl Shell {
         let mut path_buf = [0u8; 128];
         let resolved = self.resolve_path(clean, &mut path_buf);
         let mut file_buf = [0u8; 4096];
-        let read_len = if resolved.starts_with("/tmp/") {
-            crate::fs::vfs::read(resolved, &mut file_buf).unwrap_or(0)
-        } else {
-            let c = resolved.trim_start_matches('/');
-            crate::kernel::storage::with_fs(|fs| {
-                if let Some(ino) = fs.lookup(c) {
-                    fs.read_file(ino, &mut file_buf)
-                } else {
-                    0
-                }
-            })
-            .unwrap_or(0)
-        };
+        let read_len = crate::fs::vfs::read(resolved, &mut file_buf).unwrap_or(0);
 
         if read_len > 0 {
             if let Ok(content) = core::str::from_utf8(&file_buf[..read_len]) {
@@ -3856,19 +3853,7 @@ impl Shell {
         let resolved = self.resolve_path(clean, &mut path_buf);
 
         let mut file_buf = [0u8; 4096];
-        let read_len = if resolved.starts_with("/tmp/") {
-            crate::fs::vfs::read(resolved, &mut file_buf).unwrap_or(0)
-        } else {
-            let c = resolved.trim_start_matches('/');
-            crate::kernel::storage::with_fs(|fs| {
-                if let Some(ino) = fs.lookup(c) {
-                    fs.read_file(ino, &mut file_buf)
-                } else {
-                    0
-                }
-            })
-            .unwrap_or(0)
-        };
+        let read_len = crate::fs::vfs::read(resolved, &mut file_buf).unwrap_or(0);
 
         if read_len == 0 {
             con::print("view: Cannot read or empty file '");
@@ -4752,6 +4737,7 @@ impl Shell {
                     crate::kernel::task::TaskState::Ready => serial::print("READY      "),
                     crate::kernel::task::TaskState::Sleeping => serial::print("SLEEPING   "),
                     crate::kernel::task::TaskState::Blocked => serial::print("BLOCKED    "),
+                    crate::kernel::task::TaskState::Stopped => serial::print("STOPPED    "),
                     crate::kernel::task::TaskState::Terminated => serial::print("TERMINATED "),
                     crate::kernel::task::TaskState::Unused => serial::print("UNUSED     "),
                 }
@@ -6698,7 +6684,11 @@ impl Shell {
             }
             crate::compositor::service();
             self.step();
-            crate::kernel::task::yield_now();
+            if !crate::drivers::serial::has_char() {
+                crate::kernel::task::sleep(1);
+            } else {
+                crate::kernel::task::yield_now();
+            }
         }
     }
 }
@@ -6778,7 +6768,7 @@ impl<'a> CalcParser<'a> {
         if self.pos < self.s.len() && self.s[self.pos] == b'-' {
             self.pos += 1;
             let val = self.parse_unary()?;
-            Ok(-val)
+            Ok(val.wrapping_neg())
         } else if self.pos < self.s.len() && self.s[self.pos] == b'~' {
             self.pos += 1;
             let val = self.parse_unary()?;
@@ -6802,14 +6792,14 @@ impl<'a> CalcParser<'a> {
                 if right == 0 {
                     return Err("Division by zero");
                 }
-                left = left / right;
+                left = left.checked_div(right).ok_or("Arithmetic overflow")?;
             } else if self.pos < self.s.len() && self.s[self.pos] == b'%' {
                 self.pos += 1;
                 let right = self.parse_unary()?;
                 if right == 0 {
                     return Err("Modulo by zero");
                 }
-                left = left % right;
+                left = left.checked_rem(right).ok_or("Arithmetic overflow")?;
             } else {
                 break;
             }

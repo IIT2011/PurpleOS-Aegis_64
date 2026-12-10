@@ -124,15 +124,14 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> CpuIdResult {
     let edx: u32;
     unsafe {
         asm!(
-            "push rbx",
+            "mov {tmp:r}, rbx",
             "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "pop rbx",
-            ebx_out = out(reg) ebx,
+            "xchg {tmp:r}, rbx",
+            tmp = out(reg) ebx,
             inout("eax") leaf => eax,
             inout("ecx") subleaf => ecx,
             out("edx") edx,
-            options(nostack, preserves_flags)
+            options(nomem, nostack, preserves_flags)
         );
     }
     CpuIdResult { eax, ebx, ecx, edx }

@@ -101,6 +101,9 @@ impl Rtl8139Device {
             // 4. Allocate DMA buffer for RX Ring
             let (rx_ptr, rx_phys) =
                 alloc_coherent(RX_BUF_LEN).ok_or("Failed to alloc RTL8139 RX Ring")?;
+            if rx_phys > u64::from(u32::MAX) {
+                return Err("RTL8139 RX DMA buffer above 4 GiB");
+            }
             self.rx_buf = rx_ptr;
             self.rx_buf_phys = rx_phys;
             outl(self.io_base + REG_RX_BUF, rx_phys as u32);
@@ -109,6 +112,9 @@ impl Rtl8139Device {
             for i in 0..4 {
                 let (tx_ptr, tx_phys) =
                     alloc_coherent(TX_BUF_LEN).ok_or("Failed to alloc RTL8139 TX Buf")?;
+                if tx_phys > u64::from(u32::MAX) {
+                    return Err("RTL8139 TX DMA buffer above 4 GiB");
+                }
                 self.tx_bufs[i] = tx_ptr;
                 self.tx_bufs_phys[i] = tx_phys;
                 outl(self.io_base + REG_TX_ADDR0 + (i as u16 * 4), tx_phys as u32);

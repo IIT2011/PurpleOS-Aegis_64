@@ -206,3 +206,122 @@ pub fn active_pipe_count() -> usize {
     let reg = PIPE_REGISTRY.lock();
     reg.iter().filter(|p| p.is_some()).count()
 }
+
+// ============================================================================
+// Shared Memory IPC Regions (Zero-Copy Inter-Process Memory)
+// ============================================================================
+
+pub const MAX_SHM_REGIONS: usize = 16;
+pub const MAX_SHM_PAGES: usize = 64;
+
+#[derive(Copy, Clone)]
+pub struct ShmRegion {
+    pub in_use: bool,
+    pub key: u64,
+    pub phys_base: usize,
+    pub pages: usize,
+    pub owner_pid: u32,
+    pub ref_count: u32,
+}
+
+impl ShmRegion {
+    const EMPTY: Self = Self {
+        in_use: false,
+        key: 0,
+        phys_base: 0,
+        pages: 0,
+        owner_pid: 0,
+        ref_count: 0,
+    };
+}
+
+static SHM_REGISTRY: Spinlock<[ShmRegion; MAX_SHM_REGIONS]> =
+    Spinlock::new([ShmRegion::EMPTY; MAX_SHM_REGIONS]);
+
+pub fn shm_create(key: u64, pages: usize, owner_pid: u32) -> Result<usize, &'static str> {
+    if pages == 0 || pages > MAX_SHM_PAGES {
+        return Err("Invalid shared memory page count");
+    }
+    let mut reg = SHM_REGISTRY.lock();
+    if key != 0 {
+        for (idx, r) in reg.iter().enumerate() {
+            if r.in_use && r.key == key {
+                return Ok(idx);
+            }
+        }
+    }
+    let slot = reg
+        .iter()
+        .position(|r| !r.in_use)
+        .ok_or("Shared memory table full")?;
+    let phys_base = crate::mm::pmm::alloc_frames(pages).ok_or("Out of memory for SHM")?;
+    unsafe {
+        core::ptr::write_bytes(phys_base as *mut u8, 0, pages * crate::mm::pmm::PAGE_SIZE);
+    }
+    reg[slot] = ShmRegion {
+        in_use: true,
+        key,
+        phys_base,
+        pages,
+        owner_pid,
+        ref_count: 0,
+    };
+    Ok(slot)
+}
+
+pub fn shm_map(
+    id: usize,
+    pml4: *mut crate::mm::vmm::PageTable,
+    vaddr: u64,
+    writable: bool,
+) -> Result<usize, &'static str> {
+    if (vaddr & 0xFFF) != 0 {
+        return Err("Unaligned SHM virtual address");
+    }
+    let (phys_base, pages) = {
+        let mut reg = SHM_REGISTRY.lock();
+        if id >= MAX_SHM_REGIONS || !reg[id].in_use {
+            return Err("Invalid SHM region");
+        }
+        reg[id].ref_count = reg[id].ref_count.saturating_add(1);
+        (reg[id].phys_base, reg[id].pages)
+    };
+    // Intentionally omit PAGE_SW_OWNED so process teardown never frees shared backing frames.
+    let mut flags = crate::mm::vmm::PAGE_PRESENT
+        | crate::mm::vmm::PAGE_USER
+        | crate::mm::vmm::PAGE_NO_EXECUTE;
+    if writable {
+        flags |= crate::mm::vmm::PAGE_WRITABLE;
+    }
+    for i in 0..pages {
+        let page_v = vaddr + (i as u64 * 4096);
+        let page_p = (phys_base as u64) + (i as u64 * 4096);
+        if let Err(e) = crate::mm::vmm::map_page(pml4, page_v, page_p, flags) {
+            for j in 0..i {
+                let _ = crate::mm::vmm::unmap_page(pml4, vaddr + (j as u64 * 4096));
+            }
+            let mut reg = SHM_REGISTRY.lock();
+            if id < MAX_SHM_REGIONS && reg[id].in_use {
+                reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+            }
+            return Err(e);
+        }
+    }
+    Ok(pages * 4096)
+}
+
+pub fn shm_destroy(id: usize) -> Result<(), &'static str> {
+    let mut reg = SHM_REGISTRY.lock();
+    if id >= MAX_SHM_REGIONS || !reg[id].in_use {
+        return Err("Invalid SHM region");
+    }
+    if reg[id].ref_count > 0 {
+        return Err("SHM region still attached");
+    }
+    let phys = reg[id].phys_base;
+    let pages = reg[id].pages;
+    reg[id] = ShmRegion::EMPTY;
+    drop(reg);
+    let _ = crate::mm::pmm::free_frames(phys, pages);
+    Ok(())
+}

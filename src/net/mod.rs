@@ -12,10 +12,12 @@ pub mod arp;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod firewall;
 pub mod http;
 mod https_roots;
 pub mod icmp;
 pub mod ipv4;
+pub mod socket;
 pub mod tcp;
 pub mod udp;
 
@@ -320,6 +322,28 @@ pub fn process_packet(data: &[u8]) {
                     || eth_hdr.src_mac == [0; 6]
                     || eth_hdr.src_mac[0] & 1 != 0
                 {
+                    return;
+                }
+
+                let (src_port, dst_port) = if (ip_hdr.protocol == ipv4::IP_PROTO_UDP
+                    || ip_hdr.protocol == ipv4::IP_PROTO_TCP)
+                    && ip_payload.len() >= 4
+                {
+                    (
+                        u16::from_be_bytes([ip_payload[0], ip_payload[1]]),
+                        u16::from_be_bytes([ip_payload[2], ip_payload[3]]),
+                    )
+                } else {
+                    (0, 0)
+                };
+                if !firewall::check_packet(
+                    firewall::FwDirection::Inbound,
+                    ip_hdr.protocol,
+                    ip_hdr.src_ip,
+                    ip_hdr.dst_ip,
+                    src_port,
+                    dst_port,
+                ) {
                     return;
                 }
 

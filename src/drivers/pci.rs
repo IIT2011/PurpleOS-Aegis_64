@@ -253,3 +253,32 @@ pub fn find_device(vendor: u16, device: u16) -> Option<PciDevice> {
     }
     None
 }
+
+/// Transitions a PCI device between D0 (active) and D3hot (low-power sleep)
+/// using the PCI Power Management Capability (Capability ID 0x01).
+pub fn set_power_state(bus: u8, slot: u8, func: u8, d_state: u8) -> Result<(), &'static str> {
+    if d_state > 3 || d_state == 1 || d_state == 2 {
+        return Err("Unsupported PCI power state (use D0=0 or D3hot=3)");
+    }
+    let status = (read_config_u32(bus, slot, func, 0x04) >> 16) as u16;
+    if (status & (1 << 4)) == 0 {
+        return Err("PCI device does not expose Capabilities List");
+    }
+    let mut cap_ptr = (read_config_u32(bus, slot, func, 0x34) & 0xFC) as u8;
+    for _ in 0..48 {
+        if cap_ptr < 0x40 {
+            break;
+        }
+        let cap_dword = read_config_u32(bus, slot, func, cap_ptr);
+        let cap_id = (cap_dword & 0xFF) as u8;
+        if cap_id == 0x01 {
+            let pmcsr_off = cap_ptr + 4;
+            let pmcsr = read_config_u32(bus, slot, func, pmcsr_off);
+            let next = (pmcsr & !0x0003) | u32::from(d_state & 0x03);
+            write_config_u32(bus, slot, func, pmcsr_off, next);
+            return Ok(());
+        }
+        cap_ptr = ((cap_dword >> 8) & 0xFC) as u8;
+    }
+    Err("PCI Power Management capability not found")
+}

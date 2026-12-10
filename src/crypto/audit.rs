@@ -92,7 +92,10 @@ pub fn record(kind: AuditKind, pid: u32, code: u64, detail: &str) {
         e.pid = pid;
         e.code = code;
         let bytes = detail.as_bytes();
-        let copy_len = bytes.len().min(e.detail.len());
+        let mut copy_len = bytes.len().min(e.detail.len());
+        while copy_len > 0 && !detail.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
         e.detail[..copy_len].copy_from_slice(&bytes[..copy_len]);
         e.detail_len = copy_len as u8;
         log.entries[idx] = e;

@@ -58,7 +58,10 @@ pub fn send_eoi(irq: u8) {
     }
 }
 
+static PIC_LOCK: crate::sync::Spinlock<()> = crate::sync::Spinlock::new(());
+
 pub fn set_mask(irq: u8) {
+    let _guard = PIC_LOCK.lock();
     unsafe {
         let (port, line) = if irq < 8 {
             (PIC1_DATA, irq)
@@ -71,6 +74,7 @@ pub fn set_mask(irq: u8) {
 }
 
 pub fn clear_mask(irq: u8) {
+    let _guard = PIC_LOCK.lock();
     unsafe {
         let (port, line) = if irq < 8 {
             (PIC1_DATA, irq)

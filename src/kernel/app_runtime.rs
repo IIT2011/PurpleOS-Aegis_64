@@ -56,6 +56,10 @@ pub const SYS_REMOVE_APP: u64 = 0x1114;
 pub const SYS_DESKTOP_PIN_SET: u64 = 0x1115;
 pub const SYS_ACCOUNT_PROFILE_INFO: u64 = 0x1116;
 pub const SYS_ACCOUNT_PROFILE_SWITCH: u64 = 0x1117;
+pub const SYS_SYSTEM_TICKS: u64 = 0x1118;
+pub const SYS_MONITOR_SNAPSHOT: u64 = 0x1119;
+pub const SYS_TASK_CONTROL: u64 = 0x111a;
+pub const SYS_SLEEP_TICKS: u64 = 0x111b;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
 const MAX_LAUNCHERS: usize = 32;
@@ -441,7 +445,8 @@ pub fn init() {
         Some("terminal") => 0,
         Some("purple.files") => 1,
         Some("purple.settings") => 2,
-        _ => 3,
+        Some("purple.monitor") => 3,
+        _ => 4,
     });
     *LAUNCHERS.lock() = catalog;
     *POLICY.lock() = Some(bytes);
@@ -663,7 +668,10 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
     let (resources, resources_len) = map_section(app.bundle.resources)?;
     let (metadata, metadata_len) = map_section(app.bundle.metadata)?;
 
-    let is_csd = matches!(app.bundle.id, "purple.files" | "purple.settings");
+    let is_csd = matches!(
+        app.bundle.id,
+        "purple.files" | "purple.settings" | "purple.monitor"
+    );
     let mut compositor = COMPOSITOR.lock();
     let window = compositor
         .create_client_window(
@@ -846,6 +854,15 @@ pub fn dispatch(
         }
         SYS_ACCOUNT_PROFILE_SWITCH if native.app_id.as_str() == "purple.settings" => {
             switch_account_profile(owner, a as usize)
+        }
+        SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
+        SYS_MONITOR_SNAPSHOT => monitor_snapshot(a, b),
+        SYS_TASK_CONTROL if native.app_id.as_str() == "purple.monitor" => {
+            task_control(owner, a, b)
+        }
+        SYS_SLEEP_TICKS => {
+            task::sleep(a.clamp(1, 100));
+            Ok(0)
         }
         SYS_NOTIFICATION_SEND => notification_send(a, b, c),
         SYS_CLIPBOARD_PUSH => clipboard_push(a, b),
@@ -1122,4 +1139,214 @@ fn shell_prompt(owner: u32, destination: u64, capacity: u64) -> Result<i64, i64>
     }
     uaccess::copy_to_user(&prompt[..length], destination)?;
     Ok(length as i64)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MonitorTaskEntry {
+    id: u32,
+    ppid: u32,
+    state: u8,
+    priority: u8,
+    is_user: u8,
+    is_native: u8,
+    cpu_id: u8,
+    name_len: u8,
+    cgroup_id: u16,
+    cpu_ticks: u64,
+    mem_kib: u32,
+    _pad: u32,
+    name: [u8; 32],
+}
+
+impl MonitorTaskEntry {
+    const EMPTY: Self = Self {
+        id: 0,
+        ppid: 0,
+        state: 0,
+        priority: 0,
+        is_user: 0,
+        is_native: 0,
+        cpu_id: 0,
+        name_len: 0,
+        cgroup_id: 0,
+        cpu_ticks: 0,
+        mem_kib: 0,
+        _pad: 0,
+        name: [0; 32],
+    };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MonitorSnapshot {
+    ticks: u64,
+    online_cpus: u32,
+    sched_policy: u8,
+    gpu_3d_active: u8,
+    disk_mounted: u8,
+    cpu_brand_len: u8,
+    total_ram_kib: u64,
+    free_ram_kib: u64,
+    used_ram_kib: u64,
+    heap_used_bytes: u64,
+    heap_total_bytes: u64,
+    zram_saved_kib: u64,
+    zram_pages: u32,
+    task_count: u16,
+    refresh_hz: u16,
+    cpu_brand: [u8; 48],
+    core_kinds: [u8; 16],
+    core_busy_ticks: [u64; 16],
+    tasks: [MonitorTaskEntry; 32],
+}
+
+fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
+    let needed = core::mem::size_of::<MonitorSnapshot>();
+    if (capacity as usize) < needed {
+        return Err(-posix::ENOSPC);
+    }
+
+    let total_frames = crate::mm::pmm::total_frames_count() as u64;
+    let free_frames = crate::mm::pmm::free_frames_count() as u64;
+    let used_frames = total_frames.saturating_sub(free_frames);
+    let (heap_used, heap_total) = crate::mm::heap::get_status();
+    let (zram_slots, _zram_cap, zram_orig, zram_comp) = crate::mm::zram::stats();
+    let (topo, policy) = crate::kernel::topology_sched::snapshot();
+    let cpu_info = crate::arch::x86_64::cpu::get_bsp_info();
+    let brand_bytes = cpu_info.brand_str().as_bytes();
+
+    let mut snap = MonitorSnapshot {
+        ticks: crate::drivers::pit::get_ticks(),
+        online_cpus: crate::kernel::smp::get_online_count(),
+        sched_policy: policy as u8,
+        gpu_3d_active: u8::from(crate::drivers::gpu_accel::is_available()),
+        disk_mounted: u8::from(crate::kernel::storage::is_mounted()),
+        cpu_brand_len: brand_bytes.len().min(48) as u8,
+        total_ram_kib: total_frames * 4,
+        free_ram_kib: free_frames * 4,
+        used_ram_kib: used_frames * 4,
+        heap_used_bytes: heap_used as u64,
+        heap_total_bytes: heap_total as u64,
+        zram_saved_kib: zram_orig.saturating_sub(zram_comp) / 1024,
+        zram_pages: zram_slots as u32,
+        task_count: 0,
+        refresh_hz: crate::compositor::desktop::ANIMATION_HZ as u16,
+        cpu_brand: [0; 48],
+        core_kinds: [0; 16],
+        core_busy_ticks: [0; 16],
+        tasks: [MonitorTaskEntry::EMPTY; 32],
+    };
+
+    let blen = snap.cpu_brand_len as usize;
+    snap.cpu_brand[..blen].copy_from_slice(&brand_bytes[..blen]);
+    for (i, node) in topo.iter().enumerate().take(16) {
+        snap.core_kinds[i] = node.core_kind as u8;
+    }
+
+    {
+        let sched = task::SCHED.lock();
+        let mut count = 0usize;
+        for t in sched.tasks.iter() {
+            if matches!(
+                t.state,
+                task::TaskState::Unused | task::TaskState::Terminated
+            ) {
+                continue;
+            }
+            let cpu_idx = (t.last_cpu as usize).min(15);
+            if t.priority != task::TaskPriority::Idle {
+                snap.core_busy_ticks[cpu_idx] =
+                    snap.core_busy_ticks[cpu_idx].saturating_add(t.cpu_ticks);
+            }
+
+            if count < snap.tasks.len() {
+                let mut entry = MonitorTaskEntry::EMPTY;
+                entry.id = t.id;
+                entry.ppid = t.ppid;
+                entry.state = match t.state {
+                    task::TaskState::Running => 1,
+                    task::TaskState::Ready => 2,
+                    task::TaskState::Sleeping => 3,
+                    task::TaskState::Blocked => 4,
+                    task::TaskState::Stopped => 5,
+                    _ => 0,
+                };
+                entry.priority = t.priority as u8;
+                entry.is_user = u8::from(t.is_user);
+                entry.is_native = u8::from(t.native.is_some());
+                entry.cpu_id = t.last_cpu as u8;
+                entry.cgroup_id = t.cgroup_id;
+                entry.cpu_ticks = t.cpu_ticks;
+
+                let mut pages = if t.stack_pages > 0 {
+                    t.stack_pages as u64
+                } else if !t.is_user {
+                    task::TASK_STACK_PAGES as u64
+                } else {
+                    0
+                };
+                for vma in t.vmas.iter() {
+                    if vma.in_use && vma.end > vma.start {
+                        pages = pages.saturating_add((vma.end - vma.start) / 4096);
+                    }
+                }
+                for &(_, len) in t.native_heap.iter() {
+                    pages = pages.saturating_add((len + 4095) / 4096);
+                }
+                entry.mem_kib = (pages * 4).min(u32::MAX as u64) as u32;
+
+                let raw_name = if let Some(ref nat) = t.native {
+                    nat.app_id.as_str().as_bytes()
+                } else {
+                    let nlen = t.name.iter().position(|&b| b == 0).unwrap_or(t.name.len());
+                    &t.name[..nlen]
+                };
+                let nlen = raw_name.len().min(32);
+                entry.name_len = nlen as u8;
+                entry.name[..nlen].copy_from_slice(&raw_name[..nlen]);
+
+                snap.tasks[count] = entry;
+                count += 1;
+            }
+        }
+        snap.task_count = count as u16;
+    }
+
+    let bytes = unsafe {
+        core::slice::from_raw_parts((&snap as *const MonitorSnapshot) as *const u8, needed)
+    };
+    uaccess::copy_to_user(bytes, destination)?;
+    Ok(needed as i64)
+}
+
+fn task_control(owner: u32, op: u64, target: u64) -> Result<i64, i64> {
+    let target_id = u32::try_from(target).map_err(|_| -posix::EINVAL)?;
+    match op {
+        1 => {
+            if target_id == owner {
+                return Err(-posix::EPERM);
+            }
+            task::kill_native(target_id)
+                .map(|()| 0)
+                .map_err(|_| -posix::ESRCH)
+        }
+        2 => {
+            if target_id == owner || target_id <= 1 {
+                return Err(-posix::EPERM);
+            }
+            task::suspend_task(target_id)
+                .map(|()| 0)
+                .map_err(|_| -posix::ESRCH)
+        }
+        3 => task::resume_task(target_id)
+            .map(|()| 0)
+            .map_err(|_| -posix::ESRCH),
+        4 => {
+            let policy = crate::kernel::topology_sched::SchedPolicy::from_u8(target_id as u8);
+            crate::kernel::topology_sched::set_policy(policy);
+            Ok(0)
+        }
+        _ => Err(-posix::EINVAL),
+    }
 }
