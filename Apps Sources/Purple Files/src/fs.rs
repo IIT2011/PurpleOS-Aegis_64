@@ -232,6 +232,33 @@ impl FileEntry {
     }
 }
 
+fn is_user_home_root(path: &[u8]) -> bool {
+    if let Some(rest) = path.strip_prefix(b"/Users/") {
+        !rest.is_empty() && !rest.contains(&b'/')
+    } else {
+        false
+    }
+}
+
+pub fn active_home() -> StackStr<MAX_PATH> {
+    let mut out = StackStr::new();
+    let mut who = [0u8; 4096];
+    let n = run_shell(b"whoami", &mut who).unwrap_or(0);
+    let trimmed = trim_ws(&who[..n.min(48)]);
+    let trimmed = if let Some(pos) = trimmed.iter().position(|&b| b == b'\n' || b == b'\r') {
+        trim_ws(&trimmed[..pos])
+    } else {
+        trimmed
+    };
+    let _ = out.push_str(b"/Users/");
+    if !trimmed.is_empty() && trimmed.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        let _ = out.push_str(trimmed);
+    } else {
+        let _ = out.push_str(b"User");
+    }
+    out
+}
+
 pub fn classify_zone(path: &[u8]) -> ZonePolicy {
     if path == b"/System"
         || path.starts_with(b"/System/")
@@ -249,7 +276,7 @@ pub fn classify_zone(path: &[u8]) -> ZonePolicy {
         ZonePolicy::KernelVirtual
     } else if path == b"/tmp" || path.starts_with(b"/tmp/") {
         ZonePolicy::TempRam
-    } else if path == b"/Users/aegis" || path.starts_with(b"/Users/aegis/") {
+    } else if path.starts_with(b"/Users/") && path.len() > 7 {
         ZonePolicy::UserHome
     } else {
         ZonePolicy::RootImmutable
@@ -262,8 +289,8 @@ pub fn is_entry_protected(cwd: &[u8], name: &[u8]) -> bool {
     if zone.is_read_only() {
         return true;
     }
-    // User's own home dir /Users/aegis itself cannot be deleted or renamed
-    full.as_bytes() == b"/Users/aegis" || full.as_bytes() == b"/tmp"
+    // User's home root or /tmp itself cannot be deleted or renamed
+    is_user_home_root(full.as_bytes()) || full.as_bytes() == b"/tmp"
 }
 
 pub fn classify_name(name: &[u8], is_dir: bool) -> EntryKind {
@@ -618,7 +645,7 @@ pub fn get_initial_cwd() -> StackStr<MAX_PATH> {
             return out;
         }
     }
-    StackStr::from_bytes(b"/Users/aegis")
+    active_home()
 }
 
 pub fn list_dir(path: &[u8], entries: &mut [FileEntry; MAX_ENTRIES]) -> usize {
@@ -797,7 +824,7 @@ pub fn mkdir(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
     let target = join_path(parent, name);
     if !classify_zone(target.as_bytes()).allows_dir_create() {
         return Err(StackStr::from_bytes(
-            b"Protected path: folders can only be created under /Users/aegis",
+            b"Protected path: folders can only be created under user home",
         ));
     }
     let mut cmd = StackStr::<240>::new();
@@ -885,7 +912,7 @@ pub fn copy_item(src: &[u8], dst: &[u8], is_dir: bool) -> Result<(), StackStr<96
 }
 
 pub fn delete_item(path: &[u8], is_dir: bool) -> Result<(), StackStr<96>> {
-    if classify_zone(path).is_read_only() || path == b"/Users/aegis" || path == b"/tmp" {
+    if classify_zone(path).is_read_only() || is_user_home_root(path) || path == b"/tmp" {
         return Err(StackStr::from_bytes(
             b"Protected system path: deletion blocked",
         ));

@@ -7,8 +7,11 @@
 //!   - `drivers/usb/host/xhci-mem.c`
 //!   - eXtensible Host Controller Interface for Universal Serial Bus (xHCI) Rev 1.2
 
-use crate::drivers::dma::alloc_coherent;
+use crate::drivers::dma::{alloc_coherent, free_coherent};
 use crate::drivers::keyboard::{self, KBD_MOD_ALT, KBD_MOD_CTRL, KBD_MOD_SHIFT};
+use crate::drivers::storage::usb::{
+    CommandBlockWrapper, UsbBulkTransport, UsbMassStorageDevice,
+};
 use crate::sync::Spinlock;
 
 /* Capability Register Offsets */
@@ -74,6 +77,8 @@ pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 pub const COMMAND_RING_TRBS: usize = 64;
 const EVENT_RING_TRBS: usize = 64;
 const XFER_RING_TRBS: usize = 32;
+const MAX_USB_MSC: usize = 4;
+const MSC_DMA_BYTES: usize = 4096;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Default)]
@@ -173,6 +178,37 @@ impl UsbKbdDevice {
     }
 }
 
+#[derive(Copy, Clone)]
+struct UsbMscDevice {
+    active: bool,
+    slot_id: u8,
+    bulk_in_dci: u8,
+    bulk_out_dci: u8,
+    bulk_in_ring: TrbRing,
+    bulk_out_ring: TrbRing,
+    dma_buf: *mut u8,
+    dma_phys: u64,
+}
+
+impl UsbMscDevice {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            slot_id: 0,
+            bulk_in_dci: 0,
+            bulk_out_dci: 0,
+            bulk_in_ring: TrbRing::empty(),
+            bulk_out_ring: TrbRing::empty(),
+            dma_buf: core::ptr::null_mut(),
+            dma_phys: 0,
+        }
+    }
+}
+
+const USB_MSC_NAMES: [&str; MAX_USB_MSC] = ["usb1", "usb2", "usb3", "usb4"];
+static mut USB_MSC_DEVS: [UsbMassStorageDevice; MAX_USB_MSC] =
+    [const { UsbMassStorageDevice::empty() }; MAX_USB_MSC];
+
 pub struct XhciController {
     pub cap_base: usize,
     pub op_base: usize,
@@ -191,6 +227,7 @@ pub struct XhciController {
     evt_index: usize,
     evt_cycle: u8,
     kbd: UsbKbdDevice,
+    msc: [UsbMscDevice; MAX_USB_MSC],
 }
 
 unsafe impl Send for XhciController {}
@@ -216,6 +253,7 @@ impl XhciController {
             evt_index: 0,
             evt_cycle: 1,
             kbd: UsbKbdDevice::empty(),
+            msc: [UsbMscDevice::empty(); MAX_USB_MSC],
         }
     }
 
@@ -339,16 +377,14 @@ impl XhciController {
 
             self.is_ready = true;
 
-            // 9. Count active ports and enumerate any connected USB HID Boot Keyboard
+            // 9. Count active ports and enumerate connected HID keyboard / MSC devices
             self.active_ports = 0;
             for p in 0..self.max_ports {
                 let port_reg = self.op_base + XHCI_OP_PORTS_BASE + (p as usize * 0x10);
                 let portsc = core::ptr::read_volatile(port_reg as *const u32);
                 if (portsc & XHCI_PORT_CCS) != 0 {
                     self.active_ports += 1;
-                    if !self.kbd.active {
-                        let _ = self.probe_port_for_keyboard(p);
-                    }
+                    let _ = self.probe_port(p);
                 }
             }
         }
@@ -471,7 +507,48 @@ impl XhciController {
         Ok(())
     }
 
-    unsafe fn probe_port_for_keyboard(&mut self, port_idx: u8) -> Result<(), &'static str> {
+    unsafe fn disable_slot(&mut self, slot_id: u8, out_ctx_ptr: *mut u8) {
+        let _ = self.exec_command(
+            0,
+            0,
+            (u32::from(slot_id) << 24) | (TRB_TYPE_DISABLE_SLOT << 10),
+        );
+        core::ptr::write_volatile(self.dcbaa.add(slot_id as usize), 0);
+        free_coherent(out_ctx_ptr, 32 * self.ctx_size);
+    }
+
+    unsafe fn wait_for_transfer(&mut self, slot_id: u8, dci: u8) -> Result<u32, ()> {
+        for _ in 0..400_000 {
+            let Some(ev) = self.pop_event() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            let ev_type = (ev.control >> 10) & 0x3F;
+            if ev_type != TRB_TYPE_TRANSFER_EVENT {
+                continue;
+            }
+            let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+            let ev_ep = ((ev.control >> 16) & 0x1F) as u8;
+            let cc = (ev.status >> 24) & 0xFF;
+            if self.kbd.active && ev_slot == self.kbd.slot_id && ev_ep == self.kbd.dci {
+                if cc == 1 || cc == 13 {
+                    let report = core::slice::from_raw_parts(self.kbd.report_buf, 8);
+                    self.process_hid_report(report);
+                }
+                self.queue_kbd_transfer();
+                continue;
+            }
+            if ev_slot == slot_id && ev_ep == dci {
+                if cc == 1 || cc == 13 {
+                    return Ok(ev.status & 0x00FF_FFFF);
+                }
+                return Err(());
+            }
+        }
+        Err(())
+    }
+
+    unsafe fn probe_port(&mut self, port_idx: u8) -> Result<(), &'static str> {
         let port_reg = self.op_base + XHCI_OP_PORTS_BASE + (port_idx as usize * 0x10);
         let mut portsc = core::ptr::read_volatile(port_reg as *const u32);
         if (portsc & XHCI_PORT_CCS) == 0 {
@@ -510,9 +587,21 @@ impl XhciController {
             alloc_coherent(32 * self.ctx_size).ok_or("Failed to alloc out ctx")?;
         core::ptr::write_volatile(self.dcbaa.add(slot_id as usize), out_ctx_phys);
 
-        let (in_ctx_ptr, in_ctx_phys) =
-            alloc_coherent(33 * self.ctx_size).ok_or("Failed to alloc in ctx")?;
-        let mut ep0 = TrbRing::alloc(XFER_RING_TRBS)?;
+        let Some((in_ctx_ptr, in_ctx_phys)) = alloc_coherent(33 * self.ctx_size) else {
+            self.disable_slot(slot_id, out_ctx_ptr);
+            return Err("Failed to alloc in ctx");
+        };
+        let Ok(mut ep0) = TrbRing::alloc(XFER_RING_TRBS) else {
+            free_coherent(in_ctx_ptr, 33 * self.ctx_size);
+            self.disable_slot(slot_id, out_ctx_ptr);
+            return Err("Failed to alloc EP0 ring");
+        };
+        let Some((dma_ptr, dma_phys)) = alloc_coherent(512) else {
+            free_coherent(ep0.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            free_coherent(in_ctx_ptr, 33 * self.ctx_size);
+            self.disable_slot(slot_id, out_ctx_ptr);
+            return Err("Failed to alloc USB desc buf");
+        };
 
         let ep0_mps: u16 = match speed {
             1 | 2 => 8, // Low/Full-Speed: safe 8-byte initial MPS before DevDesc read
@@ -532,106 +621,187 @@ impl XhciController {
         core::ptr::write_unaligned(ep0_ctx.add(2) as *mut u64, ep0.phys | 1);
         *ep0_ctx.add(4) = 8; // Average TRB length
 
-        // 3. Address Device
-        self.exec_command(
-            in_ctx_phys,
-            0,
-            (u32::from(slot_id) << 24) | (TRB_TYPE_ADDRESS_DEV << 10),
-        )?;
-
-        // 4. Read Device Descriptor (first 8 bytes) to refine EP0 MPS if Full-Speed uses 64
-        let (dma_ptr, dma_phys) = alloc_coherent(512).ok_or("Failed to alloc USB desc buf")?;
-        self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0100, 0, 8, dma_phys)?;
-        let dev_mps = u16::from(*dma_ptr.add(7));
-        if dev_mps != 0 && dev_mps != ep0_mps {
-            core::ptr::write_bytes(in_ctx_ptr, 0, 33 * self.ctx_size);
-            *icc.add(1) = 1 << 1;
-            let ep0_eval = in_ctx_ptr.add(2 * self.ctx_size) as *mut u32;
-            *ep0_eval.add(1) = (u32::from(dev_mps) << 16) | (4 << 3) | (3 << 1);
-            core::ptr::write_unaligned(ep0_eval.add(2) as *mut u64, ep0.phys | 1);
-            *ep0_eval.add(4) = 8;
-            let _ = self.exec_command(
+        let mut keep_slot = false;
+        let result = (|| -> Result<(), &'static str> {
+            // 3. Address Device
+            self.exec_command(
                 in_ctx_phys,
                 0,
-                (u32::from(slot_id) << 24) | (TRB_TYPE_EVAL_CTX << 10),
-            );
-        }
+                (u32::from(slot_id) << 24) | (TRB_TYPE_ADDRESS_DEV << 10),
+            )?;
 
-        // 5. Read Configuration Descriptor header + full payload
-        self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0200, 0, 9, dma_phys)?;
-        let total_len = u16::from_le_bytes([*dma_ptr.add(2), *dma_ptr.add(3)]).clamp(9, 256);
-        self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0200, 0, total_len, dma_phys)?;
-        let cfg = core::slice::from_raw_parts(dma_ptr, usize::from(total_len));
-        let config_val = u16::from(*cfg.get(5).unwrap_or(&1));
-
-        // Locate HID Boot Keyboard interface + Interrupt IN endpoint
-        let mut off = usize::from(*cfg.first().unwrap_or(&9));
-        let mut matched_iface: Option<u8> = None;
-        let mut found_ep: Option<(u8, u8, u16)> = None;
-        while off + 2 <= cfg.len() {
-            let dlen = usize::from(cfg[off]);
-            if dlen < 2 || off + dlen > cfg.len() {
-                break;
+            // 4. Read Device Descriptor (first 8 bytes) to refine EP0 MPS if Full-Speed uses 64
+            self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0100, 0, 8, dma_phys)?;
+            let dev_mps = u16::from(*dma_ptr.add(7));
+            if dev_mps != 0 && dev_mps != ep0_mps {
+                core::ptr::write_bytes(in_ctx_ptr, 0, 33 * self.ctx_size);
+                *icc.add(1) = 1 << 1;
+                let ep0_eval = in_ctx_ptr.add(2 * self.ctx_size) as *mut u32;
+                *ep0_eval.add(1) = (u32::from(dev_mps) << 16) | (4 << 3) | (3 << 1);
+                core::ptr::write_unaligned(ep0_eval.add(2) as *mut u64, ep0.phys | 1);
+                *ep0_eval.add(4) = 8;
+                let _ = self.exec_command(
+                    in_ctx_phys,
+                    0,
+                    (u32::from(slot_id) << 24) | (TRB_TYPE_EVAL_CTX << 10),
+                );
             }
-            let dtype = cfg[off + 1];
-            if dtype == 4 && dlen >= 9 {
-                let is_boot_kbd = cfg[off + 5] == 3 && cfg[off + 6] == 1 && cfg[off + 7] == 1;
-                matched_iface = if is_boot_kbd { Some(cfg[off + 2]) } else { None };
-            } else if dtype == 5 && dlen >= 7 {
-                if let Some(iface_num) = matched_iface {
+
+            // 5. Read Configuration Descriptor header + full payload
+            self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0200, 0, 9, dma_phys)?;
+            let total_len = u16::from_le_bytes([*dma_ptr.add(2), *dma_ptr.add(3)]).clamp(9, 256);
+            self.control_transfer(slot_id, &mut ep0, 0x80, 6, 0x0200, 0, total_len, dma_phys)?;
+            let cfg = core::slice::from_raw_parts(dma_ptr, usize::from(total_len));
+            let config_val = u16::from(*cfg.get(5).unwrap_or(&1));
+
+            #[derive(Copy, Clone, PartialEq, Eq)]
+            enum IfaceKind {
+                None,
+                Kbd(u8),
+                Msc(u8),
+            }
+
+            let mut off = usize::from(*cfg.first().unwrap_or(&9));
+            let mut iface_kind = IfaceKind::None;
+            let mut kbd_ep: Option<(u8, u8, u16)> = None;
+            let mut msc_iface: Option<u8> = None;
+            let mut msc_in: Option<(u8, u16)> = None;
+            let mut msc_out: Option<(u8, u16)> = None;
+
+            while off + 2 <= cfg.len() {
+                let dlen = usize::from(cfg[off]);
+                if dlen < 2 || off + dlen > cfg.len() {
+                    break;
+                }
+                let dtype = cfg[off + 1];
+                if dtype == 4 && dlen >= 9 {
+                    let iface_num = cfg[off + 2];
+                    let class = cfg[off + 5];
+                    let subclass = cfg[off + 6];
+                    let proto = cfg[off + 7];
+                    iface_kind = if class == 3 && subclass == 1 && proto == 1 {
+                        IfaceKind::Kbd(iface_num)
+                    } else if class == 8 && subclass == 6 && proto == 0x50 {
+                        msc_iface = Some(iface_num);
+                        msc_in = None;
+                        msc_out = None;
+                        IfaceKind::Msc(iface_num)
+                    } else {
+                        IfaceKind::None
+                    };
+                } else if dtype == 5 && dlen >= 7 {
                     let ep_addr = cfg[off + 2];
-                    let ep_attr = cfg[off + 3];
-                    if (ep_addr & 0x80) != 0 && (ep_attr & 0x03) == 3 {
-                        let mps = u16::from_le_bytes([cfg[off + 4], cfg[off + 5]]) & 0x07FF;
-                        found_ep = Some((iface_num, ep_addr, mps.max(8)));
-                        break;
+                    let ep_attr = cfg[off + 3] & 0x03;
+                    let mps = u16::from_le_bytes([cfg[off + 4], cfg[off + 5]]) & 0x07FF;
+                    match iface_kind {
+                        IfaceKind::Kbd(iface_num) if (ep_addr & 0x80) != 0 && ep_attr == 3 => {
+                            if kbd_ep.is_none() {
+                                kbd_ep = Some((iface_num, ep_addr, mps.max(8)));
+                            }
+                        }
+                        IfaceKind::Msc(_) if ep_attr == 2 => {
+                            if (ep_addr & 0x80) != 0 {
+                                if msc_in.is_none() {
+                                    msc_in = Some((ep_addr, mps.max(8)));
+                                }
+                            } else if msc_out.is_none() {
+                                msc_out = Some((ep_addr, mps.max(8)));
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                off += dlen;
             }
-            off += dlen;
+
+            if !self.kbd.active {
+                if let Some((iface_num, ep_addr, ep_mps)) = kbd_ep {
+                    self.configure_kbd(
+                        slot_id,
+                        port_num,
+                        config_val,
+                        iface_num,
+                        ep_addr,
+                        ep_mps,
+                        out_ctx_ptr,
+                        in_ctx_ptr,
+                        in_ctx_phys,
+                        &mut ep0,
+                    )?;
+                    keep_slot = true;
+                    return Ok(());
+                }
+            }
+
+            if let (Some(_iface), Some((in_addr, in_mps)), Some((out_addr, out_mps))) =
+                (msc_iface, msc_in, msc_out)
+            {
+                if let Some(msc_idx) = self.msc.iter().position(|dev| !dev.active) {
+                    self.configure_msc(
+                        msc_idx,
+                        slot_id,
+                        port_num,
+                        config_val,
+                        in_addr,
+                        in_mps,
+                        out_addr,
+                        out_mps,
+                        out_ctx_ptr,
+                        in_ctx_ptr,
+                        in_ctx_phys,
+                        &mut ep0,
+                    )?;
+                    keep_slot = true;
+                    return Ok(());
+                }
+            }
+
+            Err("Unsupported USB device class")
+        })();
+
+        free_coherent(dma_ptr, 512);
+        free_coherent(ep0.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+        free_coherent(in_ctx_ptr, 33 * self.ctx_size);
+        if !keep_slot {
+            self.disable_slot(slot_id, out_ctx_ptr);
         }
+        result
+    }
 
-        let Some((iface_num, ep_addr, ep_mps)) = found_ep else {
-            return Err("Not a USB HID Boot Keyboard");
-        };
-
-        // 6. Set Configuration, Boot Protocol (0), and Idle (0)
-        self.control_transfer(slot_id, &mut ep0, 0x00, 9, config_val, 0, 0, 0)?;
-        self.control_transfer(
-            slot_id,
-            &mut ep0,
-            0x21,
-            0x0B,
-            0,
-            u16::from(iface_num),
-            0,
-            0,
-        )?;
-        let _ = self.control_transfer(
-            slot_id,
-            &mut ep0,
-            0x21,
-            0x0A,
-            0,
-            u16::from(iface_num),
-            0,
-            0,
-        );
-
-        // 7. Configure Interrupt IN endpoint
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn configure_kbd(
+        &mut self,
+        slot_id: u8,
+        port_num: u32,
+        config_val: u16,
+        iface_num: u8,
+        ep_addr: u8,
+        ep_mps: u16,
+        out_ctx_ptr: *mut u8,
+        in_ctx_ptr: *mut u8,
+        in_ctx_phys: u64,
+        ep0: &mut TrbRing,
+    ) -> Result<(), &'static str> {
         let ep_num = ep_addr & 0x0F;
         if ep_num == 0 || ep_num > 15 {
             return Err("Invalid endpoint number");
         }
         let dci = ep_num * 2 + 1;
-        let int_ring = TrbRing::alloc(XFER_RING_TRBS)?;
-        let (report_buf, report_phys) =
-            alloc_coherent(64).ok_or("Failed to alloc HID report buf")?;
 
+        self.control_transfer(slot_id, ep0, 0x00, 9, config_val, 0, 0, 0)?;
+        self.control_transfer(slot_id, ep0, 0x21, 0x0B, 0, u16::from(iface_num), 0, 0)?;
+        let _ = self.control_transfer(slot_id, ep0, 0x21, 0x0A, 0, u16::from(iface_num), 0, 0);
+
+        let int_ring = TrbRing::alloc(XFER_RING_TRBS)?;
+        let Some((report_buf, report_phys)) = alloc_coherent(64) else {
+            free_coherent(int_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            return Err("Failed to alloc HID report buf");
+        };
+
+        let icc = in_ctx_ptr as *mut u32;
         core::ptr::write_bytes(in_ctx_ptr, 0, 33 * self.ctx_size);
         *icc.add(1) = (1 << 0) | (1 << u32::from(dci));
 
-        // Copy Slot Context from Output Context and update Context Entries
         core::ptr::copy_nonoverlapping(out_ctx_ptr, in_ctx_ptr.add(self.ctx_size), self.ctx_size);
         let new_slot = in_ctx_ptr.add(self.ctx_size) as *mut u32;
         *new_slot.add(0) = (*new_slot.add(0) & !(0x1F << 27)) | (u32::from(dci) << 27);
@@ -642,11 +812,15 @@ impl XhciController {
         core::ptr::write_unaligned(ep_ctx.add(2) as *mut u64, int_ring.phys | 1);
         *ep_ctx.add(4) = 8 | (u32::from(ep_mps) << 16);
 
-        self.exec_command(
+        if let Err(err) = self.exec_command(
             in_ctx_phys,
             0,
             (u32::from(slot_id) << 24) | (TRB_TYPE_CONFIG_EP << 10),
-        )?;
+        ) {
+            free_coherent(report_buf, 64);
+            free_coherent(int_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            return Err(err);
+        }
 
         self.kbd = UsbKbdDevice {
             active: true,
@@ -666,6 +840,150 @@ impl XhciController {
         crate::drivers::serial::print_u64(u64::from(slot_id));
         crate::drivers::serial::print(" (Port ");
         crate::drivers::serial::print_u64(u64::from(port_num));
+        crate::drivers::serial::println(")");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn configure_msc(
+        &mut self,
+        msc_idx: usize,
+        slot_id: u8,
+        port_num: u32,
+        config_val: u16,
+        in_addr: u8,
+        in_mps: u16,
+        out_addr: u8,
+        out_mps: u16,
+        out_ctx_ptr: *mut u8,
+        in_ctx_ptr: *mut u8,
+        in_ctx_phys: u64,
+        ep0: &mut TrbRing,
+    ) -> Result<(), &'static str> {
+        let in_num = in_addr & 0x0F;
+        let out_num = out_addr & 0x0F;
+        if in_num == 0 || in_num > 15 || out_num == 0 || out_num > 15 {
+            return Err("Invalid MSC endpoint number");
+        }
+        let bulk_in_dci = in_num * 2 + 1;
+        let bulk_out_dci = out_num * 2;
+        let max_dci = bulk_in_dci.max(bulk_out_dci);
+
+        self.control_transfer(slot_id, ep0, 0x00, 9, config_val, 0, 0, 0)?;
+
+        let bulk_in_ring = TrbRing::alloc(XFER_RING_TRBS)?;
+        let Ok(bulk_out_ring) = TrbRing::alloc(XFER_RING_TRBS) else {
+            free_coherent(bulk_in_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            return Err("Failed to alloc Bulk OUT ring");
+        };
+        let Some((dma_buf, dma_phys)) = alloc_coherent(MSC_DMA_BYTES) else {
+            free_coherent(bulk_in_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            free_coherent(bulk_out_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            return Err("Failed to alloc MSC DMA buf");
+        };
+
+        let icc = in_ctx_ptr as *mut u32;
+        core::ptr::write_bytes(in_ctx_ptr, 0, 33 * self.ctx_size);
+        *icc.add(1) = (1 << 0) | (1 << u32::from(bulk_in_dci)) | (1 << u32::from(bulk_out_dci));
+
+        core::ptr::copy_nonoverlapping(out_ctx_ptr, in_ctx_ptr.add(self.ctx_size), self.ctx_size);
+        let new_slot = in_ctx_ptr.add(self.ctx_size) as *mut u32;
+        *new_slot.add(0) = (*new_slot.add(0) & !(0x1F << 27)) | (u32::from(max_dci) << 27);
+
+        let bulk_out_ep =
+            in_ctx_ptr.add((usize::from(bulk_out_dci) + 1) * self.ctx_size) as *mut u32;
+        *bulk_out_ep.add(1) = (u32::from(out_mps) << 16) | (2 << 3) | (3 << 1); // Bulk OUT, CErr=3
+        core::ptr::write_unaligned(bulk_out_ep.add(2) as *mut u64, bulk_out_ring.phys | 1);
+        *bulk_out_ep.add(4) = 512;
+
+        let bulk_in_ep =
+            in_ctx_ptr.add((usize::from(bulk_in_dci) + 1) * self.ctx_size) as *mut u32;
+        *bulk_in_ep.add(1) = (u32::from(in_mps) << 16) | (6 << 3) | (3 << 1); // Bulk IN, CErr=3
+        core::ptr::write_unaligned(bulk_in_ep.add(2) as *mut u64, bulk_in_ring.phys | 1);
+        *bulk_in_ep.add(4) = 512;
+
+        if let Err(err) = self.exec_command(
+            in_ctx_phys,
+            0,
+            (u32::from(slot_id) << 24) | (TRB_TYPE_CONFIG_EP << 10),
+        ) {
+            free_coherent(dma_buf, MSC_DMA_BYTES);
+            free_coherent(bulk_in_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            free_coherent(bulk_out_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            return Err(err);
+        }
+
+        self.msc[msc_idx] = UsbMscDevice {
+            active: true,
+            slot_id,
+            bulk_in_dci,
+            bulk_out_dci,
+            bulk_in_ring,
+            bulk_out_ring,
+            dma_buf,
+            dma_phys,
+        };
+
+        let capacity = {
+            let mut transport = XhciMscTransport { xhci: self, msc_idx };
+            let mut ready = false;
+            for tag in 1..=2u32 {
+                let tur = CommandBlockWrapper::scsi_test_unit_ready(tag, 0);
+                if UsbMassStorageDevice::transfer_with_bot_transport(
+                    &mut transport,
+                    &tur,
+                    None,
+                    None,
+                )
+                .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+            }
+            let cap_cbw = CommandBlockWrapper::scsi_read_capacity10(3, 0);
+            let mut cap_buf = [0u8; 8];
+            if ready
+                && UsbMassStorageDevice::transfer_with_bot_transport(
+                    &mut transport,
+                    &cap_cbw,
+                    Some(&mut cap_buf),
+                    None,
+                )
+                .is_ok()
+            {
+                let last_lba = u32::from_be_bytes([cap_buf[0], cap_buf[1], cap_buf[2], cap_buf[3]]);
+                let raw_bs = u32::from_be_bytes([cap_buf[4], cap_buf[5], cap_buf[6], cap_buf[7]]);
+                let bs = if raw_bs.is_power_of_two() && (512..=4096).contains(&raw_bs) {
+                    raw_bs
+                } else {
+                    512
+                };
+                Some((u64::from(last_lba) + 1, bs))
+            } else {
+                None
+            }
+        };
+
+        let Some((total_sectors, block_size)) = capacity else {
+            let dev = self.msc[msc_idx];
+            self.msc[msc_idx] = UsbMscDevice::empty();
+            free_coherent(dev.dma_buf, MSC_DMA_BYTES);
+            free_coherent(dev.bulk_in_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            free_coherent(dev.bulk_out_ring.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            return Err("USB MSC capacity query failed");
+        };
+
+        let dev = &mut *core::ptr::addr_of_mut!(USB_MSC_DEVS[msc_idx]);
+        dev.configure(USB_MSC_NAMES[msc_idx], slot_id, 0, total_sectors, block_size);
+        crate::drivers::block_dev::register(dev);
+
+        crate::drivers::serial::print("USB: Mass Storage ready on xHCI Slot ");
+        crate::drivers::serial::print_u64(u64::from(slot_id));
+        crate::drivers::serial::print(" (Port ");
+        crate::drivers::serial::print_u64(u64::from(port_num));
+        crate::drivers::serial::print(", Sectors=");
+        crate::drivers::serial::print_u64(total_sectors);
         crate::drivers::serial::println(")");
         Ok(())
     }
@@ -914,6 +1232,83 @@ pub fn poll_keyboard() {
     if let Some(mut xhci) = XHCI.try_lock() {
         xhci.poll_keyboard_events();
     }
+}
+
+struct XhciMscTransport<'a> {
+    xhci: &'a mut XhciController,
+    msc_idx: usize,
+}
+
+impl UsbBulkTransport for XhciMscTransport<'_> {
+    fn bulk_out(&mut self, data: &[u8]) -> Result<(), ()> {
+        let dev = self.xhci.msc.get(self.msc_idx).copied().filter(|d| d.active).ok_or(())?;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk = (data.len() - offset).min(MSC_DMA_BYTES);
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(offset), dev.dma_buf, chunk);
+                core::arch::x86_64::_mm_mfence();
+                self.xhci.msc[self.msc_idx].bulk_out_ring.push(
+                    dev.dma_phys,
+                    chunk as u32,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5),
+                );
+                self.xhci.ring_doorbell(dev.slot_id, u32::from(dev.bulk_out_dci));
+                self.xhci.wait_for_transfer(dev.slot_id, dev.bulk_out_dci)?;
+            }
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn bulk_in(&mut self, data: &mut [u8]) -> Result<usize, ()> {
+        let dev = self.xhci.msc.get(self.msc_idx).copied().filter(|d| d.active).ok_or(())?;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk = (data.len() - offset).min(MSC_DMA_BYTES);
+            let residue = unsafe {
+                self.xhci.msc[self.msc_idx].bulk_in_ring.push(
+                    dev.dma_phys,
+                    chunk as u32,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                );
+                self.xhci.ring_doorbell(dev.slot_id, u32::from(dev.bulk_in_dci));
+                self.xhci.wait_for_transfer(dev.slot_id, dev.bulk_in_dci)? as usize
+            };
+            unsafe {
+                core::arch::x86_64::_mm_mfence();
+                let got = chunk.saturating_sub(residue.min(chunk));
+                core::ptr::copy_nonoverlapping(dev.dma_buf, data.as_mut_ptr().add(offset), got);
+                offset += got;
+                if got < chunk {
+                    break;
+                }
+            }
+        }
+        Ok(offset)
+    }
+}
+
+pub fn msc_bot_transfer(
+    slot_id: u8,
+    cbw: &CommandBlockWrapper,
+    data_in: Option<&mut [u8]>,
+    data_out: Option<&[u8]>,
+) -> Result<(), ()> {
+    let mut xhci = XHCI.lock();
+    if !xhci.is_ready {
+        return Err(());
+    }
+    let msc_idx = xhci
+        .msc
+        .iter()
+        .position(|dev| dev.active && dev.slot_id == slot_id)
+        .ok_or(())?;
+    let mut transport = XhciMscTransport {
+        xhci: &mut xhci,
+        msc_idx,
+    };
+    UsbMassStorageDevice::transfer_with_bot_transport(&mut transport, cbw, data_in, data_out)
 }
 
 pub fn is_ready() -> bool {

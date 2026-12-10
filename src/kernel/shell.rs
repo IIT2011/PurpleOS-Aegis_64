@@ -581,6 +581,25 @@ fn gui_builtin(target: &str) -> Option<&'static str> {
         "mouse",
         "gpu3d",
         "modules",
+        "dmesg",
+        "netstat",
+        "route",
+        "lscpu",
+        "lsblk",
+        "battery",
+        "cal",
+        "sort",
+        "uniq",
+        "cut",
+        "rev",
+        "tac",
+        "nl",
+        "sha256sum",
+        "crc32",
+        "base64",
+        "strings",
+        "diff",
+        "cmp",
         "calc",
         "seq",
         "fortune",
@@ -865,7 +884,7 @@ fn gui_subcommand_allowed(builtin: &str, arguments: &str) -> bool {
                 false
             }
         }
-        "gpu3d" => matches!(sub, "" | "info" | "status"),
+        "gpu3d" => matches!(sub, "" | "info" | "status" | "bench" | "stats"),
         "window" => matches!(sub, "" | "list"),
         "ifconfig" => sub.is_empty(),
         "posix" => matches!(sub, "" | "info"),
@@ -879,7 +898,8 @@ fn gui_subcommand_allowed(builtin: &str, arguments: &str) -> bool {
 fn gui_file_argument<'a>(builtin: &str, arguments: &'a str) -> Option<&'a str> {
     let mut words = arguments.split_ascii_whitespace();
     match builtin {
-        "cat" | "wc" | "dump" | "stat" | "peek" | "view" => words.next(),
+        "cat" | "wc" | "dump" | "stat" | "peek" | "view" | "sort" | "uniq" | "rev" | "tac"
+        | "nl" | "sha256sum" | "crc32" | "strings" => words.next(),
         "head" | "tail" => {
             let first = words.next()?;
             if first.starts_with("-n") {
@@ -2327,7 +2347,7 @@ impl Shell {
                     "modules" | "mods" | "lsmod" => crate::kernel::apdrv::list_modules(),
                     "symbols" | "syms" | "ksym" => self.show_symbols(),
                     "video" | "display" => self.show_video(None),
-                    "3d" | "gpu3d" => self.show_gpu3d(),
+                    "3d" | "gpu3d" => self.show_gpu3d(None),
                     "mouse" => self.show_mouse(),
                     "files" | "directory" => self.show_list("", false, false),
                     _ => {
@@ -2486,6 +2506,38 @@ impl Shell {
                     self.do_ping(target);
                 }
             }
+
+            // Networking & Diagnostics
+            "netstat" => self.do_netstat(),
+            "route" => self.do_route(),
+            "dhcp" => self.do_dhcp(),
+            "nslookup" | "dig" => {
+                let host = parts.next().unwrap_or("");
+                let server = parts.next();
+                self.do_nslookup(host, server);
+            }
+            "httpget" | "curl" => self.do_httpget(parts.next().unwrap_or("")),
+            "dmesg" => self.do_dmesg(),
+            "lscpu" => self.show_cpuinfo(),
+            "lsblk" | "blkid" => self.do_lsblk(),
+            "battery" | "power" => self.do_battery(),
+            "cal" => self.do_cal(),
+            "notify" => self.do_notify(line.strip_prefix("notify").unwrap_or("").trim()),
+
+            // UNIX Text & Checksum Utilities
+            "sort" => self.do_sort(parts.next().unwrap_or("")),
+            "uniq" => self.do_uniq(parts.next().unwrap_or("")),
+            "rev" => self.do_rev(parts.next().unwrap_or("")),
+            "tac" => self.do_tac(parts.next().unwrap_or("")),
+            "nl" => self.do_nl(parts.next().unwrap_or("")),
+            "cut" => self.do_cut(line.strip_prefix("cut").unwrap_or("").trim()),
+            "tr" => self.do_tr(line.strip_prefix("tr").unwrap_or("").trim()),
+            "strings" => self.do_strings(parts.next().unwrap_or("")),
+            "sha256sum" => self.do_sha256sum(parts.next().unwrap_or("")),
+            "crc32" => self.do_crc32(parts.next().unwrap_or("")),
+            "base64" => self.do_base64(line.strip_prefix("base64").unwrap_or("").trim()),
+            "diff" => self.do_diff(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
+            "cmp" => self.do_cmp(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
 
             // System Information
             "sysinfo" => self.show_sysinfo(),
@@ -2683,7 +2735,7 @@ impl Shell {
                     self.show_video(None);
                 }
             }
-            "3d" | "gpu3d" => self.show_gpu3d(),
+            "3d" | "gpu3d" => self.show_gpu3d(parts.next()),
             "compositor" | "gui" => self.show_compositor(&mut parts),
             "window" => self.show_window(&mut parts),
             "font" | "fonts" => self.show_font(&mut parts),
@@ -4786,13 +4838,88 @@ impl Shell {
         }
     }
 
-    fn show_gpu3d(&self) {
+    fn show_gpu3d(&self, subcmd: Option<&str>) {
+        let sub = subcmd.unwrap_or("").trim();
+        if sub == "bench" || sub == "test" {
+            let stats = crate::drivers::gpu3d::run_benchmark();
+            serial::println("\n=== Aegis3D Pipeline Benchmark Complete ===");
+            serial::print("  Frames:        ");
+            serial::print_u64(stats.frames_rendered);
+            serial::print(" | Draw Calls: ");
+            serial::print_u64(stats.draw_calls);
+            serial::println("");
+            serial::print("  Triangles:     submitted=");
+            serial::print_u64(stats.tris_submitted);
+            serial::print(", rasterized=");
+            serial::print_u64(stats.tris_rasterized);
+            serial::print(", culled=");
+            serial::print_u64(stats.tris_culled);
+            serial::print(", clipped=");
+            serial::print_u64(stats.tris_clipped);
+            serial::println("");
+            serial::print("  Pixels Shaded: ");
+            serial::print_u64(stats.pixels_shaded);
+            serial::print(" | Z-Passed: ");
+            serial::print_u64(stats.z_passed);
+            serial::println("\n");
+            return;
+        }
+        if sub == "demo" {
+            let params = crate::drivers::gpu3d::RenderSceneParams {
+                target_ptr: 0,
+                width: 320,
+                height: 240,
+                primitive: 1, // Cone
+                shade_mode: crate::drivers::gpu3d::ShadeMode::Phong as u8,
+                texture_mode: 2,
+                flags: 1,
+                rot_x_deg: 20,
+                rot_y_deg: 35,
+                rot_z_deg: 0,
+                cam_dist_q16: crate::drivers::gpu3d::fx(4),
+                base_color: 0xFFC0_84FC,
+                clear_color: 0xFF14_0B24,
+            };
+            let copied = crate::drivers::gpu3d::render_to_framebuffer(&params, 40, 40);
+            serial::print("Aegis3D: Rendered 320x240 demo scene to framebuffer (pixels=");
+            serial::print_u64(copied as u64);
+            serial::println(")");
+            return;
+        }
+        if sub == "stats" {
+            let stats = crate::drivers::gpu3d::get_stats();
+            serial::println("\n=== Aegis3D Runtime Telemetry ===");
+            serial::print("  Frames:        ");
+            serial::print_u64(stats.frames_rendered);
+            serial::print(" | Draw Calls: ");
+            serial::print_u64(stats.draw_calls);
+            serial::println("");
+            serial::print("  Tris Raster:   ");
+            serial::print_u64(stats.tris_rasterized);
+            serial::print(" | Pixels Shaded: ");
+            serial::print_u64(stats.pixels_shaded);
+            serial::println("\n");
+            return;
+        }
+
         let engine = crate::drivers::gpu_accel::GPU_3D.lock();
         serial::println("\n=== Purple OS 3D Hardware Acceleration Engine ===");
+        let stats = crate::drivers::gpu3d::get_stats();
+        serial::println("  Aegis3D Pipe:  ONLINE (Q16.16 Z-Buffer, Clipping, Phong/Gouraud/Textured)");
+        serial::print("  3D Telemetry:  Frames=");
+        serial::print_u64(stats.frames_rendered);
+        serial::print(", Tris=");
+        serial::print_u64(stats.tris_rasterized);
+        serial::print(", Pixels=");
+        serial::print_u64(stats.pixels_shaded);
+        serial::println("");
         if !engine.is_ready && engine.gpu_type != crate::drivers::gpu_accel::AccelGpuType::None {
             serial::println("  Status:        Software rendering (hardware queue unavailable)");
             if engine.forcewake_acked {
                 serial::println("  Intel GT:      Render forcewake acknowledged and released");
+            }
+            if engine.bcs_probe_verified {
+                serial::println("  Intel BCS0:    Command ring probe verified");
             }
             serial::print("  Detected PCI:  ");
             serial::print_hex(engine.vendor_id as u64);
@@ -5705,6 +5832,644 @@ impl Shell {
             serial::println(" missing\n");
         } else {
             serial::println("  Verification:  Storage not mounted; standby mode.\n");
+        }
+    }
+
+    fn read_vfs_alloc(&self, file: &str, out: &mut alloc::vec::Vec<u8>) -> Result<(), &'static str> {
+        let clean = file.trim();
+        if clean.is_empty() {
+            return Err("Missing filename");
+        }
+        let mut path_buf = [0u8; 128];
+        let resolved = self.resolve_path(clean, &mut path_buf);
+        let mut tmp = [0u8; 4096];
+        let n = crate::fs::vfs::read(resolved, &mut tmp)?;
+        out.clear();
+        out.extend_from_slice(&tmp[..n]);
+        Ok(())
+    }
+
+    fn do_dmesg(&self) {
+        let total = crate::drivers::serial::kmsg_len();
+        let mut buf = [0u8; 512];
+        let mut off = 0usize;
+        while off < total {
+            let n = crate::drivers::serial::read_kmsg(off, &mut buf);
+            if n == 0 {
+                break;
+            }
+            if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                serial::print(s);
+            } else {
+                for &b in &buf[..n] {
+                    let ch = if b.is_ascii_graphic() || b == b' ' || b == b'\n' {
+                        b
+                    } else {
+                        b'.'
+                    };
+                    serial::putchar(ch);
+                }
+            }
+            off += n;
+        }
+        serial::println("");
+    }
+
+    fn print_ipv4_addr(ip: [u8; 4]) {
+        for (i, octet) in ip.iter().enumerate() {
+            if i > 0 {
+                serial::print(".");
+            }
+            serial::print_u64(*octet as u64);
+        }
+    }
+
+    fn do_netstat(&self) {
+        let cfg = *crate::net::NET_CONFIG.lock();
+        let st = crate::net::get_stats();
+        let tcp_st = crate::net::tcp::get_stats();
+        serial::println("\n=== Aegis64 Network Stack Telemetry ===");
+        serial::print("  IPv4 Address: ");
+        Self::print_ipv4_addr(cfg.ip);
+        serial::print("  Subnet: ");
+        Self::print_ipv4_addr(cfg.subnet);
+        serial::print("  Gateway: ");
+        Self::print_ipv4_addr(cfg.gateway);
+        serial::println("");
+        if let Some(dns) = cfg.dns {
+            serial::print("  DNS Server:   ");
+            Self::print_ipv4_addr(dns);
+            serial::println("");
+        }
+        serial::print("  RX Packets:   ");
+        serial::print_u64(st.rx_packets);
+        serial::print(" (");
+        serial::print_u64(st.rx_bytes);
+        serial::println(" bytes)");
+        serial::print("  TX Packets:   ");
+        serial::print_u64(st.tx_packets);
+        serial::print(" (");
+        serial::print_u64(st.tx_bytes);
+        serial::println(" bytes)");
+        serial::print("  Protocols RX: ARP=");
+        serial::print_u64(st.arp_rx);
+        serial::print(" ICMP=");
+        serial::print_u64(st.icmp_rx);
+        serial::print(" UDP=");
+        serial::print_u64(st.udp_rx);
+        serial::print(" TCP=");
+        serial::print_u64(st.tcp_rx);
+        serial::println("");
+        serial::print("  TCP Transfer: TX=");
+        serial::print_u64(tcp_st.bytes_sent);
+        serial::print(" B  RX=");
+        serial::print_u64(tcp_st.bytes_received);
+        serial::print(" B  State=");
+        serial::println(match tcp_st.state {
+            1 => "SYN_SENT",
+            2 => "ESTABLISHED",
+            3 => "FIN_WAIT",
+            _ => "CLOSED",
+        });
+
+        let mut arp_entries = [([0u8; 4], [0u8; 6]); 16];
+        let count = crate::net::arp::cache_snapshot(&mut arp_entries);
+        serial::print("  ARP Cache:    ");
+        serial::print_u64(count as u64);
+        serial::println(" active neighbor(s)");
+        for i in 0..count {
+            serial::print("    ");
+            Self::print_ipv4_addr(arp_entries[i].0);
+            serial::print(" -> ");
+            for (mi, b) in arp_entries[i].1.iter().enumerate() {
+                if mi > 0 { serial::print(":"); }
+                serial::print_hex(*b as u64);
+            }
+            serial::println("");
+        }
+        serial::println("");
+    }
+
+    fn do_route(&self) {
+        let cfg = *crate::net::NET_CONFIG.lock();
+        serial::println("\nKernel IPv4 Routing Table:");
+        serial::println("  Destination     Gateway         Genmask         Iface");
+        if cfg.ip == [0; 4] {
+            serial::println("  (No routes configured; run 'dhcp' or 'ifconfig')");
+            return;
+        }
+        let net = [
+            cfg.ip[0] & cfg.subnet[0],
+            cfg.ip[1] & cfg.subnet[1],
+            cfg.ip[2] & cfg.subnet[2],
+            cfg.ip[3] & cfg.subnet[3],
+        ];
+        serial::print("  ");
+        Self::print_ipv4_addr(net);
+        serial::print("       0.0.0.0         ");
+        Self::print_ipv4_addr(cfg.subnet);
+        serial::println("   eth0");
+        if cfg.gateway != [0; 4] {
+            serial::print("  0.0.0.0         ");
+            Self::print_ipv4_addr(cfg.gateway);
+            serial::println("        0.0.0.0         eth0");
+        }
+        serial::println("");
+    }
+
+    fn do_dhcp(&self) {
+        serial::println("[DHCP] Sending DHCPDISCOVER on eth0...");
+        match crate::net::dhcp::discover_and_acquire() {
+            Ok(lease) => {
+                serial::print("[DHCP] Bound IP=");
+                Self::print_ipv4_addr(lease.ip);
+                serial::print(" Subnet=");
+                Self::print_ipv4_addr(lease.subnet);
+                serial::print(" Gateway=");
+                Self::print_ipv4_addr(lease.gateway);
+                if let Some(dns) = lease.dns {
+                    serial::print(" DNS=");
+                    Self::print_ipv4_addr(dns);
+                }
+                serial::print(" Lease=");
+                serial::print_u64(lease.lease_secs as u64);
+                serial::println("s");
+            }
+            Err(e) => {
+                serial::print("[DHCP] Failed: ");
+                serial::println(e);
+            }
+        }
+    }
+
+    fn do_nslookup(&self, host: &str, server_opt: Option<&str>) {
+        if host.is_empty() {
+            serial::println("Usage: nslookup <hostname> [dns-server]");
+            return;
+        }
+        let res = if let Some(s_str) = server_opt {
+            match crate::net::parse_ipv4(s_str) {
+                Some(srv) => crate::net::dns::resolve(host, srv),
+                None => {
+                    serial::println("Invalid DNS server IPv4 address.");
+                    return;
+                }
+            }
+        } else {
+            crate::net::dns::resolve_auto(host)
+        };
+        match res {
+            Ok(ip) => {
+                serial::print(host);
+                serial::print(" -> ");
+                Self::print_ipv4_addr(ip);
+                serial::println("");
+            }
+            Err(e) => {
+                serial::print("nslookup: ");
+                serial::println(e);
+            }
+        }
+    }
+
+    fn do_httpget(&self, url: &str) {
+        if url.is_empty() {
+            serial::println("Usage: httpget http://<host>[:port]/path");
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        match crate::net::http::http_get(url, &mut buf) {
+            Ok(n) => {
+                serial::print("[HTTP] Received ");
+                serial::print_u64(n as u64);
+                serial::println(" bytes:");
+                if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+                    serial::println(text);
+                } else {
+                    serial::println("[Binary HTTP payload]");
+                }
+            }
+            Err(e) => {
+                serial::print("httpget failed: ");
+                serial::println(e);
+            }
+        }
+    }
+
+    fn do_lsblk(&self) {
+        let count = crate::drivers::block_dev::count();
+        serial::println("\nNAME           CATEGORY   SECTORS      SIZE_MIB   FILESYSTEM");
+        serial::println("--------------------------------------------------------------");
+        for i in 0..count {
+            let mut pbuf = [0u8; 32];
+            let plen = crate::drivers::block_dev::copy_canonical_path(i, &mut pbuf).unwrap_or(0);
+            let cname = core::str::from_utf8(&pbuf[..plen]).unwrap_or("unknown");
+            let mut fs_res = "unknown";
+            let mut sectors = 0u64;
+            let mut mib = 0u64;
+            let mut cat_str = "HDD";
+            crate::drivers::block_dev::with_dev(i, |d| {
+                sectors = d.total_blocks();
+                mib = (sectors * d.block_size() as u64) / (1024 * 1024);
+                cat_str = match d.category() {
+                    crate::drivers::block_dev::StorageCategory::Ssd => "SSD",
+                    crate::drivers::block_dev::StorageCategory::Hdd => "HDD",
+                    crate::drivers::block_dev::StorageCategory::Usb => "USB",
+                    crate::drivers::block_dev::StorageCategory::Sdxc => "SDXC",
+                    crate::drivers::block_dev::StorageCategory::Sdhc => "SDHC",
+                };
+                let mut sb = [0u8; 512];
+                fs_res = if d.read_blocks(0, 1, &mut sb) == 0 {
+                    if &sb[0..8] == b"PURPLEFS" {
+                        "purplefs"
+                    } else if let Some(ft) = crate::fs::fat::FatDriver::probe_sector(&sb) {
+                        ft.as_str()
+                    } else if &sb[510..512] == [0x55, 0xAA] {
+                        "MBR/GPT"
+                    } else {
+                        "raw"
+                    }
+                } else {
+                    "unreadable"
+                };
+            });
+            serial::print(cname);
+            for _ in cname.len()..15 { serial::print(" "); }
+            serial::print(cat_str);
+            for _ in cat_str.len()..11 { serial::print(" "); }
+            serial::print_u64(sectors);
+            serial::print("    ");
+            serial::print_u64(mib);
+            serial::print(" MiB   ");
+            serial::println(fs_res);
+        }
+        serial::println("");
+    }
+
+    fn do_battery(&self) {
+        let st = crate::drivers::battery::status();
+        serial::println("\nACPI Power & Battery Status:");
+        serial::print("  EC Present:      ");
+        serial::println(if crate::drivers::battery::ec_present() { "Yes" } else { "No (VM / fallback)" });
+        serial::print("  AC Connected:    ");
+        serial::println(if st.ac_online { "Yes (AC Online)" } else { "No (On Battery)" });
+        if st.present {
+            serial::print("  Charge Level:    ");
+            serial::print_u64(st.percent as u64);
+            serial::println(if st.charging { "% (Charging)" } else { "%" });
+        } else {
+            serial::println("  Battery:         Not detected");
+        }
+        serial::println("");
+    }
+
+    fn do_cal(&self) {
+        let now = crate::drivers::rtc::get_time();
+        let months = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ];
+        let m_idx = (now.month as usize).saturating_sub(1).min(11);
+        let mdays = [31u8, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let leap = (now.year % 4 == 0 && now.year % 100 != 0) || (now.year % 400 == 0);
+        let dim = if now.month == 2 && leap { 29 } else { mdays[m_idx] };
+        // Sakamoto weekday for day 1 (0=Sun..6=Sat)
+        let t = [0i32, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+        let mut y = now.year as i32;
+        if now.month < 3 { y -= 1; }
+        let dow = ((y + y / 4 - y / 100 + y / 400 + t[m_idx] + 1) % 7) as usize;
+
+        serial::print("\n   ");
+        serial::print(months[m_idx]);
+        serial::print(" ");
+        serial::print_u64(now.year as u64);
+        serial::println("");
+        serial::println("Su Mo Tu We Th Fr Sa");
+        for _ in 0..dow {
+            serial::print("   ");
+        }
+        let mut col = dow;
+        for d in 1..=dim {
+            if d == now.day {
+                serial::print("[");
+                if d < 10 { serial::print("0"); }
+                serial::print_u64(d as u64);
+                serial::print("]");
+            } else {
+                if d < 10 { serial::print(" "); }
+                serial::print_u64(d as u64);
+                serial::print(" ");
+            }
+            col += 1;
+            if col == 7 {
+                serial::println("");
+                col = 0;
+            }
+        }
+        if col != 0 {
+            serial::println("");
+        }
+        serial::println("");
+    }
+
+    fn do_notify(&self, args: &str) {
+        let (title, body) = match args.split_once('|') {
+            Some((t, b)) => (t.trim(), b.trim()),
+            None => ("Aegis64", args.trim()),
+        };
+        if body.is_empty() {
+            serial::println("Usage: notify [title |] <message>");
+            return;
+        }
+        let _ = crate::kernel::desktop_services::notify(
+            title,
+            body,
+            crate::kernel::desktop_services::NotificationLevel::Info,
+        );
+        serial::println("Desktop notification queued.");
+    }
+
+    fn do_sort(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&data) else {
+            serial::println("sort: binary input not supported");
+            return;
+        };
+        let mut lines: alloc::vec::Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        for l in lines {
+            serial::println(l);
+        }
+    }
+
+    fn do_uniq(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&data) else {
+            serial::println("uniq: binary input not supported");
+            return;
+        };
+        let mut prev: Option<&str> = None;
+        for l in text.lines() {
+            if prev != Some(l) {
+                serial::println(l);
+                prev = Some(l);
+            }
+        }
+    }
+
+    fn do_rev(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&data) else {
+            serial::println("rev: binary input not supported");
+            return;
+        };
+        for l in text.lines() {
+            let mut s = alloc::string::String::new();
+            for ch in l.chars().rev() {
+                s.push(ch);
+            }
+            serial::println(&s);
+        }
+    }
+
+    fn do_tac(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&data) else {
+            serial::println("tac: binary input not supported");
+            return;
+        };
+        let lines: alloc::vec::Vec<&str> = text.lines().collect();
+        for l in lines.into_iter().rev() {
+            serial::println(l);
+        }
+    }
+
+    fn do_nl(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&data) else {
+            serial::println("nl: binary input not supported");
+            return;
+        };
+        for (idx, l) in text.lines().enumerate() {
+            serial::print("  ");
+            serial::print_u64((idx + 1) as u64);
+            serial::print("\t");
+            serial::println(l);
+        }
+    }
+
+    fn do_cut(&self, args: &str) {
+        let mut delim = b'\t';
+        let mut field: usize = 1;
+        let mut file = "";
+        for tok in args.split_whitespace() {
+            if let Some(d) = tok.strip_prefix("-d") {
+                if let Some(b) = d.as_bytes().first() { delim = *b; }
+            } else if let Some(f) = tok.strip_prefix("-f") {
+                field = parse_u64(f).unwrap_or(1).max(1) as usize;
+            } else {
+                file = tok;
+            }
+        }
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(&data) else { return };
+        for l in text.lines() {
+            let dch = delim as char;
+            let val = l.split(dch).nth(field - 1).unwrap_or("");
+            serial::println(val);
+        }
+    }
+
+    fn do_tr(&self, args: &str) {
+        let mut it = args.split_whitespace();
+        let set1 = it.next().unwrap_or("");
+        let set2 = it.next().unwrap_or("");
+        let file = it.next().unwrap_or("");
+        if set1.is_empty() || set2.is_empty() || file.is_empty() {
+            serial::println("Usage: tr <from> <to> <file>");
+            return;
+        }
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let s1 = set1.as_bytes();
+        let s2 = set2.as_bytes();
+        for b in data.iter_mut() {
+            if let Some(pos) = s1.iter().position(|&c| c == *b) {
+                *b = s2[pos.min(s2.len() - 1)];
+            }
+        }
+        if let Ok(t) = core::str::from_utf8(&data) {
+            serial::println(t);
+        }
+    }
+
+    fn do_strings(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let mut run = alloc::string::String::new();
+        for &b in &data {
+            if b.is_ascii_graphic() || b == b' ' {
+                run.push(b as char);
+            } else {
+                if run.len() >= 4 {
+                    serial::println(&run);
+                }
+                run.clear();
+            }
+        }
+        if run.len() >= 4 {
+            serial::println(&run);
+        }
+    }
+
+    fn do_sha256sum(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let digest = crate::crypto::sha256::hash(&data);
+        let hex = b"0123456789abcdef";
+        for &b in digest.iter() {
+            serial::putchar(hex[(b >> 4) as usize]);
+            serial::putchar(hex[(b & 0x0F) as usize]);
+        }
+        serial::print("  ");
+        serial::println(file);
+    }
+
+    fn do_crc32(&self, file: &str) {
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in &data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        crc = !crc;
+        serial::print("0x");
+        serial::print_hex(crc as u64);
+        serial::print("  ");
+        serial::println(file);
+    }
+
+    fn do_base64(&self, args: &str) {
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let file = args.trim();
+        let mut data = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file, &mut data) {
+            serial::println(e);
+            return;
+        }
+        let mut out = alloc::string::String::new();
+        let mut i = 0;
+        while i < data.len() {
+            let b0 = data[i];
+            let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+            let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+            out.push(B64[(b0 >> 2) as usize] as char);
+            out.push(B64[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if i + 1 < data.len() { B64[(((b1 & 0xF) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+            out.push(if i + 2 < data.len() { B64[(b2 & 0x3F) as usize] as char } else { '=' });
+            i += 3;
+        }
+        serial::println(&out);
+    }
+
+    fn do_diff(&self, file_a: &str, file_b: &str) {
+        if file_a.is_empty() || file_b.is_empty() {
+            serial::println("Usage: diff <file1> <file2>");
+            return;
+        }
+        let mut a = alloc::vec::Vec::new();
+        let mut b = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file_a, &mut a) { serial::println(e); return; }
+        if let Err(e) = self.read_vfs_alloc(file_b, &mut b) { serial::println(e); return; }
+        let (Ok(ta), Ok(tb)) = (core::str::from_utf8(&a), core::str::from_utf8(&b)) else {
+            serial::println(if a == b { "Binary files identical." } else { "Binary files differ." });
+            return;
+        };
+        let la: alloc::vec::Vec<&str> = ta.lines().collect();
+        let lb: alloc::vec::Vec<&str> = tb.lines().collect();
+        let max_l = la.len().max(lb.len());
+        let mut diffs = 0usize;
+        for i in 0..max_l {
+            let sa = la.get(i).copied();
+            let sb = lb.get(i).copied();
+            if sa != sb {
+                diffs += 1;
+                serial::print("Line ");
+                serial::print_u64((i + 1) as u64);
+                serial::println(":");
+                if let Some(x) = sa { serial::print("  < "); serial::println(x); }
+                if let Some(y) = sb { serial::print("  > "); serial::println(y); }
+            }
+        }
+        if diffs == 0 {
+            serial::println("Files are identical.");
+        }
+    }
+
+    fn do_cmp(&self, file_a: &str, file_b: &str) {
+        if file_a.is_empty() || file_b.is_empty() {
+            serial::println("Usage: cmp <file1> <file2>");
+            return;
+        }
+        let mut a = alloc::vec::Vec::new();
+        let mut b = alloc::vec::Vec::new();
+        if let Err(e) = self.read_vfs_alloc(file_a, &mut a) { serial::println(e); return; }
+        if let Err(e) = self.read_vfs_alloc(file_b, &mut b) { serial::println(e); return; }
+        let min_len = a.len().min(b.len());
+        for i in 0..min_len {
+            if a[i] != b[i] {
+                serial::print("Files differ at byte ");
+                serial::print_u64(i as u64);
+                serial::println("");
+                return;
+            }
+        }
+        if a.len() != b.len() {
+            serial::print("EOF reached on shorter file at byte ");
+            serial::print_u64(min_len as u64);
+            serial::println("");
+        } else {
+            serial::println("Files are identical.");
         }
     }
 

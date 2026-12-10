@@ -157,6 +157,32 @@ pub fn pipe_close_writer(id: usize) {
     }
 }
 
+pub fn pipe_readable_bytes(id: usize) -> usize {
+    let reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        if let Some(pipe) = reg[id].as_ref() {
+            return pipe.count;
+        }
+    }
+    0
+}
+
+pub fn pipe_poll_state(id: usize) -> (bool, bool, bool, bool) {
+    let reg = PIPE_REGISTRY.lock();
+    if id >= MAX_PIPES {
+        return (false, false, false, true);
+    }
+    match reg[id].as_ref() {
+        Some(pipe) => (
+            pipe.count > 0 || pipe.writers_count == 0,
+            pipe.readers_count > 0 && pipe.count < PIPE_BUFFER_SIZE,
+            pipe.writers_count == 0 || pipe.readers_count == 0,
+            false,
+        ),
+        None => (false, false, false, true),
+    }
+}
+
 pub fn pipe_close_legacy(id: usize) {
     let mut reg = PIPE_REGISTRY.lock();
     if id < MAX_PIPES {

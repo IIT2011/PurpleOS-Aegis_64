@@ -216,3 +216,19 @@ pub fn lookup_mac(ip: [u8; 4]) -> Option<[u8; 6]> {
         .find(|&&entry| entry.ip == ip && current(entry, now))
         .map(|entry| entry.mac)
 }
+
+pub fn cache_snapshot(out: &mut [([u8; 4], [u8; 6])]) -> usize {
+    let now = crate::drivers::pit::get_ticks();
+    let cache = ARP_CACHE.lock();
+    let mut n = 0usize;
+    for entry in cache.iter().flatten() {
+        if n >= out.len() {
+            break;
+        }
+        if current(*entry, now) {
+            out[n] = (entry.ip, entry.mac);
+            n += 1;
+        }
+    }
+    n
+}

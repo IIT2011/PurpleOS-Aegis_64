@@ -13,10 +13,14 @@ extern crate alloc;
 pub mod wav;
 pub mod raw;
 pub mod mp3;
+pub mod au;
+pub mod aiff;
 
 pub use wav::WavDemuxer;
 pub use raw::RawAudDemuxer;
 pub use mp3::{Mp3Demuxer, Mp3Header};
+pub use au::AuDemuxer;
+pub use aiff::AiffDemuxer;
 
 #[cfg(test)]
 mod tests {

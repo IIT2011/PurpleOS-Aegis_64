@@ -97,6 +97,7 @@ pub struct Task {
     // POSIX Process Control Block
     pub ppid: u32,
     pub pgid: u32,
+    pub sid: u32,
     pub exit_code: i32,
     pub is_zombie: bool,
     pub fd_table: [crate::kernel::posix::FileDescriptor; crate::kernel::posix::MAX_FD_PER_TASK],
@@ -140,6 +141,7 @@ impl Task {
             cr3: 0,
             ppid: 0,
             pgid: 1,
+            sid: 1,
             exit_code: 0,
             is_zombie: false,
             fd_table: default_fd_table(),

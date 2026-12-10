@@ -16,3 +16,4 @@ vlc-demux = { path = "../vlc-demux" }
 vlc-codec = { path = "../vlc-codec" }
 vlc-platform-purple = { path = "../vlc-platform-purple" }
 libm = { version = "0.2.16", default-features = false }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }

@@ -181,24 +181,35 @@ impl SysTelemetry {
     }
 
     fn query_home(&mut self) {
-        let mut pbuf = [0u8; 96];
-        let n = abi::shell_prompt(&mut pbuf);
-        if n > 0 {
-            let slice = &pbuf[..(n as usize).min(96)];
-            if let Some(pos) = slice.iter().position(|&b| b == b'/') {
-                let mut end = pos;
-                while end < slice.len()
-                    && !matches!(slice[end], b'>' | b'$' | b' ' | b'\n' | b'\r')
-                {
-                    end += 1;
-                }
-                let len = (end - pos).min(96);
-                self.home_path[..len].copy_from_slice(&slice[pos..pos + len]);
-                self.home_len = len;
+        let mut who = [0u8; 4096];
+        let wn = abi::shell_exec(b"whoami", &mut who);
+        if wn > 0 {
+            let raw = &who[..(wn as usize).min(48)];
+            let mut trimmed = raw;
+            if let Some(nl) = trimmed.iter().position(|&b| b == b'\n' || b == b'\r') {
+                trimmed = &trimmed[..nl];
+            }
+            while !trimmed.is_empty() && trimmed[0] == b' ' {
+                trimmed = &trimmed[1..];
+            }
+            while !trimmed.is_empty() && trimmed[trimmed.len() - 1] == b' ' {
+                trimmed = &trimmed[..trimmed.len() - 1];
+            }
+            if !trimmed.is_empty()
+                && trimmed
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                let prefix = b"/Users/";
+                let total = (prefix.len() + trimmed.len()).min(self.home_path.len());
+                self.home_path[..prefix.len()].copy_from_slice(prefix);
+                let name_len = total - prefix.len();
+                self.home_path[prefix.len()..total].copy_from_slice(&trimmed[..name_len]);
+                self.home_len = total;
                 return;
             }
         }
-        let def = b"/Users/aegis";
+        let def = b"/Users/User";
         self.home_path[..def.len()].copy_from_slice(def);
         self.home_len = def.len();
     }

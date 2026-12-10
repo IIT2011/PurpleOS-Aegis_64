@@ -20,6 +20,7 @@ pub struct BatteryStatus {
 }
 
 static PROBED: AtomicBool = AtomicBool::new(false);
+static EC_PRESENT: AtomicBool = AtomicBool::new(false);
 static BATTERY_PRESENT: AtomicBool = AtomicBool::new(false);
 static AC_ONLINE: AtomicBool = AtomicBool::new(true);
 static CHARGING: AtomicBool = AtomicBool::new(false);
@@ -62,20 +63,23 @@ fn ec_wait_obf_set() -> bool {
 pub fn init() {
     let st = ec_status();
     // 0xFF (floating bus) or busy/stuck controller indicates no standard ACPI EC.
-    let ec_ok = st != 0xFF && (st & EC_FLAG_IBF) == 0;
-    if ec_ok && ec_probe_byte(0x00).is_some() {
-        // EC responded cleanly; default to AC online unless a battery device is enumerated.
-        BATTERY_PRESENT.store(false, Ordering::Release);
-        AC_ONLINE.store(true, Ordering::Release);
-        CHARGING.store(false, Ordering::Release);
-        PERCENT.store(100, Ordering::Release);
-    } else {
-        BATTERY_PRESENT.store(false, Ordering::Release);
-        AC_ONLINE.store(true, Ordering::Release);
-        CHARGING.store(false, Ordering::Release);
-        PERCENT.store(100, Ordering::Release);
-    }
+    let ec_ok = st != 0xFF && (st & EC_FLAG_IBF) == 0 && ec_probe_byte(0x00).is_some();
+    EC_PRESENT.store(ec_ok, Ordering::Release);
+
+    // ACPI EC battery offsets are platform/DSDT-specific (_PSR/_BIF/_BST AML);
+    // without an AML evaluator, report AC online safely instead of guessing registers.
+    BATTERY_PRESENT.store(false, Ordering::Release);
+    AC_ONLINE.store(true, Ordering::Release);
+    CHARGING.store(false, Ordering::Release);
+    PERCENT.store(100, Ordering::Release);
     PROBED.store(true, Ordering::Release);
+}
+
+pub fn ec_present() -> bool {
+    if !PROBED.load(Ordering::Acquire) {
+        init();
+    }
+    EC_PRESENT.load(Ordering::Acquire)
 }
 
 fn ec_probe_byte(reg: u8) -> Option<u8> {

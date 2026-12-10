@@ -163,17 +163,21 @@ impl CompositorEngine {
     }
 }
 
+fn handle_locked_key(byte: u8) -> bool {
+    // PIN derivation is deliberately outside the compositor lock.
+    crate::kernel::desktop_lock::key(byte);
+    let mut compositor = super::COMPOSITOR.lock();
+    if compositor.running {
+        compositor.mark_scene_dirty();
+        compositor.render_frame();
+    }
+    true
+}
+
 pub fn keyboard(byte: u8, modifiers: u8) -> bool {
     use super::desktop::{Launcher, Panel};
     if crate::kernel::desktop_lock::is_locked() {
-        // PIN derivation is deliberately outside the compositor lock.
-        crate::kernel::desktop_lock::key(byte);
-        let mut compositor = super::COMPOSITOR.lock();
-        if compositor.running {
-            compositor.mark_scene_dirty();
-            compositor.render_frame();
-        }
-        return true;
+        return handle_locked_key(byte);
     }
     let mut compositor = super::COMPOSITOR.lock();
     if !compositor.running {
@@ -181,13 +185,7 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
     }
     if crate::kernel::desktop_lock::is_locked() {
         drop(compositor);
-        crate::kernel::desktop_lock::key(byte);
-        let mut compositor = super::COMPOSITOR.lock();
-        if compositor.running {
-            compositor.mark_scene_dirty();
-            compositor.render_frame();
-        }
-        return true;
+        return handle_locked_key(byte);
     }
     let shortcut = crate::kernel::desktop_services::resolve_shortcut(byte, modifiers);
     match shortcut {

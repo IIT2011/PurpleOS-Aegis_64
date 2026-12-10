@@ -2,9 +2,9 @@
 # SIGNER: Creator (Aegis Root Developer)
 # KEY_ID: AEGIS-CREATOR-V1
 # ALGORITHM: RSA-2048 PKCS#1 v1.5 / SHA-256
-# SIGNATURE: 0d30e64fbbf175b367eb08b45495f09872b7c42144fc5f356143112b6ac59a73b067a87c3827348d91873590cf1df47b4e2196cfe4988383c6831d28f5b6e231c9fd8653f22276e85b59104466503da53ede9efe59b74ad165ac8419e844d4ed1ac22ffbd665940d0f547275c8580c9e715459018532fe45fec627d2caf6a3161caf134d767208be6ad1abd561211b4a8fb8d47273176257cae436d99f7b3dc472e60ea7e411cf163de0f766c48ef81a734826e6cc8167fcd0360f4b8a5abb8f36dc80fc11c7156992383f8909d311b71ac04974473b3127d7b9b08eab6a2307a33188d63364229d32cc42436cd03c01a93aedec7e27e9b7e3ba7074624d3889
+# SIGNATURE: 2fd91ba9514a520a076a96d68ebec74635052ce274ae07b93cf32ccf2cde302c8af0dd8dafbc48dff8db6565ff60e83a349ecf51f1423f6b112b19164fe3004458f969007e1b6dedbf7e109ded5a8086572bd4a6a096fc0661f3a5e19f65c21c1a0375946705efd4b4ae281d45322fb70d688595d8cd6e13c024e470b469c42f215b3865de089e99e5e528fa728f35869786eab275b1009e2aba363e189632554e1684d757ef2efedb68bc667fa7ac88467377b229740c1d0fc172066386e7274a400340802f63e066dabb663cf65bffd0e426f3f4e304a5e5e9c4ec8156afbe9917fa10d16dbdd1fbd813566cbd4c53d97f8cc561bf9e84d313168da790d256
 # CANONICAL PATH: /System/CLI/cmd.dtbase
-# COMMAND COUNT: 128
+# COMMAND COUNT: 156
 
 [cmd:cd]
 cat=Navigation
@@ -365,6 +365,174 @@ cat=Network
 target=ring0:arp
 desc=Display Address Resolution Protocol cache
 usage=arp
+
+[cmd:dhcp]
+cat=Network
+target=ring0:dhcp
+desc=Acquire IPv4 lease dynamically via DHCPv4
+usage=dhcp
+
+[cmd:netstat]
+cat=Network
+target=ring0:netstat
+desc=Display network telemetry, TCP stats, and ARP cache
+usage=netstat
+
+[cmd:route]
+cat=Network
+target=ring0:route
+desc=Display kernel IPv4 routing table
+usage=route
+
+[cmd:nslookup]
+cat=Network
+target=ring0:nslookup
+desc=Resolve hostname A record via DNS
+usage=nslookup <host> [dns]
+
+[cmd:dig]
+cat=Network
+target=ring0:nslookup
+desc=DNS lookup utility
+usage=dig <host> [dns]
+
+[cmd:httpget]
+cat=Network
+target=ring0:httpget
+desc=Fetch HTTP/1.1 URL over TCP/IP
+usage=httpget <url>
+
+[cmd:curl]
+cat=Network
+target=ring0:httpget
+desc=HTTP client transfer utility
+usage=curl <url>
+
+[cmd:dmesg]
+cat=System
+target=ring0:dmesg
+desc=Print kernel ring buffer diagnostic messages
+usage=dmesg
+
+[cmd:lscpu]
+cat=System
+target=ring0:lscpu
+desc=Display CPU architecture and ISA features
+usage=lscpu
+
+[cmd:lsblk]
+cat=Storage
+target=ring0:lsblk
+desc=List block devices and detected filesystems
+usage=lsblk
+
+[cmd:blkid]
+cat=Storage
+target=ring0:lsblk
+desc=Probe block device filesystem signatures
+usage=blkid
+
+[cmd:battery]
+cat=System
+target=ring0:battery
+desc=Display ACPI battery and AC power telemetry
+usage=battery
+
+[cmd:power]
+cat=System
+target=ring0:battery
+desc=Display ACPI power status
+usage=power
+
+[cmd:cal]
+cat=CLI
+target=ring0:cal
+desc=Display calendar for the current month
+usage=cal
+
+[cmd:notify]
+cat=GUI
+target=ring0:notify
+desc=Send desktop notification toast
+usage=notify [title |] <msg>
+
+[cmd:sort]
+cat=FileOps
+target=ring0:sort
+desc=Sort lines of text file alphabetically
+usage=sort <file>
+
+[cmd:uniq]
+cat=FileOps
+target=ring0:uniq
+desc=Filter adjacent duplicate lines from file
+usage=uniq <file>
+
+[cmd:rev]
+cat=FileOps
+target=ring0:rev
+desc=Reverse characters of each line
+usage=rev <file>
+
+[cmd:tac]
+cat=FileOps
+target=ring0:tac
+desc=Concatenate and print files in reverse line order
+usage=tac <file>
+
+[cmd:nl]
+cat=FileOps
+target=ring0:nl
+desc=Number lines of a text file
+usage=nl <file>
+
+[cmd:cut]
+cat=FileOps
+target=ring0:cut
+desc=Extract fields from delimited text lines
+usage=cut -d<delim> -f<n> <file>
+
+[cmd:tr]
+cat=FileOps
+target=ring0:tr
+desc=Translate characters in a file
+usage=tr <from> <to> <file>
+
+[cmd:strings]
+cat=FileOps
+target=ring0:strings
+desc=Extract printable ASCII strings from file
+usage=strings <file>
+
+[cmd:sha256sum]
+cat=Security
+target=ring0:sha256sum
+desc=Compute SHA-256 cryptographic digest of file
+usage=sha256sum <file>
+
+[cmd:crc32]
+cat=Security
+target=ring0:crc32
+desc=Compute IEEE 802.3 CRC-32 checksum of file
+usage=crc32 <file>
+
+[cmd:base64]
+cat=FileOps
+target=ring0:base64
+desc=Encode file bytes in Base64
+usage=base64 <file>
+
+[cmd:diff]
+cat=FileOps
+target=ring0:diff
+desc=Compare two text files line by line
+usage=diff <file1> <file2>
+
+[cmd:cmp]
+cat=FileOps
+target=ring0:cmp
+desc=Compare two files byte by byte
+usage=cmp <file1> <file2>
 
 [cmd:modules]
 cat=System

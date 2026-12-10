@@ -1,6 +1,7 @@
 //! Internet Protocol Version 4 (IPv4)
 
 pub const IPV4_HEADER_MIN_LEN: usize = 20;
+pub const IPV4_DEFAULT_MTU_FRAME: usize = 1514;
 pub const IPV4_VERSION: u8 = 4;
 pub const IPV4_VERSION_IHL_MIN: u8 = 0x45;
 pub const IPV4_FRAGMENT_MASK: u16 = 0x3FFF;

@@ -9,6 +9,7 @@ pub mod font;
 pub mod font8x16;
 pub mod font_ttf;
 pub mod gpu;
+pub mod gpu3d;
 pub mod gpu_accel;
 mod gpu_ring;
 mod intel_gpu;

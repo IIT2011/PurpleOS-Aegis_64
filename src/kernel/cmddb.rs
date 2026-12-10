@@ -16,7 +16,7 @@ pub const FALLBACK_DATABASE_PATH: &str = "cmd.dtbase";
 pub const CREATOR_SIGNER: &str = crate::security::aegis_detect::CREATOR_SIGNER;
 pub const CREATOR_KEY_ID: &str = crate::security::aegis_detect::CREATOR_KEY_ID;
 
-pub const MAX_COMMANDS: usize = 160;
+pub const MAX_COMMANDS: usize = 256;
 pub const MAX_NAME_LEN: usize = 24;
 pub const MAX_CAT_LEN: usize = 16;
 pub const MAX_TARGET_LEN: usize = 24;

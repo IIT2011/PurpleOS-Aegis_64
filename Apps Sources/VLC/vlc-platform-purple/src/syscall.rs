@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Native PurpleOS Ring 3 Syscall Invocations in Pure Rust.
 
+pub const SYS_READ: u64 = 0;
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_LSEEK: u64 = 8;
 pub const SYS_NANOSLEEP: u64 = 35;
+pub const SYS_GETDENTS64: u64 = 217;
+pub const SYS_GETRANDOM: u64 = 318;
+
+pub const O_RDONLY: u64 = 0;
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
 
 pub const SYS_PURPLE_AUDIO_STREAM_START: u64 = 0x1021;
 pub const SYS_PURPLE_AUDIO_STREAM_STOP: u64  = 0x1022;

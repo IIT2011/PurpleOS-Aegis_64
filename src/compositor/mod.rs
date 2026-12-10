@@ -92,6 +92,9 @@ pub struct CompositorEngine {
     pending_launch: Option<crate::kernel::app_runtime::AppId>,
     dock: desktop::Dock,
     dock_lift: [u8; desktop::DOCK_CAPACITY],
+    dock_bounce: [u8; desktop::DOCK_CAPACITY],
+    panel_anim_step: u8,
+    last_titlebar_click: (usize, u64),
 }
 
 unsafe impl Send for CompositorEngine {}
@@ -140,6 +143,9 @@ impl CompositorEngine {
             pending_launch: None,
             dock: desktop::Dock::EMPTY,
             dock_lift: [0; desktop::DOCK_CAPACITY],
+            dock_bounce: [0; desktop::DOCK_CAPACITY],
+            panel_anim_step: 8,
+            last_titlebar_click: (0, 0),
         }
     }
 
@@ -528,12 +534,18 @@ impl CompositorEngine {
         self.bump_z();
         self.highest_z = self.highest_z.saturating_add(1);
         let new_z = self.highest_z;
+        let restore_y = self.height as i32 - 90;
         for win in self.windows.iter_mut().flatten() {
             let was_focused = win.is_focused;
             win.is_focused = win.id == id;
             if win.id == id {
                 win.z_order = new_z;
-                win.is_minimized = false;
+                win.focus_pulse = 6;
+                if win.is_minimized {
+                    win.minimizing = false;
+                    win.is_minimized = false;
+                    win.trigger_glide(win.x, restore_y);
+                }
             }
             if was_focused != win.is_focused {
                 win.client_event([client::EVENT_FOCUS, u32::from(win.is_focused), 0, 0]);
@@ -592,17 +604,20 @@ impl CompositorEngine {
         if let Some(w) = self.get_window_mut(id) {
             let titlebar = w.titlebar_height();
             if w.is_maximized || w.snap_state != 0 {
+                let (old_x, old_y) = (w.x, w.y);
                 let (x, y, cw, ch) = (w.prev_x, w.prev_y, w.prev_w, w.prev_h);
                 if w.resize_surface(cw, ch) {
                     w.x = x;
                     w.y = y;
                     w.is_maximized = false;
                     w.snap_state = 0;
+                    w.trigger_glide(old_x, old_y);
                     w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
                 }
             } else if aw > window::MIN_CLIENT_WIDTH + 2
                 && ah > window::MIN_CLIENT_HEIGHT + titlebar + 2
             {
+                let (old_x, old_y) = (w.x, w.y);
                 w.prev_x = w.x;
                 w.prev_y = w.y;
                 w.prev_w = w.client_w;
@@ -613,6 +628,7 @@ impl CompositorEngine {
                     w.y = ay;
                     w.is_maximized = true;
                     w.snap_state = 1;
+                    w.trigger_glide(old_x, old_y);
                     w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
                 }
             }
@@ -672,10 +688,12 @@ impl CompositorEngine {
                 && ch >= window::MIN_CLIENT_HEIGHT
                 && w.resize_surface(cw, ch)
             {
+                let (old_x, old_y) = (w.x, w.y);
                 w.x = ax + (col * cell_w) as i32;
                 w.y = ay + (row * cell_h) as i32;
                 w.is_maximized = state == 1;
                 w.snap_state = state;
+                w.trigger_glide(old_x, old_y);
                 w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
             }
         }
@@ -979,6 +997,9 @@ impl CompositorEngine {
                         .app_id()
                         .and_then(crate::kernel::app_runtime::launcher_for_id)
                     {
+                        if let Some(pos) = self.dock.items[..self.dock.len].iter().position(|&d| d == item) {
+                            self.dock_bounce[pos] = 14;
+                        }
                         self.pending_launch = Some(id);
                         Some(Panel::Closed)
                     } else {
@@ -1028,6 +1049,31 @@ impl CompositorEngine {
                     return;
                 }
                 DesktopAction::ShowPanel(panel) => Some(panel),
+                DesktopAction::SendActiveKey(ch) => {
+                    if let Some(win) = self
+                        .windows
+                        .iter_mut()
+                        .flatten()
+                        .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
+                    {
+                        win.events.push([client::EVENT_KEY, ch as u32, 0, 1]);
+                    }
+                    Some(Panel::Closed)
+                }
+                DesktopAction::CloseFocusedWindow => {
+                    if let Some(id) = self
+                        .windows
+                        .iter()
+                        .flatten()
+                        .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
+                        .map(|w| w.id)
+                    {
+                        self.panel = Panel::Closed;
+                        self.close_window(id);
+                        return;
+                    }
+                    Some(Panel::Closed)
+                }
                 DesktopAction::LaunchApp(id) => {
                     self.pending_launch = Some(id);
                     Some(Panel::Closed)
@@ -1095,17 +1141,29 @@ impl CompositorEngine {
                     WindowHitArea::MinimizeButton => {
                         for win in self.windows.iter_mut().flatten() {
                             if win.id == win_id {
-                                win.is_minimized = true;
+                                win.minimizing = true;
+                                win.anim_step = 0;
+                                win.anim_dx = 0;
+                                win.anim_dy = 280;
                                 break;
                             }
                         }
                         self.scene_dirty = true;
-                        self.focus_highest_window();
                     }
                     WindowHitArea::Titlebar => {
-                        self.dragging_window_id = Some(win_id);
-                        self.drag_offset_x = x - win_x;
-                        self.drag_offset_y = y - win_y;
+                        let now = crate::drivers::pit::get_ticks();
+                        if self.last_titlebar_click.0 == win_id
+                            && now.saturating_sub(self.last_titlebar_click.1) <= 35
+                        {
+                            self.last_titlebar_click = (0, 0);
+                            self.dragging_window_id = None;
+                            self.toggle_maximize(win_id);
+                        } else {
+                            self.last_titlebar_click = (win_id, now);
+                            self.dragging_window_id = Some(win_id);
+                            self.drag_offset_x = x - win_x;
+                            self.drag_offset_y = y - win_y;
+                        }
                     }
                     WindowHitArea::ResizeBorder(edge) => {
                         if let Some(w) = self.windows.iter().flatten().find(|w| w.id == win_id) {
@@ -1203,9 +1261,51 @@ impl CompositorEngine {
                 || panel_area.contains(self.last_cursor.0, self.last_cursor.1));
         let blink_changed =
             (tick / (desktop::ANIMATION_HZ / 2)) != (prev_tick / (desktop::ANIMATION_HZ / 2));
+        let mut window_animating = false;
+        let mut restore_focus = false;
+        for win in self.windows.iter_mut().flatten() {
+            if win.is_visible && !win.is_minimized {
+                if win.anim_step < 8 {
+                    win.anim_step = (win.anim_step + 1).min(8);
+                    window_animating = true;
+                    if win.minimizing && win.anim_step == 8 {
+                        win.is_minimized = true;
+                        win.minimizing = false;
+                        restore_focus = true;
+                    }
+                }
+                if win.focus_pulse > 0 {
+                    win.focus_pulse -= 1;
+                    window_animating = true;
+                }
+            }
+        }
+        if restore_focus {
+            self.focus_highest_window();
+        }
+        let mut dock_bouncing = false;
+        let mut effective_lift = self.dock_lift;
+        for i in 0..self.dock.len {
+            let b = self.dock_bounce[i];
+            if b > 0 {
+                self.dock_bounce[i] = b - 1;
+                let wave = match b % 8 { 0 => 0, 1 | 7 => 4, 2 | 6 => 8, _ => 11 };
+                effective_lift[i] = effective_lift[i].saturating_add(wave).min(desktop::DOCK_LIFT + 6);
+                dock_bouncing = true;
+            }
+        }
         let panel_changed = self.panel != self.painted_panel;
+        if panel_changed && self.panel != desktop::Panel::Closed {
+            self.panel_anim_step = 0;
+        } else if self.panel_anim_step < 6 {
+            self.panel_anim_step += 1;
+            window_animating = true;
+        }
+        desktop::set_panel_anim_step(self.panel_anim_step);
         let force_scene = !desktop_only
             || self.scene_dirty
+            || window_animating
+            || dock_bouncing
             || dock_layout_changed
             || self.client_frame_pending
             || self.present_damage.is_some()
@@ -1376,7 +1476,7 @@ impl CompositorEngine {
                 &mut self.back_buffer,
                 tick,
                 &self.dock,
-                &self.dock_lift,
+                &effective_lift,
                 &self.windows,
                 &self.cursor,
                 active_title,
@@ -1405,7 +1505,7 @@ impl CompositorEngine {
                 &mut self.cursor,
                 tick,
                 &self.dock,
-                &self.dock_lift,
+                &effective_lift,
                 self.panel,
                 self.active_workspace,
             );
