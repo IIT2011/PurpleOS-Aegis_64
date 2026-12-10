@@ -310,25 +310,6 @@ pub fn power_profile() -> u8 {
     }
 }
 
-pub fn workspace_for_app(app_id: &str) -> Option<u8> {
-    if app_id.is_empty() || app_id.len() + 11 > MAX_KEY {
-        return None;
-    }
-    let mut key = [0; MAX_KEY];
-    let prefix = b"desktop.ws.";
-    key[..prefix.len()].copy_from_slice(prefix);
-    key[prefix.len()..prefix.len() + app_id.len()].copy_from_slice(app_id.as_bytes());
-    let mut value = [0; 1];
-    let length = get(&key[..prefix.len() + app_id.len()], &mut value)
-        .ok()
-        .flatten()?;
-    if length == 1 && (b'0'..=b'3').contains(&value[0]) {
-        Some(value[0] - b'0')
-    } else {
-        None
-    }
-}
-
 /// Update a preference in memory and persist it when the system volume is writable.
 /// Returns `true` when the update reached disk, `false` when it is session-only.
 pub fn set(key: &[u8], value: &[u8]) -> Result<bool, &'static str> {

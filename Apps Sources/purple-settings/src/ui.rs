@@ -29,22 +29,20 @@ const ACCENTS: [u32; 5] = [
     rgb(0xFB, 0xBF, 0x24), // Amber
 ];
 
-const SHORTCUT_LABELS: [&[u8]; 13] = [
+const SHORTCUT_LABELS: [&[u8]; 9] = [
     b"Applications launcher", b"Next window", b"Previous window",
-    b"Workspace 1", b"Workspace 2", b"Workspace 3", b"Workspace 4",
     b"Window overview", b"Notifications", b"Clipboard history",
     b"Focus mode", b"Screenshot", b"Lock session",
 ];
-const SHORTCUT_PREFS: [&str; 13] = [
+const SHORTCUT_PREFS: [&str; 9] = [
     "desktop.shortcut.launcher", "desktop.hk.next", "desktop.hk.prev",
-    "desktop.hk.ws1", "desktop.hk.ws2", "desktop.hk.ws3", "desktop.hk.ws4",
     "desktop.hk.overview", "desktop.hk.notify", "desktop.hk.clipboard",
     "desktop.hk.focus", "desktop.hk.screenshot", "desktop.hk.lock",
 ];
-const SHORTCUT_DEFAULT_KEYS: [u8; 13] = [b' ', b'\t', b'\t', b'1', b'2', b'3', b'4', b'o', b'n', b'v', b'f', b's', b'l'];
-const SHORTCUT_MODIFIERS: [&[u8]; 13] = [
-    b"Alt", b"Alt", b"Alt+Shift", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt",
-    b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt",
+const SHORTCUT_DEFAULT_KEYS: [u8; 9] = [b' ', b'\t', b'\t', b'o', b'n', b'v', b'f', b's', b'l'];
+const SHORTCUT_MODIFIERS: [&[u8]; 9] = [
+    b"Alt", b"Alt", b"Alt+Shift",
+    b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt", b"Ctrl+Alt",
 ];
 
 #[derive(Clone, Copy)]
@@ -108,10 +106,6 @@ pub struct SettingsApp {
     pub search_focused: bool,
     pub preferences_dirty: bool,
     pub dock_vlc: bool,
-    pub vlc_workspace: u8,
-    pub terminal_workspace: u8,
-    pub files_workspace: u8,
-    pub settings_workspace: u8,
     pub wallpaper_idx: u8,
     pub splash_idx: u8,
     pub launcher_key: u8,
@@ -183,10 +177,6 @@ impl SettingsApp {
             search_focused: false,
             preferences_dirty: false,
             dock_vlc: false,
-            vlc_workspace: 4,
-            terminal_workspace: 4,
-            files_workspace: 4,
-            settings_workspace: 4,
             wallpaper_idx: 0,
             splash_idx: 0,
             launcher_key: b' ',
@@ -260,20 +250,6 @@ impl SettingsApp {
             self.dock_vlc = core::str::from_utf8(&dock[..length])
                 .is_ok_and(|pins| pins.split(',').any(|id| id == "vlc"));
         }
-        let mut workspace = [0; 4];
-        if let Ok(length) = preference_get("desktop.ws.vlc", &mut workspace) {
-            if length == 1 && (b'0'..=b'3').contains(&workspace[0]) {
-                self.vlc_workspace = workspace[0] - b'0';
-            }
-        }
-        let mut terminal_workspace = [0; 4];
-        if let Ok(length) = preference_get("desktop.ws.terminal", &mut terminal_workspace) {
-            if length == 1 && (b'0'..=b'3').contains(&terminal_workspace[0]) {
-                self.terminal_workspace = terminal_workspace[0] - b'0';
-            }
-        }
-        self.files_workspace = read_workspace_preference("desktop.ws.purple.files");
-        self.settings_workspace = read_workspace_preference("desktop.ws.purple.settings");
         let mut wallpaper = [0; 4];
         if let Ok(length) = preference_get("desktop.wallpaper", &mut wallpaper) {
             if length == 1 && (b'0'..=b'2').contains(&wallpaper[0]) {
@@ -853,54 +829,6 @@ impl SettingsApp {
                             Ok(false) => self.set_status(b"Dock pin saved for this session"),
                             Err(_) => self.set_status(b"Could not save dock pins"),
                         }
-                    } else {
-                        self.vlc_workspace = (self.vlc_workspace + 1) % 5;
-                        let value = if self.vlc_workspace < 4 {
-                            [b'0' + self.vlc_workspace]
-                        } else {
-                            [0]
-                        };
-                        let length = if self.vlc_workspace < 4 { 1 } else { 0 };
-                        match preference_set("desktop.ws.vlc", &value[..length]) {
-                            Ok(true) => self.set_status(b"VLC workspace rule saved"),
-                            Ok(false) => {
-                                self.set_status(b"VLC workspace rule saved for this session")
-                            }
-                            Err(_) => self.set_status(b"Could not save VLC workspace rule"),
-                        }
-                    }
-                    self.dirty = true;
-                } else if y >= top + 182 && y <= top + 214 {
-                    self.terminal_workspace = (self.terminal_workspace + 1) % 5;
-                    let value = if self.terminal_workspace < 4 {
-                        [b'0' + self.terminal_workspace]
-                    } else {
-                        [0]
-                    };
-                    let length = usize::from(self.terminal_workspace < 4);
-                    match preference_set("desktop.ws.terminal", &value[..length]) {
-                        Ok(true) => self.set_status(b"Terminal workspace rule saved"),
-                        Ok(false) => {
-                            self.set_status(b"Terminal workspace rule saved for this session")
-                        }
-                        Err(_) => self.set_status(b"Could not save Terminal workspace rule"),
-                    }
-                    self.dirty = true;
-                } else if y >= top + 216 && y <= top + 248 {
-                    let (app_id, workspace) = if x < cx + cw / 2 {
-                        self.files_workspace = (self.files_workspace + 1) % 5;
-                        ("purple.files", self.files_workspace)
-                    } else {
-                        self.settings_workspace = (self.settings_workspace + 1) % 5;
-                        ("purple.settings", self.settings_workspace)
-                    };
-                    let key = if app_id == "purple.files" { "desktop.ws.purple.files" } else { "desktop.ws.purple.settings" };
-                    let value = if workspace < 4 { [b'0' + workspace] } else { [0] };
-                    let length = usize::from(workspace < 4);
-                    match preference_set(key, &value[..length]) {
-                        Ok(true) => self.set_status(b"Application workspace rule saved"),
-                        Ok(false) => self.set_status(b"Workspace rule saved for this session"),
-                        Err(_) => self.set_status(b"Could not save workspace rule"),
                     }
                     self.dirty = true;
                 }
@@ -1356,8 +1284,7 @@ impl SettingsApp {
                 self.draw_btn(buf, bw, bh, x, top + 116, cursor_w, 28, label, self.cursor_style as usize == index);
             }
             self.draw_toggle_row(buf, bw, bh, cx + 14, top + 154, cw - 28, b"Show compact clock and memory widget", self.desktop_widgets);
-            font::draw_str(buf, bw, bh, cx + 14, top + 188, b"Workspace color accents keep your wallpaper.", COL_MUTED);
-            self.draw_btn(buf, bw, bh, cx + 12, top + 210, cw - 24, 26, b"Back to Appearance", false);
+            self.draw_btn(buf, bw, bh, cx + 12, top + 196, cw - 24, 26, b"Back to Appearance", false);
             return;
         }
         draw_frosted_card(buf, bw, bh, cx, top, cw, 356, 12, COL_CARD, COL_BORDER);
@@ -1928,55 +1855,14 @@ impl SettingsApp {
             b"Pin VLC to Dock",
             self.dock_vlc,
         );
-        let workspace = match self.vlc_workspace {
-            0 => b"VLC: Main".as_slice(),
-            1 => b"VLC: Work".as_slice(),
-            2 => b"VLC: Media".as_slice(),
-            3 => b"VLC: Tools".as_slice(),
-            _ => b"VLC: Current".as_slice(),
-        };
-        self.draw_btn(buf, bw, bh, cx + 194, top + 148, 168, 28, workspace, false);
 
-        let terminal_workspace = match self.terminal_workspace {
-            0 => b"Terminal: Main".as_slice(),
-            1 => b"Terminal: Work".as_slice(),
-            2 => b"Terminal: Media".as_slice(),
-            3 => b"Terminal: Tools".as_slice(),
-            _ => b"Terminal: Current".as_slice(),
-        };
-        self.draw_btn(
-            buf,
-            bw,
-            bh,
-            cx + 16,
-            top + 182,
-            168,
-            28,
-            terminal_workspace,
-            false,
-        );
-
-        let files_workspace = match self.files_workspace {
-            0 => b"Files: Main".as_slice(), 1 => b"Files: Work".as_slice(),
-            2 => b"Files: Media".as_slice(), 3 => b"Files: Tools".as_slice(),
-            _ => b"Files: Current".as_slice(),
-        };
-        let rule_width = (cw - 40) / 2;
-        self.draw_btn(buf, bw, bh, cx + 16, top + 216, rule_width, 28, files_workspace, false);
-        let settings_workspace = match self.settings_workspace {
-            0 => b"Settings: Main".as_slice(), 1 => b"Settings: Work".as_slice(),
-            2 => b"Settings: Media".as_slice(), 3 => b"Settings: Tools".as_slice(),
-            _ => b"Settings: Current".as_slice(),
-        };
-        self.draw_btn(buf, bw, bh, cx + 24 + rule_width, top + 216, rule_width, 28, settings_workspace, false);
-
-        let task_h = (max_bottom - (top + 268)).max(56);
+        let task_h = (max_bottom - (top + 192)).max(56);
         draw_frosted_card(
             buf,
             bw,
             bh,
             cx,
-            top + 268,
+            top + 192,
             cw,
             task_h,
             12,
@@ -2518,15 +2404,6 @@ fn parse_appearance_preferences(input: &[u8]) -> Option<[u32; 7]> {
         }
     }
     (index == values.len()).then_some(values)
-}
-
-fn read_workspace_preference(key: &str) -> u8 {
-    let mut value = [0u8; 2];
-    if matches!(preference_get(key, &mut value), Ok(1)) && (b'0'..=b'3').contains(&value[0]) {
-        value[0] - b'0'
-    } else {
-        4
-    }
 }
 
 fn fmt_num_suffix<'a>(val: i32, suffix: &[u8], buf: &'a mut [u8; 16]) -> &'a [u8] {

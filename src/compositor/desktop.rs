@@ -328,7 +328,6 @@ pub enum DesktopAction {
     PurpleLogoClick,
     TrayClick,
     DockIconClick(DockItem),
-    SwitchWorkspace(super::workspaces::WorkspaceId),
     StopTask(u32),
     FocusWindow(usize),
     ShowPanel(Panel),
@@ -460,7 +459,6 @@ fn render_purple_bar(
     target: &mut Surface,
     anim_tick: u64,
     active_app: Option<&str>,
-    _workspace: super::workspaces::WorkspaceId,
 ) {
     if !target.is_valid()
         || target.width < LOGO_SIZE + EDGE_MARGIN * 2
@@ -838,9 +836,8 @@ pub fn render_top_bar(
     target: &mut Surface,
     tick: u64,
     active_app: Option<&str>,
-    workspace: super::workspaces::WorkspaceId,
 ) {
-    render_purple_bar(target, tick, active_app, workspace);
+    render_purple_bar(target, tick, active_app);
 }
 
 pub fn render_desktop_shell(
@@ -852,9 +849,8 @@ pub fn render_desktop_shell(
     cursor: &Cursor,
     active_app: Option<&str>,
     panel: Panel,
-    workspace: super::workspaces::WorkspaceId,
 ) {
-    render_purple_bar(target, tick, active_app, workspace);
+    render_purple_bar(target, tick, active_app);
     render_purple_dock(
         target,
         layout,
@@ -910,7 +906,7 @@ pub fn render_live_aurora_stars(target: &mut Surface, anim_tick: u64) {
 
 /// Optional compact desktop information card, drawn under windows so it never
 /// steals focus or obscures application content.
-pub fn render_desktop_widgets(target: &mut Surface, workspace: super::workspaces::WorkspaceId) {
+pub fn render_desktop_widgets(target: &mut Surface) {
     if !crate::kernel::preferences::desktop_widgets_enabled() || target.width < 240 || target.height < 150 {
         return;
     }
@@ -924,7 +920,7 @@ pub fn render_desktop_widgets(target: &mut Surface, workspace: super::workspaces
     );
     let primary = if light { 0xFF231A31 } else { COLOR_TEXT_PRIMARY };
     let secondary = if light { 0xFF645A70 } else { COLOR_TEXT_MUTED };
-    text(target, rect.x + 12, rect.y + 8, workspace.name(), secondary, true);
+    text(target, rect.x + 12, rect.y + 8, "PurpleOS", secondary, true);
     let time = crate::drivers::rtc::get_time();
     let clock = [
         b'0' + time.hour / 10,
@@ -980,7 +976,6 @@ pub fn hit_test(
     height: usize,
     tick: u64,
     active_app: Option<&str>,
-    _workspace: super::workspaces::WorkspaceId,
     layout: &Dock,
     lift: &[u8; DOCK_CAPACITY],
 ) -> DesktopAction {

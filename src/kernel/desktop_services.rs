@@ -11,7 +11,6 @@ pub enum DesktopAction {
     Launcher,
     NextWindow,
     PreviousWindow,
-    SwitchWorkspace(u8),
     Overview,
     QuickSettings,
     ToggleFocusMode,
@@ -37,7 +36,7 @@ const MOD_SHIFT: u8 = crate::drivers::keyboard::KBD_MOD_SHIFT;
 
 /// Built-in actions share one binding table so the shortcut editor can later
 /// replace defaults without adding feature-specific keyboard branches.
-pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 13] = [
+pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 9] = [
     ShortcutBinding {
         action: DesktopAction::Launcher,
         key: b' ',
@@ -52,26 +51,6 @@ pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 13] = [
         action: DesktopAction::PreviousWindow,
         key: b'\t',
         modifiers: MOD_ALT | MOD_SHIFT,
-    },
-    ShortcutBinding {
-        action: DesktopAction::SwitchWorkspace(0),
-        key: b'1',
-        modifiers: MOD_CTRL | MOD_ALT,
-    },
-    ShortcutBinding {
-        action: DesktopAction::SwitchWorkspace(1),
-        key: b'2',
-        modifiers: MOD_CTRL | MOD_ALT,
-    },
-    ShortcutBinding {
-        action: DesktopAction::SwitchWorkspace(2),
-        key: b'3',
-        modifiers: MOD_CTRL | MOD_ALT,
-    },
-    ShortcutBinding {
-        action: DesktopAction::SwitchWorkspace(3),
-        key: b'4',
-        modifiers: MOD_CTRL | MOD_ALT,
     },
     ShortcutBinding {
         action: DesktopAction::Overview,
@@ -146,10 +125,6 @@ fn configured_key(binding: &ShortcutBinding, launcher_key: u8) -> u8 {
     let name: &[u8] = match binding.action {
         DesktopAction::NextWindow => b"desktop.hk.next",
         DesktopAction::PreviousWindow => b"desktop.hk.prev",
-        DesktopAction::SwitchWorkspace(0) => b"desktop.hk.ws1",
-        DesktopAction::SwitchWorkspace(1) => b"desktop.hk.ws2",
-        DesktopAction::SwitchWorkspace(2) => b"desktop.hk.ws3",
-        DesktopAction::SwitchWorkspace(3) => b"desktop.hk.ws4",
         DesktopAction::Overview => b"desktop.hk.overview",
         DesktopAction::ShowNotifications => b"desktop.hk.notify",
         DesktopAction::ClipboardHistory => b"desktop.hk.clipboard",
