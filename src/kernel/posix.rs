@@ -909,35 +909,76 @@ pub fn posix_fstat(fd: usize, statbuf: &mut PosixStat) -> Result<(), i64> {
     }
 }
 
-pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
-    let pipe_id = crate::kernel::ipc::create_pipe().ok_or(-ENFILE)?;
+pub(crate) fn take_fd_indices(
+    fd_table: &mut [FileDescriptor; MAX_FD_PER_TASK],
+) -> [Option<usize>; MAX_FD_PER_TASK] {
+    let mut out = [None; MAX_FD_PER_TASK];
+    for i in 0..MAX_FD_PER_TASK {
+        out[i] = fd_table[i].desc_idx;
+        fd_table[i] = FileDescriptor::unused();
+    }
+    out
+}
 
+pub(crate) fn release_fd_indices(indices: &[Option<usize>; MAX_FD_PER_TASK]) {
     let mut oft = OPEN_FILE_TABLE.lock();
-    let mut r_desc = None;
-    let mut w_desc = None;
-    for i in 3..MAX_OPEN_FILES {
-        if oft[i].ref_count == 0 {
-            if r_desc.is_none() {
-                r_desc = Some(i);
-            } else if w_desc.is_none() {
-                w_desc = Some(i);
-                break;
+    for slot in indices.iter().flatten() {
+        let desc_idx = *slot;
+        if desc_idx >= 3 && desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
+            oft[desc_idx].ref_count -= 1;
+            if oft[desc_idx].ref_count == 0 {
+                match oft[desc_idx].fd_type {
+                    FdType::PipeRead(id) => crate::kernel::ipc::pipe_close_reader(id),
+                    FdType::PipeWrite(id) => crate::kernel::ipc::pipe_close_writer(id),
+                    _ => {}
+                }
+                oft[desc_idx] = OpenFileDescription::unused();
             }
         }
     }
-    let rd_slot = match r_desc {
-        Some(s) => s,
-        None => {
-            crate::kernel::ipc::destroy_pipe(pipe_id);
-            return Err(-ENFILE);
+}
+
+pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
+    let pipe_id = crate::kernel::ipc::create_pipe().ok_or(-ENFILE)?;
+
+    let (rd_slot, wd_slot) = {
+        let mut oft = OPEN_FILE_TABLE.lock();
+        let mut r_desc = None;
+        let mut w_desc = None;
+        for i in 3..MAX_OPEN_FILES {
+            if oft[i].ref_count == 0 {
+                if r_desc.is_none() {
+                    r_desc = Some(i);
+                } else if w_desc.is_none() {
+                    w_desc = Some(i);
+                    break;
+                }
+            }
         }
-    };
-    let wd_slot = match w_desc {
-        Some(s) => s,
-        None => {
-            crate::kernel::ipc::destroy_pipe(pipe_id);
-            return Err(-ENFILE);
-        }
+        let (rd, wd) = match (r_desc, w_desc) {
+            (Some(r), Some(w)) => (r, w),
+            _ => {
+                crate::kernel::ipc::destroy_pipe(pipe_id);
+                return Err(-ENFILE);
+            }
+        };
+        oft[rd] = OpenFileDescription {
+            fd_type: FdType::PipeRead(pipe_id),
+            path: [0; 128],
+            path_len: 0,
+            flags: O_RDONLY,
+            offset: 0,
+            ref_count: 1,
+        };
+        oft[wd] = OpenFileDescription {
+            fd_type: FdType::PipeWrite(pipe_id),
+            path: [0; 128],
+            path_len: 0,
+            flags: O_WRONLY,
+            offset: 0,
+            ref_count: 1,
+        };
+        (rd, wd)
     };
 
     let mut s = crate::kernel::task::SCHED.lock();
@@ -959,37 +1000,16 @@ pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
         }
     }
 
-    let r_slot = match read_slot {
-        Some(s) => s,
-        None => {
+    let (r_slot, w_slot) = match (read_slot, write_slot) {
+        (Some(r), Some(w)) => (r, w),
+        _ => {
+            drop(s);
+            let mut oft = OPEN_FILE_TABLE.lock();
+            oft[rd_slot] = OpenFileDescription::unused();
+            oft[wd_slot] = OpenFileDescription::unused();
             crate::kernel::ipc::destroy_pipe(pipe_id);
             return Err(-EMFILE);
         }
-    };
-    let w_slot = match write_slot {
-        Some(s) => s,
-        None => {
-            crate::kernel::ipc::destroy_pipe(pipe_id);
-            return Err(-EMFILE);
-        }
-    };
-
-    oft[rd_slot] = OpenFileDescription {
-        fd_type: FdType::PipeRead(pipe_id),
-        path: [0; 128],
-        path_len: 0,
-        flags: O_RDONLY,
-        offset: 0,
-        ref_count: 1,
-    };
-
-    oft[wd_slot] = OpenFileDescription {
-        fd_type: FdType::PipeWrite(pipe_id),
-        path: [0; 128],
-        path_len: 0,
-        flags: O_WRONLY,
-        offset: 0,
-        ref_count: 1,
     };
 
     task.fd_table[r_slot] = FileDescriptor {
@@ -1012,35 +1032,34 @@ pub fn posix_dup(oldfd: usize) -> Result<usize, i64> {
         return Err(-EBADF);
     }
 
-    let mut s = crate::kernel::task::SCHED.lock();
-    let cpu = crate::kernel::smp::get_current_cpu();
-    let cur_idx = s.current[cpu].unwrap_or(0);
-    let task = &mut s.tasks[cur_idx];
+    let (desc_idx, target) = {
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        let task = &mut s.tasks[cur_idx];
 
-    let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+        let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
 
-    let mut free_slot = None;
-    for i in 0..MAX_FD_PER_TASK {
-        if task.fd_table[i].desc_idx.is_none() {
-            free_slot = Some(i);
-            break;
+        let mut free_slot = None;
+        for i in 0..MAX_FD_PER_TASK {
+            if task.fd_table[i].desc_idx.is_none() {
+                free_slot = Some(i);
+                break;
+            }
         }
-    }
 
-    let target = free_slot.ok_or(-EMFILE)?;
+        let target = free_slot.ok_or(-EMFILE)?;
+        task.fd_table[target] = FileDescriptor {
+            desc_idx: Some(desc_idx),
+            flags: 0, // POSIX requirement: FD_CLOEXEC is cleared on dup
+        };
+        (desc_idx, target)
+    };
 
     let mut oft = OPEN_FILE_TABLE.lock();
-    oft[desc_idx].ref_count += 1;
-    match oft[desc_idx].fd_type {
-        FdType::PipeRead(id) => crate::kernel::ipc::pipe_add_reader(id),
-        FdType::PipeWrite(id) => crate::kernel::ipc::pipe_add_writer(id),
-        _ => {}
+    if desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
+        oft[desc_idx].ref_count += 1;
     }
-
-    task.fd_table[target] = FileDescriptor {
-        desc_idx: Some(desc_idx),
-        flags: 0, // POSIX requirement: FD_CLOEXEC is cleared on dup
-    };
 
     Ok(target)
 }
@@ -1050,36 +1069,37 @@ pub fn posix_dup2(oldfd: usize, newfd: usize) -> Result<usize, i64> {
         return Err(-EBADF);
     }
 
-    let mut s = crate::kernel::task::SCHED.lock();
-    let cpu = crate::kernel::smp::get_current_cpu();
-    let mut cur_idx = s.current[cpu].unwrap_or(0);
-    let task = &mut s.tasks[cur_idx];
+    let desc_idx = {
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let mut cur_idx = s.current[cpu].unwrap_or(0);
+        let desc_idx = s.tasks[cur_idx].fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
 
-    let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+        if oldfd == newfd {
+            return Ok(newfd);
+        }
 
-    if oldfd == newfd {
-        return Ok(newfd);
-    }
+        if s.tasks[cur_idx].fd_table[newfd].desc_idx.is_some() {
+            drop(s);
+            let _ = posix_close(newfd);
+            s = crate::kernel::task::SCHED.lock();
+            cur_idx = s.current[cpu].unwrap_or(0);
+            if s.tasks[cur_idx].fd_table[oldfd].desc_idx != Some(desc_idx) {
+                return Err(-EBADF);
+            }
+        }
 
-    if task.fd_table[newfd].desc_idx.is_some() {
-        drop(s);
-        let _ = posix_close(newfd);
-        s = crate::kernel::task::SCHED.lock();
-        cur_idx = s.current[cpu].unwrap_or(0);
-    }
+        s.tasks[cur_idx].fd_table[newfd] = FileDescriptor {
+            desc_idx: Some(desc_idx),
+            flags: 0,
+        };
+        desc_idx
+    };
 
     let mut oft = OPEN_FILE_TABLE.lock();
-    oft[desc_idx].ref_count += 1;
-    match oft[desc_idx].fd_type {
-        FdType::PipeRead(id) => crate::kernel::ipc::pipe_add_reader(id),
-        FdType::PipeWrite(id) => crate::kernel::ipc::pipe_add_writer(id),
-        _ => {}
+    if desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
+        oft[desc_idx].ref_count += 1;
     }
-
-    s.tasks[cur_idx].fd_table[newfd] = FileDescriptor {
-        desc_idx: Some(desc_idx),
-        flags: 0,
-    };
 
     Ok(newfd)
 }
@@ -1285,6 +1305,9 @@ pub fn posix_execve(_path: &str, _argv: &[&str], _envp: &[&str]) -> Result<(), i
 }
 
 pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Result<i32, i64> {
+    if (options & !WNOHANG) != 0 {
+        return Err(-EINVAL);
+    }
     if !status_ptr.is_null() {
         crate::kernel::uaccess::validate_user_range(
             status_ptr as u64,
@@ -1293,25 +1316,48 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
         )?;
     }
 
-    let mut s = crate::kernel::task::SCHED.lock();
-    let cpu = crate::kernel::smp::get_current_cpu();
-    let cur_idx = s.current[cpu].unwrap_or(0);
-    let my_pid = s.tasks[cur_idx].id;
+    loop {
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        let my_pid = s.tasks[cur_idx].id;
+        let my_pgid = s.tasks[cur_idx].pgid;
+        let interrupted = (s.tasks[cur_idx].sig_pending & !s.tasks[cur_idx].sig_mask) != 0;
+        let mut has_matching_child = false;
 
-    for i in 0..crate::kernel::task::MAX_TASKS {
-        let t = &mut s.tasks[i];
-        if t.ppid == my_pid && (target_pid == -1 || t.id == target_pid as u32) {
+        for i in 0..crate::kernel::task::MAX_TASKS {
+            let is_running_on_cpu = s.current.iter().any(|c| *c == Some(i));
+            let t = &mut s.tasks[i];
+            if t.state == crate::kernel::task::TaskState::Unused || t.ppid != my_pid {
+                continue;
+            }
+            let matches = if target_pid == -1 {
+                true
+            } else if target_pid == 0 {
+                t.pgid == my_pgid
+            } else if target_pid < -1 {
+                t.pgid == (-target_pid) as u32
+            } else {
+                t.id == target_pid as u32
+            };
+            if !matches {
+                continue;
+            }
+
+            has_matching_child = true;
             if t.is_zombie || t.state == crate::kernel::task::TaskState::Terminated {
+                // Never reclaim a task while another CPU is still running on its stack.
+                if is_running_on_cpu {
+                    continue;
+                }
                 let pid = t.id as i32;
                 let exit_code = t.exit_code;
-                if t.stack_base != 0 {
-                    let _ = crate::mm::pmm::free_frames(t.stack_base as usize, 4);
-                }
-                if t.cr3 != 0 {
-                    crate::mm::vmm::destroy_pml4(t.cr3 as *mut crate::mm::vmm::PageTable);
-                }
+                let fd_indices = take_fd_indices(&mut t.fd_table);
+                crate::kernel::task::reclaim_task_memory_and_fds(t);
                 *t = crate::kernel::task::Task::empty();
                 drop(s);
+
+                release_fd_indices(&fd_indices);
 
                 if !status_ptr.is_null() {
                     let exit_status = (exit_code & 0xFF) << 8;
@@ -1321,17 +1367,23 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                             core::mem::size_of::<i32>(),
                         )
                     };
-                    let _ = crate::kernel::uaccess::copy_to_user(slice, status_ptr as u64);
+                    crate::kernel::uaccess::copy_to_user(slice, status_ptr as u64)?;
                 }
                 return Ok(pid);
             }
         }
-    }
 
-    if (options & WNOHANG) != 0 {
-        Ok(0)
-    } else {
-        Err(-ECHILD)
+        if !has_matching_child {
+            return Err(-ECHILD);
+        }
+        if (options & WNOHANG) != 0 {
+            return Ok(0);
+        }
+        if interrupted {
+            return Err(-EINTR);
+        }
+        drop(s);
+        crate::kernel::task::yield_now();
     }
 }
 
@@ -1434,6 +1486,47 @@ pub fn posix_rt_sigprocmask(
     Ok(())
 }
 
+fn prot_to_page_flags(prot: i32) -> Result<u64, i64> {
+    if (prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 {
+        return Err(-EINVAL);
+    }
+    // Enforce W^X: reject simultaneous write and execute permissions.
+    if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
+        return Err(-EACCES);
+    }
+    let mut flags = crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_SW_OWNED;
+    if prot != PROT_NONE {
+        flags |= crate::mm::vmm::PAGE_USER;
+    }
+    if (prot & PROT_WRITE) != 0 {
+        flags |= crate::mm::vmm::PAGE_WRITABLE;
+    }
+    if (prot & PROT_EXEC) == 0 {
+        flags |= crate::mm::vmm::PAGE_NO_EXECUTE;
+    }
+    Ok(flags)
+}
+
+fn vma_has_free_slots(vmas: &[Vma], needed: usize) -> bool {
+    vmas.iter().filter(|v| !v.in_use).count() >= needed
+}
+
+fn find_vma_for_page(vmas: &[Vma], page_addr: u64) -> Option<Vma> {
+    vmas.iter()
+        .find(|v| v.in_use && v.start <= page_addr && page_addr < v.end)
+        .copied()
+}
+
+fn insert_vma_slot(vmas: &mut [Vma], entry: Vma) -> bool {
+    for slot in vmas.iter_mut() {
+        if !slot.in_use {
+            *slot = entry;
+            return true;
+        }
+    }
+    false
+}
+
 pub fn posix_brk(addr: u64) -> Result<u64, i64> {
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
@@ -1472,15 +1565,24 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
                 for i in 0..frames_needed {
                     let page_v = cur_page_top + (i as u64 * 4096);
                     let page_p = (paddr as u64) + (i as u64 * 4096);
-                    let _ = crate::mm::vmm::map_page(
+                    if crate::mm::vmm::map_page(
                         pml4,
                         page_v,
                         page_p,
                         crate::mm::vmm::PAGE_PRESENT
                             | crate::mm::vmm::PAGE_WRITABLE
                             | crate::mm::vmm::PAGE_USER
+                            | crate::mm::vmm::PAGE_SW_OWNED
                             | crate::mm::vmm::PAGE_NO_EXECUTE,
-                    );
+                    )
+                    .is_err()
+                    {
+                        for j in 0..i {
+                            let _ = crate::mm::vmm::unmap_page(pml4, cur_page_top + (j as u64 * 4096));
+                        }
+                        let _ = crate::mm::pmm::free_frames(paddr, frames_needed);
+                        return Err(-ENOMEM);
+                    }
                 }
             } else {
                 return Err(-ENOMEM);
@@ -1509,6 +1611,10 @@ pub fn posix_mmap(
     if len == 0 {
         return Err(-EINVAL);
     }
+    let page_flags = prot_to_page_flags(prot)?;
+    if (flags & MAP_ANONYMOUS) == 0 && (fd < 0 || offset < 0) {
+        return Err(if fd < 0 { -EBADF } else { -EINVAL });
+    }
 
     let aligned_len = len.checked_add(4095).ok_or(-ENOMEM)? & !4095;
     let frames_needed = aligned_len / 4096;
@@ -1518,14 +1624,28 @@ pub fn posix_mmap(
     let mut cur_idx = s.current[cpu].unwrap_or(0);
     let task = &mut s.tasks[cur_idx];
 
+    if !vma_has_free_slots(&task.vmas, 1) {
+        return Err(-ENOMEM);
+    }
+
     let vaddr = if addr != 0 && (flags & MAP_FIXED) != 0 {
-        let target = addr & !0xFFF;
-        if target < crate::kernel::uaccess::USER_SPACE_MIN
-            || target.saturating_add(aligned_len as u64) > crate::kernel::uaccess::USER_SPACE_MAX
+        if (addr & 0xFFF) != 0 {
+            return Err(-EINVAL);
+        }
+        let end = addr
+            .checked_add(aligned_len as u64)
+            .ok_or(-ENOMEM)?;
+        if addr < crate::kernel::uaccess::USER_SPACE_MIN
+            || end > crate::kernel::uaccess::USER_SPACE_MAX
         {
             return Err(-EINVAL);
         }
-        target
+        for vma in task.vmas.iter() {
+            if vma.in_use && addr < vma.end && end > vma.start {
+                return Err(-EINVAL);
+            }
+        }
+        addr
     } else {
         // Dynamic Virtual Address Allocation: Find non-colliding range in user mmap region
         let mut alloc_addr = 0x0000_6000_0000_0000u64;
@@ -1533,6 +1653,12 @@ pub fn posix_mmap(
             if vma.in_use && alloc_addr < vma.end {
                 alloc_addr = (vma.end + 4095) & !4095;
             }
+        }
+        let end = alloc_addr
+            .checked_add(aligned_len as u64)
+            .ok_or(-ENOMEM)?;
+        if end > crate::kernel::uaccess::USER_SPACE_MAX {
+            return Err(-ENOMEM);
         }
         alloc_addr
     };
@@ -1551,11 +1677,20 @@ pub fn posix_mmap(
     if (flags & MAP_ANONYMOUS) == 0 && fd >= 0 {
         drop(s);
         let mut tmp_buf = [0u8; 4096];
-        let _ = posix_lseek(fd as usize, offset, SEEK_SET);
+        if let Err(e) = posix_lseek(fd as usize, offset, SEEK_SET) {
+            let _ = crate::mm::pmm::free_frames(phys_frame, frames_needed);
+            return Err(e);
+        }
         let mut bytes_copied = 0usize;
         while bytes_copied < aligned_len {
             let chunk = (aligned_len - bytes_copied).min(tmp_buf.len());
-            let n = posix_read(fd as usize, &mut tmp_buf[..chunk]).unwrap_or(0);
+            let n = match posix_read(fd as usize, &mut tmp_buf[..chunk]) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = crate::mm::pmm::free_frames(phys_frame, frames_needed);
+                    return Err(e);
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -1573,39 +1708,36 @@ pub fn posix_mmap(
         cur_idx = s.current[cpu].unwrap_or(0);
     }
 
-    let mut page_flags = crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_USER;
-    if (prot & PROT_WRITE) != 0 {
-        page_flags |= crate::mm::vmm::PAGE_WRITABLE;
-    }
-    if (prot & PROT_EXEC) == 0 {
-        page_flags |= crate::mm::vmm::PAGE_NO_EXECUTE;
-    }
-
     for i in 0..frames_needed {
         let page_v = vaddr + (i as u64 * 4096);
         let page_p = (phys_frame as u64) + (i as u64 * 4096);
-        let _ = crate::mm::vmm::map_page(pml4, page_v, page_p, page_flags);
-    }
-
-    // Record VMA
-    let task = &mut s.tasks[cur_idx];
-    let mut recorded = false;
-    for vma in task.vmas.iter_mut() {
-        if !vma.in_use {
-            *vma = Vma {
-                start: vaddr,
-                end: vaddr + aligned_len as u64,
-                prot,
-                flags,
-                in_use: true,
-            };
-            recorded = true;
-            break;
+        if crate::mm::vmm::map_page(pml4, page_v, page_p, page_flags).is_err() {
+            for j in 0..i {
+                let _ = crate::mm::vmm::unmap_page(pml4, vaddr + (j as u64 * 4096));
+            }
+            let _ = crate::mm::pmm::free_frames(phys_frame, frames_needed);
+            return Err(-ENOMEM);
         }
     }
 
+    // Record VMA only after all pages are mapped.
+    let task = &mut s.tasks[cur_idx];
+    let recorded = insert_vma_slot(
+        &mut task.vmas,
+        Vma {
+            start: vaddr,
+            end: vaddr + aligned_len as u64,
+            prot,
+            flags,
+            in_use: true,
+        },
+    );
+
     if !recorded {
-        crate::mm::vmm::free_user_range(pml4, vaddr, vaddr + aligned_len as u64);
+        for j in 0..frames_needed {
+            let _ = crate::mm::vmm::unmap_page(pml4, vaddr + (j as u64 * 4096));
+        }
+        let _ = crate::mm::pmm::free_frames(phys_frame, frames_needed);
         return Err(-ENOMEM);
     }
 
@@ -1617,11 +1749,26 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
         return Err(-EINVAL);
     }
     let aligned_len = len.checked_add(4095).ok_or(-EINVAL)? & !4095;
+    let end = addr.checked_add(aligned_len as u64).ok_or(-EINVAL)?;
+    if addr < crate::kernel::uaccess::USER_SPACE_MIN
+        || end > crate::kernel::uaccess::USER_SPACE_MAX
+    {
+        return Err(-EINVAL);
+    }
 
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
     let task = &mut s.tasks[cur_idx];
+
+    let splits_needed = task
+        .vmas
+        .iter()
+        .filter(|v| v.in_use && v.start < addr && v.end > end)
+        .count();
+    if !vma_has_free_slots(&task.vmas, splits_needed) {
+        return Err(-ENOMEM);
+    }
 
     let pml4 = if task.cr3 != 0 {
         task.cr3 as *mut crate::mm::vmm::PageTable
@@ -1629,12 +1776,37 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
         crate::mm::vmm::get_kernel_pml4()
     };
 
-    crate::mm::vmm::free_user_range(pml4, addr, addr + aligned_len as u64);
+    crate::mm::vmm::free_user_range(pml4, addr, end);
+
+    let mut split_tails = [Vma::empty(); MAX_VMAS_PER_TASK];
+    let mut tail_count = 0usize;
 
     for vma in task.vmas.iter_mut() {
-        if vma.in_use && vma.start >= addr && vma.end <= addr + aligned_len as u64 {
-            *vma = Vma::empty();
+        if !vma.in_use || vma.end <= addr || vma.start >= end {
+            continue;
         }
+        if vma.start >= addr && vma.end <= end {
+            *vma = Vma::empty();
+        } else if vma.start < addr && vma.end > end {
+            let tail = Vma {
+                start: end,
+                end: vma.end,
+                prot: vma.prot,
+                flags: vma.flags,
+                in_use: true,
+            };
+            vma.end = addr;
+            split_tails[tail_count] = tail;
+            tail_count += 1;
+        } else if vma.start < addr && vma.end <= end {
+            vma.end = addr;
+        } else {
+            vma.start = end;
+        }
+    }
+
+    for tail in split_tails.iter().take(tail_count) {
+        let _ = insert_vma_slot(&mut task.vmas, *tail);
     }
 
     Ok(())
@@ -1644,8 +1816,14 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
     if addr == 0 || (addr & 0xFFF) != 0 || len == 0 {
         return Err(-EINVAL);
     }
+    let new_flags = prot_to_page_flags(prot)?;
     let aligned_len = len.checked_add(4095).ok_or(-EINVAL)? & !4095;
-    let end = addr.saturating_add(aligned_len as u64);
+    let end = addr.checked_add(aligned_len as u64).ok_or(-EINVAL)?;
+    if addr < crate::kernel::uaccess::USER_SPACE_MIN
+        || end > crate::kernel::uaccess::USER_SPACE_MAX
+    {
+        return Err(-ENOMEM);
+    }
 
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
@@ -1658,24 +1836,110 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
         crate::mm::vmm::get_kernel_pml4()
     };
 
+    // Validate full VMA ownership, user accessibility, and mapping presence before any mutation.
     let mut curr = addr;
     while curr < end {
-        let (paddr, _) = crate::mm::vmm::get_mapping(pml4, curr).ok_or(-ENOMEM)?;
-        let mut new_flags = crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_USER;
-        if (prot & PROT_WRITE) != 0 {
-            new_flags |= crate::mm::vmm::PAGE_WRITABLE;
+        if find_vma_for_page(&task.vmas, curr).is_none() {
+            return Err(-ENOMEM);
         }
-        if (prot & PROT_EXEC) == 0 {
-            new_flags |= crate::mm::vmm::PAGE_NO_EXECUTE;
+        let (_, old_flags) = crate::mm::vmm::get_mapping(pml4, curr).ok_or(-ENOMEM)?;
+        if (old_flags & crate::mm::vmm::PAGE_PRESENT) == 0
+            || (old_flags & (crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_SW_OWNED)) == 0
+        {
+            return Err(-EACCES);
         }
-        let _ = crate::mm::vmm::map_page(pml4, curr, paddr, new_flags);
         curr += 4096;
     }
 
-    for vma in task.vmas.iter_mut() {
-        if vma.in_use && vma.start <= addr && vma.end >= end {
-            vma.prot = prot;
+    let mut extra_slots = 0usize;
+    for vma in task.vmas.iter() {
+        if !vma.in_use || vma.end <= addr || vma.start >= end {
+            continue;
         }
+        if vma.start < addr && vma.end > end {
+            extra_slots += 2;
+        } else if vma.start < addr || vma.end > end {
+            extra_slots += 1;
+        }
+    }
+    if !vma_has_free_slots(&task.vmas, extra_slots) {
+        return Err(-ENOMEM);
+    }
+
+    // Apply page-table updates with rollback to original VMA permissions on failure.
+    let mut curr = addr;
+    while curr < end {
+        let (paddr, _) = crate::mm::vmm::get_mapping(pml4, curr).ok_or(-ENOMEM)?;
+        if crate::mm::vmm::map_page(pml4, curr, paddr, new_flags).is_err() {
+            let mut rb = addr;
+            while rb < curr {
+                if let (Some((rb_paddr, _)), Some(orig_vma)) = (
+                    crate::mm::vmm::get_mapping(pml4, rb),
+                    find_vma_for_page(&task.vmas, rb),
+                ) {
+                    if let Ok(orig_flags) = prot_to_page_flags(orig_vma.prot) {
+                        let _ = crate::mm::vmm::map_page(pml4, rb, rb_paddr, orig_flags);
+                    }
+                }
+                rb += 4096;
+            }
+            return Err(-ENOMEM);
+        }
+        curr += 4096;
+    }
+
+    let mut new_vmas = [Vma::empty(); MAX_VMAS_PER_TASK];
+    let mut new_count = 0usize;
+    for vma in task.vmas.iter_mut() {
+        if !vma.in_use || vma.end <= addr || vma.start >= end {
+            continue;
+        }
+        let orig = *vma;
+        if orig.start >= addr && orig.end <= end {
+            vma.prot = prot;
+        } else if orig.start < addr && orig.end > end {
+            vma.end = addr;
+            new_vmas[new_count] = Vma {
+                start: addr,
+                end,
+                prot,
+                flags: orig.flags,
+                in_use: true,
+            };
+            new_count += 1;
+            new_vmas[new_count] = Vma {
+                start: end,
+                end: orig.end,
+                prot: orig.prot,
+                flags: orig.flags,
+                in_use: true,
+            };
+            new_count += 1;
+        } else if orig.start < addr {
+            vma.end = addr;
+            new_vmas[new_count] = Vma {
+                start: addr,
+                end: orig.end,
+                prot,
+                flags: orig.flags,
+                in_use: true,
+            };
+            new_count += 1;
+        } else {
+            vma.start = end;
+            new_vmas[new_count] = Vma {
+                start: orig.start,
+                end,
+                prot,
+                flags: orig.flags,
+                in_use: true,
+            };
+            new_count += 1;
+        }
+    }
+
+    for entry in new_vmas.iter().take(new_count) {
+        let _ = insert_vma_slot(&mut task.vmas, *entry);
     }
 
     Ok(())
@@ -2396,7 +2660,11 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
         current_dirp = unsafe { current_dirp.add(reclen) };
     }
 
+    let mut copy_err: Option<i64> = None;
     let _ = crate::fs::vfs::list_directory(path_str, |name, _size, is_dir| {
+        if copy_err.is_some() {
+            return;
+        }
         let name_bytes = name.as_bytes();
         let reclen = core::mem::size_of::<LinuxDirent64>();
         if written_bytes + reclen <= count {
@@ -2414,11 +2682,17 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
             let slice = unsafe {
                 core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
             };
-            let _ = crate::kernel::uaccess::copy_to_user(slice, current_dirp as u64);
+            if let Err(e) = crate::kernel::uaccess::copy_to_user(slice, current_dirp as u64) {
+                copy_err = Some(e);
+                return;
+            }
             written_bytes += reclen;
             current_dirp = unsafe { current_dirp.add(reclen) };
         }
     });
+    if let Some(e) = copy_err {
+        return Err(e);
+    }
 
     Ok(written_bytes as i64)
 }
@@ -2814,9 +3088,110 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 10: Aegis3D fixed-point hardware-ready pipeline stats check
-    crate::drivers::serial::print("[POSIX EXT 10/10] Aegis3D Q16.16 hardware/raster engine... ");
+    crate::drivers::serial::print("[POSIX EXT 10/15] Aegis3D Q16.16 hardware/raster engine... ");
     let st3d = crate::drivers::gpu3d::get_stats();
     if st3d.backend_kind <= 2 {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 11: mprotect privilege-escalation & W^X hardening
+    crate::drivers::serial::print("[POSIX EXT 11/15] mprotect boundary, W^X & ownership hardening... ");
+    let mut mp_ok = posix_mprotect(0xFFFF_8000_0000_0000, 4096, PROT_READ).is_err()
+        && posix_mprotect(0x0000_6123_4000_0000, 4096, PROT_READ).is_err()
+        && posix_mprotect(0x0000_6123_4000_0000, 4096, 0x7F).is_err();
+    if let Ok(v) = posix_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0) {
+        if posix_mprotect(v, 4096, PROT_WRITE | PROT_EXEC).is_ok() {
+            mp_ok = false;
+        }
+        if posix_mprotect(v, 4096, PROT_READ).is_err() {
+            mp_ok = false;
+        }
+        let _ = posix_munmap(v, 4096);
+    } else {
+        mp_ok = false;
+    }
+    if mp_ok {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 12: Partial munmap VMA split & cleanup
+    crate::drivers::serial::print("[POSIX EXT 12/15] Partial munmap VMA split & cleanup... ");
+    let mut split_ok = false;
+    if let Ok(v3) = posix_mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0) {
+        if posix_munmap(v3 + 4096, 4096).is_ok()
+            && posix_mprotect(v3, 4096, PROT_READ).is_ok()
+            && posix_mprotect(v3 + 4096, 4096, PROT_READ).is_err()
+            && posix_mprotect(v3 + 2 * 4096, 4096, PROT_READ).is_ok()
+            && posix_munmap(v3, 4096).is_ok()
+            && posix_munmap(v3 + 2 * 4096, 4096).is_ok()
+        {
+            split_ok = true;
+        } else {
+            let _ = posix_munmap(v3, 3 * 4096);
+        }
+    }
+    if split_ok {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 13: Atomic PMM free_frames validation
+    crate::drivers::serial::print("[POSIX EXT 13/15] Atomic PMM free_frames range validation... ");
+    let mut pmm_ok = false;
+    if let Some(paddr) = crate::mm::pmm::alloc_frames(2) {
+        let before = crate::mm::pmm::free_frames_count();
+        let bad = crate::mm::pmm::free_frames(paddr, 3);
+        let mid = crate::mm::pmm::free_frames_count();
+        let good = crate::mm::pmm::free_frames(paddr, 2);
+        let after = crate::mm::pmm::free_frames_count();
+        if bad.is_err() && mid == before && good.is_ok() && after == before + 2 {
+            pmm_ok = true;
+        }
+    }
+    if pmm_ok {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 14: Pipe + dup + close refcount & EPIPE lifecycle
+    crate::drivers::serial::print("[POSIX EXT 14/15] Pipe dup/close refcount & EPIPE lifecycle... ");
+    let mut p_fds = [0i32; 2];
+    let mut pipe_ok = false;
+    if posix_pipe(&mut p_fds).is_ok() {
+        if let Ok(dup_r) = posix_dup(p_fds[0] as usize) {
+            let _ = posix_close(p_fds[0] as usize);
+            let mut b = [0u8; 1];
+            let w1 = posix_write(p_fds[1] as usize, b"Z");
+            let r1 = posix_read(dup_r, &mut b);
+            let _ = posix_close(dup_r);
+            let w2 = posix_write(p_fds[1] as usize, b"Y");
+            let _ = posix_close(p_fds[1] as usize);
+            if w1 == Ok(1) && r1 == Ok(1) && b[0] == b'Z' && w2 == Err(-EPIPE) {
+                pipe_ok = true;
+            }
+        } else {
+            let _ = posix_close(p_fds[0] as usize);
+            let _ = posix_close(p_fds[1] as usize);
+        }
+    }
+    if pipe_ok {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 15: Lock screen UI snapshot & responsive button geometry
+    crate::drivers::serial::print("[POSIX EXT 15/15] Lock screen UI state & geometry bounds... ");
+    let snap = crate::kernel::desktop_lock::ui_snapshot();
+    let r800 = crate::compositor::lock_screen::unlock_button_rect(800, 600);
+    let r1920 = crate::compositor::lock_screen::unlock_button_rect(1920, 1080);
+    if snap.input_len <= 12 && r800.w > 0 && r800.right() <= 800 && r1920.bottom() <= 1080 {
         crate::drivers::serial::println("[PASSED]");
     } else {
         crate::drivers::serial::println("[FAILED]");

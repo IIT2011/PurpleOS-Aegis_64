@@ -15,6 +15,7 @@ pub mod client;
 pub mod cursor;
 pub mod desktop;
 pub mod icons;
+pub mod lock_screen;
 pub mod pipeline;
 pub mod surface;
 pub mod wallpaper;
@@ -702,7 +703,14 @@ impl CompositorEngine {
         self.cursor.x = x;
         self.cursor.y = y;
         if crate::kernel::desktop_lock::is_locked() {
-            self.mark_scene_dirty();
+            let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
+            self.last_mouse_buttons = buttons;
+            if left_clicked && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
+                let _ = crate::kernel::desktop_lock::key(b'\r');
+                self.mark_scene_dirty();
+            } else if lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
+                self.mark_scene_dirty();
+            }
             return;
         }
 
@@ -1219,7 +1227,9 @@ impl CompositorEngine {
             || self.panel.is_power()
             || self.painted_panel.is_power();
 
-        let force_scene = force_scene || crate::kernel::desktop_lock::is_locked();
+        let lock_animating =
+            crate::kernel::desktop_lock::is_locked() && lock_screen::needs_animation_frame();
+        let force_scene = force_scene || lock_animating;
 
         if !force_scene && !cursor_moved && !dock_changed && !blink_changed {
             return;
@@ -1413,7 +1423,8 @@ impl CompositorEngine {
                 self.panel,
             );
             if crate::kernel::desktop_lock::is_locked() {
-                desktop::render_lock_screen(&mut self.back_buffer);
+                lock_screen::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
+                self.cursor.draw(&mut self.back_buffer);
             }
             self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
         }

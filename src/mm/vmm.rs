@@ -8,6 +8,8 @@ pub const PAGE_USER: u64 = 1 << 2;
 pub const PAGE_WRITE_THROUGH: u64 = 1 << 3;
 pub const PAGE_CACHE_DISABLE: u64 = 1 << 4;
 pub const PAGE_HUGE: u64 = 1 << 7;
+/// OS-defined PTE bit (bit 9, ignored by x86-64 MMU) marking frames owned by user address spaces.
+pub const PAGE_SW_OWNED: u64 = 1 << 9;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
 pub const PAGE_MMIO: u64 =
     PAGE_PRESENT | PAGE_WRITABLE | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH | PAGE_NO_EXECUTE;
@@ -91,7 +93,41 @@ pub fn get_kernel_pml4() -> *mut PageTable {
     unsafe { KERNEL_PML4 }
 }
 
+#[inline]
+unsafe fn kernel_table_addrs(pml4_i: usize, pdpt_i: usize, pd_i: usize) -> (u64, u64, u64) {
+    if KERNEL_PML4.is_null() {
+        return (0, 0, 0);
+    }
+    let k_pml4_e = (*KERNEL_PML4).entries[pml4_i];
+    if (k_pml4_e & PAGE_PRESENT) == 0 {
+        return (0, 0, 0);
+    }
+    let k_pdpt_addr = k_pml4_e & ENTRY_ADDR_MASK;
+    let k_pdpt = k_pdpt_addr as *const PageTable;
+    let k_pdpt_e = (*k_pdpt).entries[pdpt_i];
+    if (k_pdpt_e & PAGE_PRESENT) == 0 || (k_pdpt_e & PAGE_HUGE) != 0 {
+        return (k_pdpt_addr, 0, 0);
+    }
+    let k_pd_addr = k_pdpt_e & ENTRY_ADDR_MASK;
+    let k_pd = k_pd_addr as *const PageTable;
+    let k_pd_e = (*k_pd).entries[pd_i];
+    if (k_pd_e & PAGE_PRESENT) == 0 || (k_pd_e & PAGE_HUGE) != 0 {
+        return (k_pdpt_addr, k_pd_addr, 0);
+    }
+    (k_pdpt_addr, k_pd_addr, k_pd_e & ENTRY_ADDR_MASK)
+}
+
+#[inline]
+unsafe fn is_table_empty(table: *const PageTable) -> bool {
+    (*table).entries.iter().all(|&e| e == 0)
+}
+
 pub fn split_huge_page(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'static str> {
+    let _guard = VMM_LOCK.lock();
+    split_huge_page_locked(pml4, vaddr)
+}
+
+fn split_huge_page_locked(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'static str> {
     if !is_canonical(vaddr) {
         return Err("Non-canonical address");
     }
@@ -163,6 +199,10 @@ pub fn map_page(
         return Err("Null PML4");
     }
 
+    if (flags & PAGE_USER) != 0 && vaddr >= 0xFFFF_8000_0000_0000 {
+        return Err("Cannot map user page in kernel space");
+    }
+
     let _guard = VMM_LOCK.lock();
 
     let pml4_i = pml4_index(vaddr);
@@ -171,23 +211,22 @@ pub fn map_page(
     let pt_i = pt_index(vaddr);
 
     unsafe {
+        let is_user_pml4 = !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4;
+        let (k_pdpt_addr, k_pd_addr, k_pt_addr) = kernel_table_addrs(pml4_i, pdpt_i, pd_i);
+        let user_bit = flags & PAGE_USER;
+
+        let prev_pml4_entry = (*pml4).entries[pml4_i];
+        let mut alloc_pdpt: Option<usize> = None;
         let pdpt: *mut PageTable;
-        if ((*pml4).entries[pml4_i] & PAGE_PRESENT) == 0 {
+        if (prev_pml4_entry & PAGE_PRESENT) == 0 {
             let frame = alloc_frame().ok_or("Out of memory for PDPT")?;
             pdpt = frame as *mut PageTable;
             (*pdpt).entries.fill(0);
-            (*pml4).entries[pml4_i] =
-                (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | (flags & PAGE_USER);
+            (*pml4).entries[pml4_i] = (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
+            alloc_pdpt = Some(frame);
         } else {
-            let curr_pdpt_entry = (*pml4).entries[pml4_i];
-            let curr_pdpt_addr = curr_pdpt_entry & ENTRY_ADDR_MASK;
-
-            // If modifying user space and pointing to shared kernel PDPT, unshare it by cloning
-            if (flags & PAGE_USER) != 0
-                && !KERNEL_PML4.is_null()
-                && pml4 != KERNEL_PML4
-                && curr_pdpt_addr == ((*KERNEL_PML4).entries[pml4_i] & ENTRY_ADDR_MASK)
-            {
+            let curr_pdpt_addr = prev_pml4_entry & ENTRY_ADDR_MASK;
+            if is_user_pml4 && k_pdpt_addr != 0 && curr_pdpt_addr == k_pdpt_addr {
                 let frame = alloc_frame().ok_or("Out of memory cloning PDPT")?;
                 let new_pdpt = frame as *mut PageTable;
                 core::ptr::copy_nonoverlapping(
@@ -195,77 +234,139 @@ pub fn map_page(
                     new_pdpt as *mut u8,
                     PAGE_SIZE,
                 );
-                (*pml4).entries[pml4_i] = (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+                (*pml4).entries[pml4_i] = (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
                 pdpt = new_pdpt;
+                alloc_pdpt = Some(frame);
             } else {
                 pdpt = curr_pdpt_addr as *mut PageTable;
-                if (flags & PAGE_USER) != 0 {
+                if user_bit != 0 {
                     (*pml4).entries[pml4_i] |= PAGE_USER;
                 }
             }
         }
 
-        let pd: *mut PageTable;
-        if ((*pdpt).entries[pdpt_i] & PAGE_PRESENT) == 0 {
-            let frame = alloc_frame().ok_or("Out of memory for PD")?;
-            pd = frame as *mut PageTable;
-            (*pd).entries.fill(0);
-            (*pdpt).entries[pdpt_i] =
-                (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | (flags & PAGE_USER);
-        } else {
-            let curr_pd_entry = (*pdpt).entries[pdpt_i];
-            let curr_pd_addr = curr_pd_entry & ENTRY_ADDR_MASK;
-
-            // If modifying user space and pointing to shared kernel PD, unshare it by cloning
-            let kernel_pd_addr = if !KERNEL_PML4.is_null()
-                && ((*KERNEL_PML4).entries[pml4_i] & PAGE_PRESENT) != 0
-            {
-                let k_pdpt = ((*KERNEL_PML4).entries[pml4_i] & ENTRY_ADDR_MASK) as *const PageTable;
-                (*k_pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK
-            } else {
-                0
-            };
-
-            if (flags & PAGE_USER) != 0
-                && !KERNEL_PML4.is_null()
-                && pml4 != KERNEL_PML4
-                && kernel_pd_addr != 0
-                && curr_pd_addr == kernel_pd_addr
-            {
-                let frame = alloc_frame().ok_or("Out of memory cloning PD")?;
-                let new_pd = frame as *mut PageTable;
-                core::ptr::copy_nonoverlapping(
-                    curr_pd_addr as *const u8,
-                    new_pd as *mut u8,
-                    PAGE_SIZE,
-                );
-                (*pdpt).entries[pdpt_i] = (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
-                pd = new_pd;
-            } else {
-                pd = curr_pd_addr as *mut PageTable;
-                if (flags & PAGE_USER) != 0 {
-                    (*pdpt).entries[pdpt_i] |= PAGE_USER;
+        let prev_pdpt_entry = (*pdpt).entries[pdpt_i];
+        let mut alloc_pd: Option<usize> = None;
+        let pd: *mut PageTable = if (prev_pdpt_entry & PAGE_PRESENT) == 0 {
+            match alloc_frame() {
+                Some(frame) => {
+                    let p = frame as *mut PageTable;
+                    (*p).entries.fill(0);
+                    (*pdpt).entries[pdpt_i] = (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
+                    alloc_pd = Some(frame);
+                    p
+                }
+                None => {
+                    if let Some(f) = alloc_pdpt {
+                        (*pml4).entries[pml4_i] = prev_pml4_entry;
+                        let _ = super::pmm::free_frame(f);
+                    }
+                    return Err("Out of memory for PD");
                 }
             }
-        }
+        } else {
+            let curr_pd_addr = prev_pdpt_entry & ENTRY_ADDR_MASK;
+            if is_user_pml4 && k_pd_addr != 0 && curr_pd_addr == k_pd_addr {
+                match alloc_frame() {
+                    Some(frame) => {
+                        let new_pd = frame as *mut PageTable;
+                        core::ptr::copy_nonoverlapping(
+                            curr_pd_addr as *const u8,
+                            new_pd as *mut u8,
+                            PAGE_SIZE,
+                        );
+                        (*pdpt).entries[pdpt_i] =
+                            (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
+                        alloc_pd = Some(frame);
+                        new_pd
+                    }
+                    None => {
+                        if let Some(f) = alloc_pdpt {
+                            (*pml4).entries[pml4_i] = prev_pml4_entry;
+                            let _ = super::pmm::free_frame(f);
+                        }
+                        return Err("Out of memory cloning PD");
+                    }
+                }
+            } else {
+                let p = curr_pd_addr as *mut PageTable;
+                if user_bit != 0 {
+                    (*pdpt).entries[pdpt_i] |= PAGE_USER;
+                }
+                p
+            }
+        };
 
         if ((*pd).entries[pd_i] & PAGE_HUGE) != 0 {
-            split_huge_page(pml4, vaddr)?;
-        }
-
-        let pt: *mut PageTable;
-        if ((*pd).entries[pd_i] & PAGE_PRESENT) == 0 {
-            let frame = alloc_frame().ok_or("Out of memory for PT")?;
-            pt = frame as *mut PageTable;
-            (*pt).entries.fill(0);
-            (*pd).entries[pd_i] =
-                (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | (flags & PAGE_USER);
-        } else {
-            pt = ((*pd).entries[pd_i] & ENTRY_ADDR_MASK) as *mut PageTable;
-            if (flags & PAGE_USER) != 0 {
-                (*pd).entries[pd_i] |= PAGE_USER;
+            if let Err(e) = split_huge_page_locked(pml4, vaddr) {
+                if let Some(f) = alloc_pd {
+                    (*pdpt).entries[pdpt_i] = prev_pdpt_entry;
+                    let _ = super::pmm::free_frame(f);
+                }
+                if let Some(f) = alloc_pdpt {
+                    (*pml4).entries[pml4_i] = prev_pml4_entry;
+                    let _ = super::pmm::free_frame(f);
+                }
+                return Err(e);
             }
         }
+
+        let prev_pd_entry = (*pd).entries[pd_i];
+        let pt: *mut PageTable = if (prev_pd_entry & PAGE_PRESENT) == 0 {
+            match alloc_frame() {
+                Some(frame) => {
+                    let p = frame as *mut PageTable;
+                    (*p).entries.fill(0);
+                    (*pd).entries[pd_i] = (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
+                    p
+                }
+                None => {
+                    if let Some(f) = alloc_pd {
+                        (*pdpt).entries[pdpt_i] = prev_pdpt_entry;
+                        let _ = super::pmm::free_frame(f);
+                    }
+                    if let Some(f) = alloc_pdpt {
+                        (*pml4).entries[pml4_i] = prev_pml4_entry;
+                        let _ = super::pmm::free_frame(f);
+                    }
+                    return Err("Out of memory for PT");
+                }
+            }
+        } else {
+            let curr_pt_addr = prev_pd_entry & ENTRY_ADDR_MASK;
+            if is_user_pml4 && k_pt_addr != 0 && curr_pt_addr == k_pt_addr {
+                match alloc_frame() {
+                    Some(frame) => {
+                        let new_pt = frame as *mut PageTable;
+                        core::ptr::copy_nonoverlapping(
+                            curr_pt_addr as *const u8,
+                            new_pt as *mut u8,
+                            PAGE_SIZE,
+                        );
+                        (*pd).entries[pd_i] =
+                            (frame as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
+                        new_pt
+                    }
+                    None => {
+                        if let Some(f) = alloc_pd {
+                            (*pdpt).entries[pdpt_i] = prev_pdpt_entry;
+                            let _ = super::pmm::free_frame(f);
+                        }
+                        if let Some(f) = alloc_pdpt {
+                            (*pml4).entries[pml4_i] = prev_pml4_entry;
+                            let _ = super::pmm::free_frame(f);
+                        }
+                        return Err("Out of memory cloning PT");
+                    }
+                }
+            } else {
+                let p = curr_pt_addr as *mut PageTable;
+                if user_bit != 0 {
+                    (*pd).entries[pd_i] |= PAGE_USER;
+                }
+                p
+            }
+        };
 
         (*pt).entries[pt_i] = (paddr & ENTRY_ADDR_MASK) | flags | PAGE_PRESENT;
         invlpg(vaddr);
@@ -287,25 +388,28 @@ pub fn unmap_page(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'static str> 
     let pt_i = pt_index(vaddr);
 
     unsafe {
+        let pdpt_addr = (*pml4).entries[pml4_i] & ENTRY_ADDR_MASK;
         if ((*pml4).entries[pml4_i] & PAGE_PRESENT) == 0 {
             return Err("Not mapped");
         }
-        let pdpt = ((*pml4).entries[pml4_i] & ENTRY_ADDR_MASK) as *mut PageTable;
+        let pdpt = pdpt_addr as *mut PageTable;
 
         if ((*pdpt).entries[pdpt_i] & PAGE_PRESENT) == 0 {
             return Err("Not mapped");
         }
-        let pd = ((*pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK) as *mut PageTable;
+        let pd_addr = (*pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK;
+        let pd = pd_addr as *mut PageTable;
 
         if ((*pd).entries[pd_i] & PAGE_PRESENT) == 0 {
             return Err("Not mapped");
         }
 
         if ((*pd).entries[pd_i] & PAGE_HUGE) != 0 {
-            split_huge_page(pml4, vaddr)?;
+            split_huge_page_locked(pml4, vaddr)?;
         }
 
-        let pt = ((*pd).entries[pd_i] & ENTRY_ADDR_MASK) as *mut PageTable;
+        let pt_addr = (*pd).entries[pd_i] & ENTRY_ADDR_MASK;
+        let pt = pt_addr as *mut PageTable;
 
         if ((*pt).entries[pt_i] & PAGE_PRESENT) == 0 {
             return Err("Not mapped");
@@ -313,6 +417,22 @@ pub fn unmap_page(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'static str> 
 
         (*pt).entries[pt_i] = 0;
         invlpg(vaddr);
+
+        if !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4 && pml4_i < 256 {
+            let (k_pdpt_addr, k_pd_addr, k_pt_addr) = kernel_table_addrs(pml4_i, pdpt_i, pd_i);
+            if pt_addr != k_pt_addr && is_table_empty(pt) {
+                (*pd).entries[pd_i] = 0;
+                let _ = super::pmm::free_frame(pt_addr as usize);
+                if pd_addr != k_pd_addr && is_table_empty(pd) {
+                    (*pdpt).entries[pdpt_i] = 0;
+                    let _ = super::pmm::free_frame(pd_addr as usize);
+                    if pdpt_addr != k_pdpt_addr && is_table_empty(pdpt) {
+                        (*pml4).entries[pml4_i] = 0;
+                        let _ = super::pmm::free_frame(pdpt_addr as usize);
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -322,6 +442,8 @@ pub fn get_mapping(pml4: *mut PageTable, vaddr: u64) -> Option<(u64, u64)> {
     if !is_canonical(vaddr) || pml4.is_null() {
         return None;
     }
+
+    let _guard = VMM_LOCK.lock();
 
     let pml4_i = pml4_index(vaddr);
     let pdpt_i = pdpt_index(vaddr);
@@ -430,12 +552,22 @@ pub fn clone_user_range(
 
     while curr < page_end {
         if let Some((paddr, flags)) = get_mapping(src_pml4, curr) {
-            if (flags & PAGE_PRESENT) != 0 && (flags & PAGE_USER) != 0 {
-                let frame = alloc_frame().ok_or("Out of memory cloning user frame")?;
+            if (flags & PAGE_PRESENT) != 0 && (flags & (PAGE_USER | PAGE_SW_OWNED)) != 0 {
+                let frame = match alloc_frame() {
+                    Some(f) => f,
+                    None => {
+                        free_user_range(dst_pml4, page_start, curr);
+                        return Err("Out of memory cloning user frame");
+                    }
+                };
                 unsafe {
                     core::ptr::copy_nonoverlapping(paddr as *const u8, frame as *mut u8, PAGE_SIZE);
                 }
-                map_page(dst_pml4, curr, frame as u64, flags)?;
+                if let Err(e) = map_page(dst_pml4, curr, frame as u64, flags) {
+                    let _ = super::pmm::free_frame(frame);
+                    free_user_range(dst_pml4, page_start, curr);
+                    return Err(e);
+                }
             }
         }
         curr = match curr.checked_add(PAGE_SIZE as u64) {
@@ -457,7 +589,7 @@ pub fn free_user_range(pml4: *mut PageTable, start: u64, end: u64) {
 
     while curr < page_end {
         if let Some((paddr, flags)) = get_mapping(pml4, curr) {
-            if (flags & PAGE_PRESENT) != 0 && (flags & PAGE_USER) != 0 {
+            if (flags & PAGE_PRESENT) != 0 && (flags & (PAGE_USER | PAGE_SW_OWNED)) != 0 {
                 let _ = unmap_page(pml4, curr);
                 let _ = super::pmm::free_frame(paddr as usize);
             }
@@ -535,11 +667,14 @@ pub fn destroy_pml4(pml4: *mut PageTable) {
                     }
 
                     let pt_addr = pd_entry & ENTRY_ADDR_MASK;
-                    if pt_addr != 0 {
+                    let (_, _, k_pt_addr) = kernel_table_addrs(pml4_i, pdpt_i, pd_i);
+                    if pt_addr != 0 && pt_addr != k_pt_addr {
                         let pt = pt_addr as *mut PageTable;
                         for pt_i in 0..512 {
                             let pt_entry = (*pt).entries[pt_i];
-                            if (pt_entry & PAGE_PRESENT) != 0 && (pt_entry & PAGE_USER) != 0 {
+                            if (pt_entry & PAGE_PRESENT) != 0
+                                && (pt_entry & (PAGE_USER | PAGE_SW_OWNED)) != 0
+                            {
                                 let user_frame = pt_entry & ENTRY_ADDR_MASK;
                                 if user_frame != 0 {
                                     let _ = super::pmm::free_frame(user_frame as usize);

@@ -204,6 +204,7 @@ pub extern "C" fn syscall_dispatch(
 ) -> i64 {
     if let Some((id, native)) = crate::kernel::task::current_native() {
         if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION && sys_no <= 0x1117 {
+            crate::kernel::task::record_current_syscall();
             return crate::kernel::app_runtime::dispatch(id, native, sys_no, a1, a2, a3);
         }
     }
@@ -214,6 +215,7 @@ pub extern "C" fn syscall_dispatch(
         return crate::kernel::purple_abi::dispatch_native_syscall(sys_no, a1, a2, a3, a4, a5, a6);
     }
 
+    crate::kernel::task::record_current_syscall();
     match sys_no {
         // POSIX 0: sys_read(fd, buf, count)
         SYS_READ => {
@@ -668,7 +670,7 @@ pub extern "C" fn syscall_dispatch(
         // POSIX 60: sys_exit(status)
         SYS_EXIT => {
             prepare_user_entry();
-            crate::kernel::task::exit();
+            crate::kernel::task::exit_with_code(a1 as i32);
         }
 
         // POSIX 61: sys_wait4(pid, status, options, rusage)
@@ -991,7 +993,7 @@ pub extern "C" fn syscall_dispatch(
         // POSIX 231: sys_exit_group(status)
         SYS_EXIT_GROUP => {
             prepare_user_entry();
-            crate::kernel::task::exit();
+            crate::kernel::task::exit_with_code(a1 as i32);
         }
 
         // POSIX 292: sys_dup3(oldfd, newfd, flags)

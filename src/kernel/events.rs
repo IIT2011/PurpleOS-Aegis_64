@@ -101,16 +101,40 @@ pub fn emit(kind: u32, pid: u32, arg0: u64, arg1: u64, label: &str) {
     bus.ring[idx] = ev;
 }
 
-pub fn subscribe(pid: u32, mask: u32) -> bool {
+pub fn subscribe(pid: u32, mask: u32) -> Result<(), i64> {
+    if pid == 0 {
+        return Err(-22); // -EINVAL
+    }
     let mut bus = BUS.lock();
-    for slot in bus.subs.iter_mut() {
-        if slot.0 == pid || slot.0 == 0 {
-            *slot = (pid, mask);
-            return true;
+    let mut free_idx = None;
+    for (idx, slot) in bus.subs.iter_mut().enumerate() {
+        if slot.0 == pid {
+            slot.1 = mask;
+            return Ok(());
+        }
+        if slot.0 == 0 && free_idx.is_none() {
+            free_idx = Some(idx);
         }
     }
-    bus.subs[0] = (pid, mask);
-    true
+    match free_idx {
+        Some(idx) => {
+            bus.subs[idx] = (pid, mask);
+            Ok(())
+        }
+        None => Err(-28), // -ENOSPC
+    }
+}
+
+pub fn unsubscribe(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut bus = BUS.lock();
+    for slot in bus.subs.iter_mut() {
+        if slot.0 == pid {
+            *slot = (0, EVENT_ALL);
+        }
+    }
 }
 
 pub fn mask_for(pid: u32) -> u32 {
@@ -124,6 +148,16 @@ pub fn mask_for(pid: u32) -> u32 {
 }
 
 pub fn poll_since(last_seq: u64, mask: u32, out: &mut [KernelEvent]) -> usize {
+    poll_since_for(last_seq, mask, 0, true, out)
+}
+
+pub fn poll_since_for(
+    last_seq: u64,
+    mask: u32,
+    caller_pid: u32,
+    is_admin: bool,
+    out: &mut [KernelEvent],
+) -> usize {
     if out.is_empty() {
         return 0;
     }
@@ -141,6 +175,9 @@ pub fn poll_since(last_seq: u64, mask: u32, out: &mut [KernelEvent]) -> usize {
         }
         let ev = bus.ring[((seq - 1) as usize) % MAX_EVENTS];
         if ev.seq == seq && (ev.kind & mask) != 0 {
+            if !is_admin && (ev.pid != caller_pid || (ev.kind & EVENT_SEC_AUDIT) != 0) {
+                continue;
+            }
             out[count] = ev;
             count += 1;
         }
