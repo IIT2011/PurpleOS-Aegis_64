@@ -201,3 +201,8 @@ pub fn destroy_pipe(id: usize) {
         reg[id] = None;
     }
 }
+
+pub fn active_pipe_count() -> usize {
+    let reg = PIPE_REGISTRY.lock();
+    reg.iter().filter(|p| p.is_some()).count()
+}

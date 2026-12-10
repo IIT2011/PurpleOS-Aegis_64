@@ -90,6 +90,11 @@ COMMANDS = [
 
     # Extended System & Text Utilities
     ("dmesg", "System", "ring0:dmesg", "Print kernel ring buffer diagnostic messages", "dmesg"),
+    ("memdiag", "System", "ring0:memdiag", "Display heap fragmentation and memory pressure diagnostics", "memdiag"),
+    ("kevents", "System", "ring0:kevents", "Display recent Unified Kernel Event Bus notifications", "kevents"),
+    ("secaudit", "Security", "ring0:secaudit", "Display Aegis security audit ring buffer events", "secaudit"),
+    ("syshealth", "System", "ring0:syshealth", "Display overall system health and boot phase timings", "syshealth"),
+    ("ipcstat", "System", "ring0:ipcstat", "Display native IPC channel and pipe diagnostics", "ipcstat"),
     ("lscpu", "System", "ring0:lscpu", "Display CPU architecture and ISA features", "lscpu"),
     ("lsblk", "Storage", "ring0:lsblk", "List block devices and detected filesystems", "lsblk"),
     ("blkid", "Storage", "ring0:lsblk", "Probe block device filesystem signatures", "blkid"),

@@ -2,9 +2,9 @@
 # SIGNER: Creator (Aegis Root Developer)
 # KEY_ID: AEGIS-CREATOR-V1
 # ALGORITHM: RSA-2048 PKCS#1 v1.5 / SHA-256
-# SIGNATURE: 2fd91ba9514a520a076a96d68ebec74635052ce274ae07b93cf32ccf2cde302c8af0dd8dafbc48dff8db6565ff60e83a349ecf51f1423f6b112b19164fe3004458f969007e1b6dedbf7e109ded5a8086572bd4a6a096fc0661f3a5e19f65c21c1a0375946705efd4b4ae281d45322fb70d688595d8cd6e13c024e470b469c42f215b3865de089e99e5e528fa728f35869786eab275b1009e2aba363e189632554e1684d757ef2efedb68bc667fa7ac88467377b229740c1d0fc172066386e7274a400340802f63e066dabb663cf65bffd0e426f3f4e304a5e5e9c4ec8156afbe9917fa10d16dbdd1fbd813566cbd4c53d97f8cc561bf9e84d313168da790d256
+# SIGNATURE: 2e50bee57ab7a51dea9a28ef132e21d89770e98646ca07cf4f0430c8d32cc57fd62ed51012f36dc4df0202caca1a49dab8e98ba8794b8c10c8f2480d81943b0e31225d54db6392bbaeb75dcc431bf4c6bdc2a1dcccc6f7945804ffcffc33e8c91dd5eaa0b750b40dbfa6811e3e3862c133a1ce854629dfbcf39a74c25b53c94c5f28e7e705b53a1b7907311ed610ca84d4bf900e01b3cf6fc40d2d3e582c8a1947232ba7364a4d18f1ef9062e234ebb27455c43e92983cad690e92c8bede7a97c46be99ac4c087adf9c37cd475ebedbb14fbb14862e18fd6c4482c93266eecd0246ff9f802cd4c52e0cadca012f24b0a2a63b346c8a7582ccd8a7b5cfe7b0122
 # CANONICAL PATH: /System/CLI/cmd.dtbase
-# COMMAND COUNT: 156
+# COMMAND COUNT: 161
 
 [cmd:cd]
 cat=Navigation
@@ -413,6 +413,36 @@ cat=System
 target=ring0:dmesg
 desc=Print kernel ring buffer diagnostic messages
 usage=dmesg
+
+[cmd:memdiag]
+cat=System
+target=ring0:memdiag
+desc=Display heap fragmentation and memory pressure diagnostics
+usage=memdiag
+
+[cmd:kevents]
+cat=System
+target=ring0:kevents
+desc=Display recent Unified Kernel Event Bus notifications
+usage=kevents
+
+[cmd:secaudit]
+cat=Security
+target=ring0:secaudit
+desc=Display Aegis security audit ring buffer events
+usage=secaudit
+
+[cmd:syshealth]
+cat=System
+target=ring0:syshealth
+desc=Display overall system health and boot phase timings
+usage=syshealth
+
+[cmd:ipcstat]
+cat=System
+target=ring0:ipcstat
+desc=Display native IPC channel and pipe diagnostics
+usage=ipcstat
 
 [cmd:lscpu]
 cat=System

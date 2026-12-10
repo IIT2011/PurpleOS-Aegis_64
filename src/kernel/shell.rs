@@ -2518,6 +2518,11 @@ impl Shell {
             }
             "httpget" | "curl" => self.do_httpget(parts.next().unwrap_or("")),
             "dmesg" => self.do_dmesg(),
+            "memdiag" => self.do_memdiag(),
+            "kevents" => self.do_kevents(),
+            "secaudit" => self.do_secaudit(),
+            "syshealth" => self.do_syshealth(),
+            "ipcstat" => self.do_ipcstat(),
             "lscpu" => self.show_cpuinfo(),
             "lsblk" | "blkid" => self.do_lsblk(),
             "battery" | "power" => self.do_battery(),
@@ -5873,6 +5878,174 @@ impl Shell {
             off += n;
         }
         serial::println("");
+    }
+
+    fn do_memdiag(&self) {
+        let d = crate::mm::heap::diagnostics();
+        let pmm_free_kib = (crate::mm::pmm::free_frames_count() as u64) * 4;
+        let pmm_total_kib = (crate::mm::pmm::total_frames_count() as u64) * 4;
+        let p_label = match d.pressure {
+            0 => "NORMAL",
+            1 => "ELEVATED",
+            _ => "CRITICAL",
+        };
+        serial::println("=== PurpleOS Memory & Fragmentation Diagnostics ===");
+        serial::print("Heap Pressure:      ");
+        serial::println(p_label);
+        serial::print("Heap Allocated:     ");
+        serial::print_u64(d.allocated_bytes as u64);
+        serial::print(" / ");
+        serial::print_u64(d.total_bytes as u64);
+        serial::println(" bytes");
+        serial::print("Heap Peak:          ");
+        serial::print_u64(d.peak_allocated_bytes as u64);
+        serial::println(" bytes");
+        serial::print("Free Blocks:        ");
+        serial::print_u64(d.free_blocks as u64);
+        serial::print(" (largest ");
+        serial::print_u64(d.largest_free_block as u64);
+        serial::println(" bytes)");
+        serial::print("Fragmentation:      ");
+        serial::print_u64(d.fragmentation_pct as u64);
+        serial::println("%");
+        serial::print("Allocs / Frees:     ");
+        serial::print_u64(d.alloc_count);
+        serial::print(" / ");
+        serial::print_u64(d.free_count);
+        serial::print(" (failed: ");
+        serial::print_u64(d.failed_alloc_count);
+        serial::println(")");
+        serial::print("PMM Free / Total:   ");
+        serial::print_u64(pmm_free_kib);
+        serial::print(" / ");
+        serial::print_u64(pmm_total_kib);
+        serial::println(" KiB");
+    }
+
+    fn do_kevents(&self) {
+        let mut evs = [crate::kernel::events::KernelEvent::EMPTY; 24];
+        let latest = crate::kernel::events::latest_seq();
+        let since = latest.saturating_sub(24);
+        let n = crate::kernel::events::poll_since(since, crate::kernel::events::EVENT_ALL, &mut evs);
+        serial::println("=== Unified Kernel Event Bus (recent) ===");
+        if n == 0 {
+            serial::println("(no events recorded)");
+            return;
+        }
+        for ev in &evs[..n] {
+            serial::print("#");
+            serial::print_u64(ev.seq);
+            serial::print(" [");
+            serial::print(crate::kernel::events::kind_name(ev.kind));
+            serial::print("] pid=");
+            serial::print_u64(ev.pid as u64);
+            serial::print(" arg0=");
+            serial::print_u64(ev.arg0);
+            if !ev.label_str().is_empty() {
+                serial::print(" label=");
+                serial::print(ev.label_str());
+            }
+            serial::println("");
+        }
+    }
+
+    fn do_secaudit(&self) {
+        let (total, denials) = crate::crypto::audit::stats();
+        let mut entries = [crate::crypto::audit::AuditEntry::EMPTY; 16];
+        let n = crate::crypto::audit::read_recent(&mut entries);
+        serial::println("=== Aegis Security Audit Log ===");
+        serial::print("Total Events: ");
+        serial::print_u64(total);
+        serial::print(" | Denials: ");
+        serial::print_u64(denials);
+        serial::println("");
+        for e in &entries[..n] {
+            serial::print("#");
+            serial::print_u64(e.seq);
+            serial::print(" [");
+            serial::print(e.kind_str());
+            serial::print("] pid=");
+            serial::print_u64(e.pid as u64);
+            serial::print(" code=0x");
+            serial::print_hex(e.code);
+            if !e.detail_str().is_empty() {
+                serial::print(" ");
+                serial::print(e.detail_str());
+            }
+            serial::println("");
+        }
+    }
+
+    fn do_syshealth(&self) {
+        let r = crate::kernel::health::collect_report();
+        let st = match r.overall_status {
+            0 => "HEALTHY",
+            1 => "DEGRADED",
+            _ => "CRITICAL",
+        };
+        serial::println("=== PurpleOS System Health & Boot Timings ===");
+        serial::print("Overall Status: ");
+        serial::println(st);
+        serial::print("Uptime:         ");
+        serial::print_u64(r.uptime_ms);
+        serial::println(" ms");
+        serial::print("Active Tasks:   ");
+        serial::print_u64(r.active_tasks as u64);
+        serial::println("");
+        serial::print("Heap:           ");
+        serial::print_u64(r.heap_allocated);
+        serial::print(" / ");
+        serial::print_u64(r.heap_total);
+        serial::print(" bytes (frag ");
+        serial::print_u64(r.heap_frag_pct as u64);
+        serial::println("%)");
+        serial::print("Net RX/TX/Lo:   ");
+        serial::print_u64(r.net_rx_packets);
+        serial::print(" / ");
+        serial::print_u64(r.net_tx_packets);
+        serial::print(" / ");
+        serial::print_u64(r.loopback_packets);
+        serial::println("");
+        serial::print("Sec Audit/Deny: ");
+        serial::print_u64(r.sec_audit_total);
+        serial::print(" / ");
+        serial::print_u64(r.sec_denials);
+        serial::println("");
+        serial::println("Boot Phase Timings (ms):");
+        for (i, name) in crate::kernel::health::BOOT_PHASE_NAMES.iter().enumerate() {
+            serial::print("  ");
+            serial::print(name);
+            serial::print(": ");
+            serial::print_u64(r.boot_phases_ms[i]);
+            serial::println(" ms");
+        }
+    }
+
+    fn do_ipcstat(&self) {
+        let mut st = crate::kernel::purple_abi::PurpleIpcStats::default();
+        let res = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_IPC_STATS,
+            &raw mut st as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        serial::println("=== Native IPC Diagnostics ===");
+        if res == 0 {
+            serial::print("Active Channels:  ");
+            serial::print_u64(st.active_channels as u64);
+            serial::println("");
+            serial::print("Queued Messages:  ");
+            serial::print_u64(st.queued_messages as u64);
+            serial::println("");
+            serial::print("Active Pipes:     ");
+            serial::print_u64(st.active_pipes as u64);
+            serial::println("");
+        } else {
+            serial::println("IPC stats unavailable");
+        }
     }
 
     fn print_ipv4_addr(ip: [u8; 4]) {

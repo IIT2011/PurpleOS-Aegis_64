@@ -24,10 +24,37 @@ struct AllocHeader {
     total_size: usize,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MemoryPressure {
+    Normal = 0,
+    Elevated = 1,
+    Critical = 2,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct HeapDiagnostics {
+    pub total_bytes: usize,
+    pub allocated_bytes: usize,
+    pub peak_allocated_bytes: usize,
+    pub free_blocks: usize,
+    pub largest_free_block: usize,
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub failed_alloc_count: u64,
+    pub fragmentation_pct: u8,
+    pub pressure: u8,
+}
+
 pub struct Heap {
     head: *mut FreeListNode,
     pub total_bytes: usize,
     pub allocated_bytes: usize,
+    pub peak_allocated_bytes: usize,
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub failed_alloc_count: u64,
 }
 
 unsafe impl Send for Heap {}
@@ -38,6 +65,10 @@ impl Heap {
             head: null_mut(),
             total_bytes: 0,
             allocated_bytes: 0,
+            peak_allocated_bytes: 0,
+            alloc_count: 0,
+            free_count: 0,
+            failed_alloc_count: 0,
         }
     }
 
@@ -116,6 +147,10 @@ impl Heap {
                         self.allocated_bytes += actual_carved;
                     }
 
+                    self.alloc_count = self.alloc_count.saturating_add(1);
+                    if self.allocated_bytes > self.peak_allocated_bytes {
+                        self.peak_allocated_bytes = self.allocated_bytes;
+                    }
                     return payload_start as *mut u8;
                 }
 
@@ -124,6 +159,7 @@ impl Heap {
             }
         }
 
+        self.failed_alloc_count = self.failed_alloc_count.saturating_add(1);
         null_mut()
     }
 
@@ -139,6 +175,7 @@ impl Heap {
             let block_size = (*hdr).total_size;
 
             self.allocated_bytes = self.allocated_bytes.saturating_sub(block_size);
+            self.free_count = self.free_count.saturating_add(1);
 
             let freed_node = block_start as *mut FreeListNode;
             (*freed_node).size = block_size;
@@ -236,4 +273,66 @@ pub fn free_block_count() -> usize {
 pub fn get_status() -> (usize, usize) {
     let h = GLOBAL_ALLOCATOR.lock();
     (h.allocated_bytes, h.total_bytes)
+}
+
+pub fn pressure_level() -> MemoryPressure {
+    let h = GLOBAL_ALLOCATOR.lock();
+    if h.total_bytes == 0 {
+        return MemoryPressure::Critical;
+    }
+    let pct = (h.allocated_bytes.saturating_mul(100)) / h.total_bytes;
+    if pct >= 90 {
+        MemoryPressure::Critical
+    } else if pct >= 75 {
+        MemoryPressure::Elevated
+    } else {
+        MemoryPressure::Normal
+    }
+}
+
+pub fn diagnostics() -> HeapDiagnostics {
+    let h = GLOBAL_ALLOCATOR.lock();
+    let mut free_blocks = 0usize;
+    let mut largest_free_block = 0usize;
+    let mut total_free = 0usize;
+    let mut curr = h.head;
+    while !curr.is_null() && free_blocks < 65536 {
+        let sz = unsafe { (*curr).size };
+        free_blocks += 1;
+        total_free = total_free.saturating_add(sz);
+        if sz > largest_free_block {
+            largest_free_block = sz;
+        }
+        curr = unsafe { (*curr).next };
+    }
+    let fragmentation_pct = if total_free > 0 && free_blocks > 1 {
+        let uncontig = total_free.saturating_sub(largest_free_block);
+        ((uncontig.saturating_mul(100)) / total_free).min(100) as u8
+    } else {
+        0
+    };
+    let pressure = if h.total_bytes == 0 {
+        MemoryPressure::Critical as u8
+    } else {
+        let pct = (h.allocated_bytes.saturating_mul(100)) / h.total_bytes;
+        if pct >= 90 {
+            MemoryPressure::Critical as u8
+        } else if pct >= 75 {
+            MemoryPressure::Elevated as u8
+        } else {
+            MemoryPressure::Normal as u8
+        }
+    };
+    HeapDiagnostics {
+        total_bytes: h.total_bytes,
+        allocated_bytes: h.allocated_bytes,
+        peak_allocated_bytes: h.peak_allocated_bytes,
+        free_blocks,
+        largest_free_block,
+        alloc_count: h.alloc_count,
+        free_count: h.free_count,
+        failed_alloc_count: h.failed_alloc_count,
+        fragmentation_pct,
+        pressure,
+    }
 }

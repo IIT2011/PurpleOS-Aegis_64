@@ -111,6 +111,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     // 7. Core Hardware Timers & Controllers
     arch::x86_64::pic::init();
     drivers::pit::init(100); // 100 Hz = 10 ms ticks
+    kernel::health::mark_boot_phase(kernel::health::BootPhase::MemoryInit);
     drivers::keyboard::init();
     drivers::mouse::init();
     drivers::rtc::init();
@@ -125,6 +126,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 10. Symmetric Multiprocessing (SMP AP Cores)
     kernel::smp::init();
+    kernel::health::mark_boot_phase(kernel::health::BootPhase::CoreInit);
     drivers::serial::println("Boot milestone: core initialization complete");
 
     // 11. PCI Bus Enumeration
@@ -134,6 +136,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::storage::init();
     fs::fs_registry::init();
     if kernel::storage::is_mounted() {
+        kernel::health::mark_boot_phase(kernel::health::BootPhase::StorageMount);
         drivers::serial::println("Boot milestone: system filesystem mounted");
     }
 
@@ -156,6 +159,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::ksym::init();
     drivers::netdev::init();
     net::init();
+    kernel::health::mark_boot_phase(kernel::health::BootPhase::NetworkInit);
     drivers::usb::init();
     drivers::e1000::init();
     drivers::rtl8139::init();
@@ -168,6 +172,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     drivers::gpu3d::init();
     kernel::apdrv::init();
     kernel::apexec::init();
+    kernel::health::mark_boot_phase(kernel::health::BootPhase::DriversInit);
     drivers::serial::println("Boot milestone: device initialization pass complete");
 
     // 16. Linear Framebuffer Driver Initialization
@@ -180,6 +185,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     // 16b. Direct Boot to Native Compositor (No CUI on display)
     compositor::init();
     compositor::start();
+    kernel::health::mark_boot_phase(kernel::health::BootPhase::CompositorInit);
 
     // 17. Enable Hardware Interrupts
     arch::x86_64::cpu::sti();
@@ -188,6 +194,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     } else {
         drivers::serial::println("Boot milestone: desktop unavailable; serial console selected");
     }
+    kernel::health::mark_boot_phase(kernel::health::BootPhase::ShellReady);
     drivers::serial::println("Interrupts enabled, entering AegisShell 2.0 (Rust Edition)...");
 
     // 18. Launch Interactive Command Shell

@@ -151,8 +151,12 @@ pub fn touch(path: &str) -> Result<(), &'static str> {
     let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     let gid = crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
     let mode = if sub.starts_with("Users/") { 0o600 } else { 0o644 };
-    crate::kernel::storage::with_fs(|fs| fs.touch_owned(sub, uid, gid, mode))
-        .ok_or("No persistent filesystem mounted")?.map(|_| ())
+    let res = crate::kernel::storage::with_fs(|fs| fs.touch_owned(sub, uid, gid, mode))
+        .ok_or("No persistent filesystem mounted")?.map(|_| ());
+    if res.is_ok() {
+        crate::kernel::events::emit(crate::kernel::events::EVENT_FS_CREATE, 0, 0, 0, path);
+    }
+    res
 }
 
 pub(crate) fn mkdir_owned(path: &str, uid: u16, gid: u16) -> Result<(), &'static str> {
@@ -556,7 +560,7 @@ pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'st
         touch(path)?;
         return Ok(0);
     }
-    match mount {
+    let res = match mount {
         VfsMountType::DevFs => write_devfs(sub, content),
         VfsMountType::ProcFs => Err("ProcFS is a read-only virtual filesystem"),
         VfsMountType::TmpFs => write_tmpfs_at(sub, offset, content),
@@ -575,7 +579,13 @@ pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'st
                 None => Err("No persistent filesystem mounted"),
             }
         }
+    };
+    if let Ok(len) = res {
+        if matches!(mount, VfsMountType::TmpFs | VfsMountType::RootPurpleFs) {
+            crate::kernel::events::emit(crate::kernel::events::EVENT_FS_WRITE, 0, offset as u64, len as u64, path);
+        }
     }
+    res
 }
 
 pub fn delete(path: &str) -> Result<(), &'static str> {
@@ -597,6 +607,7 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
                             entry.name.fill(0);
                             entry.data.fill(0);
                             entry.len = 0;
+                            crate::kernel::events::emit(crate::kernel::events::EVENT_FS_DELETE, 0, 0, 0, path);
                             return Ok(());
                         }
                     }
@@ -607,7 +618,10 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
         VfsMountType::RootPurpleFs => {
             let res = crate::kernel::storage::with_fs(|fs| fs.delete_file(sub));
             match res {
-                Some(Ok(())) => Ok(()),
+                Some(Ok(())) => {
+                    crate::kernel::events::emit(crate::kernel::events::EVENT_FS_DELETE, 0, 0, 0, path);
+                    Ok(())
+                }
                 Some(Err(e)) => Err(e),
                 None => Err("No persistent filesystem mounted"),
             }
