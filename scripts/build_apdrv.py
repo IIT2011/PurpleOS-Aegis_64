@@ -310,7 +310,7 @@ def main():
         "Unified Human Interface Device Driver (PS/2 & USB HID)",
         "Purple OS Hardware Group",
         0x0000, 0x0000,
-        ["kinfo", "keyboard_poll_event"]
+        ["kinfo", "keyboard_poll_event"], signing_key
     )
 
     # 9. filesystems.apdrv (Unified Filesystem Driver Subsystem)
@@ -320,7 +320,7 @@ def main():
         "Unified Filesystem Drivers (PurpleFS v2/v3, FAT32, Ext4, ISO9660, RAMFS)",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
-        ["kinfo", "vfs_register_fs", "block_dev_get"]
+        ["kinfo", "vfs_register_fs", "block_dev_get"], signing_key
     )
 
     # =========================================================================
@@ -441,7 +441,7 @@ def main():
         "Intel & Realtek 802.11 Wireless Adapter Stack",
         "Purple OS Hardware Group",
         0x8086, 0x4220,
-        ["kinfo", "netdev_register"]
+        ["kinfo", "netdev_register"], signing_key
     )
 
     # 14. bluetooth.apdrv (Bluetooth HCI Host Controller Driver Family)
@@ -481,7 +481,7 @@ def main():
         "PurpleFS v2/v3 Native 64-bit Journaled Filesystem Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
-        ["kinfo", "vfs_register_fs"]
+        ["kinfo", "vfs_register_fs"], signing_key
     )
 
     # 18. fat32.apdrv (FAT12/16/32 / VFAT Filesystem Driver)
@@ -491,7 +491,7 @@ def main():
         "FAT12/16/32 & VFAT Removable Storage Filesystem Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
-        ["kinfo", "vfs_register_fs"]
+        ["kinfo", "vfs_register_fs"], signing_key
     )
 
     # 19. ext4.apdrv (Ext2/3/4 Extended Filesystem Driver)
@@ -501,7 +501,7 @@ def main():
         "Ext2/Ext3/Ext4 Linux Compatible Filesystem Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
-        ["kinfo", "vfs_register_fs"]
+        ["kinfo", "vfs_register_fs"], signing_key
     )
 
     # 20. iso9660.apdrv (ISO9660 / El Torito Optical Disc Driver)
@@ -511,7 +511,7 @@ def main():
         "ISO9660 / El Torito CD-ROM & DVD Optical Media Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
-        ["kinfo", "vfs_register_fs"]
+        ["kinfo", "vfs_register_fs"], signing_key
     )
 
     # 21. ramfs.apdrv (RAM / TmpFS Virtual Memory Filesystem Driver)
@@ -521,7 +521,7 @@ def main():
         "RAM / TmpFS Volatile Virtual Memory Filesystem Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
-        ["kinfo", "vfs_register_fs"]
+        ["kinfo", "vfs_register_fs"], signing_key
     )
 
     # TitleCase aliases

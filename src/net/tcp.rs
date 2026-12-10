@@ -239,8 +239,15 @@ pub(super) fn receive(src_ip: [u8; 4], dst_ip: [u8; 4], segment: &[u8]) {
 
     let flags = hdr.data_offset_flags;
     if (flags & TCP_FLAG_RST) != 0 {
-        sess.rst_received = true;
-        sess.state = TcpState::Closed;
+        let valid_rst = match sess.state {
+            TcpState::SynSent => (flags & TCP_FLAG_ACK) != 0 && hdr.ack_num == sess.snd_nxt,
+            TcpState::Established | TcpState::FinWait => hdr.seq_num == sess.rcv_nxt,
+            TcpState::Closed => false,
+        };
+        if valid_rst {
+            sess.rst_received = true;
+            sess.state = TcpState::Closed;
+        }
         return;
     }
 
@@ -262,7 +269,7 @@ pub(super) fn receive(src_ip: [u8; 4], dst_ip: [u8; 4], segment: &[u8]) {
                 sess.rcv_nxt = sess.rcv_nxt.wrapping_add(take as u32);
                 TCP_TOTAL_RX.fetch_add(take as u64, core::sync::atomic::Ordering::Relaxed);
             }
-            if (flags & TCP_FLAG_FIN) != 0 {
+            if (flags & TCP_FLAG_FIN) != 0 && hdr.seq_num == sess.rcv_nxt {
                 sess.fin_received = true;
                 sess.rcv_nxt = sess.rcv_nxt.wrapping_add(1);
                 sess.state = TcpState::Closed;
@@ -371,9 +378,10 @@ pub fn tcp_exchange(
         &[],
     )?;
 
-    // 4. Send request payload (PSH+ACK)
-    if !tx_payload.is_empty() {
-        let send_len = tx_payload.len().min(1400);
+    // 4. Send request payload (PSH+ACK) in 1400-byte segments
+    let mut sent = 0usize;
+    while sent < tx_payload.len() {
+        let send_len = (tx_payload.len() - sent).min(1400);
         send_tcp_segment(
             config.ip,
             target_ip,
@@ -384,8 +392,9 @@ pub fn tcp_exchange(
             seq_now,
             rcv_nxt,
             TCP_FLAG_PSH | TCP_FLAG_ACK,
-            &tx_payload[..send_len],
+            &tx_payload[sent..sent + send_len],
         )?;
+        sent += send_len;
         seq_now = seq_now.wrapping_add(send_len as u32);
         TCP_TOTAL_TX.fetch_add(send_len as u64, core::sync::atomic::Ordering::Relaxed);
         if let Some(s) = TCP_SESSION.lock().as_mut() {

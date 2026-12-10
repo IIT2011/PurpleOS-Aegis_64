@@ -207,3 +207,26 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
     })
     .unwrap_or(Err("System disk is unavailable"))
 }
+
+/// Enters CPU C1 idle state until the next interrupt.
+#[inline]
+pub fn cpu_idle_sleep() {
+    crate::arch::x86_64::cpu::hlt();
+}
+
+/// Reads Intel Digital Thermal Sensor package/core temperature in Celsius when supported.
+pub fn cpu_thermal_celsius() -> Option<i32> {
+    let feat = crate::arch::x86_64::cpu::cpuid(6, 0);
+    if (feat.eax & 1) == 0 {
+        return None;
+    }
+    let therm_status = crate::arch::x86_64::cpu::rdmsr(0x19C);
+    if (therm_status & (1 << 31)) == 0 {
+        return None;
+    }
+    let readout = ((therm_status >> 16) & 0x7F) as i32;
+    let tj_max_msr = crate::arch::x86_64::cpu::rdmsr(0x1A2);
+    let tj_max = ((tj_max_msr >> 16) & 0xFF) as i32;
+    let tj = if tj_max > 0 { tj_max } else { 100 };
+    Some(tj - readout)
+}

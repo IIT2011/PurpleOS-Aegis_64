@@ -223,7 +223,13 @@ pub(super) fn receive(source_ip: [u8; 4], packet: &[u8]) {
 
     match msg_type {
         DHCPOFFER => pending.offer = Some(lease),
-        DHCPACK => pending.ack = Some(lease),
+        DHCPACK => {
+            if let Some(offer) = pending.offer {
+                if lease.server_ip == offer.server_ip {
+                    pending.ack = Some(lease);
+                }
+            }
+        }
         DHCPNAK => pending.nak = true,
         _ => {}
     }

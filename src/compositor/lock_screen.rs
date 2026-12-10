@@ -409,7 +409,13 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     }
 
     // Interactive Unlock / Enrollment Pill Button
-    let btn = Rect::new(card_cx - 56, card.bottom() - 48, 112, 34);
+    let btn_w = 112usize.min(card.w.saturating_sub(48));
+    let btn = Rect::new(
+        card.x + ((card.w.saturating_sub(btn_w)) / 2) as i32,
+        card.bottom() - 48,
+        btn_w,
+        34,
+    );
     let hovered = btn.contains(mouse_x, mouse_y);
     let btn_fill = if snap.mode == crate::kernel::desktop_lock::AuthMode::StorageRecovery {
         0xFF3A2B52

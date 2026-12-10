@@ -179,17 +179,18 @@ impl UsbMassStorageDevice {
     ) -> Result<(), ()> {
         let tag = u32::from_le(cbw.tag);
         transport.bulk_out(cbw.as_bytes())?;
+        let mut in_len = 0usize;
         if let Some(buf) = data_out {
             transport.bulk_out(buf)?;
         } else if let Some(buf) = data_in {
-            let _ = transport.bulk_in(buf)?;
+            in_len = transport.bulk_in(buf)?;
         }
         let mut csw_bytes = [0u8; USB_BOT_CSW_LEN];
         if transport.bulk_in(&mut csw_bytes)? < USB_BOT_CSW_LEN {
             return Err(());
         }
         let csw = CommandStatusWrapper::from_bytes(&csw_bytes).ok_or(())?;
-        if csw.is_ok(tag) {
+        if csw.is_ok(tag) && (in_len == 0 || csw.data_residue == 0) {
             Ok(())
         } else {
             Err(())

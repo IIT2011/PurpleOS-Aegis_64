@@ -106,3 +106,34 @@ pub fn collect_report() -> SystemHealthReport {
         boot_phases_ms: boot_timings_ms(),
     }
 }
+
+#[derive(Copy, Clone, Default, Debug)]
+pub struct ExtendedDiagnostics {
+    pub block_cache_hits: u64,
+    pub block_cache_misses: u64,
+    pub block_cache_used: usize,
+    pub block_cache_total: usize,
+    pub fw_enabled: bool,
+    pub fw_rules: usize,
+    pub fw_dropped_in: u64,
+    pub fw_dropped_out: u64,
+    pub cpu_temp_c: Option<i32>,
+    pub aslr_enabled: bool,
+}
+
+pub fn extended_diagnostics() -> ExtendedDiagnostics {
+    let (hits, misses, used, total) = crate::drivers::block_dev::cache_stats();
+    let (fw_enabled, fw_rules, fw_dropped_in, fw_dropped_out) = crate::net::firewall::stats();
+    ExtendedDiagnostics {
+        block_cache_hits: hits,
+        block_cache_misses: misses,
+        block_cache_used: used,
+        block_cache_total: total,
+        fw_enabled,
+        fw_rules,
+        fw_dropped_in,
+        fw_dropped_out,
+        cpu_temp_c: crate::kernel::power::cpu_thermal_celsius(),
+        aslr_enabled: true,
+    }
+}

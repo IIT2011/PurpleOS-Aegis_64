@@ -142,6 +142,9 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 13. Security & Integrity Subsystems
     security::aegis_detect::enforce_boot_policy();
+    if kernel::storage::is_mounted() {
+        kernel::storage::set_read_write(true);
+    }
     if let Err(reason) = kernel::accounts::init() {
         security::aegis_detect::halt_boot(reason);
     }

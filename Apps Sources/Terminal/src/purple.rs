@@ -975,8 +975,7 @@ pub extern "C" fn purple_terminal_main() -> ! {
                                 input.sudo_length += 1;
                             }
                             32..=126 => {
-                                input.sudo_command = None;
-                                transcript.append(b"\nIncorrect test password.\n", wrap, font);
+                                input.sudo_length = input.sudo_length.saturating_add(1);
                             }
                             _ => {}
                         }

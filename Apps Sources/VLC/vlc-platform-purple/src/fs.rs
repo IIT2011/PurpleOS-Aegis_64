@@ -91,8 +91,11 @@ pub fn list_audio_files(dir: &str) -> Vec<String> {
     }
 
     let mut buf = [0u8; 2048];
-    let n = unsafe { syscall3(SYS_GETDENTS64, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
-    if n > 0 {
+    loop {
+        let n = unsafe { syscall3(SYS_GETDENTS64, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        if n <= 0 {
+            break;
+        }
         let slice = &buf[..(n as usize).min(buf.len())];
         let mut off = 0usize;
         while off + 19 <= slice.len() {
@@ -105,6 +108,8 @@ pub fn list_audio_files(dir: &str) -> Vec<String> {
             if let Ok(name) = core::str::from_utf8(&name_bytes[..end]) {
                 let lower_ok = name.ends_with(".wav")
                     || name.ends_with(".WAV")
+                    || name.ends_with(".mp3")
+                    || name.ends_with(".MP3")
                     || name.ends_with(".au")
                     || name.ends_with(".AU")
                     || name.ends_with(".aiff")

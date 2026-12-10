@@ -215,8 +215,13 @@ impl HdaController {
 
             // Reset CORB read pointer
             self.write16(HDA_REG_CORBRP, 0x8000);
-            while (self.read16(HDA_REG_CORBRP) & 0x8000) == 0 {
+            let mut corb_timeout = 100_000u32;
+            while (self.read16(HDA_REG_CORBRP) & 0x8000) == 0 && corb_timeout > 0 {
+                corb_timeout -= 1;
                 core::hint::spin_loop();
+            }
+            if corb_timeout == 0 {
+                return Err("HDA CORB reset timed out");
             }
             self.write16(HDA_REG_CORBRP, 0);
 
@@ -293,12 +298,22 @@ impl HdaController {
 
             // Reset stream
             core::ptr::write_volatile(ctl_ptr, 0x01); // SRST = 1
-            while (core::ptr::read_volatile(ctl_ptr) & 0x01) == 0 {
+            let mut srst_timeout = 100_000u32;
+            while (core::ptr::read_volatile(ctl_ptr) & 0x01) == 0 && srst_timeout > 0 {
+                srst_timeout -= 1;
                 core::hint::spin_loop();
             }
+            if srst_timeout == 0 {
+                return Err("HDA stream reset assert timed out");
+            }
             core::ptr::write_volatile(ctl_ptr, 0x00); // Clear SRST
-            while (core::ptr::read_volatile(ctl_ptr) & 0x01) != 0 {
+            srst_timeout = 100_000;
+            while (core::ptr::read_volatile(ctl_ptr) & 0x01) != 0 && srst_timeout > 0 {
+                srst_timeout -= 1;
                 core::hint::spin_loop();
+            }
+            if srst_timeout == 0 {
+                return Err("HDA stream reset clear timed out");
             }
 
             // Set BDL pointer
@@ -480,15 +495,16 @@ pub fn init() {
     if let Some(pci_dev) = dev {
         // Enable PCI Bus Mastering and Memory Space
         crate::drivers::pci::enable_bus_mastering(pci_dev.bus, pci_dev.slot, pci_dev.func);
-        let bar0 = (pci_dev.bar0 & !0xF) as u64;
-        let _ = crate::mm::vmm::map_mmio_range(bar0, 16384);
-        let mut hda = HDA.lock();
-        if hda.init_hw(bar0).is_ok() {
-            crate::drivers::serial::print(
-                "Audio: Intel High Definition Audio initialized (Codecs: ",
-            );
-            crate::drivers::serial::print_u64(hda.num_codecs as u64);
-            crate::drivers::serial::println(", CORB/RIRB DMA Rings Online, 44.1kHz 16-bit Stereo)");
+        let bar0 = pci_dev.bar_addr_64(0);
+        if bar0 != 0 && (pci_dev.bar0 & 1) == 0 && crate::mm::vmm::map_mmio_range(bar0, 16384).is_ok() {
+            let mut hda = HDA.lock();
+            if hda.init_hw(bar0).is_ok() {
+                crate::drivers::serial::print(
+                    "Audio: Intel High Definition Audio initialized (Codecs: ",
+                );
+                crate::drivers::serial::print_u64(hda.num_codecs as u64);
+                crate::drivers::serial::println(", CORB/RIRB DMA Rings Online, 44.1kHz 16-bit Stereo)");
+            }
         }
     } else {
         crate::drivers::serial::println(

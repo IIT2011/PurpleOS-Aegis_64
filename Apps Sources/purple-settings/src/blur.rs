@@ -122,6 +122,9 @@ impl BlurEngine {
     pub fn run_stress_passes(&mut self, passes: usize, radius: i32) {
         let w = self.bg.width as i32;
         let h = self.bg.height as i32;
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let rad = radius.clamp(2, 20);
         for _ in 0..passes {
             box_blur_h(self.bg.as_slice(), self.scratch.as_mut_slice(), w, h, rad, 0xE6);

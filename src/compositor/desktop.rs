@@ -44,6 +44,7 @@ impl DockItem {
         match self {
             Self::Pinned(id) => Some(id),
             Self::App(id) => Some(id.as_str()),
+            Self::Monitor => Some("purple.monitor"),
             _ => None,
         }
     }
@@ -1098,6 +1099,11 @@ fn app_appearance(id: &str) -> (&str, super::icons::TablerAppIcon, u32) {
             super::icons::TablerAppIcon::Settings,
             COLOR_NEON_VIOLET,
         ),
+        "purple.monitor" => (
+            "System Monitor",
+            super::icons::TablerAppIcon::Monitor,
+            0xFF38BDF8,
+        ),
         "vlc" => (
             "VLC Media Player",
             super::icons::TablerAppIcon::Monitor,
@@ -1170,7 +1176,7 @@ impl Launcher {
     }
 }
 
-const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 7] = [
+const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 6] = [
     (
         QuickItem::Wifi,
         "Wi-Fi",
@@ -1198,13 +1204,6 @@ const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 7] = [
         ShellIcon::Settings,
         "Display info",
         0xFFCBB0FF,
-    ),
-    (
-        QuickItem::Resources,
-        "Monitor",
-        ShellIcon::Resources,
-        "Memory",
-        0xFF63DFC9,
     ),
     (
         QuickItem::Volume,
@@ -1254,7 +1253,7 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         }
         Panel::DockWindows(_, _) => (330, 326),
         Panel::AppError(_) => (376, 88),
-        Panel::QuickSettings => (342, 348),
+        Panel::QuickSettings => (342, 284),
         Panel::Overview => (360, 326),
         Panel::TaskManager => (360, 326),
         Panel::Notifications | Panel::Clipboard => (360, 326),
@@ -2394,7 +2393,7 @@ pub fn panel_action(
             let mut tasks = [crate::kernel::task::NativeTaskInfo::EMPTY; 5];
             let count = crate::kernel::task::native_snapshot(&mut tasks);
             for (index, task) in tasks[..count].iter().enumerate() {
-                let row = list_row(area, index, 42);
+                let row = list_row(area, index, 48);
                 if !row.contains(x, y) {
                     continue;
                 }
@@ -2413,7 +2412,7 @@ pub fn panel_action(
             let mut entries = [crate::kernel::desktop_services::Notification::EMPTY; 5];
             let count = crate::kernel::desktop_services::recent(&mut entries);
             for (index, note) in entries[..count].iter().enumerate() {
-                if list_row(area, index, 42).contains(x, y) {
+                if list_row(area, index, 48).contains(x, y) {
                     crate::kernel::desktop_services::mark_read(note.id);
                 }
             }

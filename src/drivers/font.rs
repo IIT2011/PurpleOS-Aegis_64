@@ -91,6 +91,9 @@ pub fn set_active_font(face: FontFace) {
 
 #[inline(always)]
 pub fn get_glyph_row(c: u8, row: usize, weight: FontWeight) -> u8 {
+    if row >= FONT_HEIGHT {
+        return 0;
+    }
     let face = get_active_font();
     match face {
         FontFace::Inter => match weight {
@@ -103,6 +106,9 @@ pub fn get_glyph_row(c: u8, row: usize, weight: FontWeight) -> u8 {
 
 #[inline(always)]
 pub fn get_glyph_alpha(c: u8, row: usize, col: usize, weight: FontWeight) -> u8 {
+    if row >= FONT_HEIGHT || col >= FONT_WIDTH {
+        return 0;
+    }
     if c.is_ascii_graphic() || c == b' ' {
         if let Some(face) = desktop_face(weight) {
             let glyph = face.glyph(c);

@@ -50,7 +50,7 @@ struct PurpleWindowInner {
 
 impl PurpleWindow {
     pub fn new(width: u32, height: u32) -> Self {
-        let size = (width * height) as usize;
+        let size = (width as usize).checked_mul(height as usize).unwrap_or(0);
         Self {
             inner: Arc::new(Mutex::new(PurpleWindowInner {
                 window_id: 0,
@@ -241,7 +241,7 @@ impl VideoOutput for PurpleVideoOutput {
             let copy_width = width.min(pic.width as usize);
             let copy_height = (inner.height as usize).min(pic.height as usize);
             let src_stride = pic.pitch as usize;
-            if src_stride != 0 {
+            if src_stride != 0 && width != 0 {
                 for (src, dst) in pic.data.chunks(src_stride)
                     .zip(inner.frame_buffer.chunks_exact_mut(width))
                     .take(copy_height)

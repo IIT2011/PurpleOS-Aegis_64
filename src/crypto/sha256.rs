@@ -155,9 +155,16 @@ pub fn hash(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let hashed_key;
+    let effective_key = if key.len() > 64 {
+        hashed_key = hash(key);
+        &hashed_key[..]
+    } else {
+        key
+    };
     let mut k_pad = [0x36u8; 64];
-    for i in 0..key.len().min(64) {
-        k_pad[i] ^= key[i];
+    for i in 0..effective_key.len() {
+        k_pad[i] ^= effective_key[i];
     }
     let mut inner = Sha256::new();
     inner.update(&k_pad);
@@ -165,8 +172,8 @@ pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     let inner_hash = inner.finalize();
 
     let mut o_pad = [0x5Cu8; 64];
-    for i in 0..key.len().min(64) {
-        o_pad[i] ^= key[i];
+    for i in 0..effective_key.len() {
+        o_pad[i] ^= effective_key[i];
     }
     let mut outer = Sha256::new();
     outer.update(&o_pad);

@@ -283,20 +283,24 @@ impl XhciController {
 
         unsafe {
             let cap_len = core::ptr::read_volatile(self.cap_base as *const u8) as usize;
-            self.op_base = self.cap_base + cap_len;
-
             let dboff =
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_DBOFF) as *const u32) as usize;
-            self.db_base = self.cap_base + dboff;
-
             let rtsoff =
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_RTSOFF) as *const u32) as usize;
-            self.rt_base = self.cap_base + rtsoff;
-
             let hcsparams1 =
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_HCSPARAMS1) as *const u32);
             self.max_slots = ((hcsparams1 & 0xFF) as u8).min(64);
             self.max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
+            if cap_len < 0x20
+                || cap_len + 0x400 + (self.max_ports as usize) * 0x10 > 65536
+                || dboff + ((self.max_slots as usize) + 1) * 4 > 65536
+                || rtsoff + 0x40 > 65536
+            {
+                return Err("xHCI MMIO offsets exceed mapped 64 KiB window");
+            }
+            self.op_base = self.cap_base + cap_len;
+            self.db_base = self.cap_base + dboff;
+            self.rt_base = self.cap_base + rtsoff;
 
             let hccparams1 =
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_HCCPARAMS1) as *const u32);
@@ -308,6 +312,9 @@ impl XhciController {
                 core::hint::spin_loop();
                 timeout -= 1;
             }
+            if timeout == 0 {
+                return Err("xHCI CNR timeout");
+            }
 
             // 2. Halt the controller (RS = 0)
             let cmd = self.read_op32(XHCI_OP_USBCMD);
@@ -316,6 +323,9 @@ impl XhciController {
             while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0 && timeout > 0 {
                 core::hint::spin_loop();
                 timeout -= 1;
+            }
+            if timeout == 0 {
+                return Err("xHCI HCH timeout");
             }
 
             // 3. Reset the controller (HCRST = 1)
@@ -327,6 +337,9 @@ impl XhciController {
             {
                 core::hint::spin_loop();
                 timeout -= 1;
+            }
+            if timeout == 0 {
+                return Err("xHCI HCRST timeout");
             }
 
             // 4. Configure Max Slots Enabled

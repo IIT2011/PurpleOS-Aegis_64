@@ -197,7 +197,7 @@ impl Gpu3dEngine {
         if !self.ring_buffer.is_null() {
             let offset = self.ring_tail % RING_BUFFER_CAPACITY;
             core::ptr::write_volatile(self.ring_buffer.add(offset), val);
-            self.ring_tail += 1;
+            self.ring_tail = (self.ring_tail + 1) % RING_BUFFER_CAPACITY;
         }
     }
 
@@ -352,10 +352,18 @@ impl Gpu3dEngine {
             self.write_dword(nv_method(0, NV9097_SET_OBJECT, 1));
             self.write_dword(0x9097);
 
-            // 2. Subchannel 0: Configure Viewport Dimensions (1024x768)
+            let (vp_w, vp_h) = {
+                let g = crate::drivers::gpu::GPU.lock();
+                if g.width > 0 && g.height > 0 {
+                    (g.width as u32, g.height as u32)
+                } else {
+                    (1024u32, 768u32)
+                }
+            };
+            // 2. Subchannel 0: Configure Viewport Dimensions
             self.write_dword(nv_method(0, NV9097_SET_VIEWPORT_HORIZ, 2));
-            self.write_dword((1024 << 16) | 0); // Width | X
-            self.write_dword((768 << 16) | 0); // Height | Y
+            self.write_dword(vp_w << 16); // Width | X
+            self.write_dword(vp_h << 16); // Height | Y
 
             // 3. Subchannel 0: Draw Elements
             self.write_dword(nv_method(0, NV9097_DRAW_ELEMENTS, 1));

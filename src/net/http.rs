@@ -30,8 +30,11 @@ pub fn parse_http_url(url: &str) -> Result<HttpUrl<'_>, &'static str> {
     } else {
         (host_port, 80)
     };
-    if host.is_empty() {
-        return Err("Empty HTTP hostname");
+    if host.is_empty()
+        || host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err("Invalid characters in HTTP URL");
     }
     Ok(HttpUrl { host, port, path })
 }
@@ -58,8 +61,23 @@ pub fn http_get(url: &str, out: &mut [u8]) -> Result<usize, &'static str> {
         || !push(parsed.path.as_bytes())
         || !push(b" HTTP/1.1\r\nHost: ")
         || !push(parsed.host.as_bytes())
-        || !push(b"\r\nUser-Agent: PurpleOS-Aegis64/0.5\r\nConnection: close\r\n\r\n")
     {
+        return Err("HTTP request buffer overflow");
+    }
+    if parsed.port != 80 {
+        let mut port_buf = [0u8; 6];
+        let mut p = parsed.port;
+        let mut idx = port_buf.len();
+        while p > 0 {
+            idx -= 1;
+            port_buf[idx] = b'0' + (p % 10) as u8;
+            p /= 10;
+        }
+        if !push(b":") || !push(&port_buf[idx..]) {
+            return Err("HTTP request buffer overflow");
+        }
+    }
+    if !push(b"\r\nUser-Agent: PurpleOS-Aegis64/0.5\r\nConnection: close\r\n\r\n") {
         return Err("HTTP request buffer overflow");
     }
 

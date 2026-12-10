@@ -406,6 +406,7 @@ impl<'a> PurpleFsV2<'a> {
     }
 
     pub fn lookup(&mut self, filename: &str) -> Option<u32> {
+        let filename = filename.trim_start_matches('/');
         let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
         if self.read_fs_block(10, &mut dir_block).is_err() {
             return None;
@@ -736,12 +737,17 @@ impl<'a> PurpleFsV2<'a> {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let cur_rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            if cur_rec_len == 0 || (ino == 0 && cur_rec_len == rec_len as usize) {
+            if cur_rec_len == 0 || (ino == 0 && cur_rec_len >= rec_len as usize) {
+                let write_rec_len = if cur_rec_len >= rec_len as usize {
+                    cur_rec_len as u16
+                } else {
+                    rec_len
+                };
                 dir_block[off..off + 4].copy_from_slice(&new_ino.to_le_bytes());
-                dir_block[off + 4..off + 6].copy_from_slice(&rec_len.to_le_bytes());
+                dir_block[off + 4..off + 6].copy_from_slice(&write_rec_len.to_le_bytes());
                 dir_block[off + 6] = name_len as u8;
                 dir_block[off + 7] = 1; // regular file
-                dir_block[off + 8..off + (rec_len as usize)].fill(0);
+                dir_block[off + 8..off + (write_rec_len as usize)].fill(0);
                 dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
                 slot_found = true;
                 break;
@@ -828,12 +834,17 @@ impl<'a> PurpleFsV2<'a> {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let cur_rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            if cur_rec_len == 0 || (ino == 0 && cur_rec_len == rec_len as usize) {
+            if cur_rec_len == 0 || (ino == 0 && cur_rec_len >= rec_len as usize) {
+                let write_rec_len = if cur_rec_len >= rec_len as usize {
+                    cur_rec_len as u16
+                } else {
+                    rec_len
+                };
                 dir_block[off..off + 4].copy_from_slice(&new_ino.to_le_bytes());
-                dir_block[off + 4..off + 6].copy_from_slice(&rec_len.to_le_bytes());
+                dir_block[off + 4..off + 6].copy_from_slice(&write_rec_len.to_le_bytes());
                 dir_block[off + 6] = name_len as u8;
                 dir_block[off + 7] = 2; // Directory file type
-                dir_block[off + 8..off + (rec_len as usize)].fill(0);
+                dir_block[off + 8..off + (write_rec_len as usize)].fill(0);
                 dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
                 slot_found = true;
                 break;
@@ -1020,6 +1031,8 @@ impl<'a> PurpleFsV2<'a> {
                 if block == 0 {
                     block = self.allocate_file_block(&mut bitmap)?;
                     inode_block[pointer..pointer + 4].copy_from_slice(&block.to_le_bytes());
+                } else if block < PFS2_FIRST_DATA_BLOCK || block >= self.journal_start {
+                    return Err("Corrupt direct block pointer");
                 }
                 block
             } else if logical < PFS2_SINGLE_END {
@@ -1028,6 +1041,8 @@ impl<'a> PurpleFsV2<'a> {
                 if table == 0 {
                     table = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[pointer_offset..pointer_offset + 4].copy_from_slice(&table.to_le_bytes());
+                } else if table < PFS2_FIRST_DATA_BLOCK || table >= self.journal_start {
+                    return Err("Corrupt indirect block pointer");
                 }
                 let mut pointers = [0u8; PFS2_BLOCK_SIZE];
                 self.read_fs_block(table, &mut pointers)?;
@@ -1038,6 +1053,8 @@ impl<'a> PurpleFsV2<'a> {
                     block = self.allocate_file_block(&mut bitmap)?;
                     pointers[pointer..pointer + 4].copy_from_slice(&block.to_le_bytes());
                     self.write_fs_block(table, &pointers)?;
+                } else if block < PFS2_FIRST_DATA_BLOCK || block >= self.journal_start {
+                    return Err("Corrupt indirect data block pointer");
                 }
                 block
             } else {
@@ -1046,6 +1063,8 @@ impl<'a> PurpleFsV2<'a> {
                 if root == 0 {
                     root = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[root_offset..root_offset + 4].copy_from_slice(&root.to_le_bytes());
+                } else if root < PFS2_FIRST_DATA_BLOCK || root >= self.journal_start {
+                    return Err("Corrupt double-indirect root pointer");
                 }
                 let index = logical - PFS2_SINGLE_END;
                 let group = index / PFS2_INDIRECT_POINTERS;
@@ -1060,6 +1079,8 @@ impl<'a> PurpleFsV2<'a> {
                     leaf = self.allocate_pointer_block(&mut bitmap)?;
                     roots[root_pointer..root_pointer + 4].copy_from_slice(&leaf.to_le_bytes());
                     self.write_fs_block(root, &roots)?;
+                } else if leaf < PFS2_FIRST_DATA_BLOCK || leaf >= self.journal_start {
+                    return Err("Corrupt double-indirect leaf pointer");
                 }
                 let mut pointers = [0u8; PFS2_BLOCK_SIZE];
                 self.read_fs_block(leaf, &mut pointers)?;
@@ -1069,6 +1090,8 @@ impl<'a> PurpleFsV2<'a> {
                     block = self.allocate_file_block(&mut bitmap)?;
                     pointers[leaf_pointer..leaf_pointer + 4].copy_from_slice(&block.to_le_bytes());
                     self.write_fs_block(leaf, &pointers)?;
+                } else if block < PFS2_FIRST_DATA_BLOCK || block >= self.journal_start {
+                    return Err("Corrupt double-indirect data pointer");
                 }
                 block
             };
@@ -1093,6 +1116,44 @@ impl<'a> PurpleFsV2<'a> {
         ])?;
 
         Ok(bytes_written)
+    }
+
+    pub fn truncate_file(&mut self, filename: &str, new_size: usize) -> Result<(), &'static str> {
+        let filename = filename.trim_start_matches('/');
+        let ino = self.lookup(filename).ok_or("File not found")?;
+        if ino < 2 || ino >= PFS2_MAX_INODES {
+            return Err("Invalid inode");
+        }
+        let blk_idx = 2 + (ino / 32);
+        let ino_off = ((ino % 32) * 128) as usize;
+        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        self.read_fs_block(blk_idx, &mut inode_block)?;
+        let current_size =
+            u64::from_le_bytes(inode_block[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
+        if new_size >= current_size {
+            return Ok(());
+        }
+        let keep_blocks = new_size.div_ceil(PFS2_BLOCK_SIZE);
+        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        self.read_fs_block(1, &mut bitmap)?;
+        for logical in keep_blocks..PFS2_DIRECT_BLOCKS {
+            let pointer = ino_off + 0x2C + logical * size_of::<u32>();
+            let block = u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap());
+            if block >= PFS2_FIRST_DATA_BLOCK && block < self.journal_start {
+                let byte_idx = (block / 8) as usize;
+                let bit_idx = (block % 8) as u8;
+                bitmap[byte_idx] &= !(1 << bit_idx);
+            }
+            inode_block[pointer..pointer + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&(new_size as u64).to_le_bytes());
+        let sb = self.build_updated_superblock(&bitmap)?;
+        self.commit_metadata_tx(&[
+            (1, &bitmap),
+            (blk_idx, &inode_block),
+            (0, &sb),
+        ])?;
+        Ok(())
     }
 
     pub fn copy_file(&mut self, src_name: &str, dst_name: &str) -> Result<usize, &'static str> {

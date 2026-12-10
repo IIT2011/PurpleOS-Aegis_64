@@ -130,11 +130,11 @@ pub fn clear_screen(color: u32) {
 
 pub fn draw_rect(x: usize, y: usize, w: usize, h: usize, color: u32) {
     let v = VIDEO.lock();
-    if !v.available || v.fb_ptr.is_null() {
+    if !v.available || v.fb_ptr.is_null() || x >= v.width || y >= v.height {
         return;
     }
-    let max_x = (x + w).min(v.width);
-    let max_y = (y + h).min(v.height);
+    let max_x = x.saturating_add(w).min(v.width);
+    let max_y = y.saturating_add(h).min(v.height);
 
     unsafe {
         for py in y..max_y {
@@ -289,8 +289,10 @@ pub fn redraw_top_bar(title: &str) {
 
 pub fn set_cursor(col: usize, row: usize) {
     let mut v = VIDEO.lock();
-    v.cursor_col = col;
-    v.cursor_row = row;
+    let max_cols = (v.width / FONT_WIDTH).saturating_sub(1);
+    let max_rows = (v.height / FONT_HEIGHT).saturating_sub(1);
+    v.cursor_col = col.min(max_cols);
+    v.cursor_row = row.min(max_rows);
 }
 
 pub fn get_cursor() -> (usize, usize) {
@@ -307,7 +309,10 @@ pub fn clear_to_eol() {
         return;
     }
     let max_cols = v.width / FONT_WIDTH;
-    let y = v.cursor_row * FONT_HEIGHT;
+    let y = v.cursor_row.saturating_mul(FONT_HEIGHT);
+    if y.saturating_add(FONT_HEIGHT) > v.height {
+        return;
+    }
     let pitch = v.pitch;
     let bg = v.bg_color;
     for col in v.cursor_col..max_cols {

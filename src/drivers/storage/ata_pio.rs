@@ -221,7 +221,10 @@ impl BlockDevice for AtaDevice {
                     buf[offset + i * 2] = (w & 0xFF) as u8;
                     buf[offset + i * 2 + 1] = (w >> 8) as u8;
                 }
-                let _ = inb(self.io_base + 7);
+                let status = inb(self.io_base + 7);
+                if (status & 0x21) != 0 {
+                    return BLOCK_DEV_ERR_IO;
+                }
             }
         }
         BLOCK_DEV_OK
@@ -288,7 +291,10 @@ impl BlockDevice for AtaDevice {
                 if !self.wait_not_busy() {
                     return BLOCK_DEV_ERR_IO;
                 }
-                let _ = inb(self.io_base + 7);
+                let status = inb(self.io_base + 7);
+                if (status & 0x21) != 0 {
+                    return BLOCK_DEV_ERR_IO;
+                }
             }
         }
         BLOCK_DEV_OK

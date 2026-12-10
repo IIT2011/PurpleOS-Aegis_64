@@ -25,7 +25,7 @@ pub struct AudioFormat {
 
 impl AudioFormat {
     pub fn new(fourcc: FourCC, channels: u16, rate: u32, bits_per_sample: u16) -> Self {
-        let block_align = (channels * ((bits_per_sample + 7) / 8)) as u16;
+        let block_align = channels.saturating_mul((bits_per_sample + 7) / 8);
         Self {
             fourcc,
             channels,

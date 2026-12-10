@@ -112,8 +112,14 @@ pub fn init() {
 }
 
 pub fn init_ap(cpu_id: usize) {
-    let cpu = cpu_id.min(MAX_GDT_CPUS - 1);
-    let tss_sel = (GDT_TSS_BASE + (cpu as u16 * 16)) as u16;
+    if cpu_id >= MAX_GDT_CPUS {
+        crate::drivers::serial::println("GDT: AP cpu_id exceeds MAX_GDT_CPUS; halting core");
+        loop {
+            crate::arch::x86_64::cpu::hlt();
+        }
+    }
+    let cpu = cpu_id;
+    let tss_sel = GDT_TSS_BASE + (cpu as u16 * 16);
 
     unsafe {
         asm!("lgdt [{}]", in(reg) &raw const GDT_PTR, options(readonly, nostack, preserves_flags));

@@ -64,10 +64,14 @@ impl Capture {
                 self.kmsg_total = self.kmsg_total.saturating_add(1);
             }
             unsafe {
-                while (inb(COM1 + 5) & 0x20) == 0 {
+                let mut timeout = 100_000u32;
+                while (inb(COM1 + 5) & 0x20) == 0 && timeout > 0 {
+                    timeout -= 1;
                     core::hint::spin_loop();
                 }
-                outb(COM1, byte);
+                if timeout > 0 {
+                    outb(COM1, byte);
+                }
             }
         }
     }
