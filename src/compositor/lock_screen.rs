@@ -344,7 +344,13 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     let init_str = core::str::from_utf8(&init_buf).unwrap_or("U");
     draw_text_centered(target, card_cx, avatar_cy - 8, init_str, 0xFFFFFFFF, FontWeight::Bold);
     draw_text_centered(target, card_cx, card.y + 72, uname, COLOR_TEXT_PRIMARY, FontWeight::Bold);
-    draw_text_centered(target, card_cx, card.y + 96, "Local Session - PIN Required", muted_fg, FontWeight::Regular);
+    let subtitle = match snap.mode {
+        crate::kernel::desktop_lock::AuthMode::EnrollingNew => "First-Run Setup - Create Session PIN",
+        crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => "First-Run Setup - Confirm Session PIN",
+        crate::kernel::desktop_lock::AuthMode::StorageRecovery => "Storage Read-Only - Enrollment Blocked",
+        crate::kernel::desktop_lock::AuthMode::Enrolled => "Local Session - PIN Required",
+    };
+    draw_text_centered(target, card_cx, card.y + 96, subtitle, muted_fg, FontWeight::Regular);
 
     // PIN Pill Track (masked dots only, never plaintext)
     let pill_w = 248usize.min(card.w.saturating_sub(48));
@@ -368,7 +374,9 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     }
 
     // Status / Error / Lockout Feedback
-    if snap.blocked_secs > 0 {
+    if snap.mode == crate::kernel::desktop_lock::AuthMode::StorageRecovery {
+        draw_text_centered(target, card_cx, card.y + 178, "Mount writable storage and reboot to enroll", 0xFFFF9DB2, FontWeight::Bold);
+    } else if snap.blocked_secs > 0 {
         let mut msg = [0u8; 40];
         let prefix = b"Too many attempts - wait ";
         msg[..prefix.len()].copy_from_slice(prefix);
@@ -385,16 +393,38 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
         let s = core::str::from_utf8(&msg[..p]).unwrap_or("Locked out");
         draw_text_centered(target, card_cx, card.y + 178, s, 0xFFFF9DB2, FontWeight::Bold);
     } else if snap.failures > 0 && snap.error_tick != 0 {
-        draw_text_centered(target, card_cx, card.y + 178, "Incorrect PIN — try again", 0xFFFF9DB2, FontWeight::Bold);
+        let err_msg = match snap.mode {
+            crate::kernel::desktop_lock::AuthMode::EnrollingNew => "PINs did not match or invalid (4-12 digits)",
+            _ => "Incorrect PIN - try again",
+        };
+        draw_text_centered(target, card_cx, card.y + 178, err_msg, 0xFFFF9DB2, FontWeight::Bold);
     } else {
-        draw_text_centered(target, card_cx, card.y + 178, "Type PIN and press Enter", muted_fg, FontWeight::Regular);
+        let prompt_msg = match snap.mode {
+            crate::kernel::desktop_lock::AuthMode::EnrollingNew => "Choose 4-12 digits, then press Enter",
+            crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => "Re-enter PIN and press Enter (Esc to reset)",
+            crate::kernel::desktop_lock::AuthMode::StorageRecovery => "Writable storage required",
+            crate::kernel::desktop_lock::AuthMode::Enrolled => "Type PIN and press Enter",
+        };
+        draw_text_centered(target, card_cx, card.y + 178, prompt_msg, muted_fg, FontWeight::Regular);
     }
 
-    // Interactive Unlock Pill Button
+    // Interactive Unlock / Enrollment Pill Button
     let btn = Rect::new(card_cx - 56, card.bottom() - 48, 112, 34);
     let hovered = btn.contains(mouse_x, mouse_y);
-    let btn_fill = if hovered { 0xFF7D50E8 } else { 0xFF6139BF };
+    let btn_fill = if snap.mode == crate::kernel::desktop_lock::AuthMode::StorageRecovery {
+        0xFF3A2B52
+    } else if hovered {
+        0xFF7D50E8
+    } else {
+        0xFF6139BF
+    };
     let btn_border = if hovered { 0xFFD9C2FF } else { 0xFF9B72F2 };
+    let btn_label = match snap.mode {
+        crate::kernel::desktop_lock::AuthMode::EnrollingNew => "Next",
+        crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => "Save",
+        crate::kernel::desktop_lock::AuthMode::StorageRecovery => "Locked",
+        crate::kernel::desktop_lock::AuthMode::Enrolled => "Unlock",
+    };
     render_rounded_glass_rect(target, btn.x, btn.y, btn.w, btn.h, 17, btn_fill, btn_border);
-    draw_text_centered(target, card_cx, btn.y + 8, "Unlock", 0xFFFFFFFF, FontWeight::Bold);
+    draw_text_centered(target, card_cx, btn.y + 8, btn_label, 0xFFFFFFFF, FontWeight::Bold);
 }

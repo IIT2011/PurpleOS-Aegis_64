@@ -2718,6 +2718,36 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         serial::println("[FAILED]");
     }
 
+    // Test 20: First-Run Auth Enrollment, Recovery & Lockout Hardening
+    total += 1;
+    serial::print("[NATIVE TEST 20/22] First-Run Auth Enrollment & Bypass Guard... ");
+    if crate::kernel::desktop_lock::run_auth_self_test() {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 21: PurpleFS v2 Journal Durability & Power-Failure Injection
+    total += 1;
+    serial::print("[NATIVE TEST 21/22] PurpleFS Journal Fault-Injection & Recovery... ");
+    if crate::fs::purplefs_v2::run_journal_fault_tests() {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 22: VMM Refcounted Page-Table Ownership & Isolation
+    total += 1;
+    serial::print("[NATIVE TEST 22/22] VMM Page-Table Ownership, Clone & Churn... ");
+    if crate::mm::vmm::run_vmm_ownership_tests() {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
     serial::println("-------------------------------------------------------");
     serial::print("Native Syscall Test Summary: ");
     serial::print_u64(passed as u64);

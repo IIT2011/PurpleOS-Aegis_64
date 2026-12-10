@@ -264,20 +264,26 @@ impl<'a> PurpleFsV2<'a> {
         hdr
     }
 
+    fn flush_device(&mut self) -> Result<(), &'static str> {
+        if self.dev.flush() == 0 {
+            Ok(())
+        } else {
+            Err("Block device flush failure")
+        }
+    }
+
     pub fn recover_journal(&mut self) -> Result<(), &'static str> {
         if self.journal_blocks < 2 {
             return Ok(());
         }
         let mut hdr = [0u8; PFS2_BLOCK_SIZE];
-        if self.read_fs_block(self.journal_start, &mut hdr).is_err() {
-            return Ok(());
-        }
+        self.read_fs_block(self.journal_start, &mut hdr)?;
         if &hdr[0..8] != &PFS2_JOURNAL_MAGIC {
             return Ok(());
         }
         let expected_hcrc = u32::from_le_bytes(hdr[56..60].try_into().unwrap());
         if crc32(&hdr[..56]) != expected_hcrc {
-            return Ok(());
+            return Err("Corrupt PurpleFS journal header CRC");
         }
         let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
         let state = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
@@ -285,30 +291,34 @@ impl<'a> PurpleFsV2<'a> {
         if seq >= self.journal_seq {
             self.journal_seq = seq.saturating_add(1);
         }
-        if state == PFS2_JRNL_IDLE {
-            return Ok(());
-        }
-        let max_slots = (self.journal_blocks as usize - 1).min(PFS2_JRNL_MAX_ENTRIES);
-        if state == PFS2_JRNL_COMMITTED && count > 0 && count <= max_slots {
-            let mut targets = [0u32; PFS2_JRNL_MAX_ENTRIES];
-            let mut valid = true;
-            for i in 0..count {
-                let off = 24 + i * 4;
-                let t = u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
-                if t >= self.journal_start {
-                    valid = false;
-                    break;
-                }
-                targets[i] = t;
+        match state {
+            PFS2_JRNL_IDLE => Ok(()),
+            PFS2_JRNL_ACTIVE => {
+                // Uncommitted transaction interrupted before commit barrier: discard safely.
+                let idle = Self::encode_journal_header(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
+                self.write_raw_block(self.journal_start, &idle)?;
+                self.flush_device()?;
+                Ok(())
             }
-            if valid {
+            PFS2_JRNL_COMMITTED => {
+                let max_slots = (self.journal_blocks as usize - 1).min(PFS2_JRNL_MAX_ENTRIES);
+                if count == 0 || count > max_slots {
+                    return Err("Invalid PurpleFS committed journal entry count");
+                }
+                let mut targets = [0u32; PFS2_JRNL_MAX_ENTRIES];
+                for i in 0..count {
+                    let off = 24 + i * 4;
+                    let t = u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
+                    if t >= self.journal_start {
+                        return Err("Invalid PurpleFS committed journal target block");
+                    }
+                    targets[i] = t;
+                }
+
                 let mut payload_crc = u32::MAX;
                 let mut stage = [[0u8; PFS2_BLOCK_SIZE]; PFS2_JRNL_MAX_ENTRIES];
                 for i in 0..count {
-                    if self.read_fs_block(self.journal_start + 1 + i as u32, &mut stage[i]).is_err() {
-                        valid = false;
-                        break;
-                    }
+                    self.read_fs_block(self.journal_start + 1 + i as u32, &mut stage[i])?;
                     for &byte in &stage[i] {
                         payload_crc ^= byte as u32;
                         for _ in 0..8 {
@@ -319,74 +329,79 @@ impl<'a> PurpleFsV2<'a> {
                 }
                 payload_crc = !payload_crc;
                 let expected_pcrc = u32::from_le_bytes(hdr[52..56].try_into().unwrap());
-                if valid && payload_crc == expected_pcrc {
-                    for i in 0..count {
-                        let _ = self.write_raw_block(targets[i], &stage[i]);
-                    }
-                    let _ = self.dev.flush();
+                if payload_crc != expected_pcrc {
+                    return Err("Corrupt PurpleFS committed journal payload");
                 }
+
+                // Replay all committed target blocks and flush before clearing journal.
+                for i in 0..count {
+                    self.write_raw_block(targets[i], &stage[i])?;
+                }
+                self.flush_device()?;
+
+                let idle = Self::encode_journal_header(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
+                self.write_raw_block(self.journal_start, &idle)?;
+                self.flush_device()?;
+                Ok(())
             }
+            _ => Err("Unknown PurpleFS journal state"),
         }
-        let idle = Self::encode_journal_header(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
-        let _ = self.write_raw_block(self.journal_start, &idle);
-        let _ = self.dev.flush();
-        Ok(())
     }
 
     fn commit_metadata_tx(&mut self, entries: &[(u32, &[u8; PFS2_BLOCK_SIZE])]) -> Result<(), &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
+        if entries.is_empty() {
+            return Ok(());
+        }
         let max_slots = if self.journal_blocks >= 2 {
             (self.journal_blocks as usize - 1).min(PFS2_JRNL_MAX_ENTRIES)
         } else {
-            0
+            return Err("PurpleFS redo journal unavailable");
         };
-        if max_slots > 0 && entries.len() <= max_slots {
-            let seq = self.journal_seq;
-            self.journal_seq = self.journal_seq.saturating_add(1);
-            let mut targets = [0u32; PFS2_JRNL_MAX_ENTRIES];
-            let mut pcrc = u32::MAX;
-            for (i, (blk, data)) in entries.iter().enumerate() {
-                if *blk >= self.journal_start {
-                    return Err("Transaction target outside data/metadata region");
-                }
-                targets[i] = *blk;
-                for &byte in *data {
-                    pcrc ^= byte as u32;
-                    for _ in 0..8 {
-                        let mask = 0u32.wrapping_sub(pcrc & 1);
-                        pcrc = (pcrc >> 1) ^ (0xEDB8_8320 & mask);
-                    }
-                }
-            }
-            pcrc = !pcrc;
-
-            let active = Self::encode_journal_header(seq, PFS2_JRNL_ACTIVE, &targets[..entries.len()], pcrc);
-            self.write_raw_block(self.journal_start, &active)?;
-            for (i, (_, data)) in entries.iter().enumerate() {
-                self.write_raw_block(self.journal_start + 1 + i as u32, data)?;
-            }
-            let _ = self.dev.flush();
-
-            let committed = Self::encode_journal_header(seq, PFS2_JRNL_COMMITTED, &targets[..entries.len()], pcrc);
-            self.write_raw_block(self.journal_start, &committed)?;
-            let _ = self.dev.flush();
-
-            for (blk, data) in entries {
-                self.write_raw_block(*blk, data)?;
-            }
-            let _ = self.dev.flush();
-
-            let idle = Self::encode_journal_header(seq, PFS2_JRNL_IDLE, &[], 0);
-            self.write_raw_block(self.journal_start, &idle)?;
-            let _ = self.dev.flush();
-            return Ok(());
+        if entries.len() > max_slots {
+            return Err("PurpleFS transaction exceeds journal capacity");
         }
+
+        let seq = self.journal_seq;
+        self.journal_seq = self.journal_seq.saturating_add(1);
+        let mut targets = [0u32; PFS2_JRNL_MAX_ENTRIES];
+        let mut pcrc = u32::MAX;
+        for (i, (blk, data)) in entries.iter().enumerate() {
+            if *blk >= self.journal_start {
+                return Err("Transaction target outside data/metadata region");
+            }
+            targets[i] = *blk;
+            for &byte in *data {
+                pcrc ^= byte as u32;
+                for _ in 0..8 {
+                    let mask = 0u32.wrapping_sub(pcrc & 1);
+                    pcrc = (pcrc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+        }
+        pcrc = !pcrc;
+
+        let active = Self::encode_journal_header(seq, PFS2_JRNL_ACTIVE, &targets[..entries.len()], pcrc);
+        self.write_raw_block(self.journal_start, &active)?;
+        for (i, (_, data)) in entries.iter().enumerate() {
+            self.write_raw_block(self.journal_start + 1 + i as u32, data)?;
+        }
+        self.flush_device()?;
+
+        let committed = Self::encode_journal_header(seq, PFS2_JRNL_COMMITTED, &targets[..entries.len()], pcrc);
+        self.write_raw_block(self.journal_start, &committed)?;
+        self.flush_device()?;
 
         for (blk, data) in entries {
-            self.write_fs_block(*blk, data)?;
+            self.write_raw_block(*blk, data)?;
         }
+        self.flush_device()?;
+
+        let idle = Self::encode_journal_header(seq, PFS2_JRNL_IDLE, &[], 0);
+        self.write_raw_block(self.journal_start, &idle)?;
+        self.flush_device()?;
         Ok(())
     }
 
@@ -462,7 +477,7 @@ impl<'a> PurpleFsV2<'a> {
         self.read_fs_block(block, &mut bytes)?;
         bytes[offset + 2..offset + 4].copy_from_slice(&uid.to_le_bytes());
         bytes[offset + 4..offset + 6].copy_from_slice(&gid.to_le_bytes());
-        self.write_fs_block(block, &bytes)
+        self.commit_metadata_tx(&[(block, &bytes)])
     }
 
     pub fn set_mode(&mut self, filename: &str, mode: u16) -> Result<(), &'static str> {
@@ -474,7 +489,7 @@ impl<'a> PurpleFsV2<'a> {
         self.read_fs_block(block, &mut bytes)?;
         let kind = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) & 0xF000;
         bytes[offset..offset + 2].copy_from_slice(&(kind | (mode & 0o7777)).to_le_bytes());
-        self.write_fs_block(block, &bytes)
+        self.commit_metadata_tx(&[(block, &bytes)])
     }
 
     pub fn chown_prefix(&mut self, prefix: &str, uid: u16, gid: u16) -> Result<usize, &'static str> {
@@ -505,7 +520,7 @@ impl<'a> PurpleFsV2<'a> {
                     let kind = u16::from_le_bytes(inode_data[inode_offset..inode_offset + 2].try_into().unwrap()) & 0xF000;
                     let private_mode = if kind == 0x4000 { 0o700 } else { 0o600 };
                     inode_data[inode_offset..inode_offset + 2].copy_from_slice(&(kind | private_mode).to_le_bytes());
-                    self.write_fs_block(block, &inode_data)?;
+                    self.commit_metadata_tx(&[(block, &inode_data)])?;
                     changed += 1;
                 }
             }
@@ -1128,7 +1143,7 @@ impl<'a> PurpleFsV2<'a> {
         dir_block[offset + 8..offset + len].fill(0);
         dir_block[offset + 8..offset + 8 + name.len()].copy_from_slice(name);
 
-        self.write_fs_block(10, &dir_block)?;
+        self.commit_metadata_tx(&[(PFS2_ROOT_DIR_BLOCK, &dir_block)])?;
         Ok(())
     }
 
@@ -1256,10 +1271,225 @@ impl<'a> PurpleFsV2<'a> {
     }
 
     pub fn sync(&mut self) -> Result<(), &'static str> {
-        if self.dev.flush() == 0 {
-            Ok(())
-        } else {
-            Err("Failed to flush device")
+        self.flush_device()
+    }
+}
+
+struct FaultRamDisk<'a> {
+    data: &'a mut [u8],
+    write_ops: usize,
+    flush_ops: usize,
+    fail_on_write: Option<usize>,
+    fail_on_flush: Option<usize>,
+}
+
+impl<'a> FaultRamDisk<'a> {
+    fn new(data: &'a mut [u8]) -> Self {
+        Self {
+            data,
+            write_ops: 0,
+            flush_ops: 0,
+            fail_on_write: None,
+            fail_on_flush: None,
         }
     }
+}
+
+impl<'a> BlockDevice for FaultRamDisk<'a> {
+    fn name(&self) -> &str {
+        "fault_ram0"
+    }
+    fn block_size(&self) -> u32 {
+        PFS2_SECTOR_SIZE as u32
+    }
+    fn total_blocks(&self) -> u64 {
+        (self.data.len() / PFS2_SECTOR_SIZE) as u64
+    }
+    fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        let start = (lba as usize) * PFS2_SECTOR_SIZE;
+        let len = (count as usize) * PFS2_SECTOR_SIZE;
+        if start + len > self.data.len() || buf.len() < len {
+            return -1;
+        }
+        buf[..len].copy_from_slice(&self.data[start..start + len]);
+        0
+    }
+    fn write_blocks(&mut self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        self.write_ops += 1;
+        if self.fail_on_write == Some(self.write_ops) {
+            return -1;
+        }
+        let start = (lba as usize) * PFS2_SECTOR_SIZE;
+        let len = (count as usize) * PFS2_SECTOR_SIZE;
+        if start + len > self.data.len() || buf.len() < len {
+            return -1;
+        }
+        self.data[start..start + len].copy_from_slice(&buf[..len]);
+        0
+    }
+    fn flush(&mut self) -> i32 {
+        self.flush_ops += 1;
+        if self.fail_on_flush == Some(self.flush_ops) {
+            return -1;
+        }
+        0
+    }
+}
+
+fn format_test_volume(buf: &mut [u8]) {
+    buf.fill(0);
+    let total_blocks = 32u32;
+    let journal_start = 24u32;
+    let journal_blocks = 8u32;
+    let free_blocks = journal_start - PFS2_FIRST_DATA_BLOCK;
+    buf[0..8].copy_from_slice(&PFS2_MAGIC);
+    buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&(PFS2_BLOCK_SIZE as u32).to_le_bytes());
+    buf[24..28].copy_from_slice(&total_blocks.to_le_bytes());
+    buf[28..32].copy_from_slice(&free_blocks.to_le_bytes());
+    buf[32..36].copy_from_slice(&PFS2_MAX_INODES.to_le_bytes());
+    buf[60..64].copy_from_slice(&journal_start.to_le_bytes());
+    buf[64..68].copy_from_slice(&journal_blocks.to_le_bytes());
+    let crc = crc32(&buf[..PFS2_SUPERBLOCK_CRC_OFFSET]);
+    buf[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        .copy_from_slice(&crc.to_le_bytes());
+
+    // Mark blocks 0..11 allocated in bitmap (block 1) and journal blocks 24..32.
+    let bm_off = PFS2_BLOCK_SIZE;
+    for b in 0..PFS2_FIRST_DATA_BLOCK {
+        buf[bm_off + (b / 8) as usize] |= 1 << (b % 8);
+    }
+    for b in journal_start..total_blocks {
+        buf[bm_off + (b / 8) as usize] |= 1 << (b % 8);
+    }
+    // Root inode 1 (dir)
+    let root_ino_off = 2 * PFS2_BLOCK_SIZE + 128;
+    buf[root_ino_off..root_ino_off + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
+}
+
+/// Deterministic block-device fault-injection tests for PurpleFS v2 journal durability.
+pub fn run_journal_fault_tests() -> bool {
+    let total_bytes = 32 * PFS2_BLOCK_SIZE;
+    let mut backing = match crate::mm::pmm::PageBuffer::new(total_bytes) {
+        Some(b) => b,
+        None => return false,
+    };
+
+    // 1. Uncommitted failure injection (before COMMITTED barrier): write_op 2 (staging)
+    format_test_volume(&mut backing);
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        fs.dev.write_blocks(0, 0, &[]); // no-op to keep borrow simple
+        drop(fs);
+        dev.fail_on_write = Some(2);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        if fs.touch("uncommitted.txt").is_ok() {
+            return false;
+        }
+    }
+    // Remount cleanly: uncommitted.txt must NOT exist and journal must recover to IDLE.
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if fs.lookup("uncommitted.txt").is_some() {
+            return false;
+        }
+    }
+
+    // 2. Committed failure injection (during target-block replay after COMMITTED):
+    // In touch(): write 1=ACTIVE, 2=stage0, 3=stage1, 4=COMMITTED, 5=target0 -> fail on write 5!
+    format_test_volume(&mut backing);
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        dev.fail_on_write = Some(5);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        if fs.touch("committed.txt").is_ok() {
+            return false;
+        }
+    }
+    // Remount must replay the committed transaction so committed.txt exists!
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if fs.lookup("committed.txt").is_none() {
+            return false;
+        }
+        // Corrupt journal header CRC and ensure mount rejects it safely!
+        fs.read_only = false;
+        let mut bad_hdr = [0u8; PFS2_BLOCK_SIZE];
+        bad_hdr[0..8].copy_from_slice(&PFS2_JOURNAL_MAGIC);
+        bad_hdr[16..20].copy_from_slice(&PFS2_JRNL_COMMITTED.to_le_bytes());
+        bad_hdr[56..60].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let _ = fs.write_raw_block(fs.journal_start, &bad_hdr);
+    }
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        if PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64).is_ok() {
+            return false;
+        }
+    }
+
+    // 3. Flush failure during replay (flush_op 3) must replay on remount without losing data.
+    format_test_volume(&mut backing);
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        dev.fail_on_flush = Some(3);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        if fs.touch("flush_fail.txt").is_ok() {
+            return false;
+        }
+    }
+    {
+        let mut dev = FaultRamDisk::new(&mut backing);
+        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if fs.lookup("flush_fail.txt").is_none() {
+            return false;
+        }
+        fs.read_only = false;
+        if fs.write_file("flush_fail.txt", b"durable_payload") != Ok(15) {
+            return false;
+        }
+        let ino = match fs.lookup("flush_fail.txt") {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut out = [0u8; 16];
+        if fs.read_file(ino, &mut out) != 15 || &out[..15] != b"durable_payload" {
+            return false;
+        }
+        // Overlong filename must be rejected, not truncated.
+        if fs.touch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_ok() {
+            return false;
+        }
+        if fs.delete_file("flush_fail.txt").is_err() || fs.lookup("flush_fail.txt").is_some() {
+            return false;
+        }
+    }
+    true
 }
