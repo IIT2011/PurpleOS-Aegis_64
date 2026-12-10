@@ -15,11 +15,26 @@ struct LockState {
     locked: bool,
     failures: u8,
     blocked_until: u64,
+    lock_tick: u64,
+    error_tick: u64,
+    unlock_tick: u64,
 }
 
 impl LockState {
     const EMPTY: Self = Self { digest: [0; 32], salt: [0; 16], pin_len: 0,
-        input: [0; 12], input_len: 0, locked: false, failures: 0, blocked_until: 0 };
+        input: [0; 12], input_len: 0, locked: false, failures: 0, blocked_until: 0,
+        lock_tick: 0, error_tick: 0, unlock_tick: 0 };
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct LockUiSnapshot {
+    pub locked: bool,
+    pub input_len: usize,
+    pub failures: u8,
+    pub blocked_secs: u64,
+    pub lock_tick: u64,
+    pub error_tick: u64,
+    pub unlock_tick: u64,
 }
 
 static STATE: Spinlock<LockState> = Spinlock::new(LockState::EMPTY);
@@ -217,10 +232,30 @@ pub fn lock() -> bool {
     state.input.fill(0);
     state.input_len = 0;
     state.locked = true;
+    state.lock_tick = crate::drivers::pit::get_ticks();
+    state.error_tick = 0;
     true
 }
 pub fn is_locked() -> bool { STATE.lock().locked }
 pub fn input_len() -> usize { STATE.lock().input_len }
+pub fn ui_snapshot() -> LockUiSnapshot {
+    let state = STATE.lock();
+    let now = crate::drivers::pit::get_ticks();
+    let blocked_secs = if state.blocked_until > now {
+        (state.blocked_until - now + 99) / 100
+    } else {
+        0
+    };
+    LockUiSnapshot {
+        locked: state.locked,
+        input_len: state.input_len,
+        failures: state.failures,
+        blocked_secs,
+        lock_tick: state.lock_tick,
+        error_tick: state.error_tick,
+        unlock_tick: state.unlock_tick,
+    }
+}
 
 pub fn clear() { *STATE.lock() = LockState::EMPTY; }
 
@@ -251,8 +286,16 @@ pub fn key(byte: u8) -> bool {
             let mut difference = 0u8;
             for (left, right) in digest.iter().zip(expected.iter()) { difference |= left ^ right; }
             let valid = input_len == expected_len && difference == 0;
-            if valid { state.locked = false; state.failures = 0; state.blocked_until = 0; return true; }
+            if valid {
+                state.locked = false;
+                state.failures = 0;
+                state.blocked_until = 0;
+                state.error_tick = 0;
+                state.unlock_tick = crate::drivers::pit::get_ticks();
+                return true;
+            }
             state.failures = state.failures.saturating_add(1);
+            state.error_tick = crate::drivers::pit::get_ticks();
             if state.failures >= 3 { let seconds = (1u64 << (state.failures - 3).min(4)).min(30); state.blocked_until = now.saturating_add(seconds * 100); }
         }
         _ => {}

@@ -581,6 +581,7 @@ pub fn dispatch_native_syscall(
     a5: u64,
     a6: u64,
 ) -> i64 {
+    task::record_current_syscall();
     match sys_no {
         /* =====================================================================
          * Category 1: Linear Framebuffer & 2D/3D GPU Acceleration
@@ -2145,10 +2146,23 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let max_count = (a3 as usize).min(32);
+            let buf_bytes = max_count * core::mem::size_of::<crate::kernel::events::KernelEvent>();
+            if is_caller_user() {
+                if let Err(e) = crate::kernel::uaccess::validate_user_range(a2, buf_bytes, true) {
+                    return e;
+                }
+            }
             let tid = task::get_current_task_id();
+            let is_admin = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
             let mask = crate::kernel::events::mask_for(tid);
             let mut kbuf = [crate::kernel::events::KernelEvent::EMPTY; 32];
-            let count = crate::kernel::events::poll_since(a1, mask, &mut kbuf[..max_count]);
+            let count = crate::kernel::events::poll_since_for(
+                a1,
+                mask,
+                tid,
+                is_admin,
+                &mut kbuf[..max_count],
+            );
             if count > 0 {
                 let bytes = unsafe {
                     core::slice::from_raw_parts(
@@ -2165,16 +2179,27 @@ pub fn dispatch_native_syscall(
 
         SYS_PURPLE_EVENT_SUB => {
             let tid = task::get_current_task_id();
-            crate::kernel::events::subscribe(tid, a1 as u32);
-            0
+            match crate::kernel::events::subscribe(tid, a1 as u32) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
         }
 
         SYS_PURPLE_SEC_AUDIT_READ => {
             // a1 = user_ptr to [AuditEntry; max], a2 = max_count
+            if !current_task_has_cap(PURPLE_CAP_SYS_ADMIN) {
+                return -EPERM;
+            }
             if a1 == 0 || a2 == 0 {
                 return -EINVAL;
             }
             let max_count = (a2 as usize).min(32);
+            let buf_bytes = max_count * core::mem::size_of::<crate::crypto::audit::AuditEntry>();
+            if is_caller_user() {
+                if let Err(e) = crate::kernel::uaccess::validate_user_range(a1, buf_bytes, true) {
+                    return e;
+                }
+            }
             let mut kbuf = [crate::crypto::audit::AuditEntry::EMPTY; 32];
             let count = crate::crypto::audit::read_recent(&mut kbuf[..max_count]);
             if count > 0 {
@@ -2620,6 +2645,73 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     let ires = dispatch_native_syscall(SYS_PURPLE_IPC_STATS, &raw mut ipc_st as u64, 0, 0, 0, 0, 0);
     let bad_i = dispatch_native_syscall(SYS_PURPLE_IPC_STATS, 0, 0, 0, 0, 0, 0);
     if ires == 0 && bad_i == -EINVAL {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 17: Event Bus Subscriber Capacity & Overflow Guard
+    total += 1;
+    serial::print("[NATIVE TEST 17/19] Event Bus Subscriber Overflow & Unsubscribe... ");
+    let mut sub_count = 0u32;
+    let mut overflowed = false;
+    for pid in 9001u32..9040u32 {
+        match crate::kernel::events::subscribe(pid, crate::kernel::events::EVENT_ALL) {
+            Ok(()) => sub_count += 1,
+            Err(_) => {
+                overflowed = true;
+                break;
+            }
+        }
+    }
+    for pid in 9001u32..(9001 + sub_count) {
+        crate::kernel::events::unsubscribe(pid);
+    }
+    if sub_count >= 30 && overflowed {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 18: Security Audit Read Authorization
+    total += 1;
+    serial::print("[NATIVE TEST 18/19] Security Audit Read Authorization (-EPERM)... ");
+    let mut aud_buf = [crate::crypto::audit::AuditEntry::EMPTY; 4];
+    let _ = dispatch_native_syscall(SYS_PURPLE_SEC_CAP_DROP, PURPLE_CAP_SYS_ADMIN, 0, 0, 0, 0, 0);
+    let unauth = dispatch_native_syscall(
+        SYS_PURPLE_SEC_AUDIT_READ,
+        aud_buf.as_mut_ptr() as u64,
+        4,
+        0,
+        0,
+        0,
+        0,
+    );
+    {
+        let mut s = task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        if let Some(idx) = s.current[cpu] {
+            s.tasks[idx].cap_mask = PURPLE_CAP_ALL;
+        }
+    }
+    if unauth == -EPERM {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 19: Truthful Syscall Telemetry Counter
+    total += 1;
+    serial::print("[NATIVE TEST 19/19] Truthful Syscall Telemetry Accounting... ");
+    let sc_cnt = {
+        let s = task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        s.current[cpu].map(|idx| s.tasks[idx].syscall_count).unwrap_or(0)
+    };
+    if sc_cnt > 0 {
         serial::println("[PASSED]");
         passed += 1;
     } else {

@@ -170,6 +170,9 @@ pub(crate) fn mkdir_owned_mode(path: &str, uid: u16, gid: u16, mode: u16) -> Res
     if p.is_empty() {
         return Err("Cannot create root directory");
     }
+    if p.len() > 63 {
+        return Err("Directory path exceeds VFS limit");
+    }
     if is_directory(p) {
         return Err("Directory already exists");
     }
@@ -246,40 +249,52 @@ pub fn rmdir(path: &str) -> Result<(), &'static str> {
         _ => {}
     }
 
-    // Clean up from in-memory VFS_DIRS if present
-    let mut found_in_memory = false;
-    {
-        let mut dirs = VFS_DIRS.lock();
-        for d in dirs.iter_mut() {
-            if d.in_use {
-                if let Ok(s) = core::str::from_utf8(&d.path[..d.len]) {
-                    if s == p {
-                        d.in_use = false;
-                        found_in_memory = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Remove from persistent PurpleFS on disk
+    // Remove from persistent PurpleFS on disk FIRST before updating VFS_DIRS cache.
     let disk_res = crate::kernel::storage::with_fs(|fs| fs.rmdir(p));
 
     match disk_res {
-        Some(Ok(())) => Ok(()),
-        Some(Err(err)) => {
-            if found_in_memory {
-                Ok(())
-            } else {
-                Err(err)
+        Some(Ok(())) => {
+            let mut dirs = VFS_DIRS.lock();
+            for d in dirs.iter_mut() {
+                if d.in_use {
+                    if let Ok(s) = core::str::from_utf8(&d.path[..d.len]) {
+                        if s == p {
+                            d.in_use = false;
+                        }
+                    }
+                }
             }
+            Ok(())
+        }
+        Some(Err(err)) => {
+            if err == "Directory not found" {
+                let mut dirs = VFS_DIRS.lock();
+                for d in dirs.iter_mut() {
+                    if d.in_use {
+                        if let Ok(s) = core::str::from_utf8(&d.path[..d.len]) {
+                            if s == p {
+                                d.in_use = false;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err)
         }
         None => {
-            if found_in_memory {
-                Ok(())
-            } else {
-                Err("Directory not found")
+            let mut dirs = VFS_DIRS.lock();
+            for d in dirs.iter_mut() {
+                if d.in_use {
+                    if let Ok(s) = core::str::from_utf8(&d.path[..d.len]) {
+                        if s == p {
+                            d.in_use = false;
+                            return Ok(());
+                        }
+                    }
+                }
             }
+            Err("Directory not found")
         }
     }
 }

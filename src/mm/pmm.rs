@@ -235,9 +235,41 @@ pub fn free_frame(paddr: usize) -> Result<(), &'static str> {
 }
 
 pub fn free_frames(paddr: usize, count: usize) -> Result<(), &'static str> {
-    for i in 0..count {
-        free_frame(paddr + i * PAGE_SIZE)?;
+    if paddr % PAGE_SIZE != 0 {
+        return Err("Unaligned physical address");
     }
+    if count == 0 {
+        return Ok(());
+    }
+    let byte_len = count
+        .checked_mul(PAGE_SIZE)
+        .ok_or("Physical address range overflow")?;
+    let end_addr = paddr
+        .checked_add(byte_len)
+        .ok_or("Physical address range overflow")?;
+    if end_addr > MAX_PHYS_ADDR {
+        return Err("Out of bounds physical address");
+    }
+
+    let mut state = PMM.lock();
+    let start_frame = paddr / PAGE_SIZE;
+    let end_frame = start_frame + count;
+
+    // Validate the entire range before mutating allocator state.
+    for frame in start_frame..end_frame {
+        if bitmap_test(&state.reserved_bitmap, frame) {
+            return Err("Cannot free reserved frame");
+        }
+        if !bitmap_test(&state.alloc_bitmap, frame) {
+            return Err("Double free on frame");
+        }
+    }
+
+    for frame in start_frame..end_frame {
+        bitmap_clear(&mut state.alloc_bitmap, frame);
+    }
+    state.free_frames += count;
+    state.allocated_frames -= count;
     Ok(())
 }
 

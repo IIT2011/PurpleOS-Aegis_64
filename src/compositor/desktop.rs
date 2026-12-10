@@ -1333,31 +1333,6 @@ fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: boo
     }
 }
 
-pub(crate) fn render_lock_screen(target: &mut Surface) {
-    let bounds = Rect::new(0, 0, target.width, target.height);
-    super::Wallpaper::restore_regions(target, &[bounds]);
-    let w = 408usize.min(target.width.saturating_sub(32));
-    let h = 208usize.min(target.height.saturating_sub(32));
-    let x = ((target.width.saturating_sub(w)) / 2) as i32;
-    let y = ((target.height.saturating_sub(h)) / 2) as i32;
-    let card = Rect::new(x, y, w, h);
-    target.fill_rect(card, 0xF3201830);
-    target.fill_rect(Rect::new(x, y, w, 1), 0xFF9B6CFF);
-    target.fill_rect(Rect::new(x, y + h as i32 - 1, w, 1), 0xFF9B6CFF);
-    target.fill_rect(Rect::new(x, y, 1, h), 0xFF9B6CFF);
-    target.fill_rect(Rect::new(x + w as i32 - 1, y, 1, h), 0xFF9B6CFF);
-    text(target, x + 28, y + 28, "PurpleOS is locked", COLOR_TEXT_PRIMARY, true);
-    let user = crate::kernel::accounts::local();
-    text(target, x + 28, y + 62, user.name(), COLOR_TEXT_MUTED, false);
-    let count = crate::kernel::desktop_lock::input_len().min(12);
-    let mut dots = [b' '; 12];
-    dots[..count].fill(b'*');
-    let dots = core::str::from_utf8(&dots[..count.max(1)]).unwrap_or("");
-    text(target, x + 28, y + 98, dots, COLOR_TEXT_PRIMARY, true);
-    text(target, x + 28, y + 136, "Type your session PIN, then press Enter", COLOR_TEXT_MUTED, false);
-    text(target, x + 28, y + 168, "Ctrl+Alt+L locks the desktop", COLOR_TEXT_MUTED, false);
-}
-
 fn list_row(panel: Rect, index: usize, top: i32) -> Rect {
     Rect::new(
         panel.x + 12,

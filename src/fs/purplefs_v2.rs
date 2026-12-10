@@ -13,6 +13,11 @@ pub const PFS2_INDIRECT_POINTERS: usize = PFS2_BLOCK_SIZE / core::mem::size_of::
 const PFS2_SINGLE_END: usize = PFS2_DIRECT_BLOCKS + PFS2_INDIRECT_POINTERS;
 const PFS2_MAX_FILE_BLOCKS: usize = PFS2_SINGLE_END + PFS2_INDIRECT_POINTERS * PFS2_INDIRECT_POINTERS;
 pub const PFS2_SUPERBLOCK_CRC_OFFSET: usize = 0x80;
+const PFS2_JOURNAL_MAGIC: [u8; 8] = *b"PFS2JRNL";
+const PFS2_JRNL_IDLE: u32 = 0;
+const PFS2_JRNL_ACTIVE: u32 = 1;
+const PFS2_JRNL_COMMITTED: u32 = 2;
+const PFS2_JRNL_MAX_ENTRIES: usize = 7;
 
 pub struct PurpleFsV2<'a> {
     pub dev: &'a mut dyn BlockDevice,
@@ -21,6 +26,8 @@ pub struct PurpleFsV2<'a> {
     pub volume_label: [u8; 32],
     pub total_blocks: u32,
     journal_start: u32,
+    journal_blocks: u32,
+    journal_seq: u64,
     pub free_blocks: u32,
     pub read_only: bool,
 }
@@ -128,16 +135,20 @@ impl<'a> PurpleFsV2<'a> {
         let mut label = [0u8; 32];
         label.copy_from_slice(&sb_buf[0x70..0x70 + 32]);
 
-        Ok(Self {
+        let mut fs = Self {
             dev,
             start_lba,
             partition_sector_count,
             volume_label: label,
             total_blocks,
             journal_start,
+            journal_blocks,
+            journal_seq: 1,
             free_blocks,
             read_only: true,
-        })
+        };
+        fs.recover_journal()?;
+        Ok(fs)
     }
 
     /// Read an entire 4096-byte filesystem block (8 sectors of 512 bytes)
@@ -167,15 +178,11 @@ impl<'a> PurpleFsV2<'a> {
         }
     }
 
-    /// Write an entire 4096-byte filesystem block (8 sectors of 512 bytes)
-    pub fn write_fs_block(
+    fn write_raw_block(
         &mut self,
         block_idx: u32,
         buf: &[u8; PFS2_BLOCK_SIZE],
     ) -> Result<(), &'static str> {
-        if self.read_only {
-            return Err("Filesystem is mounted read-only");
-        }
         if block_idx >= self.total_blocks {
             return Err("Filesystem block index out of range");
         }
@@ -195,6 +202,192 @@ impl<'a> PurpleFsV2<'a> {
         } else {
             Err("Block device write failure")
         }
+    }
+
+    /// Write an entire 4096-byte filesystem block (8 sectors of 512 bytes)
+    pub fn write_fs_block(
+        &mut self,
+        block_idx: u32,
+        buf: &[u8; PFS2_BLOCK_SIZE],
+    ) -> Result<(), &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        if self.journal_blocks >= 2 && block_idx >= self.journal_start {
+            return Err("Cannot overwrite reserved journal block");
+        }
+        self.write_raw_block(block_idx, buf)
+    }
+
+    fn count_free_data_blocks(&self, bitmap: &[u8; PFS2_BLOCK_SIZE]) -> u32 {
+        let mut free = 0u32;
+        for block in PFS2_FIRST_DATA_BLOCK..self.journal_start {
+            let byte = (block / 8) as usize;
+            let bit = block % 8;
+            if byte < bitmap.len() && (bitmap[byte] & (1 << bit)) == 0 {
+                free += 1;
+            }
+        }
+        free
+    }
+
+    fn build_updated_superblock(&mut self, bitmap: &[u8; PFS2_BLOCK_SIZE]) -> Result<[u8; PFS2_BLOCK_SIZE], &'static str> {
+        let mut sb = [0u8; PFS2_BLOCK_SIZE];
+        self.read_fs_block(0, &mut sb)?;
+        let free = self.count_free_data_blocks(bitmap);
+        self.free_blocks = free;
+        sb[28..32].copy_from_slice(&free.to_le_bytes());
+        let crc = crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]);
+        sb[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        Ok(sb)
+    }
+
+    fn encode_journal_header(
+        seq: u64,
+        state: u32,
+        targets: &[u32],
+        payload_crc: u32,
+    ) -> [u8; PFS2_BLOCK_SIZE] {
+        let mut hdr = [0u8; PFS2_BLOCK_SIZE];
+        hdr[0..8].copy_from_slice(&PFS2_JOURNAL_MAGIC);
+        hdr[8..16].copy_from_slice(&seq.to_le_bytes());
+        hdr[16..20].copy_from_slice(&state.to_le_bytes());
+        hdr[20..24].copy_from_slice(&(targets.len() as u32).to_le_bytes());
+        for (idx, &blk) in targets.iter().take(PFS2_JRNL_MAX_ENTRIES).enumerate() {
+            let off = 24 + idx * 4;
+            hdr[off..off + 4].copy_from_slice(&blk.to_le_bytes());
+        }
+        hdr[52..56].copy_from_slice(&payload_crc.to_le_bytes());
+        let hcrc = crc32(&hdr[..56]);
+        hdr[56..60].copy_from_slice(&hcrc.to_le_bytes());
+        hdr
+    }
+
+    pub fn recover_journal(&mut self) -> Result<(), &'static str> {
+        if self.journal_blocks < 2 {
+            return Ok(());
+        }
+        let mut hdr = [0u8; PFS2_BLOCK_SIZE];
+        if self.read_fs_block(self.journal_start, &mut hdr).is_err() {
+            return Ok(());
+        }
+        if &hdr[0..8] != &PFS2_JOURNAL_MAGIC {
+            return Ok(());
+        }
+        let expected_hcrc = u32::from_le_bytes(hdr[56..60].try_into().unwrap());
+        if crc32(&hdr[..56]) != expected_hcrc {
+            return Ok(());
+        }
+        let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let state = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let count = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+        if seq >= self.journal_seq {
+            self.journal_seq = seq.saturating_add(1);
+        }
+        if state == PFS2_JRNL_IDLE {
+            return Ok(());
+        }
+        let max_slots = (self.journal_blocks as usize - 1).min(PFS2_JRNL_MAX_ENTRIES);
+        if state == PFS2_JRNL_COMMITTED && count > 0 && count <= max_slots {
+            let mut targets = [0u32; PFS2_JRNL_MAX_ENTRIES];
+            let mut valid = true;
+            for i in 0..count {
+                let off = 24 + i * 4;
+                let t = u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
+                if t >= self.journal_start {
+                    valid = false;
+                    break;
+                }
+                targets[i] = t;
+            }
+            if valid {
+                let mut payload_crc = u32::MAX;
+                let mut stage = [[0u8; PFS2_BLOCK_SIZE]; PFS2_JRNL_MAX_ENTRIES];
+                for i in 0..count {
+                    if self.read_fs_block(self.journal_start + 1 + i as u32, &mut stage[i]).is_err() {
+                        valid = false;
+                        break;
+                    }
+                    for &byte in &stage[i] {
+                        payload_crc ^= byte as u32;
+                        for _ in 0..8 {
+                            let mask = 0u32.wrapping_sub(payload_crc & 1);
+                            payload_crc = (payload_crc >> 1) ^ (0xEDB8_8320 & mask);
+                        }
+                    }
+                }
+                payload_crc = !payload_crc;
+                let expected_pcrc = u32::from_le_bytes(hdr[52..56].try_into().unwrap());
+                if valid && payload_crc == expected_pcrc {
+                    for i in 0..count {
+                        let _ = self.write_raw_block(targets[i], &stage[i]);
+                    }
+                    let _ = self.dev.flush();
+                }
+            }
+        }
+        let idle = Self::encode_journal_header(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
+        let _ = self.write_raw_block(self.journal_start, &idle);
+        let _ = self.dev.flush();
+        Ok(())
+    }
+
+    fn commit_metadata_tx(&mut self, entries: &[(u32, &[u8; PFS2_BLOCK_SIZE])]) -> Result<(), &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        let max_slots = if self.journal_blocks >= 2 {
+            (self.journal_blocks as usize - 1).min(PFS2_JRNL_MAX_ENTRIES)
+        } else {
+            0
+        };
+        if max_slots > 0 && entries.len() <= max_slots {
+            let seq = self.journal_seq;
+            self.journal_seq = self.journal_seq.saturating_add(1);
+            let mut targets = [0u32; PFS2_JRNL_MAX_ENTRIES];
+            let mut pcrc = u32::MAX;
+            for (i, (blk, data)) in entries.iter().enumerate() {
+                if *blk >= self.journal_start {
+                    return Err("Transaction target outside data/metadata region");
+                }
+                targets[i] = *blk;
+                for &byte in *data {
+                    pcrc ^= byte as u32;
+                    for _ in 0..8 {
+                        let mask = 0u32.wrapping_sub(pcrc & 1);
+                        pcrc = (pcrc >> 1) ^ (0xEDB8_8320 & mask);
+                    }
+                }
+            }
+            pcrc = !pcrc;
+
+            let active = Self::encode_journal_header(seq, PFS2_JRNL_ACTIVE, &targets[..entries.len()], pcrc);
+            self.write_raw_block(self.journal_start, &active)?;
+            for (i, (_, data)) in entries.iter().enumerate() {
+                self.write_raw_block(self.journal_start + 1 + i as u32, data)?;
+            }
+            let _ = self.dev.flush();
+
+            let committed = Self::encode_journal_header(seq, PFS2_JRNL_COMMITTED, &targets[..entries.len()], pcrc);
+            self.write_raw_block(self.journal_start, &committed)?;
+            let _ = self.dev.flush();
+
+            for (blk, data) in entries {
+                self.write_raw_block(*blk, data)?;
+            }
+            let _ = self.dev.flush();
+
+            let idle = Self::encode_journal_header(seq, PFS2_JRNL_IDLE, &[], 0);
+            self.write_raw_block(self.journal_start, &idle)?;
+            let _ = self.dev.flush();
+            return Ok(());
+        }
+
+        for (blk, data) in entries {
+            self.write_fs_block(*blk, data)?;
+        }
+        Ok(())
     }
 
     pub fn lookup(&mut self, filename: &str) -> Option<u32> {
@@ -481,11 +674,18 @@ impl<'a> PurpleFsV2<'a> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
-        if let Some(existing) = self.lookup(filename) {
+        let clean = filename.trim_start_matches('/');
+        if clean.is_empty() {
+            return Err("Filename cannot be empty");
+        }
+        if clean.len() > 55 {
+            return Err("Filename exceeds the PurpleFS 55-byte limit");
+        }
+        if let Some(existing) = self.lookup(clean) {
             return Ok(existing);
         }
 
-        // Find free inode (scan inodes 2..255)
+        // Find free inode (scan inodes 2..255) before writing anything.
         let mut free_ino = None;
         let mut target_blk = 0;
         let mut target_ino_off = 0;
@@ -495,8 +695,8 @@ impl<'a> PurpleFsV2<'a> {
             let blk = 2 + (ino / 32);
             let off = ((ino % 32) * 128) as usize;
             if self.read_fs_block(blk, &mut inode_block).is_ok() {
-                let mode = u16::from_le_bytes(inode_block[off..off + 2].try_into().unwrap());
-                if mode == 0 {
+                let ino_mode = u16::from_le_bytes(inode_block[off..off + 2].try_into().unwrap());
+                if ino_mode == 0 {
                     free_ino = Some(ino);
                     target_blk = blk;
                     target_ino_off = off;
@@ -507,23 +707,14 @@ impl<'a> PurpleFsV2<'a> {
 
         let new_ino = free_ino.ok_or("No free inodes available")?;
 
-        // Initialize a regular inode with the creating profile's ownership.
-        inode_block[target_ino_off..target_ino_off + 2]
-            .copy_from_slice(&(0x8000u16 | (mode & 0o7777)).to_le_bytes());
-        inode_block[target_ino_off + 2..target_ino_off + 4].copy_from_slice(&uid.to_le_bytes());
-        inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
-        inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&1u16.to_le_bytes()); // links=1
-        inode_block[target_ino_off + 8..target_ino_off + 16].copy_from_slice(&0u64.to_le_bytes()); // size=0
-        self.write_fs_block(target_blk, &inode_block)?;
-
-        // Add dirent into root dir block (block 10)
+        // Prepare dirent in root dir block (block 10) before committing either block.
         let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
-        self.read_fs_block(10, &mut dir_block)?;
+        self.read_fs_block(PFS2_ROOT_DIR_BLOCK, &mut dir_block)?;
 
         let mut off = 0;
         let mut slot_found = false;
-        let b = filename.as_bytes();
-        let name_len = b.len().min(55);
+        let b = clean.as_bytes();
+        let name_len = b.len();
         let rec_len = if name_len > 23 { 64u16 } else { 32u16 };
 
         while off + (rec_len as usize) <= PFS2_BLOCK_SIZE {
@@ -536,7 +727,7 @@ impl<'a> PurpleFsV2<'a> {
                 dir_block[off + 6] = name_len as u8;
                 dir_block[off + 7] = 1; // regular file
                 dir_block[off + 8..off + (rec_len as usize)].fill(0);
-                dir_block[off + 8..off + 8 + name_len].copy_from_slice(&b[..name_len]);
+                dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
                 slot_found = true;
                 break;
             }
@@ -547,7 +738,19 @@ impl<'a> PurpleFsV2<'a> {
             return Err("Root directory full");
         }
 
-        self.write_fs_block(10, &dir_block)?;
+        // Initialize regular inode and commit both metadata blocks atomically via journal.
+        inode_block[target_ino_off..target_ino_off + 128].fill(0);
+        inode_block[target_ino_off..target_ino_off + 2]
+            .copy_from_slice(&(0x8000u16 | (mode & 0o7777)).to_le_bytes());
+        inode_block[target_ino_off + 2..target_ino_off + 4].copy_from_slice(&uid.to_le_bytes());
+        inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
+        inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&1u16.to_le_bytes());
+        inode_block[target_ino_off + 8..target_ino_off + 16].copy_from_slice(&0u64.to_le_bytes());
+
+        self.commit_metadata_tx(&[
+            (target_blk, &inode_block),
+            (PFS2_ROOT_DIR_BLOCK, &dir_block),
+        ])?;
         Ok(new_ino)
     }
 
@@ -596,24 +799,14 @@ impl<'a> PurpleFsV2<'a> {
 
         let new_ino = free_ino.ok_or("No free inodes available")?;
 
-        // Initialize new directory inode (Directory, 0755, size PFS2_BLOCK_SIZE, links 2)
-        inode_block[target_ino_off..target_ino_off + 2]
-            .copy_from_slice(&(0x4000u16 | (mode & 0o7777)).to_le_bytes());
-        inode_block[target_ino_off + 2..target_ino_off + 4].copy_from_slice(&uid.to_le_bytes());
-        inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
-        inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&2u16.to_le_bytes()); // links=2
-        inode_block[target_ino_off + 8..target_ino_off + 16]
-            .copy_from_slice(&(PFS2_BLOCK_SIZE as u64).to_le_bytes()); // size=PFS2_BLOCK_SIZE
-        self.write_fs_block(target_blk, &inode_block)?;
-
-        // Add dirent into root dir block (block 10)
+        // Prepare dirent in root dir block (block 10) before committing either block.
         let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
-        self.read_fs_block(10, &mut dir_block)?;
+        self.read_fs_block(PFS2_ROOT_DIR_BLOCK, &mut dir_block)?;
 
         let mut off = 0;
         let mut slot_found = false;
         let b = clean.as_bytes();
-        let name_len = b.len().min(55);
+        let name_len = b.len();
         let rec_len = if name_len > 23 { 64u16 } else { 32u16 };
 
         while off + (rec_len as usize) <= PFS2_BLOCK_SIZE {
@@ -626,7 +819,7 @@ impl<'a> PurpleFsV2<'a> {
                 dir_block[off + 6] = name_len as u8;
                 dir_block[off + 7] = 2; // Directory file type
                 dir_block[off + 8..off + (rec_len as usize)].fill(0);
-                dir_block[off + 8..off + 8 + name_len].copy_from_slice(&b[..name_len]);
+                dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
                 slot_found = true;
                 break;
             }
@@ -637,7 +830,20 @@ impl<'a> PurpleFsV2<'a> {
             return Err("Root directory full");
         }
 
-        self.write_fs_block(10, &dir_block)?;
+        // Initialize directory inode and commit both metadata blocks atomically.
+        inode_block[target_ino_off..target_ino_off + 128].fill(0);
+        inode_block[target_ino_off..target_ino_off + 2]
+            .copy_from_slice(&(0x4000u16 | (mode & 0o7777)).to_le_bytes());
+        inode_block[target_ino_off + 2..target_ino_off + 4].copy_from_slice(&uid.to_le_bytes());
+        inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
+        inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&2u16.to_le_bytes());
+        inode_block[target_ino_off + 8..target_ino_off + 16]
+            .copy_from_slice(&(PFS2_BLOCK_SIZE as u64).to_le_bytes());
+
+        self.commit_metadata_tx(&[
+            (target_blk, &inode_block),
+            (PFS2_ROOT_DIR_BLOCK, &dir_block),
+        ])?;
         Ok(new_ino)
     }
 
@@ -677,10 +883,11 @@ impl<'a> PurpleFsV2<'a> {
         self.read_fs_block(PFS2_ROOT_DIR_BLOCK, &mut dir_block)?;
         let (offset, len) = Self::find_dirent(&dir_block, ino)?;
         Self::clear_dirent(&mut dir_block, offset, len);
-        self.write_fs_block(PFS2_ROOT_DIR_BLOCK, &dir_block)?;
-
         inode_block[ino_off..ino_off + 128].fill(0);
-        self.write_fs_block(blk_idx, &inode_block)?;
+        self.commit_metadata_tx(&[
+            (PFS2_ROOT_DIR_BLOCK, &dir_block),
+            (blk_idx, &inode_block),
+        ])?;
         Ok(())
     }
 
@@ -697,7 +904,6 @@ impl<'a> PurpleFsV2<'a> {
             let bit = block % 8;
             if byte < bitmap.len() && bitmap[byte] & (1 << bit) == 0 {
                 bitmap[byte] |= 1 << bit;
-                self.write_fs_block(1, bitmap)?;
                 return Ok(block);
             }
         }
@@ -733,24 +939,39 @@ impl<'a> PurpleFsV2<'a> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
-        if content.is_empty() {
-            return Ok(0);
+        let clean = filename.trim_start_matches('/');
+        if clean.is_empty() {
+            return Err("Filename cannot be empty");
+        }
+        if clean.len() > 55 {
+            return Err("Filename exceeds the PurpleFS 55-byte limit");
         }
         let end = offset.checked_add(content.len()).ok_or("File size overflow")?;
         if end > PFS2_MAX_FILE_BLOCKS.saturating_mul(PFS2_BLOCK_SIZE) {
             return Err("File exceeds PurpleFS indirect-addressing capacity");
         }
 
-        let ino = match self.lookup(filename) {
+        let ino = match self.lookup(clean) {
             Some(i) => i,
-            None => self.touch_owned(filename, uid, gid,
-                if filename.starts_with("Users/") { 0o600 } else { 0o644 })?,
+            None => self.touch_owned(
+                clean,
+                uid,
+                gid,
+                if clean.starts_with("Users/") { 0o600 } else { 0o644 },
+            )?,
         };
+        if content.is_empty() {
+            return Ok(0);
+        }
 
         let blk_idx = 2 + (ino / 32);
         let ino_off = ((ino % 32) * 128) as usize;
         let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
         self.read_fs_block(blk_idx, &mut inode_block)?;
+        let mode = u16::from_le_bytes(inode_block[ino_off..ino_off + 2].try_into().unwrap());
+        if (mode & 0xF000) != 0x8000 {
+            return Err("Target inode is not a regular file");
+        }
 
         let mut current_size =
             u64::from_le_bytes(inode_block[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
@@ -849,7 +1070,12 @@ impl<'a> PurpleFsV2<'a> {
 
         let new_size = current_size.max(offset + bytes_written);
         inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&(new_size as u64).to_le_bytes());
-        self.write_fs_block(blk_idx, &inode_block)?;
+        let sb = self.build_updated_superblock(&bitmap)?;
+        self.commit_metadata_tx(&[
+            (1, &bitmap),
+            (blk_idx, &inode_block),
+            (0, &sb),
+        ])?;
 
         Ok(bytes_written)
     }
@@ -989,11 +1215,14 @@ impl<'a> PurpleFsV2<'a> {
             self.read_fs_block(PFS2_ROOT_DIR_BLOCK, &mut dir_block)?;
         }
         Self::clear_dirent(&mut dir_block, entry_offset, entry_len);
-        self.write_fs_block(PFS2_ROOT_DIR_BLOCK, &dir_block)?;
-
         inode_block[ino_off..ino_off + 128].fill(0);
-        self.write_fs_block(blk_idx, &inode_block)?;
-        self.write_fs_block(1, &bitmap)?;
+        let sb = self.build_updated_superblock(&bitmap)?;
+        self.commit_metadata_tx(&[
+            (PFS2_ROOT_DIR_BLOCK, &dir_block),
+            (blk_idx, &inode_block),
+            (1, &bitmap),
+            (0, &sb),
+        ])?;
 
         Ok(())
     }

@@ -764,15 +764,27 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                 | crate::mm::vmm::PAGE_NO_EXECUTE,
         ),
     ];
+    let mut mapped_pages = 0usize;
     for (start_addr, page_count, permissions) in ranges {
         for page in 0..page_count {
             let address = (start_addr + page * PAGE_SIZE) as u64;
             if crate::mm::vmm::map_page(pml4, address, address, permissions).is_err() {
-                // Some pages may already be mapped with module permissions. Keep
-                // the allocation reserved on failure so it cannot be reused with
-                // stale mappings or without its identity mapping.
+                let default_flags = crate::mm::vmm::PAGE_PRESENT
+                    | crate::mm::vmm::PAGE_WRITABLE
+                    | crate::mm::vmm::PAGE_NO_EXECUTE;
+                let mut restored = true;
+                for rb in 0..mapped_pages {
+                    let rb_addr = (base_addr + rb * PAGE_SIZE) as u64;
+                    if crate::mm::vmm::map_page(pml4, rb_addr, rb_addr, default_flags).is_err() {
+                        restored = false;
+                    }
+                }
+                if restored {
+                    let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+                }
                 return Err("Failed to enforce APDRV W^X page permissions");
             }
+            mapped_pages += 1;
         }
     }
 
