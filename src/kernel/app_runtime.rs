@@ -810,7 +810,9 @@ pub fn dispatch(
             preference_set(a, b, c)
         }
         SYS_DESKTOP_PIN_SET => {
-            if native.app_id.as_str() != "purple.settings" {
+            if native.app_id.as_str() != "purple.settings"
+                || crate::kernel::desktop_lock::is_locked()
+            {
                 Err(-posix::EPERM)
             } else {
                 crate::drivers::serial::println("Desktop PIN update requested by Settings");
@@ -822,7 +824,9 @@ pub fn dispatch(
                     crate::drivers::serial::println("Desktop PIN update rejected: invalid app memory");
                     Err(error)
                 } else {
-                    match crate::kernel::desktop_lock::configure(&pin[..length]) {
+                    let res = crate::kernel::desktop_lock::configure(&pin[..length]);
+                    pin.fill(0);
+                    match res {
                         Ok(()) => {
                             crate::drivers::serial::println("Desktop PIN verifier persisted");
                             Ok(0)
