@@ -83,6 +83,7 @@ pub struct Task {
     pub name: [u8; 16],
     pub rsp: u64,
     pub stack_base: u64,
+    pub stack_pages: usize,
     pub state: TaskState,
     pub priority: TaskPriority,
     pub time_slice_ticks: u32,
@@ -130,6 +131,7 @@ impl Task {
             name: [0; 16],
             rsp: 0,
             stack_base: 0,
+            stack_pages: 0,
             state: TaskState::Unused,
             priority: TaskPriority::Normal,
             time_slice_ticks: 10,
@@ -300,6 +302,38 @@ pub fn init_ap(cpu_id: usize) {
     }
 }
 
+pub(crate) fn reclaim_task_memory_and_fds(task: &mut Task) {
+    let tid = task.id;
+    let stack_base = task.stack_base;
+    let stack_pages = if task.stack_pages > 0 {
+        task.stack_pages
+    } else {
+        TASK_STACK_PAGES
+    };
+    let cr3 = task.cr3;
+    task.stack_base = 0;
+    task.stack_pages = 0;
+    task.cr3 = 0;
+    if tid != 0 {
+        crate::kernel::events::unsubscribe(tid);
+    }
+    if stack_base != 0 {
+        let _ = free_frames(stack_base as usize, stack_pages);
+    }
+    if cr3 != 0 {
+        crate::mm::vmm::destroy_pml4(cr3 as *mut crate::mm::vmm::PageTable);
+    }
+}
+
+pub fn record_current_syscall() {
+    let cpu_id = get_current_cpu();
+    if let Some(mut s) = SCHED.try_lock() {
+        if let Some(cur_idx) = s.current[cpu_id] {
+            s.tasks[cur_idx].syscall_count = s.tasks[cur_idx].syscall_count.saturating_add(1);
+        }
+    }
+}
+
 pub(crate) fn alloc_task_slot(s: &mut SchedState) -> Option<usize> {
     for i in 0..MAX_TASKS {
         if s.tasks[i].state == TaskState::Unused {
@@ -310,14 +344,7 @@ pub(crate) fn alloc_task_slot(s: &mut SchedState) -> Option<usize> {
             if s.current.iter().any(|current| *current == Some(i)) {
                 continue;
             }
-            if s.tasks[i].stack_base != 0 {
-                let _ = free_frames(s.tasks[i].stack_base as usize, TASK_STACK_PAGES);
-                s.tasks[i].stack_base = 0;
-            }
-            if s.tasks[i].cr3 != 0 {
-                crate::mm::vmm::destroy_pml4(s.tasks[i].cr3 as *mut crate::mm::vmm::PageTable);
-                s.tasks[i].cr3 = 0;
-            }
+            reclaim_task_memory_and_fds(&mut s.tasks[i]);
             s.tasks[i].state = TaskState::Unused;
             return Some(i);
         }
@@ -367,6 +394,7 @@ pub fn spawn_affined(
     t.name = name;
 
     t.stack_base = stack_phys as u64;
+    t.stack_pages = TASK_STACK_PAGES;
     t.state = TaskState::Ready;
     t.priority = prio;
     t.time_slice_ticks = match prio {
@@ -562,6 +590,7 @@ pub(crate) fn install_user_task(
     t.name = name;
 
     t.stack_base = kernel_stack_phys as u64;
+    t.stack_pages = TASK_STACK_PAGES;
     t.state = TaskState::Ready;
     t.priority = prio;
     t.time_slice_ticks = match prio {
@@ -682,10 +711,7 @@ pub fn reap_native() {
             continue;
         }
         let task = &mut scheduler.tasks[index];
-        crate::mm::vmm::destroy_pml4(task.cr3 as *mut _);
-        let _ = free_frames(task.stack_base as usize, TASK_STACK_PAGES);
-        task.cr3 = 0;
-        task.stack_base = 0;
+        reclaim_task_memory_and_fds(task);
         task.native = None;
         task.native_heap = alloc::vec::Vec::new();
         task.state = TaskState::Unused;
@@ -714,13 +740,26 @@ pub fn sleep(ticks: u64) {
 }
 
 pub fn exit() -> ! {
+    exit_with_code(0)
+}
+
+pub fn exit_with_code(code: i32) -> ! {
     let cpu_id = get_current_cpu();
     let mut s = SCHED.lock();
+    let mut fd_indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
     if let Some(cur_idx) = s.current[cpu_id] {
+        let tid = s.tasks[cur_idx].id;
+        s.tasks[cur_idx].exit_code = code;
+        s.tasks[cur_idx].is_zombie = true;
         s.tasks[cur_idx].state = TaskState::Terminated;
-        // Do NOT free stack while still executing on it; alloc_task_slot reaps it safely
+        fd_indices = crate::kernel::posix::take_fd_indices(&mut s.tasks[cur_idx].fd_table);
+        if tid != 0 {
+            crate::kernel::events::unsubscribe(tid);
+        }
+        // Do NOT free stack while still executing on it; alloc_task_slot/wait4 reaps it safely
     }
     drop(s);
+    crate::kernel::posix::release_fd_indices(&fd_indices);
     schedule();
     loop {
         hlt();
