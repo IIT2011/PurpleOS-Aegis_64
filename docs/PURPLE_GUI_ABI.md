@@ -47,6 +47,10 @@ Use the x86-64 `syscall` instruction. The number is in RAX, the first three argu
 | 0x1115 | PIN byte pointer and length (4–12 ASCII digits) | Set a persistent per-profile desktop lock verifier; `purple.settings` only |
 | 0x1116 | None | Read signed profile count in high 32 bits and active index in low 32 bits; `purple.settings` only |
 | 0x1117 | Profile index | Switch signed profile; closes other native apps and reloads preferences/catalog; `purple.settings` only |
+| 0x1118 | None | Read monotonic 100 Hz PIT tick counter (`u64`) for frame pacing and telemetry deltas |
+| 0x1119 | Writable `MonitorSnapshot` pointer, byte capacity | Copy live kernel telemetry snapshot (CPU brand/cores/busy ticks, RAM/heap/ZRAM, GPU 3D, refresh Hz, and up to 32 tasks) |
+| 0x111a | Operation (`1`=kill, `2`=pause, `3`=resume, `4`=sched policy), target ID | Control tasks or live `sched-ext` policy (`0`..`3`); `purple.monitor` only |
+| 0x111b | Tick count (clamped `1..=100`) | Sleep the calling GUI task for `N` 100 Hz ticks without busy-yielding |
 
 Preference keys are ASCII names up to 32 bytes and values are printable ASCII up to 64 bytes. The kernel stores them outside the signed component manifest in `/Users/<local-user>/desktop.prefs`. Only the trusted `purple.settings` app can write global preferences; all GUI apps can read them. If the system filesystem is mounted read-only, a setting remains active for the current boot and the write call reports session-only status. This API is the shared settings base for appearance, dock, display, accessibility, shortcuts, and future desktop controls.
 
@@ -83,3 +87,5 @@ stored. Updating it replaces the persisted verifier. Persistent writable storage
 is required. CPUs with RDRAND use it for the salt; older CPUs use a weaker
 timing-based fallback. This is not disk encryption. `Ctrl+Alt+L`
 locks the desktop, and the configured PIN followed by Enter unlocks it.
+
+`0x1118`–`0x111b` power **Purple Monitor** (`purple.monitor`), the native System Monitor & Task Manager (`Apps Sources/purple-monitor`). `0x1119` copies a `#[repr(C)]` `MonitorSnapshot` directly from the kernel (CPUID brand, P/E core topology, per-core non-idle busy ticks, PMM RAM, kernel heap, ZRAM compression savings, GPU 3D state, compositor refresh rate, and up to 32 `MonitorTaskEntry` records). `0x111a` is restricted to `purple.monitor` and dispatches `kill_native`, `suspend_task`, `resume_task`, and live `topology_sched::set_policy` updates (protecting the monitor itself and critical kernel tasks). `0x111b` lets GUI event loops sleep cleanly between frames instead of busy-yielding.

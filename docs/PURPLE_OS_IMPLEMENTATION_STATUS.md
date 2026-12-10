@@ -53,6 +53,19 @@ See [current verification status](../STATUS.md#december-9-2026-update) for disk-
 - **Signals:** 32 POSIX signals supported (`SIGHUP`..`SIGSTOP`) with pending vectors, masks, and handler addresses.
 - **Implementation Language:** Rust `no_std`; required platform and ABI constants are defined in code. Security and conformance claims require feature-specific verification.
 
+### G. Advanced Kernel Subsystems
+- **Topology-Aware Scheduling (`src/kernel/topology_sched.rs`):** Discovers hybrid P-core/E-core types (`CPUID.1AH`) and SMT/Core/LLC hierarchy (`CPUID.0BH`), distributing user tasks across online cores via `select_best_cpu()` with live `sched-ext` policy switching (`Balanced`, `GamingLowLatency`, `ThroughputBatch`, `PowerSave`).
+- **Asynchronous Zero-Copy I/O (`src/kernel/io_ring.rs`):** `io_uring`-style SQ/CQ ring (`IoRing`, `IoSqe`, `IoCqe`) with registered DMA buffers.
+- **Sandboxed eBPF VM (`src/kernel/ebpf.rs`):** Static DAG/register/bounds bytecode verifier (`verify()`) with kernel attach hooks.
+- **Lockless RCU (`src/sync/rcu.rs`):** `rcu_read_lock`, `rcu_read_unlock`, `synchronize_rcu`, `RcuGuard`, and `RcuPtr<T>` with quiescent state tracking in `schedule()`.
+- **Memory Intelligence (`src/mm/zram.rs`, `src/mm/numa.rs`, `src/mm/vmm.rs`):** Lazy heap-backed RLE `zram` compression, ACPI `SRAT` NUMA discovery, and 2 MiB huge-page mapping (`map_huge_page_2m`).
+- **Virtualization & IOMMU (`src/kernel/hypervisor.rs`, `src/drivers/iommu.rs`):** Intel VMX / AMD SVM capability probing and ACPI `DMAR` VT-d domain isolation.
+- **Containers & Live Patching (`src/kernel/containers.rs`, `src/kernel/livepatch.rs`):** Per-task `cgroup` memory/task limits (`charge_memory` in `posix_mmap`), live kernel patching, hardware watchdog, and `kdump` panic snapshots in `idt.rs`.
+
+### H. Native GUI Applications & Purple Monitor (`Apps Sources/purple-monitor/`)
+- **Purple Monitor (`purple.monitor`):** Signed `.apapplication` with Live Aero frosted glass, CSD headerbar, dynamic refresh-rate animation pacing, radial CPU/RAM/Heap gauges, 60-sample scrolling area sparklines, per-core P/E load bars, process filtering/sorting/control (`0x1118`–`0x111b`), and live scheduler policy switching.
+- **Desktop & Power Optimization:** `DockItem::Monitor` launches/focuses `purple.monitor` directly without duplicating Dock icons, the Quick Settings Monitor tile was removed, `src/main.rs` promotes PurpleFS to read-write after `aegis_detect` passes, and `AegisShell::run()` uses `task::sleep(1)` when idle so Core 0 enters `hlt()`.
+
 ---
 
 ## 2. AegisShell 2.5: MS-DOS & Base Linux POSIX Hybrid Engine (`src/kernel/shell.rs`)
