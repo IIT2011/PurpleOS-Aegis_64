@@ -816,63 +816,68 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
         };
 
     // Register in slot
-    let mut mods = MODULE_REGISTRY.lock();
-    for (idx, slot) in mods.iter_mut().enumerate() {
-        if slot.state == ModuleState::Unloaded {
-            slot.name = hdr.name;
-            slot.state = ModuleState::Loaded;
-            slot.base_addr = base_addr;
-            slot.total_pages = total_pages;
-            slot.text_addr = text_addr;
-            slot.rodata_addr = rodata_addr;
-            slot.data_addr = data_addr;
-            slot.bss_addr = bss_addr;
-            slot.fn_init = fn_init;
-            slot.fn_fini = fn_fini;
-            slot.fn_probe = fn_probe;
-            slot.fn_ioctl = fn_ioctl;
-            slot.target_vendor = hdr.target_vendor;
-            slot.target_device = hdr.target_device;
-            slot.bound_devices = 0;
-            slot.wx_enforced = (hdr.flags & APDRV_FLAG_ENFORCE_WX) != 0;
-
-            // Invoke module init function
-            let init_succeeded = match fn_init {
-                Some(init_fn) => {
-                    if init_fn() == 0 {
-                        slot.state = ModuleState::Running;
-                        true
-                    } else {
-                        slot.state = ModuleState::Error;
-                        false
-                    }
-                }
-                None => {
-                    slot.state = ModuleState::Running;
-                    true
-                }
-            };
-
-            let name_len = hdr
-                .name
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(hdr.name.len());
-            let name_str = core::str::from_utf8(&hdr.name[0..name_len]).unwrap_or("unknown");
-            if init_succeeded {
-                if let Some(source) = source {
-                    crate::kprintln!("APDRV: loaded module {} from {}", name_str, source);
-                } else {
-                    crate::kprintln!("APDRV: loaded module {}", name_str);
-                }
-                return Ok(idx);
+    let mut chosen_idx = None;
+    {
+        let mut mods = MODULE_REGISTRY.lock();
+        for (idx, slot) in mods.iter_mut().enumerate() {
+            if slot.state == ModuleState::Unloaded {
+                slot.name = hdr.name;
+                slot.state = ModuleState::Loaded;
+                slot.base_addr = base_addr;
+                slot.total_pages = total_pages;
+                slot.text_addr = text_addr;
+                slot.rodata_addr = rodata_addr;
+                slot.data_addr = data_addr;
+                slot.bss_addr = bss_addr;
+                slot.fn_init = fn_init;
+                slot.fn_fini = fn_fini;
+                slot.fn_probe = fn_probe;
+                slot.fn_ioctl = fn_ioctl;
+                slot.target_vendor = hdr.target_vendor;
+                slot.target_device = hdr.target_device;
+                slot.bound_devices = 0;
+                slot.wx_enforced = (hdr.flags & APDRV_FLAG_ENFORCE_WX) != 0;
+                chosen_idx = Some(idx);
+                break;
             }
-            return Err("Module initialization failed");
         }
     }
 
-    let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
-    Err("Module registry full")
+    let Some(idx) = chosen_idx else {
+        let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+        return Err("Module registry full");
+    };
+
+    // Invoke module init function outside MODULE_REGISTRY lock to prevent re-entrancy deadlocks.
+    let init_succeeded = match fn_init {
+        Some(init_fn) => init_fn() == 0,
+        None => true,
+    };
+
+    let name_len = hdr
+        .name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(hdr.name.len());
+    let name_str = core::str::from_utf8(&hdr.name[0..name_len]).unwrap_or("unknown");
+
+    if init_succeeded {
+        let mut mods = MODULE_REGISTRY.lock();
+        mods[idx].state = ModuleState::Running;
+        drop(mods);
+        if let Some(source) = source {
+            crate::kprintln!("APDRV: loaded module {} from {}", name_str, source);
+        } else {
+            crate::kprintln!("APDRV: loaded module {}", name_str);
+        }
+        Ok(idx)
+    } else {
+        let mut mods = MODULE_REGISTRY.lock();
+        mods[idx] = LoadedModule::empty();
+        drop(mods);
+        let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+        Err("Module initialization failed")
+    }
 }
 
 pub fn probe_pci_device(vendor: u16, device: u16) -> bool {
@@ -909,7 +914,6 @@ pub fn insmod(name: &str) {
         crate::drivers::serial::println("APDRV: Invalid module path");
         return;
     }
-    let mut buf = [0u8; 8192];
     let mut result: Result<(), &'static str> = Err("Module not found");
 
     crate::kernel::storage::with_fs(|fs| {
@@ -946,11 +950,17 @@ pub fn insmod(name: &str) {
         }
 
         if let Some(ino) = target_ino {
-            let len = fs.read_file(ino, &mut buf);
-            if len == 0 {
-                result = Err("Module file is empty or could not be read");
+            let file_size = fs.get_file_size(ino).unwrap_or(0);
+            if file_size == 0 || file_size > 512 * 1024 {
+                result = Err("Module file is empty or exceeds 512 KiB limit");
             } else {
-                result = load_binary(&buf[..len], None).map(|_| ());
+                let mut buf = alloc::vec![0u8; file_size];
+                let len = fs.read_file(ino, &mut buf);
+                if len == 0 {
+                    result = Err("Module file could not be read");
+                } else {
+                    result = load_binary(&buf[..len], None).map(|_| ());
+                }
             }
         }
     });
@@ -1010,4 +1020,55 @@ pub fn list_modules() {
     if count == 0 {
         crate::drivers::serial::println("No external dynamic modules currently loaded.");
     }
+}
+
+pub fn unload_module(name: &str) -> Result<(), &'static str> {
+    let clean = name.trim().trim_end_matches(".apdrv");
+    let (slot_idx, fn_fini, base_addr, total_pages) = {
+        let mut mods = MODULE_REGISTRY.lock();
+        let mut found = None;
+        for (idx, slot) in mods.iter_mut().enumerate() {
+            if slot.state == ModuleState::Unloaded {
+                continue;
+            }
+            let nlen = slot.name.iter().position(|&c| c == 0).unwrap_or(slot.name.len());
+            if core::str::from_utf8(&slot.name[..nlen]).ok() == Some(clean) {
+                let fini = slot.fn_fini;
+                let base = slot.base_addr;
+                let pages = slot.total_pages;
+                slot.state = ModuleState::Loaded;
+                found = Some((idx, fini, base, pages));
+                break;
+            }
+        }
+        found.ok_or("Module not loaded")?
+    };
+
+    if let Some(fini) = fn_fini {
+        let rc = fini();
+        if rc != 0 {
+            let mut mods = MODULE_REGISTRY.lock();
+            mods[slot_idx].state = ModuleState::Error;
+            return Err("Module fini() refused unload");
+        }
+    }
+
+    let k_pml4 = crate::mm::vmm::get_kernel_pml4();
+    if base_addr != 0 && total_pages > 0 {
+        for p in 0..total_pages {
+            let addr = (base_addr as u64) + (p as u64 * 4096);
+            let _ = crate::mm::vmm::map_page(
+                k_pml4,
+                addr,
+                addr,
+                crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_WRITABLE,
+            );
+        }
+        let _ = crate::mm::pmm::free_frames(base_addr, total_pages);
+    }
+
+    let mut reg = MODULE_REGISTRY.lock();
+    reg[slot_idx] = LoadedModule::empty();
+    crate::kprintln!("APDRV: unloaded module {}", clean);
+    Ok(())
 }

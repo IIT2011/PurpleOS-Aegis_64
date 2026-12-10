@@ -492,17 +492,19 @@ fn current_task_id() -> u32 {
     task::get_current_task_id()
 }
 
-fn current_task_has_cap(cap: u64) -> bool {
+fn current_task_has_cap_quiet(cap: u64) -> (bool, u32) {
     let cpu_id = task::get_current_cpu();
-    let (allowed, tid) = {
-        let s = SCHED.lock();
-        let idx = match s.current[cpu_id] {
-            Some(idx) => idx,
-            None => return false,
-        };
-        let current = &s.tasks[idx];
-        ((current.cap_mask & cap) == cap, current.id)
+    let s = SCHED.lock();
+    let idx = match s.current[cpu_id] {
+        Some(idx) => idx,
+        None => return (false, 0),
     };
+    let current = &s.tasks[idx];
+    ((current.cap_mask & cap) == cap, current.id)
+}
+
+fn current_task_has_cap(cap: u64) -> bool {
+    let (allowed, tid) = current_task_has_cap_quiet(cap);
     if !allowed {
         crate::crypto::audit::record(
             crate::crypto::audit::AuditKind::CapDenied,
@@ -512,6 +514,13 @@ fn current_task_has_cap(cap: u64) -> bool {
         );
     }
     allowed
+}
+
+pub fn release_fb_for_task(tid: u32) {
+    let mut acq = FB_ACQUIRED_BY.lock();
+    if *acq == Some(tid) {
+        *acq = None;
+    }
 }
 
 pub fn safe_copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
@@ -977,10 +986,15 @@ pub fn dispatch_native_syscall(
                         gpu_3d.amd_submit_pm4_draw(count).err().unwrap_or(0)
                     }
                     // Opcode 3: NVIDIA Pushbuffer draw (a2 = vertex_count)
-                    3 => match gpu_3d.nvgd_submit_pushbuffer_draw(a2 as u32) {
-                        Ok(()) => 0,
-                        Err(_) => -EINVAL,
-                    },
+                    3 => {
+                        let Ok(count) = u32::try_from(a2) else {
+                            return -EINVAL;
+                        };
+                        match gpu_3d.nvgd_submit_pushbuffer_draw(count) {
+                            Ok(()) => 0,
+                            Err(_) => -EINVAL,
+                        }
+                    }
                     // Opcode 4: Raw DWORD batch buffer stream (a2 = user_ptr, a3 = dword_count)
                     4 => {
                         if gpu_3d.gpu_type != crate::drivers::gpu_accel::AccelGpuType::Nvgd {
@@ -1126,13 +1140,25 @@ pub fn dispatch_native_syscall(
             if len == 0 {
                 return 0;
             }
-            if let Err(e) = uaccess::validate_user_range(buf_ptr, len, false) {
-                return e;
-            }
             let chunk_len = len.min(crate::drivers::audio::HDA_DMA_BUFFER_SIZE);
-            let user_slice =
-                unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, chunk_len) };
-            crate::drivers::audio::submit_pcm(user_slice) as i64
+            let mut bounce = [0u8; 4096];
+            let mut submitted = 0usize;
+            while submitted < chunk_len {
+                let piece = (chunk_len - submitted).min(bounce.len());
+                let src_addr = match buf_ptr.checked_add(submitted as u64) {
+                    Some(addr) => addr,
+                    None => return -EFAULT,
+                };
+                if let Err(e) = safe_copy_from_user(src_addr, &mut bounce[..piece]) {
+                    return if submitted > 0 { submitted as i64 } else { e };
+                }
+                let written = crate::drivers::audio::submit_pcm(&bounce[..piece]);
+                submitted += written;
+                if written < piece {
+                    break;
+                }
+            }
+            submitted as i64
         }
 
         SYS_PURPLE_AUDIO_SET_VOLUME => {
@@ -1235,6 +1261,11 @@ pub fn dispatch_native_syscall(
                 return -EAGAIN;
             }
 
+            if is_caller_user() {
+                if let Err(e) = uaccess::validate_user_range(a2, max_len, true) {
+                    return e;
+                }
+            }
             let slot = &ch.queue[ch.tail];
             let copy_len = slot.len.min(max_len);
             let mut temp = [0u8; PURPLE_CHAN_MAX_MSG_LEN];
@@ -1327,13 +1358,15 @@ pub fn dispatch_native_syscall(
             if mask == 0 || mask & !online_mask != 0 {
                 return -EINVAL;
             }
-            let is_admin = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+            let (is_admin, _caller_tid) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
 
             let mut s = SCHED.lock();
             let cpu_id = task::get_current_cpu();
             let cur_tid = s.current[cpu_id].map(|idx| s.tasks[idx].id).unwrap_or(0);
             let tid = if target_tid == 0 { cur_tid } else { target_tid };
             if tid != cur_tid && !is_admin {
+                drop(s);
+                let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
                 return -EPERM;
             }
             if tid == cur_tid && mask & (1u64 << cpu_id) == 0 {
@@ -1373,8 +1406,9 @@ pub fn dispatch_native_syscall(
             let target_tid = a1 as u32;
             let prio_val = a2 as u32;
             let prio = TaskPriority::from_u32(prio_val);
-            let is_admin = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+            let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
             if prio == TaskPriority::High && !is_admin {
+                let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
                 return -EPERM;
             }
             let mut s = SCHED.lock();
@@ -1382,6 +1416,8 @@ pub fn dispatch_native_syscall(
             let cur_tid = s.current[cpu_id].map(|idx| s.tasks[idx].id).unwrap_or(0);
             let tid = if target_tid == 0 { cur_tid } else { target_tid };
             if tid != cur_tid && !is_admin {
+                drop(s);
+                let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
                 return -EPERM;
             }
             for t in s.tasks.iter_mut() {
@@ -1449,7 +1485,7 @@ pub fn dispatch_native_syscall(
          * ===================================================================== */
         SYS_PURPLE_CLOCK_WALL => {
             let wt = rtc::get_time();
-            let epoch_sec = posix::rtc_to_unix_epoch(&wt) as u64;
+            let epoch_sec = posix::rtc_to_unix_epoch(&wt).max(0) as u64;
             let wc = PurpleWallClock {
                 year: wt.year,
                 month: wt.month,
@@ -2153,7 +2189,7 @@ pub fn dispatch_native_syscall(
                 }
             }
             let tid = task::get_current_task_id();
-            let is_admin = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+            let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
             let mask = crate::kernel::events::mask_for(tid);
             let mut kbuf = [crate::kernel::events::KernelEvent::EMPTY; 32];
             let count = crate::kernel::events::poll_since_for(

@@ -170,7 +170,7 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
-unsafe fn load_kernel(services: &BootServices, elf: &[u8], entry: u64) -> Option<()> {
+unsafe fn load_kernel(services: &BootServices, elf: &[u8], entry: u64) -> Option<(u64, u64, usize)> {
     if elf.len() < 64 || &elf[..7] != b"\x7fELF\x02\x01\x01"
         || u16_at(elf, 16) != 2 || u16_at(elf, 18) != 62 || u16_at(elf, 54) != 56
     {
@@ -206,20 +206,24 @@ unsafe fn load_kernel(services: &BootServices, elf: &[u8], entry: u64) -> Option
     if (services.allocate_pages)(2, 1, length / PAGE, &mut destination) != 0
         || destination != start
     {
-        return None;
+        destination = LIMIT - 1;
+        if (services.allocate_pages)(1, 2, length / PAGE, &mut destination) != 0 {
+            return None;
+        }
     }
     ptr::write_bytes(destination as *mut u8, 0, length);
     for header in loads() {
         let size = u64_at(header, 32) as usize;
         if size > 0 {
+            let seg_off = usize::try_from(u64_at(header, 24) - start).ok()?;
             ptr::copy_nonoverlapping(
                 elf.as_ptr().add(u64_at(header, 8) as usize),
-                u64_at(header, 24) as *mut u8,
+                (destination as *mut u8).add(seg_off),
                 size,
             );
         }
     }
-    Some(())
+    Some((destination, start, length))
 }
 
 unsafe fn graphics(services: &BootServices, info: &mut MultibootInfo) {
@@ -247,7 +251,14 @@ unsafe fn graphics(services: &BootServices, info: &mut MultibootInfo) {
     info.framebuffer_type = 1;
 }
 
-unsafe fn handoff(image: Handle, table: &SystemTable, services: &BootServices, entry: u64, secure_boot: bool) -> Status {
+unsafe fn handoff(
+    image: Handle,
+    table: &SystemTable,
+    services: &BootServices,
+    entry: u64,
+    secure_boot: bool,
+    kernel_copy: (u64, u64, usize),
+) -> Status {
     let mut buffer = LIMIT - 1;
     if (services.allocate_pages)(1, 2, BUFFER_PAGES, &mut buffer) != 0 {
         return EFI_LOAD_ERROR;
@@ -305,6 +316,13 @@ unsafe fn handoff(image: Handle, table: &SystemTable, services: &BootServices, e
         (buffer as *mut MultibootInfo).write(info);
         match (services.exit_boot_services)(image, key) {
             0 => {
+                if kernel_copy.0 != kernel_copy.1 {
+                    ptr::copy(
+                        kernel_copy.0 as *const u8,
+                        kernel_copy.1 as *mut u8,
+                        kernel_copy.2,
+                    );
+                }
                 let start: unsafe extern "efiapi" fn(u64) -> ! = core::mem::transmute(entry);
                 start(buffer);
             }
@@ -355,11 +373,12 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable)
     if (services.free_pages)(address, pages) != 0 {
         return EFI_LOAD_ERROR;
     }
-    if let Err(status) = result {
-        return status;
-    }
+    let kernel_copy = match result {
+        Ok(copy_info) => copy_info,
+        Err(status) => return status,
+    };
     print_status(table, b"AegisX64: verified /System/Kernel/kernel.elf\r\n");
-    handoff(image, table, services, entry, secure_boot)
+    handoff(image, table, services, entry, secure_boot, kernel_copy)
 }
 
 #[panic_handler]

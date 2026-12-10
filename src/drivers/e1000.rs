@@ -165,6 +165,17 @@ impl E1000Device {
     pub fn init_hw(&mut self, bar0: u64) -> Result<(), &'static str> {
         self.mmio_base = bar0 as usize;
 
+        unsafe {
+            let ctrl = self.read_reg(E1000_CTRL);
+            self.write_reg(E1000_CTRL, ctrl | (1 << 26));
+            for _ in 0..50_000 {
+                if (self.read_reg(E1000_CTRL) & (1 << 26)) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
         // 1. Read MAC address
         let w0 = self.read_eeprom(0);
         let w1 = self.read_eeprom(1);

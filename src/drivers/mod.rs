@@ -14,6 +14,7 @@ pub mod gpu_accel;
 mod gpu_ring;
 mod intel_gpu;
 pub mod inter_font;
+pub mod iommu;
 pub mod keyboard;
 pub mod mouse;
 pub mod netdev;

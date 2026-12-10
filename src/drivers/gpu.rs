@@ -204,11 +204,11 @@ impl GpuController {
 
     /// Fast 2D Solid Rect Fill Acceleration
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
-        if !self.is_ready || self.fb_ptr.is_null() {
+        if !self.is_ready || self.fb_ptr.is_null() || x >= self.width || y >= self.height {
             return;
         }
-        let max_x = (x + w).min(self.width);
-        let max_y = (y + h).min(self.height);
+        let max_x = x.saturating_add(w).min(self.width);
+        let max_y = y.saturating_add(h).min(self.height);
 
         unsafe {
             for py in y..max_y {
@@ -222,15 +222,28 @@ impl GpuController {
 
     /// Fast 2D Surface Blit
     pub fn blit(&mut self, x: usize, y: usize, w: usize, h: usize, src_pixels: &[u32]) {
-        if !self.is_ready || self.fb_ptr.is_null() {
+        if !self.is_ready
+            || self.fb_ptr.is_null()
+            || x >= self.width
+            || y >= self.height
+            || w == 0
+            || h == 0
+        {
             return;
         }
-        let max_x = (x + w).min(self.width);
-        let max_y = (y + h).min(self.height);
+        let max_x = x.saturating_add(w).min(self.width);
+        let max_y = y.saturating_add(h).min(self.height);
         let actual_w = max_x - x;
+        let rows = max_y - y;
+        let Some(needed_end) = (rows - 1).checked_mul(w).and_then(|o| o.checked_add(actual_w)) else {
+            return;
+        };
+        if src_pixels.len() < needed_end {
+            return;
+        }
 
         unsafe {
-            for row in 0..(max_y - y) {
+            for row in 0..rows {
                 let dst_offset = (y + row) * self.pitch + x;
                 let src_offset = row * w;
                 core::ptr::copy_nonoverlapping(
@@ -286,12 +299,13 @@ pub fn init() {
         gpu.vendor_id = GPU_VENDOR_INTEL;
         gpu.device_id = dev.device_id;
         gpu.fb_phys = bar2;
-        gpu.fb_ptr = bar2 as *mut u32;
-        gpu.fb_size = 64 * 1024 * 1024;
-        gpu.is_ready = true;
-        crate::drivers::serial::print("GPU: Intel HD Graphics Accelerator online (PCI 8086:");
+        if bar2 != 0 && crate::mm::vmm::map_framebuffer_range(bar2, 64 * 1024 * 1024).is_ok() {
+            gpu.fb_ptr = bar2 as *mut u32;
+            gpu.fb_size = 64 * 1024 * 1024;
+        }
+        crate::drivers::serial::print("GPU: Intel HD Graphics detected (PCI 8086:");
         crate::drivers::serial::print_hex(dev.device_id as u64);
-        crate::drivers::serial::println(", Gen9/Gen11 Display Engine Ready)");
+        crate::drivers::serial::println(", Display Engine unconfigured; using VBE fallback)");
         return;
     }
 
@@ -300,9 +314,8 @@ pub fn init() {
         gpu.gpu_type = GpuType::VirtioGpu;
         gpu.vendor_id = GPU_VENDOR_VIRTIO;
         gpu.device_id = GPU_DEV_VIRTIO_GPU;
-        gpu.is_ready = true;
         crate::drivers::serial::println(
-            "GPU: VirtIO-GPU Paravirtualized Graphics Adapter online (PCI 1AF4:1050)",
+            "GPU: VirtIO-GPU Paravirtualized Graphics Adapter detected (PCI 1AF4:1050, using VBE fallback)",
         );
         return;
     }

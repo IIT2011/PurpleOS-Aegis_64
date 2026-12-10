@@ -62,12 +62,23 @@ fn print_core_msg(prefix: &str, cpu_id: u32, apic_id: u32, suffix: &str) {
     let mid = b" (APIC ID ";
     buf[len..len + mid.len()].copy_from_slice(mid);
     len += mid.len();
-    if apic_id >= 10 {
-        buf[len] = b'0' + ((apic_id / 10) as u8);
+    let mut digits = [0u8; 10];
+    let mut d_count = 0usize;
+    let mut val = apic_id;
+    if val == 0 {
+        digits[0] = b'0';
+        d_count = 1;
+    } else {
+        while val > 0 && d_count < digits.len() {
+            digits[d_count] = b'0' + ((val % 10) as u8);
+            val /= 10;
+            d_count += 1;
+        }
+    }
+    for i in (0..d_count).rev() {
+        buf[len] = digits[i];
         len += 1;
     }
-    buf[len] = b'0' + ((apic_id % 10) as u8);
-    len += 1;
     let mid2 = b") ";
     buf[len..len + mid2.len()].copy_from_slice(mid2);
     len += mid2.len();
@@ -89,6 +100,7 @@ pub extern "C" fn smp_ap_entry() -> ! {
     crate::kernel::syscall::init_ap(cpu_id);
     crate::drivers::apic::init_ap();
     crate::kernel::task::init_ap(cpu_id);
+    crate::kernel::topology_sched::probe_current_cpu(cpu_id);
 
     print_core_msg(
         "SMP: AP core #",

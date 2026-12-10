@@ -16,6 +16,7 @@ pub enum TaskState {
     Running,
     Sleeping,
     Blocked,
+    Stopped,
     Terminated,
 }
 
@@ -112,6 +113,7 @@ pub struct Task {
     pub sig_mask: u64,
     pub sig_handlers: [u64; 64],
     pub cap_mask: u64,
+    pub cgroup_id: u16,
     pub cpu_ticks: u64,
     pub syscall_count: u64,
     pub native: Option<NativeContext>,
@@ -163,6 +165,7 @@ impl Task {
             sig_mask: 0,
             sig_handlers: [0; 64],
             cap_mask: 0,
+            cgroup_id: 0,
             cpu_ticks: 0,
             syscall_count: 0,
             native: None,
@@ -265,6 +268,7 @@ pub fn init() {
 
     // Spawn idle task (ID 2) with proper stack
     spawn("idle", idle_task, core::ptr::null_mut(), TaskPriority::Idle);
+    crate::kernel::topology_sched::probe_current_cpu(0);
 
     crate::drivers::serial::println(
         "Scheduler: AegisSched_64 / PurpleSched Pure Rust Scheduler Initialized",
@@ -311,12 +315,16 @@ pub(crate) fn reclaim_task_memory_and_fds(task: &mut Task) {
         TASK_STACK_PAGES
     };
     let cr3 = task.cr3;
+    let fd_indices = crate::kernel::posix::take_fd_indices(&mut task.fd_table);
     task.stack_base = 0;
     task.stack_pages = 0;
     task.cr3 = 0;
     if tid != 0 {
         crate::kernel::events::unsubscribe(tid);
+        crate::kernel::purple_abi::release_fb_for_task(tid);
     }
+    crate::kernel::containers::unregister_task(task.cgroup_id);
+    crate::kernel::posix::release_fd_indices(&fd_indices);
     if stack_base != 0 {
         let _ = free_frames(stack_base as usize, stack_pages);
     }
@@ -460,15 +468,25 @@ pub const USER_STACK_PAGES: usize = 4; // 16 KiB user stack
 pub static DEFAULT_USER_WORKER_CODE: [u8; 9] =
     [0xb8, 0x18, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7];
 
+pub fn aslr_page_offset(max_pages: u64) -> u64 {
+    if max_pages <= 1 {
+        return 0;
+    }
+    let mut bytes = [0u8; 8];
+    crate::crypto::fill_random(&mut bytes);
+    (u64::from_le_bytes(bytes) % max_pages) * 4096
+}
+
 /// Spawns a true Ring 3 user process with an isolated PML4 page table,
-/// dedicated user code segment at canonical `USER_CODE_BASE`, and dedicated
-/// user stack at canonical `USER_STACK_TOP`.
+/// dedicated user code segment at canonical `USER_CODE_BASE`, and ASLR-randomized
+/// user stack.
 pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Option<u32> {
     if code.is_empty() {
         return None;
     }
+    let stack_top = USER_STACK_TOP - aslr_page_offset(256);
     let code_len = u64::try_from(code.len()).ok()?;
-    let user_stack_bottom = USER_STACK_TOP.checked_sub((USER_STACK_PAGES * 4096) as u64)?;
+    let user_stack_bottom = stack_top.checked_sub((USER_STACK_PAGES * 4096) as u64)?;
     let max_code_len = user_stack_bottom.checked_sub(USER_CODE_BASE)?;
     if code_len > max_code_len {
         return None;
@@ -525,7 +543,7 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
         unsafe {
             (stack_frame as *mut u8).write_bytes(0, 4096);
         }
-        let vaddr = USER_STACK_TOP - ((i + 1) * 4096) as u64;
+        let vaddr = stack_top - ((i + 1) * 4096) as u64;
         if let Err(_) = crate::mm::vmm::map_page(
             pml4,
             vaddr,
@@ -546,7 +564,7 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
         prio,
         pml4,
         kernel_stack_phys,
-        (USER_CODE_BASE, USER_STACK_TOP - 16),
+        (USER_CODE_BASE, stack_top - 16),
         None,
     )
 }
@@ -581,6 +599,24 @@ pub(crate) fn install_user_task(
     };
     s.next_id = next_id;
 
+    let online = (crate::kernel::smp::get_online_count() as usize).clamp(1, MAX_CPUS);
+    let mut loads = [0usize; crate::kernel::topology_sched::MAX_TOPO_CPUS];
+    for task in s.tasks.iter() {
+        if !matches!(task.state, TaskState::Unused | TaskState::Terminated)
+            && task.priority != TaskPriority::Idle
+        {
+            let c = (task.last_cpu as usize).min(loads.len() - 1);
+            loads[c] = loads[c].saturating_add(1);
+        }
+    }
+    let best_cpu = crate::kernel::topology_sched::select_best_cpu(
+        !0,
+        if online > 1 { (tid as usize) % online } else { 0 },
+        prio,
+        online,
+        &loads,
+    );
+
     let t = &mut s.tasks[idx];
     t.id = tid;
     let mut name = [0u8; 16];
@@ -600,8 +636,12 @@ pub(crate) fn install_user_task(
         TaskPriority::Idle => 1,
     };
     t.ticks_remaining = t.time_slice_ticks;
-    t.cpu_affinity = 1 << get_current_cpu();
+    t.cpu_affinity = !0;
+    t.last_cpu = best_cpu as u32;
     t.is_user = true;
+    let brk_aslr = 0x0000_0000_1000_0000u64 + aslr_page_offset(4096);
+    t.brk_start = brk_aslr;
+    t.brk_current = brk_aslr;
     let account = crate::kernel::accounts::local();
     t.uid = account.uid;
     t.gid = account.gid;
@@ -755,6 +795,7 @@ pub fn exit_with_code(code: i32) -> ! {
         fd_indices = crate::kernel::posix::take_fd_indices(&mut s.tasks[cur_idx].fd_table);
         if tid != 0 {
             crate::kernel::events::unsubscribe(tid);
+            crate::kernel::purple_abi::release_fb_for_task(tid);
         }
         // Do NOT free stack while still executing on it; alloc_task_slot/wait4 reaps it safely
     }
@@ -783,6 +824,51 @@ pub fn kill(task_id: u32) -> Result<(), &'static str> {
         }
     }
     Err("Task not found")
+}
+
+pub fn suspend_task(task_id: u32) -> Result<(), &'static str> {
+    if task_id <= 2 {
+        return Err("Cannot pause kernel_main or idle");
+    }
+    let mut is_self = false;
+    {
+        let mut s = SCHED.lock();
+        let cpu = get_current_cpu();
+        let cur_idx = s.current[cpu];
+        let mut found = false;
+        for i in 0..MAX_TASKS {
+            if s.tasks[i].id == task_id
+                && !matches!(s.tasks[i].state, TaskState::Unused | TaskState::Terminated)
+            {
+                s.tasks[i].state = TaskState::Stopped;
+                is_self = cur_idx == Some(i);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err("Task not found");
+        }
+    }
+    if is_self {
+        schedule();
+    } else {
+        crate::kernel::smp::broadcast_resched();
+    }
+    Ok(())
+}
+
+pub fn resume_task(task_id: u32) -> Result<(), &'static str> {
+    let mut s = SCHED.lock();
+    for i in 0..MAX_TASKS {
+        if s.tasks[i].id == task_id && s.tasks[i].state == TaskState::Stopped {
+            s.tasks[i].state = TaskState::Ready;
+            drop(s);
+            crate::kernel::smp::broadcast_resched();
+            return Ok(());
+        }
+    }
+    Err("Paused task not found")
 }
 
 /// Terminate an application task without exposing kernel worker tasks to the UI.
@@ -834,7 +920,7 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
         }
     }
 
-    // Pick highest priority ready task matching affinity
+    // Pick highest priority ready task matching affinity (preferring cache-affine last_cpu first)
     for prio in [
         TaskPriority::High,
         TaskPriority::Normal,
@@ -842,6 +928,16 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
         TaskPriority::Idle,
     ] {
         let start = s.current[cpu_id].map_or(0, |index| (index + 1) % MAX_TASKS);
+        for offset in 0..MAX_TASKS {
+            let i = (start + offset) % MAX_TASKS;
+            if s.tasks[i].state == TaskState::Ready
+                && s.tasks[i].priority == prio
+                && s.tasks[i].last_cpu as usize == cpu_id
+                && (s.tasks[i].cpu_affinity & (1 << cpu_id)) != 0
+            {
+                return Some(i);
+            }
+        }
         for offset in 0..MAX_TASKS {
             let i = (start + offset) % MAX_TASKS;
             if s.tasks[i].state == TaskState::Ready
@@ -865,6 +961,7 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
 
 pub fn schedule() {
     let cpu_id = get_current_cpu();
+    crate::sync::rcu_quiescent_state(cpu_id);
     let mut s = SCHED.lock();
 
     let cur_idx_opt = s.current[cpu_id];

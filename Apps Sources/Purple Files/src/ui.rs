@@ -2,8 +2,14 @@
 
 use crate::abi::{install_application, remove_application, BTN_LEFT, BTN_RIGHT};
 use crate::font;
+use crate::ops::{
+    collect_simplified_selection, duplicate_item, is_self_or_descendant, supports_dropping,
+    trash_item, unique_dest_path, validate_rename, ClipItem, ClipOp, ClipboardBatch, UndoKind,
+    UndoManager, UndoRecord, MAX_CLIP_ITEMS,
+};
+use crate::fs;
 use crate::fs::{
-    self, classify_zone, contains_ci, copy_item, create_file, delete_item, join_path, launch_app,
+    classify_zone, contains_ci, copy_item, create_file, delete_item, join_path, launch_app,
     list_dir, mkdir, parent_path, query_root_rw, read_preview, rename_or_move, write_file,
     EntryKind, FileEntry, StackStr, ZonePolicy, MAX_ENTRIES, MAX_PATH,
 };
@@ -74,14 +80,8 @@ enum ModalKind {
     NewFile,
     Rename,
     EditNote,
+    MoveToNewFolder,
     ConfirmDelete,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClipOp {
-    None,
-    Copy,
-    Cut,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,6 +167,7 @@ pub struct AppState {
     pub view_count: usize,
 
     pub selected: Option<usize>,
+    pub selected_multi: [bool; MAX_ENTRIES],
     pub hovered_item: Option<usize>,
     pub scroll_y: i32,
     pub view_mode: ViewMode,
@@ -179,11 +180,9 @@ pub struct AppState {
     path_input: StackStr<MAX_PATH>,
     search_input: StackStr<64>,
 
-    // Clipboard
-    clip_op: ClipOp,
-    clip_path: StackStr<MAX_PATH>,
-    clip_name: StackStr<64>,
-    clip_is_dir: bool,
+    // Clipboard & Undo (Dolphin-style multi-item & batch undo)
+    clip: ClipboardBatch,
+    undo: UndoManager,
 
     // Preview cache
     preview_path: StackStr<MAX_PATH>,
@@ -242,6 +241,7 @@ impl AppState {
             view_count: 0,
 
             selected: None,
+            selected_multi: [false; MAX_ENTRIES],
             hovered_item: None,
             scroll_y: 0,
             view_mode: ViewMode::Grid,
@@ -253,10 +253,8 @@ impl AppState {
             path_input: cwd,
             search_input: StackStr::new(),
 
-            clip_op: ClipOp::None,
-            clip_path: StackStr::new(),
-            clip_name: StackStr::new(),
-            clip_is_dir: false,
+            clip: ClipboardBatch::new(),
+            undo: UndoManager::new(),
 
             preview_path: StackStr::new(),
             preview_buf: [0; 4096],
@@ -340,7 +338,7 @@ impl AppState {
         self.cwd = norm;
         self.path_input = norm;
         self.scroll_y = 0;
-        self.selected = None;
+        self.clear_selection();
         self.search_input.clear();
         self.refresh();
         self.set_status(self.zone().banner_text(self.root_rw), StatusTone::Info);
@@ -352,7 +350,7 @@ impl AppState {
             self.cwd = self.history[self.history_idx];
             self.path_input = self.cwd;
             self.scroll_y = 0;
-            self.selected = None;
+            self.clear_selection();
             self.refresh();
         }
     }
@@ -363,7 +361,7 @@ impl AppState {
             self.cwd = self.history[self.history_idx];
             self.path_input = self.cwd;
             self.scroll_y = 0;
-            self.selected = None;
+            self.clear_selection();
             self.refresh();
         }
     }
@@ -408,9 +406,89 @@ impl AppState {
                 self.selected = None;
             }
         }
+        for vi in self.view_count..MAX_ENTRIES {
+            self.selected_multi[vi] = false;
+        }
         self.update_preview();
         self.clamp_scroll();
         self.dirty = true;
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_multi.fill(false);
+    }
+
+    fn select_single(&mut self, vi: usize) {
+        self.selected = Some(vi);
+        self.selected_multi.fill(false);
+        if vi < MAX_ENTRIES {
+            self.selected_multi[vi] = true;
+        }
+    }
+
+    fn toggle_select(&mut self, vi: usize) {
+        if vi >= self.view_count {
+            return;
+        }
+        self.selected_multi[vi] = !self.selected_multi[vi];
+        if self.selected_multi[vi] {
+            self.selected = Some(vi);
+        } else if self.selected == Some(vi) {
+            self.selected = (0..self.view_count).find(|&i| self.selected_multi[i]);
+        }
+    }
+
+    fn select_all(&mut self) {
+        if self.view_count == 0 {
+            return;
+        }
+        for vi in 0..self.view_count {
+            self.selected_multi[vi] = true;
+        }
+        if self.selected.is_none() {
+            self.selected = Some(0);
+        }
+        self.update_preview();
+        self.dirty = true;
+    }
+
+    fn selected_count(&self) -> usize {
+        (0..self.view_count)
+            .filter(|&vi| self.selected_multi[vi])
+            .count()
+    }
+
+    fn is_view_selected(&self, vi: usize) -> bool {
+        (vi < self.view_count && self.selected_multi[vi]) || self.selected == Some(vi)
+    }
+
+    fn select_by_names(&mut self, names: &[StackStr<64>], count: usize) {
+        self.clear_selection();
+        let mut first = None;
+        for vi in 0..self.view_count {
+            let ent_name = self.entries[self.view_indices[vi]].name.as_bytes();
+            if names[..count].iter().any(|n| n.as_bytes() == ent_name) {
+                self.selected_multi[vi] = true;
+                if first.is_none() {
+                    first = Some(vi);
+                }
+            }
+        }
+        self.selected = first;
+        self.ensure_selected_visible();
+        self.update_preview();
+    }
+
+    fn select_next_after_remove(&mut self, old_index: usize) {
+        self.clear_selection();
+        if self.view_count == 0 {
+            return;
+        }
+        let next = old_index.min(self.view_count - 1);
+        self.select_single(next);
+        self.ensure_selected_visible();
+        self.update_preview();
     }
 
     fn should_swap(&self, a: &FileEntry, b: &FileEntry) -> bool {
@@ -441,7 +519,7 @@ impl AppState {
     }
 
     fn selected_is_user_app(&self) -> bool {
-        self.cwd.as_bytes().ends_with(b"/A")
+        self.cwd.as_bytes().ends_with(b"/Applications")
             && self.selected_entry().is_some_and(|entry| {
                 !entry.is_dir && entry.ext_bytes().eq_ignore_ascii_case(b"apapplication")
             })
@@ -506,10 +584,33 @@ impl AppState {
     }
 
     fn do_copy(&mut self, cut: bool) {
-        if let Some(ent) = self.selected_entry().copied() {
+        let mut items = [ClipItem::empty(); MAX_CLIP_ITEMS];
+        let count = collect_simplified_selection(
+            self.cwd.as_bytes(),
+            &self.entries,
+            &self.view_indices,
+            self.view_count,
+            &self.selected_multi,
+            &mut items,
+        );
+        if count == 0 {
+            if let Some(ent) = self.selected_entry().copied() {
+                items[0] = ClipItem {
+                    path: join_path(self.cwd.as_bytes(), ent.name.as_bytes()),
+                    name: ent.name,
+                    is_dir: ent.is_dir,
+                };
+            } else {
+                return;
+            }
+        }
+        let actual_count = if count == 0 { 1 } else { count };
+        for i in 0..actual_count {
+            let item = &items[i];
             if cut
-                && (ent.is_protected
-                    || self.selected_is_user_app()
+                && (fs::is_entry_protected(self.cwd.as_bytes(), item.name.as_bytes())
+                    || (self.cwd.as_bytes().ends_with(b"/Applications")
+                        && item.name.as_bytes().windows(14).any(|w| w.eq_ignore_ascii_case(b".apapplication")))
                     || !self.zone().allows_file_write(self.root_rw))
             {
                 self.set_status(
@@ -519,7 +620,7 @@ impl AppState {
                 return;
             }
             if !cut
-                && (ent.is_dir
+                && (item.is_dir
                     || self.cwd.as_bytes().starts_with(b"/dev")
                     || self.cwd.as_bytes().starts_with(b"/System/Kernel"))
             {
@@ -529,50 +630,213 @@ impl AppState {
                 );
                 return;
             }
-            self.clip_op = if cut { ClipOp::Cut } else { ClipOp::Copy };
-            self.clip_path = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-            self.clip_name = ent.name;
-            self.clip_is_dir = ent.is_dir;
-            self.set_status(
-                if cut {
-                    b"Cut to clipboard (select destination & Paste)"
-                } else {
-                    b"Copied to clipboard"
-                },
-                StatusTone::Info,
-            );
         }
+        self.clip.op = if cut { ClipOp::Cut } else { ClipOp::Copy };
+        self.clip.items[..actual_count].copy_from_slice(&items[..actual_count]);
+        self.clip.count = actual_count;
+        self.set_status(
+            if cut {
+                b"Cut selection to clipboard (select destination & Paste)"
+            } else {
+                b"Copied selection to clipboard"
+            },
+            StatusTone::Info,
+        );
     }
 
     fn do_paste(&mut self) {
-        if self.clip_op == ClipOp::None || self.clip_name.is_empty() {
+        let cwd = self.cwd;
+        self.do_paste_to(cwd.as_bytes(), true);
+    }
+
+    fn do_paste_into_folder(&mut self) {
+        if let Some(ent) = self.selected_entry().copied() {
+            if ent.is_dir {
+                let target = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
+                self.do_paste_to(target.as_bytes(), false);
+            }
+        }
+    }
+
+    fn do_paste_to(&mut self, dest_dir: &[u8], select_in_cwd: bool) {
+        if self.clip.is_empty() {
             self.set_status(b"Clipboard is empty", StatusTone::Warn);
             return;
         }
-        if !self.zone().allows_file_write(self.root_rw) {
+        if !classify_zone(dest_dir).allows_file_write(self.root_rw) {
             self.set_status(
                 b"Protected or read-only folder: Paste denied",
                 StatusTone::Err,
             );
             return;
         }
-        let dst = join_path(self.cwd.as_bytes(), self.clip_name.as_bytes());
-        let res = match self.clip_op {
-            ClipOp::Copy => copy_item(self.clip_path.as_bytes(), dst.as_bytes(), self.clip_is_dir),
-            ClipOp::Cut => {
-                let r = rename_or_move(self.clip_path.as_bytes(), dst.as_bytes());
-                if r.is_ok() {
-                    self.clip_op = ClipOp::None;
-                    self.clip_name.clear();
-                }
-                r
+        let op = self.clip.op;
+        let count = self.clip.count;
+        let batch_id = self.undo.begin_batch();
+        let mut created_names = [StackStr::<64>::new(); MAX_CLIP_ITEMS];
+        let mut created_count = 0usize;
+        let mut last_err: Option<StackStr<96>> = None;
+
+        for i in 0..count {
+            let item = self.clip.items[i];
+            if is_self_or_descendant(item.path.as_bytes(), dest_dir) {
+                last_err = Some(StackStr::from_bytes(b"Cannot paste a folder into itself"));
+                continue;
             }
-            ClipOp::None => Ok(()),
-        };
+            let dst = unique_dest_path(dest_dir, item.name.as_bytes(), item.is_dir);
+            let res = match op {
+                ClipOp::Copy => copy_item(item.path.as_bytes(), dst.as_bytes(), item.is_dir),
+                ClipOp::Cut => rename_or_move(item.path.as_bytes(), dst.as_bytes()),
+                ClipOp::None => Ok(()),
+            };
+            match res {
+                Ok(()) => {
+                    self.undo.push(UndoRecord {
+                        kind: if op == ClipOp::Cut {
+                            UndoKind::Move
+                        } else {
+                            UndoKind::Copy
+                        },
+                        batch_id,
+                        src: item.path,
+                        dst,
+                        is_dir: item.is_dir,
+                    });
+                    if created_count < MAX_CLIP_ITEMS {
+                        let base = dst.as_bytes().rsplit(|&b| b == b'/').next().unwrap_or(item.name.as_bytes());
+                        created_names[created_count] = StackStr::from_bytes(base);
+                        created_count += 1;
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if op == ClipOp::Cut && last_err.is_none() {
+            self.clip.clear();
+        }
         self.refresh();
-        match res {
-            Ok(()) => self.set_status(b"Pasted item successfully", StatusTone::Ok),
-            Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+        if select_in_cwd && created_count > 0 {
+            self.select_by_names(&created_names, created_count);
+        }
+        if let Some(e) = last_err {
+            self.set_status(e.as_bytes(), StatusTone::Err);
+        } else {
+            self.set_status(b"Pasted item(s) successfully", StatusTone::Ok);
+        }
+    }
+
+    fn do_duplicate(&mut self) {
+        if !self.zone().allows_file_write(self.root_rw) {
+            self.set_status(b"Read-only folder: duplicate denied", StatusTone::Warn);
+            return;
+        }
+        let mut items = [ClipItem::empty(); MAX_CLIP_ITEMS];
+        let count = collect_simplified_selection(
+            self.cwd.as_bytes(),
+            &self.entries,
+            &self.view_indices,
+            self.view_count,
+            &self.selected_multi,
+            &mut items,
+        );
+        if count == 0 {
+            self.set_status(b"Select one or more files to duplicate", StatusTone::Warn);
+            return;
+        }
+        let batch_id = self.undo.begin_batch();
+        let mut created_names = [StackStr::<64>::new(); MAX_CLIP_ITEMS];
+        let mut created_count = 0usize;
+        let mut last_err: Option<StackStr<96>> = None;
+
+        for i in 0..count {
+            let item = &items[i];
+            let Some(ent_idx) = (0..self.entry_count).find(|&ei| self.entries[ei].name.as_bytes() == item.name.as_bytes()) else {
+                continue;
+            };
+            let entry = self.entries[ent_idx];
+            match duplicate_item(self.cwd.as_bytes(), &entry, &mut self.undo, batch_id) {
+                Ok(new_name) => {
+                    if created_count < MAX_CLIP_ITEMS {
+                        created_names[created_count] = new_name;
+                        created_count += 1;
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        self.refresh();
+        if created_count > 0 {
+            self.select_by_names(&created_names, created_count);
+        }
+        if let Some(e) = last_err {
+            self.set_status(e.as_bytes(), StatusTone::Err);
+        } else {
+            self.set_status(b"Duplicated item(s) with 'copy' suffix", StatusTone::Ok);
+        }
+    }
+
+    fn do_trash(&mut self) {
+        if self.selected_is_protected() || self.selected_is_user_app() {
+            self.open_modal(ModalKind::ConfirmDelete);
+            return;
+        }
+        if !self.zone().allows_file_write(self.root_rw) {
+            self.set_status(b"Volume is read-only: move to Trash unavailable", StatusTone::Warn);
+            return;
+        }
+        let prev_sel = self.selected.unwrap_or(0);
+        let mut items = [ClipItem::empty(); MAX_CLIP_ITEMS];
+        let count = collect_simplified_selection(
+            self.cwd.as_bytes(),
+            &self.entries,
+            &self.view_indices,
+            self.view_count,
+            &self.selected_multi,
+            &mut items,
+        );
+        if count == 0 {
+            return;
+        }
+        let batch_id = self.undo.begin_batch();
+        let mut last_err: Option<StackStr<96>> = None;
+        for i in 0..count {
+            let item = &items[i];
+            if let Err(e) = trash_item(
+                item.path.as_bytes(),
+                item.name.as_bytes(),
+                item.is_dir,
+                self.cwd.as_bytes(),
+                self.home_dir.as_bytes(),
+                self.root_rw,
+                &mut self.undo,
+                batch_id,
+            ) {
+                last_err = Some(e);
+            }
+        }
+        self.refresh();
+        self.select_next_after_remove(prev_sel);
+        if let Some(e) = last_err {
+            self.set_status(e.as_bytes(), StatusTone::Err);
+        } else {
+            self.set_status(b"Moved to Trash (Ctrl+Z to Undo)", StatusTone::Ok);
+        }
+    }
+
+    fn do_undo(&mut self) {
+        match self.undo.undo_last_batch() {
+            Ok((_count, focus_path)) => {
+                self.refresh();
+                if !focus_path.is_empty() {
+                    if let Some(base) = focus_path.as_bytes().rsplit(|&b| b == b'/').next() {
+                        let arr = [StackStr::from_bytes(base)];
+                        self.select_by_names(&arr, 1);
+                    }
+                }
+                self.set_status(b"Undid last file operation", StatusTone::Ok);
+            }
+            Err(e) => self.set_status(e.as_bytes(), StatusTone::Warn),
         }
     }
 
@@ -623,6 +887,15 @@ impl AppState {
                 if !self.selected_is_editable_text() {
                     self.set_status(
                         b"Only writable user/tmp text files can be edited",
+                        StatusTone::Warn,
+                    );
+                    return;
+                }
+            }
+            ModalKind::MoveToNewFolder => {
+                if !z.allows_dir_create() || !z.allows_file_write(self.root_rw) || self.selected_count() == 0 {
+                    self.set_status(
+                        b"Move to New Folder requires writable home directory and selection",
                         StatusTone::Warn,
                     );
                     return;
@@ -687,29 +960,127 @@ impl AppState {
         match kind {
             ModalKind::NewFolder if !input.is_empty() => {
                 let res = mkdir(self.cwd.as_bytes(), input.as_bytes());
+                if res.is_ok() {
+                    let batch_id = self.undo.begin_batch();
+                    let dst = join_path(self.cwd.as_bytes(), input.as_bytes());
+                    self.undo.push(UndoRecord {
+                        kind: UndoKind::Mkdir,
+                        batch_id,
+                        src: self.cwd,
+                        dst,
+                        is_dir: true,
+                    });
+                }
                 self.refresh();
                 match res {
-                    Ok(()) => self.set_status(b"Created folder", StatusTone::Ok),
+                    Ok(()) => {
+                        let arr = [StackStr::from_bytes(input.as_bytes())];
+                        self.select_by_names(&arr, 1);
+                        self.set_status(b"Created folder", StatusTone::Ok);
+                    }
                     Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
                 }
             }
             ModalKind::NewFile if !input.is_empty() => {
                 let res = create_file(self.cwd.as_bytes(), input.as_bytes());
+                if res.is_ok() {
+                    let batch_id = self.undo.begin_batch();
+                    let dst = join_path(self.cwd.as_bytes(), input.as_bytes());
+                    self.undo.push(UndoRecord {
+                        kind: UndoKind::CreateFile,
+                        batch_id,
+                        src: self.cwd,
+                        dst,
+                        is_dir: false,
+                    });
+                }
                 self.refresh();
                 match res {
-                    Ok(()) => self.set_status(b"Created file", StatusTone::Ok),
+                    Ok(()) => {
+                        let arr = [StackStr::from_bytes(input.as_bytes())];
+                        self.select_by_names(&arr, 1);
+                        self.set_status(b"Created file", StatusTone::Ok);
+                    }
                     Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
                 }
             }
             ModalKind::Rename if !input.is_empty() => {
                 if let Some(ent) = self.selected_entry().copied() {
-                    let src = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-                    let dst = join_path(self.cwd.as_bytes(), input.as_bytes());
-                    let res = rename_or_move(src.as_bytes(), dst.as_bytes());
+                    match validate_rename(ent.name.as_bytes(), input.as_bytes()) {
+                        Err(reason) => {
+                            self.set_status(reason, StatusTone::Warn);
+                        }
+                        Ok(warn) => {
+                            let src = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
+                            let dst = join_path(self.cwd.as_bytes(), input.as_bytes());
+                            let res = rename_or_move(src.as_bytes(), dst.as_bytes());
+                            if res.is_ok() {
+                                let batch_id = self.undo.begin_batch();
+                                self.undo.push(UndoRecord {
+                                    kind: UndoKind::Rename,
+                                    batch_id,
+                                    src,
+                                    dst,
+                                    is_dir: ent.is_dir,
+                                });
+                            }
+                            self.refresh();
+                            match res {
+                                Ok(()) => {
+                                    let arr = [StackStr::from_bytes(input.as_bytes())];
+                                    self.select_by_names(&arr, 1);
+                                    if let Some(w) = warn {
+                                        self.set_status(w, StatusTone::Warn);
+                                    } else {
+                                        self.set_status(b"Renamed item", StatusTone::Ok);
+                                    }
+                                }
+                                Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                            }
+                        }
+                    }
+                }
+            }
+            ModalKind::MoveToNewFolder if !input.is_empty() => {
+                let folder_name = input.as_bytes();
+                let new_dir = join_path(self.cwd.as_bytes(), folder_name);
+                if let Err(e) = mkdir(self.cwd.as_bytes(), folder_name) {
+                    self.set_status(e.as_bytes(), StatusTone::Err);
+                } else {
+                    let mut items = [ClipItem::empty(); MAX_CLIP_ITEMS];
+                    let count = collect_simplified_selection(
+                        self.cwd.as_bytes(),
+                        &self.entries,
+                        &self.view_indices,
+                        self.view_count,
+                        &self.selected_multi,
+                        &mut items,
+                    );
+                    let batch_id = self.undo.begin_batch();
+                    let mut last_err: Option<StackStr<96>> = None;
+                    for i in 0..count {
+                        let item = &items[i];
+                        let dst = unique_dest_path(new_dir.as_bytes(), item.name.as_bytes(), item.is_dir);
+                        match rename_or_move(item.path.as_bytes(), dst.as_bytes()) {
+                            Ok(()) => {
+                                self.undo.push(UndoRecord {
+                                    kind: UndoKind::Move,
+                                    batch_id,
+                                    src: item.path,
+                                    dst,
+                                    is_dir: item.is_dir,
+                                });
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
                     self.refresh();
-                    match res {
-                        Ok(()) => self.set_status(b"Renamed item", StatusTone::Ok),
-                        Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                    let arr = [StackStr::from_bytes(folder_name)];
+                    self.select_by_names(&arr, 1);
+                    if let Some(e) = last_err {
+                        self.set_status(e.as_bytes(), StatusTone::Err);
+                    } else {
+                        self.set_status(b"Moved selection to new folder", StatusTone::Ok);
                     }
                 }
             }
@@ -725,30 +1096,55 @@ impl AppState {
                 }
             }
             ModalKind::ConfirmDelete => {
-                if let Some(ent) = self.selected_entry().copied() {
-                    let target = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
-                    if self.selected_is_user_app() {
-                        let removed = remove_application(target.as_bytes());
-                        if removed {
-                            self.selected = None;
-                            self.set_status(b"Removed user-installed app", StatusTone::Ok);
+                let prev_sel = self.selected.unwrap_or(0);
+                let mut items = [ClipItem::empty(); MAX_CLIP_ITEMS];
+                let count = collect_simplified_selection(
+                    self.cwd.as_bytes(),
+                    &self.entries,
+                    &self.view_indices,
+                    self.view_count,
+                    &self.selected_multi,
+                    &mut items,
+                );
+                if count <= 1 {
+                    if let Some(ent) = self.selected_entry().copied() {
+                        let target = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
+                        if self.selected_is_user_app() {
+                            let removed = remove_application(target.as_bytes());
+                            if removed {
+                                self.clear_selection();
+                                self.set_status(b"Removed user-installed app", StatusTone::Ok);
+                            } else {
+                                self.set_status(
+                                    b"App removal rejected; close it and check the volume",
+                                    StatusTone::Err,
+                                );
+                            }
                         } else {
-                            self.set_status(
-                                b"App removal rejected; close it and check the volume",
-                                StatusTone::Err,
-                            );
+                            let res = delete_item(target.as_bytes(), ent.is_dir);
+                            match res {
+                                Ok(()) => self.set_status(b"Deleted item", StatusTone::Ok),
+                                Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                            }
                         }
-                    } else {
-                        let res = delete_item(target.as_bytes(), ent.is_dir);
-                        if res.is_ok() {
-                            self.selected = None;
-                        }
-                        match res {
-                            Ok(()) => self.set_status(b"Deleted item", StatusTone::Ok),
-                            Err(e) => self.set_status(e.as_bytes(), StatusTone::Err),
+                        self.refresh();
+                        self.select_next_after_remove(prev_sel);
+                    }
+                } else {
+                    let mut last_err: Option<StackStr<96>> = None;
+                    for i in 0..count {
+                        let item = &items[i];
+                        if let Err(e) = delete_item(item.path.as_bytes(), item.is_dir) {
+                            last_err = Some(e);
                         }
                     }
                     self.refresh();
+                    self.select_next_after_remove(prev_sel);
+                    if let Some(e) = last_err {
+                        self.set_status(e.as_bytes(), StatusTone::Err);
+                    } else {
+                        self.set_status(b"Deleted selected items", StatusTone::Ok);
+                    }
                 }
             }
             _ => {}
@@ -1022,7 +1418,11 @@ impl AppState {
         if let Some(hit) = self.hit_test_item(x, y) {
             let is_double = self.last_click_idx == Some(hit)
                 && self.tick.wrapping_sub(self.last_click_tick) < 35;
-            self.selected = Some(hit);
+            if !self.selected_multi[hit] || is_double {
+                self.select_single(hit);
+            } else {
+                self.selected = Some(hit);
+            }
             self.drag_source = if self.selected_is_user_app() {
                 None
             } else {
@@ -1038,7 +1438,7 @@ impl AppState {
                 self.open_selected();
             }
         } else {
-            self.selected = None;
+            self.clear_selection();
             self.dirty = true;
         }
     }
@@ -1050,40 +1450,76 @@ impl AppState {
         {
             return;
         }
-        let Some(source) = self.entries.get(self.view_indices[source_view]).copied() else {
-            return;
-        };
         let Some(target) = self.entries.get(self.view_indices[target_view]).copied() else {
             return;
         };
-        if !target.is_dir {
-            return;
-        }
-        let source_path = join_path(self.cwd.as_bytes(), source.name.as_bytes());
-        if self.cwd.as_bytes().ends_with(b"/A")
-            && source.ext_bytes().eq_ignore_ascii_case(b"apapplication")
-        {
-            self.set_status(b"Use Remove App to unregister installed applications", StatusTone::Warn);
-            return;
-        }
-        let target_dir = join_path(self.cwd.as_bytes(), target.name.as_bytes());
-        let destination = join_path(target_dir.as_bytes(), source.name.as_bytes());
-        let writable = self.root_rw
-            && self.zone().allows_file_write(self.root_rw)
-            && classify_zone(destination.as_bytes()).allows_file_write(self.root_rw);
-        if source.is_protected || !writable {
+        if !supports_dropping(self.cwd.as_bytes(), &target, self.root_rw) {
             self.set_status(
                 b"Protected or read-only destination: move blocked",
                 StatusTone::Warn,
             );
             return;
         }
-        match rename_or_move(source_path.as_bytes(), destination.as_bytes()) {
-            Ok(()) => {
-                self.set_status(b"Moved item into folder", StatusTone::Ok);
-                self.refresh();
+        let target_dir = join_path(self.cwd.as_bytes(), target.name.as_bytes());
+        let mut items = [ClipItem::empty(); MAX_CLIP_ITEMS];
+        let mut count = if self.selected_multi[source_view] {
+            collect_simplified_selection(
+                self.cwd.as_bytes(),
+                &self.entries,
+                &self.view_indices,
+                self.view_count,
+                &self.selected_multi,
+                &mut items,
+            )
+        } else {
+            0
+        };
+        if count == 0 {
+            let Some(source) = self.entries.get(self.view_indices[source_view]).copied() else {
+                return;
+            };
+            items[0] = ClipItem {
+                path: join_path(self.cwd.as_bytes(), source.name.as_bytes()),
+                name: source.name,
+                is_dir: source.is_dir,
+            };
+            count = 1;
+        }
+
+        let batch_id = self.undo.begin_batch();
+        let mut last_err: Option<StackStr<96>> = None;
+        for i in 0..count {
+            let item = &items[i];
+            if is_self_or_descendant(item.path.as_bytes(), target_dir.as_bytes()) {
+                last_err = Some(StackStr::from_bytes(b"Cannot drop a folder into itself"));
+                continue;
             }
-            Err(error) => self.set_status(error.as_bytes(), StatusTone::Err),
+            if (self.cwd.as_bytes().ends_with(b"/Applications")
+                && item.name.as_bytes().windows(14).any(|w| w.eq_ignore_ascii_case(b".apapplication")))
+                || fs::is_entry_protected(self.cwd.as_bytes(), item.name.as_bytes())
+            {
+                last_err = Some(StackStr::from_bytes(b"Protected item cannot be moved"));
+                continue;
+            }
+            let destination = unique_dest_path(target_dir.as_bytes(), item.name.as_bytes(), item.is_dir);
+            match rename_or_move(item.path.as_bytes(), destination.as_bytes()) {
+                Ok(()) => {
+                    self.undo.push(UndoRecord {
+                        kind: UndoKind::Move,
+                        batch_id,
+                        src: item.path,
+                        dst: destination,
+                        is_dir: item.is_dir,
+                    });
+                }
+                Err(error) => last_err = Some(error),
+            }
+        }
+        self.refresh();
+        if let Some(error) = last_err {
+            self.set_status(error.as_bytes(), StatusTone::Err);
+        } else {
+            self.set_status(b"Moved item(s) into folder", StatusTone::Ok);
         }
         self.dirty = true;
     }
@@ -1093,19 +1529,23 @@ impl AppState {
             return;
         }
         if let Some(hit) = self.hit_test_item(x, y) {
-            self.selected = Some(hit);
+            if !self.selected_multi[hit] {
+                self.select_single(hit);
+            } else {
+                self.selected = Some(hit);
+            }
             self.update_preview();
         }
         self.ctx_open = true;
-        self.ctx_x = x.min(self.width - 178).max(8);
-        self.ctx_y = y.min(self.height - 272).max(TITLEBAR_H);
+        self.ctx_x = x.min(self.width - 188).max(8);
+        self.ctx_y = y.min(self.height - 376).max(TITLEBAR_H);
         self.dirty = true;
     }
 
     fn handle_context_menu_click(&mut self, x: i32, y: i32) -> bool {
-        let mw = 170;
+        let mw = 180;
         let item_h = 26;
-        let items = 10;
+        let items = 14;
         let mh = items * item_h + 12;
         if x < self.ctx_x || x > self.ctx_x + mw || y < self.ctx_y || y > self.ctx_y + mh {
             return false;
@@ -1118,16 +1558,26 @@ impl AppState {
             2 => self.open_modal(ModalKind::Rename),
             3 => self.do_copy(false),
             4 => self.do_copy(true),
-            5 => self.do_paste(),
-            6 => self.open_modal(ModalKind::ConfirmDelete),
-            7 => self.open_modal(ModalKind::NewFolder),
-            8 => self.open_modal(ModalKind::NewFile),
-            9 => {
+            5 => {
+                if self.selected_count() == 1 && self.selected_entry().is_some_and(|e| e.is_dir) {
+                    self.do_paste_into_folder();
+                } else {
+                    self.do_paste();
+                }
+            }
+            6 => self.do_duplicate(),
+            7 => self.open_modal(ModalKind::MoveToNewFolder),
+            8 => self.do_trash(),
+            9 => self.open_modal(ModalKind::ConfirmDelete),
+            10 => self.do_undo(),
+            11 => self.open_modal(ModalKind::NewFolder),
+            12 => self.open_modal(ModalKind::NewFile),
+            13 => {
                 if let Some(entry) = self.selected_entry().copied() {
                     if !entry.is_protected && self.zone().allows_file_write(self.root_rw) {
                         let source = join_path(self.cwd.as_bytes(), entry.name.as_bytes());
                         if entry.ext_bytes().eq_ignore_ascii_case(b"apapplication") {
-                            let installed_here = self.cwd.as_bytes().ends_with(b"/A");
+                            let installed_here = self.cwd.as_bytes().ends_with(b"/Applications");
                             let success = if installed_here {
                                 remove_application(source.as_bytes())
                             } else {
@@ -1240,9 +1690,12 @@ impl AppState {
         }
 
         match key {
+            0x01 => self.select_all(),
             0x03 => self.do_copy(false),
+            0x04 => self.do_duplicate(),
             0x18 => self.do_copy(true),
             0x16 => self.do_paste(),
+            0x1A => self.do_undo(),
             0x06 | b'/' => {
                 self.focus = FocusTarget::SearchBar;
                 self.dirty = true;
@@ -1256,12 +1709,19 @@ impl AppState {
             b'n' | b'N' => self.open_modal(ModalKind::NewFolder),
             b'e' | b'E' => self.open_modal(ModalKind::EditNote),
             b'r' | b'R' => self.open_modal(ModalKind::Rename),
-            0x7F => self.open_modal(ModalKind::ConfirmDelete),
+            b' ' => {
+                if let Some(sel) = self.selected {
+                    self.toggle_select(sel);
+                    self.dirty = true;
+                }
+            }
+            0x7F => self.do_trash(),
+            b'x' | b'X' => self.open_modal(ModalKind::ConfirmDelete),
             0x08 => self.go_up(),
             b'\r' | b'\n' => self.open_selected(),
             0x1B => {
                 self.ctx_open = false;
-                self.selected = None;
+                self.clear_selection();
                 self.dirty = true;
             }
             b'j' | b'J' => self.move_selection(1),
@@ -1278,7 +1738,7 @@ impl AppState {
             Some(i) => (i as isize + delta).clamp(0, (self.view_count - 1) as isize) as usize,
             None => 0,
         };
-        self.selected = Some(next);
+        self.select_single(next);
         self.ensure_selected_visible();
         self.update_preview();
         self.dirty = true;
@@ -1638,7 +2098,7 @@ impl AppState {
         let z = self.zone();
         let can_mkdir = z.allows_dir_create();
         let can_mkfile = z.allows_file_write(self.root_rw);
-        let can_paste = can_mkfile && self.clip_op != ClipOp::None;
+        let can_paste = can_mkfile && !self.clip.is_empty();
 
         self.draw_btn(buf, bw, bh, 12, ty, 82, 28, b"+ Folder", false, can_mkdir);
         self.draw_btn(buf, bw, bh, 100, ty, 72, 28, b"+ File", false, can_mkfile);
@@ -2049,11 +2509,12 @@ impl AppState {
                         continue;
                     }
                     let ent = &self.entries[self.view_indices[vi]];
-                    let is_sel = self.selected == Some(vi);
+                    let is_sel = self.is_view_selected(vi);
                     let is_hov = self.hovered_item == Some(vi);
-                    let is_cut = self.clip_op == ClipOp::Cut
-                        && join_path(self.cwd.as_bytes(), ent.name.as_bytes()).as_bytes()
-                            == self.clip_path.as_bytes();
+                    let item_path = join_path(self.cwd.as_bytes(), ent.name.as_bytes());
+                    let is_cut = self.clip.op == ClipOp::Cut
+                        && (0..self.clip.count)
+                            .any(|ci| self.clip.items[ci].path.as_bytes() == item_path.as_bytes());
 
                     if is_sel {
                         fill_rounded_rect(
@@ -2214,7 +2675,7 @@ impl AppState {
                             continue;
                         }
                         let ent = &self.entries[self.view_indices[vi]];
-                        let is_sel = self.selected == Some(vi);
+                        let is_sel = self.is_view_selected(vi);
                         let is_hov = self.hovered_item == Some(vi);
 
                         if is_sel {
@@ -2568,14 +3029,19 @@ impl AppState {
         );
 
         let mut msg_x = 94;
-        if self.clip_op != ClipOp::None {
+        if !self.clip.is_empty() {
             let mut clip = StackStr::<48>::new();
-            let _ = clip.push_str(if self.clip_op == ClipOp::Copy {
+            let _ = clip.push_str(if self.clip.op == ClipOp::Copy {
                 b"Copied: "
             } else {
                 b"Cut: "
             });
-            let _ = clip.push_str(self.clip_name.as_bytes());
+            if self.clip.count > 1 {
+                crate::fs::push_u64(&mut clip, self.clip.count as u64);
+                let _ = clip.push_str(b" items");
+            } else {
+                let _ = clip.push_str(self.clip.items[0].name.as_bytes());
+            }
             font::draw_str_truncated(buf, bw, bh, 92, sy, clip.as_bytes(), 160, COL_ACCENT_LIGHT);
             msg_x = 260;
         }
@@ -2608,8 +3074,9 @@ impl AppState {
         let is_app_bundle = self.selected_entry().is_some_and(|entry| {
             !entry.is_dir && entry.ext_bytes().eq_ignore_ascii_case(b"apapplication")
         });
-        let selected_user_app = is_app_bundle && self.cwd.as_bytes().ends_with(b"/A");
-        let items: [(&[u8], bool, bool); 10] = [
+        let selected_user_app = is_app_bundle && self.cwd.as_bytes().ends_with(b"/Applications");
+        let paste_into_dir = self.selected_count() == 1 && self.selected_entry().is_some_and(|e| e.is_dir);
+        let items: [(&[u8], bool, bool); 14] = [
             (b"Open / Launch", self.selected.is_some(), false),
             (b"Edit Note", self.selected_is_editable_text(), false),
             (b"Rename", can_mod_sel, false),
@@ -2619,8 +3086,24 @@ impl AppState {
                 false,
             ),
             (b"Cut", can_mod_sel, false),
-            (b"Paste", can_write && self.clip_op != ClipOp::None, false),
-            (b"Delete", can_del_sel, true),
+            (
+                if paste_into_dir { b"Paste Into Folder" } else { b"Paste" },
+                can_write && !self.clip.is_empty(),
+                false,
+            ),
+            (
+                b"Duplicate",
+                can_write && self.selected.is_some() && !self.selected_entry().is_some_and(|e| e.is_dir),
+                false,
+            ),
+            (
+                b"Move to New Folder",
+                z.allows_dir_create() && can_mod_sel && self.selected_count() > 0,
+                false,
+            ),
+            (b"Move to Trash", can_del_sel, false),
+            (b"Delete Permanently", can_del_sel, true),
+            (b"Undo Last Op", self.undo.can_undo(), false),
             (b"New Folder", z.allows_dir_create(), false),
             (b"New File", can_write, false),
             (
@@ -2636,7 +3119,7 @@ impl AppState {
             ),
         ];
 
-        let mw = 170;
+        let mw = 180;
         let item_h = 26;
         let mh = (items.len() as i32) * item_h + 12;
         fill_rounded_rect(
@@ -2721,7 +3204,8 @@ impl AppState {
             ModalKind::NewFile => b"Create New File",
             ModalKind::Rename => b"Rename Item",
             ModalKind::EditNote => b"Edit Text Content",
-            ModalKind::ConfirmDelete => b"Confirm Delete",
+            ModalKind::MoveToNewFolder => b"Move Selection to New Folder",
+            ModalKind::ConfirmDelete => b"Confirm Permanent Delete",
             ModalKind::None => b"",
         };
         font::draw_str(buf, bw, bh, mx + 18, my + 16, title, COL_TEXT_PRIMARY);

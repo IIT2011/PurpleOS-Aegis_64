@@ -193,6 +193,177 @@ pub fn find_by_canonical_path(path: &str) -> Option<usize> {
     None
 }
 
+pub const BLOCK_CACHE_SLOTS: usize = 256;
+
+#[derive(Copy, Clone)]
+struct CacheSlot {
+    valid: bool,
+    dev_idx: usize,
+    lba: u64,
+    last_used: u64,
+    data: [u8; 512],
+}
+
+impl CacheSlot {
+    const EMPTY: Self = Self {
+        valid: false,
+        dev_idx: 0,
+        lba: 0,
+        last_used: 0,
+        data: [0; 512],
+    };
+}
+
+struct BlockCache {
+    slots: [CacheSlot; BLOCK_CACHE_SLOTS],
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl BlockCache {
+    const fn new() -> Self {
+        Self {
+            slots: [CacheSlot::EMPTY; BLOCK_CACHE_SLOTS],
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn lookup(&mut self, dev_idx: usize, lba: u64, dst: &mut [u8]) -> bool {
+        self.clock = self.clock.wrapping_add(1);
+        for slot in self.slots.iter_mut() {
+            if slot.valid && slot.dev_idx == dev_idx && slot.lba == lba {
+                slot.last_used = self.clock;
+                dst.copy_from_slice(&slot.data);
+                self.hits = self.hits.saturating_add(1);
+                return true;
+            }
+        }
+        self.misses = self.misses.saturating_add(1);
+        false
+    }
+
+    fn insert(&mut self, dev_idx: usize, lba: u64, src: &[u8]) {
+        self.clock = self.clock.wrapping_add(1);
+        let mut target_idx = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.valid && slot.dev_idx == dev_idx && slot.lba == lba {
+                target_idx = i;
+                break;
+            }
+            if !slot.valid {
+                target_idx = i;
+                break;
+            }
+            if slot.last_used < oldest {
+                oldest = slot.last_used;
+                target_idx = i;
+            }
+        }
+        let slot = &mut self.slots[target_idx];
+        slot.valid = true;
+        slot.dev_idx = dev_idx;
+        slot.lba = lba;
+        slot.last_used = self.clock;
+        slot.data.copy_from_slice(src);
+    }
+
+    fn invalidate_range(&mut self, dev_idx: usize, start_lba: u64, count: u32) {
+        let end_lba = start_lba.saturating_add(count as u64);
+        for slot in self.slots.iter_mut() {
+            if slot.valid && slot.dev_idx == dev_idx && slot.lba >= start_lba && slot.lba < end_lba {
+                slot.valid = false;
+            }
+        }
+    }
+}
+
+static BLOCK_CACHE: Spinlock<BlockCache> = Spinlock::new(BlockCache::new());
+
+pub fn cache_stats() -> (u64, u64, usize, usize) {
+    let cache = BLOCK_CACHE.lock();
+    let used = cache.slots.iter().filter(|s| s.valid).count();
+    (cache.hits, cache.misses, used, BLOCK_CACHE_SLOTS)
+}
+
+pub fn invalidate_device_cache(dev_idx: usize) {
+    let mut cache = BLOCK_CACHE.lock();
+    for slot in cache.slots.iter_mut() {
+        if slot.valid && slot.dev_idx == dev_idx {
+            slot.valid = false;
+        }
+    }
+}
+
+struct CachedBlockDevice<'a> {
+    dev_idx: usize,
+    inner: &'a mut dyn BlockDevice,
+}
+
+impl<'a> BlockDevice for CachedBlockDevice<'a> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn total_blocks(&self) -> u64 {
+        self.inner.total_blocks()
+    }
+    fn category(&self) -> StorageCategory {
+        self.inner.category()
+    }
+    fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        if self.inner.block_size() != 512 || count == 0 || count > 16 || buf.len() < (count as usize) * 512 {
+            return self.inner.read_blocks(lba, count, buf);
+        }
+        let mut all_hit = true;
+        {
+            let mut cache = BLOCK_CACHE.lock();
+            for i in 0..(count as usize) {
+                let off = i * 512;
+                if !cache.lookup(self.dev_idx, lba + i as u64, &mut buf[off..off + 512]) {
+                    all_hit = false;
+                    break;
+                }
+            }
+        }
+        if all_hit {
+            return BLOCK_DEV_OK;
+        }
+        let rc = self.inner.read_blocks(lba, count, buf);
+        if rc == BLOCK_DEV_OK {
+            let mut cache = BLOCK_CACHE.lock();
+            for i in 0..(count as usize) {
+                let off = i * 512;
+                cache.insert(self.dev_idx, lba + i as u64, &buf[off..off + 512]);
+            }
+        }
+        rc
+    }
+    fn write_blocks(&mut self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        let rc = self.inner.write_blocks(lba, count, buf);
+        if self.inner.block_size() == 512 {
+            let mut cache = BLOCK_CACHE.lock();
+            if rc == BLOCK_DEV_OK && count <= 16 && buf.len() >= (count as usize) * 512 {
+                for i in 0..(count as usize) {
+                    let off = i * 512;
+                    cache.insert(self.dev_idx, lba + i as u64, &buf[off..off + 512]);
+                }
+            } else {
+                cache.invalidate_range(self.dev_idx, lba, count);
+            }
+        }
+        rc
+    }
+    fn flush(&mut self) -> i32 {
+        self.inner.flush()
+    }
+}
+
 pub fn with_dev<F, R>(idx: usize, f: F) -> Option<R>
 where
     F: FnOnce(&mut dyn BlockDevice) -> R,
@@ -200,7 +371,11 @@ where
     let mut reg = REGISTRY.lock();
     if idx < reg.count {
         if let Some(ref mut d) = reg.devices[idx] {
-            return Some(f(*d));
+            let mut cached = CachedBlockDevice {
+                dev_idx: idx,
+                inner: *d,
+            };
+            return Some(f(&mut cached));
         }
     }
     None

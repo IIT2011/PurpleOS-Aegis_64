@@ -6,6 +6,7 @@ mod font;
 mod fs;
 mod gfx;
 mod inter;
+mod ops;
 mod ui;
 
 use core::panic::PanicInfo;

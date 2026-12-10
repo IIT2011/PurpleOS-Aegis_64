@@ -63,6 +63,7 @@ pub const VLC_CODEC_S24L: FourCC = FourCC::new(b's', b'2', b'4', b'l');
 pub const VLC_CODEC_S32L: FourCC = FourCC::new(b's', b'3', b'2', b'l');
 pub const VLC_CODEC_S32B: FourCC = FourCC::new(b's', b'3', b'2', b'b');
 pub const VLC_CODEC_F32L: FourCC = FourCC::new(b'f', b'3', b'2', b'l');
+pub const VLC_CODEC_F32B: FourCC = FourCC::new(b'f', b'3', b'2', b'b');
 pub const VLC_CODEC_MULAW: FourCC = FourCC::new(b'm', b'l', b'a', b'w');
 pub const VLC_CODEC_ALAW: FourCC = FourCC::new(b'a', b'l', b'a', b'w');
 pub const VLC_CODEC_MPGA: FourCC = FourCC::new(b'm', b'p', b'g', b'a');

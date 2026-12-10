@@ -363,7 +363,15 @@ pub fn key(byte: u8) -> bool {
                     let digest = derive(&candidate_pin[..input_len], &salt);
                     candidate_pin.fill(0);
                     let mut state = STATE.lock();
-                    if !state.locked || state.mode != AuthMode::Enrolled || state.salt != salt || state.digest != expected { return false; }
+                    let now_after = crate::drivers::pit::get_ticks();
+                    if !state.locked
+                        || now_after < state.blocked_until
+                        || state.mode != AuthMode::Enrolled
+                        || state.salt != salt
+                        || state.digest != expected
+                    {
+                        return false;
+                    }
                     let mut difference = 0u8;
                     for (left, right) in digest.iter().zip(expected.iter()) { difference |= left ^ right; }
                     let valid = input_len == expected_len && difference == 0;

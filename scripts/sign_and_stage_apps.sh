@@ -4,8 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-KEY_DIR="${AEGIS_KEY_DIR:-$HOME/.purpleos-keys}"
-CREATOR_KEY="${CREATOR_KEY:-$KEY_DIR/creator_private_key.pem}"
+resolve_key() {
+    local name="$1"
+    for dir in "${AEGIS_KEY_DIR:-}" "$HOME/.purpleos-keys" "$ROOT/.purpleos-keys" "$ROOT/keys"; do
+        if [[ -n "$dir" && -f "$dir/$name" ]]; then
+            echo "$dir/$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CREATOR_KEY="${CREATOR_KEY:-$(resolve_key creator_private_key.pem || echo "$ROOT/.purpleos-keys/creator_private_key.pem")}"
 CREATOR_PASS_FILE="$(dirname -- "$CREATOR_KEY")/creator_key.txt"
 if [[ ! -f "$CREATOR_KEY" ]]; then
     echo "Creator key not found at $CREATOR_KEY" >&2
@@ -35,17 +45,26 @@ else
     fi
 fi
 
-TERM_PUB="$(openssl pkey -in "$KEY_DIR/terminal_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
-FILES_PUB="$(openssl pkey -in "$KEY_DIR/purple_files_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
-SETTINGS_PUB="$(openssl pkey -in "$KEY_DIR/purple_settings_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+TERM_KEY="$(resolve_key terminal_publisher.pem)"
+FILES_KEY="$(resolve_key purple_files_publisher.pem)"
+SETTINGS_KEY="$(resolve_key purple_settings_publisher.pem)"
+MONITOR_KEY="$(resolve_key purple_monitor_publisher.pem)"
+
+TERM_PUB="$(openssl pkey -in "$TERM_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+FILES_PUB="$(openssl pkey -in "$FILES_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+SETTINGS_PUB="$(openssl pkey -in "$SETTINGS_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+MONITOR_PUB="$(openssl pkey -in "$MONITOR_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 VLC_PUB="$(awk '$1 == "vlc" { print $2 }' build/applications/trust.policy)"
-if [[ -f "$KEY_DIR/vlc_publisher.pem" ]]; then
-    VLC_PUB="$(openssl pkey -in "$KEY_DIR/vlc_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+if VLC_KEY="$(resolve_key vlc_publisher.pem 2>/dev/null)"; then
+    VLC_PUB="$(openssl pkey -in "$VLC_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 fi
 
 cp "Apps Sources/Terminal/build/terminal.apapplication" "build/applications/terminal.apapplication"
 cp "Apps Sources/Purple Files/build/purple.files.apapplication" "build/applications/purple.files.apapplication"
 cp "Apps Sources/purple-settings/build/purple.settings.apapplication" "build/applications/purple.settings.apapplication"
+if [[ -f "Apps Sources/purple-monitor/build/purple.monitor.apapplication" ]]; then
+    cp "Apps Sources/purple-monitor/build/purple.monitor.apapplication" "build/applications/purple.monitor.apapplication"
+fi
 if [[ -f "Apps Sources/VLC/build/vlc.apapplication" ]]; then
     cp "Apps Sources/VLC/build/vlc.apapplication" "build/applications/vlc.apapplication"
 fi
@@ -56,6 +75,7 @@ terminal $TERM_PUB 6 2
 purple.files $FILES_PUB 6 2
 vlc ${VLC_PUB:-b0de26cb9d3d192db8356e14a57217a3cd84bb0ed9fce882411a48aa0ee7de3f} 2 2
 purple.settings $SETTINGS_PUB 6 2
+purple.monitor $MONITOR_PUB 2 2
 EOF
 
 echo "Generating and signing build/cmd.dtbase..."

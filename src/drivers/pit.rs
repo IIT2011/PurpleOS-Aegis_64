@@ -76,7 +76,9 @@ pub fn delay_us(us: u32) {
         outb(0x61, val);
         outb(0x61, val | 0x01);
 
-        while (inb(0x61) & 0x20) == 0 {
+        let mut timeout = 500_000u32;
+        while (inb(0x61) & 0x20) == 0 && timeout > 0 {
+            timeout -= 1;
             core::hint::spin_loop();
         }
     }

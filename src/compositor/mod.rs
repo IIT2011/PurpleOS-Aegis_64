@@ -88,6 +88,7 @@ pub struct CompositorEngine {
     pending_power: Option<crate::kernel::power::Action>,
     pending_power_profile: Option<u8>,
     pending_launch: Option<crate::kernel::app_runtime::AppId>,
+    pending_lock_enter: bool,
     dock: desktop::Dock,
     dock_lift: [u8; desktop::DOCK_CAPACITY],
     dock_bounce: [u8; desktop::DOCK_CAPACITY],
@@ -138,6 +139,7 @@ impl CompositorEngine {
             pending_power: None,
             pending_power_profile: None,
             pending_launch: None,
+            pending_lock_enter: false,
             dock: desktop::Dock::EMPTY,
             dock_lift: [0; desktop::DOCK_CAPACITY],
             dock_bounce: [0; desktop::DOCK_CAPACITY],
@@ -706,7 +708,7 @@ impl CompositorEngine {
             let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
             self.last_mouse_buttons = buttons;
             if left_clicked && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
-                let _ = crate::kernel::desktop_lock::key(b'\r');
+                self.pending_lock_enter = true;
                 self.mark_scene_dirty();
             } else if lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
                 self.mark_scene_dirty();
@@ -722,6 +724,9 @@ impl CompositorEngine {
             if let Some(id) = self.dragging_window_id.take() {
                 self.snap_window_at(id, x, y);
                 self.resize_gesture = None;
+                return;
+            }
+            if self.resize_gesture.take().is_some() {
                 return;
             }
         }
@@ -783,26 +788,35 @@ impl CompositorEngine {
                     window::MIN_CLIENT_WIDTH as i32,
                     window::MIN_CLIENT_HEIGHT as i32,
                 );
-                if nw < minw {
-                    if nx != g.wx {
-                        nx = g.wx + g.ww as i32 - minw
-                    }
-                    nw = minw
-                }
-                if nh < minh {
-                    if ny != g.wy {
-                        ny = g.wy + g.wh as i32 - minh
-                    }
-                    nh = minh
-                }
                 let titlebar = self
                     .windows
                     .iter()
                     .flatten()
                     .find(|w| w.id == g.id)
                     .map_or(window::TITLEBAR_HEIGHT, Window::titlebar_height);
+                let maxw = (self.width as i32).max(minw);
+                let maxh = (self.height as i32 - desktop::BAR_HEIGHT as i32 - titlebar as i32).max(minh);
+                if nw < minw {
+                    if nx != g.wx {
+                        nx = g.wx + g.ww as i32 - minw
+                    }
+                    nw = minw
+                } else if nw > maxw {
+                    nw = maxw;
+                }
+                if nh < minh {
+                    if ny != g.wy {
+                        ny = g.wy + g.wh as i32 - minh
+                    }
+                    nh = minh
+                } else if nh > maxh {
+                    nh = maxh;
+                }
                 nx = nx.clamp(0, (self.width as i32 - nw - 2).max(0));
-                ny = ny.clamp(0, (self.height as i32 - nh - titlebar as i32 - 2).max(0));
+                ny = ny.clamp(
+                    desktop::BAR_HEIGHT as i32,
+                    (self.height as i32 - nh - titlebar as i32 - 2).max(desktop::BAR_HEIGHT as i32),
+                );
                 if let Some(w) = self.get_window_mut(g.id) {
                     if w.resize_surface(nw as usize, nh as usize) {
                         w.x = nx;
@@ -899,7 +913,33 @@ impl CompositorEngine {
                         )
                     };
                     if item == desktop::DockItem::Monitor {
-                        Some(Panel::TaskManager)
+                        if let Some(id) =
+                            crate::kernel::app_runtime::launcher_for_id("purple.monitor")
+                        {
+                            if let Some(win_id) = self
+                                .windows
+                                .iter()
+                                .flatten()
+                                .find(|w| {
+                                    w.is_visible
+                                        && w.app_id.is_some_and(|a| a.as_str() == "purple.monitor")
+                                })
+                                .map(|w| w.id)
+                            {
+                                self.panel = Panel::Closed;
+                                self.focus_window(win_id);
+                                return;
+                            }
+                            if let Some(pos) =
+                                self.dock.items[..self.dock.len].iter().position(|&d| d == item)
+                            {
+                                self.dock_bounce[pos] = 14;
+                            }
+                            self.pending_launch = Some(id);
+                            Some(Panel::Closed)
+                        } else {
+                            Some(Panel::TaskManager)
+                        }
                     } else if multiple || item == desktop::DockItem::Overflow {
                         Some(
                             if matches!(self.panel, Panel::DockWindows(open, _) if open == item) {
@@ -1355,6 +1395,7 @@ impl CompositorEngine {
             && !windows_overlap_chrome
             && !dock_changed
             && !panel_changed
+            && !crate::kernel::desktop_lock::is_locked()
             && self.panel == desktop::Panel::Closed
             && self.painted_panel == desktop::Panel::Closed
         {
@@ -1374,7 +1415,11 @@ impl CompositorEngine {
             );
             self.cursor.draw(&mut self.back_buffer);
             self.present_frame(&[bar, previous_pointer, self.cursor.bounds()]);
-        } else if desktop_only && !force_scene && !windows_overlap_chrome {
+        } else if desktop_only
+            && !force_scene
+            && !windows_overlap_chrome
+            && !crate::kernel::desktop_lock::is_locked()
+        {
             let previous_pointer = self.cursor.saved_bounds();
             self.cursor.restore(&mut self.back_buffer);
             Wallpaper::restore_regions(
@@ -1648,7 +1693,12 @@ pub fn service() {
     let power = compositor.pending_power.take();
     let power_profile = compositor.pending_power_profile.take();
     let launch = compositor.pending_launch.take();
+    let lock_enter = core::mem::take(&mut compositor.pending_lock_enter);
     drop(compositor);
+    if lock_enter {
+        let _ = crate::kernel::desktop_lock::key(b'\r');
+        COMPOSITOR.lock().mark_scene_dirty();
+    }
     if let Some(profile) = power_profile {
         let value = [b'0' + profile.min(2)];
         let _ = crate::kernel::preferences::set(b"desktop.power.profile", &value);

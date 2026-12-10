@@ -539,7 +539,13 @@ fn push_shell_arg(cmd: &mut StackStr<240>, arg: &[u8]) -> bool {
         return false;
     }
     for &b in arg {
-        if b < 0x20 || b > 0x7E || b == b'"' || b == b';' || b == b'|' || b == b'&' || b == b'<' {
+        if b < 0x20
+            || b > 0x7E
+            || matches!(
+                b,
+                b'"' | b'\'' | b';' | b'|' | b'&' | b'<' | b'>' | b'$' | b'`' | b'\\' | b'*' | b'?' | b'(' | b')'
+            )
+        {
             continue;
         }
         if !cmd.push_byte(b) {
@@ -819,6 +825,23 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
 // ============================================================================
 // Standard File Operations (Enforcing System Protection Policy)
 // ============================================================================
+
+pub fn path_exists(path: &[u8]) -> bool {
+    let mut cmd = StackStr::<240>::new();
+    let _ = cmd.push_str(b"stat ");
+    if !push_shell_arg(&mut cmd, path) {
+        return false;
+    }
+    let mut out = [0u8; 4096];
+    let Some(n) = run_shell(cmd.as_bytes(), &mut out) else {
+        return false;
+    };
+    let text = &out[..n];
+    !(contains_ci(text, b"not found")
+        || contains_ci(text, b"no such")
+        || contains_ci(text, b"cannot stat")
+        || contains_ci(text, b"error"))
+}
 
 pub fn mkdir(parent: &[u8], name: &[u8]) -> Result<(), StackStr<96>> {
     let target = join_path(parent, name);

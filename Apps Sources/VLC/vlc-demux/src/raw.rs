@@ -43,7 +43,7 @@ impl RawAudDemuxer {
         }
         buf.truncate(n);
 
-        let frame_size = (self.channels * 2) as u64;
+        let frame_size = (self.channels as u64) * 2;
         let samples_so_far = if frame_size > 0 { self.bytes_read / frame_size } else { 0 };
         let pts_ns = if self.sample_rate > 0 {
             (samples_so_far * 1_000_000_000) / self.sample_rate as u64

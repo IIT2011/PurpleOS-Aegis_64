@@ -4,7 +4,7 @@
 use vlccore::block::Block;
 use vlccore::es::AudioFormat;
 use vlccore::fourcc::{
-    FourCC, VLC_CODEC_ALAW, VLC_CODEC_F32L, VLC_CODEC_MULAW, VLC_CODEC_S16B, VLC_CODEC_S32B,
+    FourCC, VLC_CODEC_ALAW, VLC_CODEC_F32B, VLC_CODEC_MULAW, VLC_CODEC_S16B, VLC_CODEC_S32B,
     VLC_CODEC_S8,
 };
 use vlccore::stream::{StreamError, VlcStream};
@@ -31,14 +31,15 @@ impl AuDemuxer {
         let raw_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
         let encoding = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
         let rate = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]).max(1);
-        let channels = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]).max(1) as u16;
+        let channels_u32 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]).max(1);
+        let channels = u16::try_from(channels_u32).unwrap_or(u16::MAX);
 
         let (fourcc, bits): (FourCC, u16) = match encoding {
             1 => (VLC_CODEC_MULAW, 8),
             2 => (VLC_CODEC_S8, 8),
             3 => (VLC_CODEC_S16B, 16),
             5 => (VLC_CODEC_S32B, 32),
-            6 => (VLC_CODEC_F32L, 32),
+            6 => (VLC_CODEC_F32B, 32),
             27 => (VLC_CODEC_ALAW, 8),
             _ => return Err(StreamError::Unsupported),
         };

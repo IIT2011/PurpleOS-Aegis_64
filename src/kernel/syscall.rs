@@ -38,6 +38,9 @@ pub const SYS_DUP2: u64 = 33;
 pub const SYS_PAUSE: u64 = 34;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_BIND: u64 = 49;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
@@ -203,7 +206,9 @@ pub extern "C" fn syscall_dispatch(
     a6: u64,
 ) -> i64 {
     if let Some((id, native)) = crate::kernel::task::current_native() {
-        if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION && sys_no <= 0x1117 {
+        if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION
+            && sys_no <= crate::kernel::app_runtime::SYS_SLEEP_TICKS
+        {
             crate::kernel::task::record_current_syscall();
             return crate::kernel::app_runtime::dispatch(id, native, sys_no, a1, a2, a3);
         }
@@ -225,11 +230,11 @@ pub extern "C" fn syscall_dispatch(
             if count == 0 {
                 return 0;
             }
-            if let Err(e) = uaccess::validate_user_range(user_buf, count, true) {
-                return e;
-            }
             let mut kbuf = [0u8; 4096];
             let to_read = count.min(kbuf.len());
+            if let Err(e) = uaccess::validate_user_range(user_buf, to_read, true) {
+                return e;
+            }
             match posix::posix_read(fd, &mut kbuf[..to_read]) {
                 Ok(n) => {
                     if n > 0 {
@@ -520,11 +525,11 @@ pub extern "C" fn syscall_dispatch(
             if count == 0 {
                 return 0;
             }
-            if let Err(e) = uaccess::validate_user_range(user_buf, count, true) {
-                return e;
-            }
             let mut kbuf = [0u8; 4096];
             let to_read = count.min(kbuf.len());
+            if let Err(e) = uaccess::validate_user_range(user_buf, to_read, true) {
+                return e;
+            }
             match posix::posix_pread64(fd, &mut kbuf[..to_read], offset) {
                 Ok(n) => {
                     if n > 0 {
@@ -641,6 +646,44 @@ pub extern "C" fn syscall_dispatch(
 
         // POSIX 39: sys_getpid
         SYS_GETPID => posix::posix_getpid(),
+
+        // POSIX 41: sys_socket(domain, type, protocol)
+        SYS_SOCKET => match posix::posix_socket(a1 as i32, a2 as i32) {
+            Ok(fd) => fd as i64,
+            Err(e) => e,
+        },
+
+        // POSIX 42: sys_connect(fd, addr, addrlen)
+        SYS_CONNECT => {
+            let len = (a3 as usize).min(16);
+            if len < 8 {
+                return -posix::EINVAL;
+            }
+            let mut kaddr = [0u8; 16];
+            if let Err(e) = uaccess::copy_from_user(a2, &mut kaddr[..len]) {
+                return e;
+            }
+            match posix::posix_connect(a1 as usize, &kaddr[..len]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        // POSIX 49: sys_bind(fd, addr, addrlen)
+        SYS_BIND => {
+            let len = (a3 as usize).min(16);
+            if len < 8 {
+                return -posix::EINVAL;
+            }
+            let mut kaddr = [0u8; 16];
+            if let Err(e) = uaccess::copy_from_user(a2, &mut kaddr[..len]) {
+                return e;
+            }
+            match posix::posix_bind(a1 as usize, &kaddr[..len]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
 
         // POSIX 57: sys_fork
         SYS_FORK => match posix::posix_fork() {

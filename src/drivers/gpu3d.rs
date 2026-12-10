@@ -512,7 +512,7 @@ impl Texture2D {
         if self.filter == SamplerFilter::Nearest {
             let x = self.wrap_coord(ix, self.width);
             let y = self.wrap_coord(iy, self.height);
-            return self.pixels[y * self.width + x];
+            return self.pixels.get(y * self.width + x).copied().unwrap_or(0xFFFF_FFFF);
         }
         let fx_u = ((u_scaled & 0xFFFF) >> 8) as u32;
         let fx_v = ((v_scaled & 0xFFFF) >> 8) as u32;
@@ -520,10 +520,10 @@ impl Texture2D {
         let y0 = self.wrap_coord(iy, self.height);
         let x1 = self.wrap_coord(ix + 1, self.width);
         let y1 = self.wrap_coord(iy + 1, self.height);
-        let c00 = self.pixels[y0 * self.width + x0];
-        let c10 = self.pixels[y0 * self.width + x1];
-        let c01 = self.pixels[y1 * self.width + x0];
-        let c11 = self.pixels[y1 * self.width + x1];
+        let c00 = self.pixels.get(y0 * self.width + x0).copied().unwrap_or(0xFFFF_FFFF);
+        let c10 = self.pixels.get(y0 * self.width + x1).copied().unwrap_or(0xFFFF_FFFF);
+        let c01 = self.pixels.get(y1 * self.width + x0).copied().unwrap_or(0xFFFF_FFFF);
+        let c11 = self.pixels.get(y1 * self.width + x1).copied().unwrap_or(0xFFFF_FFFF);
         bilerp_argb(c00, c10, c01, c11, fx_u, fx_v)
     }
 }

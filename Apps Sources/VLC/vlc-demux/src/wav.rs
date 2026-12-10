@@ -5,7 +5,7 @@
 use alloc::vec;
 use vlccore::block::Block;
 use vlccore::es::EsFormat;
-use vlccore::fourcc::{VLC_CODEC_F32L, VLC_CODEC_S16L};
+use vlccore::fourcc::{VLC_CODEC_F32L, VLC_CODEC_S16L, VLC_CODEC_S24L, VLC_CODEC_S32L, VLC_CODEC_U8};
 use vlccore::stream::{StreamError, VlcStream};
 use vlccore::tick::VlcTick;
 
@@ -70,21 +70,23 @@ impl WavDemuxer {
                 break;
             }
 
-            stream.seek(chunk_start + chunk_size)?;
+            stream.seek(chunk_start + chunk_size + (chunk_size & 1))?;
         }
 
         if !found_fmt || data_offset == 0 {
             return Err(StreamError::Unsupported);
         }
 
-        let codec = if audio_format == 3 {
-            VLC_CODEC_F32L
-        } else {
-            VLC_CODEC_S16L
+        let codec = match (audio_format, bits_per_sample) {
+            (3, 32) => VLC_CODEC_F32L,
+            (1, 8) => VLC_CODEC_U8,
+            (1, 24) => VLC_CODEC_S24L,
+            (1, 32) => VLC_CODEC_S32L,
+            _ => VLC_CODEC_S16L,
         };
 
         let es_fmt = EsFormat::new_audio(codec, channels, sample_rate, bits_per_sample);
-        let bytes_per_sec = (sample_rate * block_align as u32) as u64;
+        let bytes_per_sec = (sample_rate as u64).saturating_mul(block_align as u64);
         let duration_ns = if bytes_per_sec > 0 {
             (data_size * 1_000_000_000) / bytes_per_sec
         } else {
@@ -131,7 +133,7 @@ impl WavDemuxer {
             return Ok(None);
         }
 
-        let bytes_wanted = max_samples * self.block_align as usize;
+        let bytes_wanted = max_samples.saturating_mul(self.block_align.max(1) as usize);
         let remaining = (self.data_size - self.current_offset) as usize;
         let to_read = bytes_wanted.min(remaining);
 
@@ -155,8 +157,12 @@ impl WavDemuxer {
         block.pts = VlcTick::from_nanos(pts_ns as i64);
         block.dts = block.pts;
 
-        let samples_in_block = n / self.block_align as usize;
-        let len_ns = (samples_in_block as u64 * 1_000_000_000) / self.sample_rate as u64;
+        let len_ns = if self.block_align > 0 && self.sample_rate > 0 {
+            let samples_in_block = n / self.block_align as usize;
+            (samples_in_block as u64 * 1_000_000_000) / self.sample_rate as u64
+        } else {
+            0
+        };
         block.length = VlcTick::from_nanos(len_ns as i64);
 
         Ok(Some(block))

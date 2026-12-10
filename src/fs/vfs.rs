@@ -396,7 +396,7 @@ fn check_path_access(path: &str, needed: u16) -> Result<(), &'static str> {
     let mode = if let Some(metadata) = metadata {
         let mode = metadata.mode;
         let owner = metadata.uid == uid;
-        let group = metadata.gid == crate::kernel::posix::posix_getegid() as u16;
+        let group = metadata.gid == crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
         let bits = if owner { (mode >> 6) & 7 } else if group { (mode >> 3) & 7 } else { mode & 7 };
         if bits & needed != needed { return Err("Filesystem permission denied"); }
         return Ok(());
@@ -405,7 +405,7 @@ fn check_path_access(path: &str, needed: u16) -> Result<(), &'static str> {
     } else {
         0o755
     };
-    if mode & needed != needed { return Err("Filesystem permission denied"); }
+    if ((mode >> 6) & 7) & needed != needed { return Err("Filesystem permission denied"); }
     Ok(())
 }
 
@@ -682,13 +682,15 @@ pub fn truncate(path: &str, new_len: usize) -> Result<(), &'static str> {
                 return Err("Filesystem is mounted read-only");
             }
             let cur_size = file_size(path)?;
-            if new_len == 0 {
-                return write(path, &[]).map(|_| ());
-            }
             if new_len <= cur_size {
-                let mut buf = alloc::vec![0u8; new_len];
-                let _ = read_at(path, 0, &mut buf)?;
-                write(path, &buf).map(|_| ())
+                if new_len == cur_size {
+                    return Ok(());
+                }
+                let clean = path.trim_start_matches('/');
+                return crate::kernel::storage::with_fs_writable(|fs| {
+                    fs.truncate_file(clean, new_len)
+                })
+                .ok_or("Filesystem storage unavailable")?;
             } else {
                 let mut zeros = [0u8; 512];
                 let mut pos = cur_size;
@@ -713,7 +715,11 @@ pub fn rename_node(src: &str, dst: &str) -> Result<(), &'static str> {
     let (dst_mount, dst_name) = classify_path(dst);
     match (src_mount, dst_mount) {
         (VfsMountType::TmpFs, VfsMountType::TmpFs) => {
-            if dst_name.is_empty() || dst_name.len() >= 64 {
+            if dst_name.is_empty()
+                || dst_name.len() >= 32
+                || dst_name.contains('/')
+                || dst_name.as_bytes().contains(&0)
+            {
                 return Err("Invalid filename for /tmp");
             }
             let mut tmp = TMPFS.lock();
@@ -1518,6 +1524,9 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                 }
 
                 // Storage files matching this directory prefix
+                let mut seen_dirs = [[0u8; 64]; 32];
+                let mut seen_lens = [0usize; 32];
+                let mut seen_count = 0usize;
                 crate::kernel::storage::with_fs(|fs| {
                     fs.list_files(|_ino, ftype, fsize, name| {
                         if name.starts_with(clean_sub)
@@ -1546,6 +1555,18 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                                     && matches!(sub_dir, "Fonts" | "Icons" | "Wallpapers")
                                 {
                                     return;
+                                }
+                                let sb = sub_dir.as_bytes();
+                                if sb.len() <= 64 {
+                                    let dup = (0..seen_count).any(|i| &seen_dirs[i][..seen_lens[i]] == sb);
+                                    if dup {
+                                        return;
+                                    }
+                                    if seen_count < 32 {
+                                        seen_dirs[seen_count][..sb.len()].copy_from_slice(sb);
+                                        seen_lens[seen_count] = sb.len();
+                                        seen_count += 1;
+                                    }
                                 }
                                 cb(sub_dir, 0, true);
                             } else {

@@ -386,16 +386,19 @@ pub fn close(owner: u32, handle: u64) -> Result<i64, i64> {
 }
 
 pub fn poll(owner: u32, handle: u64, destination: u64) -> Result<i64, i64> {
-    let mut engine = super::COMPOSITOR.lock();
-    let window = owned_window(&mut engine, owner, handle)?;
     uaccess::validate_user_range(destination, 16, true)?;
-    let Some(event) = window.events.pop() else {
-        return Ok(0);
+    let bytes = {
+        let mut engine = super::COMPOSITOR.lock();
+        let window = owned_window(&mut engine, owner, handle)?;
+        let Some(event) = window.events.pop() else {
+            return Ok(0);
+        };
+        let mut bytes = [0; 16];
+        for (word, slot) in event.into_iter().zip(bytes.chunks_exact_mut(4)) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
     };
-    let mut bytes = [0; 16];
-    for (word, slot) in event.into_iter().zip(bytes.chunks_exact_mut(4)) {
-        slot.copy_from_slice(&word.to_le_bytes());
-    }
     uaccess::copy_to_user(&bytes, destination)?;
     Ok(1)
 }
