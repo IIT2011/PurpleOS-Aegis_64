@@ -9,15 +9,87 @@
 //!   - `tcp`: Transmission Control Protocol
 
 pub mod arp;
+pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod http;
 mod https_roots;
 pub mod icmp;
 pub mod ipv4;
 pub mod tcp;
 pub mod udp;
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::Spinlock;
+
+#[derive(Copy, Clone, Default, Debug)]
+pub struct NetStats {
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub arp_rx: u64,
+    pub icmp_rx: u64,
+    pub udp_rx: u64,
+    pub tcp_rx: u64,
+}
+
+static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RX_BYTES: AtomicU64 = AtomicU64::new(0);
+static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static ARP_RX: AtomicU64 = AtomicU64::new(0);
+static ICMP_RX: AtomicU64 = AtomicU64::new(0);
+static UDP_RX: AtomicU64 = AtomicU64::new(0);
+static TCP_RX: AtomicU64 = AtomicU64::new(0);
+
+pub fn get_stats() -> NetStats {
+    NetStats {
+        rx_packets: RX_PACKETS.load(Ordering::Relaxed),
+        rx_bytes: RX_BYTES.load(Ordering::Relaxed),
+        tx_packets: TX_PACKETS.load(Ordering::Relaxed),
+        tx_bytes: TX_BYTES.load(Ordering::Relaxed),
+        arp_rx: ARP_RX.load(Ordering::Relaxed),
+        icmp_rx: ICMP_RX.load(Ordering::Relaxed),
+        udp_rx: UDP_RX.load(Ordering::Relaxed),
+        tcp_rx: TCP_RX.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn resolve_next_hop(config: &NetConfig, target_ip: [u8; 4]) -> Result<[u8; 4], &'static str> {
+    let my_ip = config.ip;
+    let subnet = config.subnet;
+    let is_local = (target_ip[0] & subnet[0] == my_ip[0] & subnet[0])
+        && (target_ip[1] & subnet[1] == my_ip[1] & subnet[1])
+        && (target_ip[2] & subnet[2] == my_ip[2] & subnet[2])
+        && (target_ip[3] & subnet[3] == my_ip[3] & subnet[3]);
+    let hop = if is_local { target_ip } else { config.gateway };
+    if hop == [0; 4] {
+        Err("No IPv4 route to destination")
+    } else {
+        Ok(hop)
+    }
+}
+
+pub(crate) fn resolve_mac_blocking(next_hop: [u8; 4], timeout_ms: u64) -> Result<[u8; 6], &'static str> {
+    if let Some(m) = arp::lookup_mac(next_hop) {
+        return Ok(m);
+    }
+    arp::send_arp_request(next_hop)?;
+    let t0 = crate::drivers::pit::get_ticks();
+    loop {
+        poll();
+        if let Some(m) = arp::lookup_mac(next_hop) {
+            return Ok(m);
+        }
+        if crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks().saturating_sub(t0))
+            >= timeout_ms
+        {
+            return Err("Destination host unreachable (ARP timed out)");
+        }
+        crate::drivers::pit::delay_ms(2);
+    }
+}
 
 pub const IPV4_DEFAULT_MTU: usize = 1500;
 const RX_POLL_BUDGET: usize = 16;
@@ -162,6 +234,8 @@ pub fn poll() {
 }
 
 pub fn process_packet(data: &[u8]) {
+    RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+    RX_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
     let (eth_hdr, payload) = match eth::EthHeader::parse(data) {
         Some(res) => res,
         None => return,
@@ -170,6 +244,14 @@ pub fn process_packet(data: &[u8]) {
     if eth_hdr.dst_mac != my_mac && eth_hdr.dst_mac != [0xff; 6] {
         return;
     }
+    // Allow DHCPv4 replies (UDP src=67 dst=68) before an IPv4 address is bound.
+    if eth_hdr.ether_type == eth::ETHERTYPE_IPV4 {
+        if let Some((ip_hdr, ip_payload)) = ipv4::Ipv4Header::parse(payload) {
+            if ip_hdr.protocol == ipv4::IP_PROTO_UDP {
+                dhcp::receive(ip_hdr.src_ip, ip_payload);
+            }
+        }
+    }
     let my_ip = get_ip();
     if my_ip == [0; 4] {
         return;
@@ -177,6 +259,7 @@ pub fn process_packet(data: &[u8]) {
 
     match eth_hdr.ether_type {
         eth::ETHERTYPE_ARP => {
+            ARP_RX.fetch_add(1, Ordering::Relaxed);
             if let Some(arp_pkt) = arp::ArpPacket::parse(payload) {
                 if arp_pkt.target_ip != my_ip
                     || arp_pkt.sender_mac != eth_hdr.src_mac
@@ -231,8 +314,13 @@ pub fn process_packet(data: &[u8]) {
                 }
 
                 if ip_hdr.protocol == ipv4::IP_PROTO_UDP {
+                    UDP_RX.fetch_add(1, Ordering::Relaxed);
                     dns::receive(ip_hdr.src_ip, my_ip, ip_payload);
+                } else if ip_hdr.protocol == ipv4::IP_PROTO_TCP {
+                    TCP_RX.fetch_add(1, Ordering::Relaxed);
+                    tcp::receive(ip_hdr.src_ip, my_ip, ip_payload);
                 } else if ip_hdr.protocol == ipv4::IP_PROTO_ICMP {
+                    ICMP_RX.fetch_add(1, Ordering::Relaxed);
                     if let Some((icmp_pkt, icmp_payload)) = icmp::IcmpEcho::parse(ip_payload) {
                         if icmp_pkt.msg_type == icmp::ICMP_TYPE_ECHO_REQUEST {
                             // Automatically answer ping directed at us
@@ -456,11 +544,16 @@ pub fn ping(target_ip: [u8; 4]) -> Result<u64, &'static str> {
 }
 
 pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {
-    if crate::drivers::e1000::is_ready() {
+    let res = if crate::drivers::e1000::is_ready() {
         crate::drivers::e1000::send(packet)
     } else if crate::drivers::rtl8139::is_ready() {
         crate::drivers::rtl8139::send(packet)
     } else {
         Err("No network interface available for transmission")
+    };
+    if res.is_ok() {
+        TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        TX_BYTES.fetch_add(packet.len() as u64, Ordering::Relaxed);
     }
+    res
 }

@@ -165,6 +165,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
         drivers::gpu::init();
     }
     drivers::gpu_accel::init();
+    drivers::gpu3d::init();
     kernel::apdrv::init();
     kernel::apexec::init();
     drivers::serial::println("Boot milestone: device initialization pass complete");

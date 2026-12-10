@@ -691,8 +691,8 @@ impl SettingsApp {
                     return;
                 }
                 // Appearance & Blur
-                // Theme presets row: y = top + 28..58
-                if y >= top + 28 && y <= top + 58 {
+                // Theme presets row: y = top + 24..52
+                if y >= top + 24 && y <= top + 52 {
                     let bw = ((cw - 36) / 4).max(60);
                     for i in 0..4 {
                         let bx = cx + 12 + (i as i32) * (bw + 4);
@@ -706,11 +706,11 @@ impl SettingsApp {
                         }
                     }
                 }
-                // Accent swatches: y = top + 72..94
-                if y >= top + 72 && y <= top + 96 {
+                // Accent swatches: y = top + 60..84
+                if y >= top + 60 && y <= top + 84 {
                     for i in 0..ACCENTS.len() {
                         let acx = cx + 140 + (i as i32) * 28;
-                        if dist_sq(x, y, acx, top + 84) <= 144 {
+                        if dist_sq(x, y, acx, top + 72) <= 144 {
                             self.accent_idx = i;
                             self.preferences_dirty = true;
                             self.dirty = true;
@@ -718,8 +718,8 @@ impl SettingsApp {
                         }
                     }
                 }
-                // Live Aero toggle: y = top + 112..140
-                if y >= top + 112 && y <= top + 140 {
+                // Live Aero toggle: y = top + 94..122
+                if y >= top + 94 && y <= top + 122 {
                     self.live_aero = !self.live_aero;
                     self.preferences_dirty = true;
                     self.blur_dirty = true;
@@ -732,32 +732,32 @@ impl SettingsApp {
                     self.dirty = true;
                     return;
                 }
-                // Animate Blur toggle: y = top + 148..176
-                if y >= top + 148 && y <= top + 176 {
+                // Animate Blur toggle: y = top + 126..154
+                if y >= top + 126 && y <= top + 154 {
                     self.animate_blur = !self.animate_blur;
                     self.preferences_dirty = true;
                     self.dirty = true;
                     return;
                 }
-                // Frosted Grain toggle: y = top + 184..212
-                if y >= top + 184 && y <= top + 212 {
+                // Frosted Grain toggle: y = top + 158..186
+                if y >= top + 158 && y <= top + 186 {
                     self.frosted_grain = !self.frosted_grain;
                     self.preferences_dirty = true;
                     self.dirty = true;
                     return;
                 }
-                // Blur Radius slider: y = top + 224..252
-                if y >= top + 224 && y <= top + 252 && x >= sx - 8 && x <= sx + sw + 8 {
+                // Blur Radius slider: y = top + 192..220
+                if y >= top + 192 && y <= top + 220 && x >= sx - 8 && x <= sx + sw + 8 {
                     self.dragging_slider = 1;
                     self.update_slider_drag(x);
                     return;
                 }
-                // Glass Opacity slider: y = top + 262..290
-                if y >= top + 262 && y <= top + 290 && x >= sx - 8 && x <= sx + sw + 8 {
+                // Glass Opacity slider: y = top + 226..254
+                if y >= top + 226 && y <= top + 254 && x >= sx - 8 && x <= sx + sw + 8 {
                     self.dragging_slider = 2;
                     self.update_slider_drag(x);
                 }
-                if y >= top + 316 && y <= top + 354 {
+                if y >= top + 282 && y <= top + 312 {
                     let bw = ((cw - 36) / 3).max(60);
                     for index in 0..3 {
                         let bx = cx + 12 + index as i32 * (bw + 4);
@@ -777,7 +777,7 @@ impl SettingsApp {
                         }
                     }
                 }
-                if y >= top + 354 && y <= top + 380 {
+                if y >= top + 316 && y <= top + 344 {
                     self.content_scroll = 1;
                     self.dirty = true;
                     return;
@@ -1360,8 +1360,8 @@ impl SettingsApp {
             self.draw_btn(buf, bw, bh, cx + 12, top + 210, cw - 24, 26, b"Back to Appearance", false);
             return;
         }
-        draw_frosted_card(buf, bw, bh, cx, top, cw, 380, 12, COL_CARD, COL_BORDER);
-        font::draw_str(buf, bw, bh, cx + 14, top + 8, b"Backdrop Theme", COL_SUB);
+        draw_frosted_card(buf, bw, bh, cx, top, cw, 356, 12, COL_CARD, COL_BORDER);
+        font::draw_str(buf, bw, bh, cx + 14, top + 6, b"Backdrop Theme", COL_SUB);
 
         let names: [&[u8]; 4] = [b"Obsidian", b"Aurora", b"Indigo", b"Neon"];
         let b_w = ((cw - 36) / 4).max(60);
@@ -1372,23 +1372,23 @@ impl SettingsApp {
                 bw,
                 bh,
                 bx,
-                top + 28,
+                top + 24,
                 b_w,
-                28,
+                26,
                 names[i],
                 self.theme_idx as usize == i,
             );
         }
 
-        font::draw_str(buf, bw, bh, cx + 14, top + 78, b"Accent Color", COL_SUB);
+        font::draw_str(buf, bw, bh, cx + 14, top + 66, b"Accent Color", COL_SUB);
         for (i, &col) in ACCENTS.iter().enumerate() {
             let acx = cx + 140 + (i as i32) * 28;
             if self.accent_idx == i {
-                fill_circle(buf, bw, bh, acx, top + 84, 11, COL_TEXT);
+                fill_circle(buf, bw, bh, acx, top + 72, 11, COL_TEXT);
             }
-            fill_circle(buf, bw, bh, acx, top + 84, 9, col);
+            fill_circle(buf, bw, bh, acx, top + 72, 9, col);
             if self.accent_idx == i {
-                fill_circle(buf, bw, bh, acx, top + 84, 3, COL_TEXT);
+                fill_circle(buf, bw, bh, acx, top + 72, 3, COL_TEXT);
             }
         }
 
@@ -1397,7 +1397,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 14,
-            top + 114,
+            top + 96,
             cw - 28,
             b"Live Aero Compositor Glass (0x110C)",
             self.live_aero,
@@ -1407,7 +1407,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 14,
-            top + 150,
+            top + 128,
             cw - 28,
             b"Animated Aurora Backdrop",
             self.animate_blur,
@@ -1417,7 +1417,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 14,
-            top + 186,
+            top + 160,
             cw - 28,
             b"Frosted Micro-Grain Texture",
             self.frosted_grain,
@@ -1430,7 +1430,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 14,
-            top + 228,
+            top + 196,
             cw - 28,
             b"Live Blur Radius",
             (self.blur_radius * 100) / 24,
@@ -1444,7 +1444,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 14,
-            top + 266,
+            top + 230,
             cw - 28,
             b"Glass Opacity",
             ((self.glass_opacity - 45) * 100) / 55,
@@ -1456,7 +1456,7 @@ impl SettingsApp {
             bw,
             bh,
             cx + 14,
-            top + 306,
+            top + 266,
             b"Wallpaper + next boot splash palette",
             COL_SUB,
         );
@@ -1469,18 +1469,14 @@ impl SettingsApp {
                 bw,
                 bh,
                 x,
-                top + 326,
+                top + 284,
                 w,
-                28,
+                26,
                 name,
                 self.wallpaper_idx as usize == index,
             );
         }
-        if self.content_scroll == 0 {
-            self.draw_btn(buf, bw, bh, cx + 12, top + 354, cw - 24, 24, b"More visual options", false);
-        }
-
-        self.draw_btn(buf, bw, bh, cx + 12, top + 354, cw - 24, 24, b"More visual options", false);
+        self.draw_btn(buf, bw, bh, cx + 12, top + 318, cw - 24, 24, b"More visual options", false);
     }
 
     fn page_display(&self, buf: &mut [u32], bw: i32, bh: i32, cx: i32, top: i32, cw: i32) {

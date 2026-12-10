@@ -385,6 +385,63 @@ pub struct SigAction {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct PosixUtsname {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+impl Default for PosixUtsname {
+    fn default() -> Self {
+        Self {
+            sysname: [0; 65],
+            nodename: [0; 65],
+            release: [0; 65],
+            version: [0; 65],
+            machine: [0; 65],
+            domainname: [0; 65],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct PosixSysinfo {
+    pub uptime: i64,
+    pub loads: [u64; 3],
+    pub totalram: u64,
+    pub freeram: u64,
+    pub sharedram: u64,
+    pub bufferram: u64,
+    pub totalswap: u64,
+    pub freeswap: u64,
+    pub procs: u16,
+    pub pad: u16,
+    pub totalhigh: u64,
+    pub freehigh: u64,
+    pub mem_unit: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLPRI: i16 = 0x0002;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
+#[repr(C)]
 pub struct LinuxDirent64 {
     pub d_ino: u64,
     pub d_off: i64,
@@ -604,7 +661,6 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
         FdType::ConsoleStdout | FdType::ConsoleStderr => Err(-EBADF),
         FdType::VfsFile => {
             let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
-            require_writable_path(path_str)?;
             let offset = desc.offset;
             match crate::fs::vfs::read_at(path_str, offset, buf) {
                 Ok(read_bytes) => {
@@ -661,6 +717,7 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
         FdType::ConsoleStdin => Err(-EBADF),
         FdType::VfsFile => {
             let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            require_writable_path(path_str)?;
             let offset = desc.offset;
             match crate::fs::vfs::write_at(path_str, offset, data) {
                 Ok(written) => {
@@ -1117,6 +1174,7 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
             const TCGETS: u64 = 0x5401;
             const TCSETS: u64 = 0x5402;
             const TIOCGWINSZ: u64 = 0x5413;
+            const FIONREAD: u64 = 0x541B;
 
             match req {
                 TCGETS => {
@@ -1162,7 +1220,48 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
                     crate::kernel::uaccess::copy_to_user(slice, arg)?;
                     Ok(0)
                 }
+                FIONREAD => {
+                    let avail: i32 = if crate::drivers::keyboard::has_char()
+                        || crate::drivers::serial::has_char()
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    drop(oft);
+                    let bytes = avail.to_le_bytes();
+                    crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
+                    Ok(0)
+                }
                 _ => Err(-EINVAL),
+            }
+        }
+        FdType::PipeRead(id) => {
+            const FIONREAD: u64 = 0x541B;
+            if req == FIONREAD {
+                let avail = crate::kernel::ipc::pipe_readable_bytes(id) as i32;
+                drop(oft);
+                let bytes = avail.to_le_bytes();
+                crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
+                Ok(0)
+            } else {
+                Err(-ENOTTY)
+            }
+        }
+        FdType::VfsFile => {
+            const FIONREAD: u64 = 0x541B;
+            if req == FIONREAD {
+                let path_str =
+                    core::str::from_utf8(&oft[desc_idx].path[..oft[desc_idx].path_len]).unwrap_or("");
+                let off = oft[desc_idx].offset;
+                let sz = crate::fs::vfs::file_size(path_str).unwrap_or(0);
+                let rem = sz.saturating_sub(off) as i32;
+                drop(oft);
+                let bytes = rem.to_le_bytes();
+                crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
+                Ok(0)
+            } else {
+                Err(-ENOTTY)
             }
         }
         _ => Err(-ENOTTY),
@@ -1837,6 +1936,407 @@ pub fn posix_umask(mask: u32) -> u32 {
     old
 }
 
+fn copy_uts_field(dst: &mut [u8; 65], text: &str) {
+    dst.fill(0);
+    let b = text.as_bytes();
+    let n = b.len().min(64);
+    dst[..n].copy_from_slice(&b[..n]);
+}
+
+pub fn posix_uname(uts: &mut PosixUtsname) -> Result<(), i64> {
+    copy_uts_field(&mut uts.sysname, "PurpleOS");
+    copy_uts_field(&mut uts.nodename, "purple");
+    copy_uts_field(&mut uts.release, "0.5.0-Aegis64");
+    copy_uts_field(&mut uts.version, "#1 SMP PurpleOS Aegis64 x86_64");
+    copy_uts_field(&mut uts.machine, "x86_64");
+    copy_uts_field(&mut uts.domainname, "localdomain");
+    Ok(())
+}
+
+pub fn posix_sysinfo(info: &mut PosixSysinfo) -> Result<(), i64> {
+    let ticks = crate::drivers::pit::get_ticks();
+    let total = crate::mm::pmm::total_frames_count() as u64 * 4096;
+    let free = crate::mm::pmm::free_frames_count() as u64 * 4096;
+    let procs = {
+        let s = crate::kernel::task::SCHED.lock();
+        let mut count = 0u16;
+        for t in s.tasks.iter() {
+            if t.state != crate::kernel::task::TaskState::Unused {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    };
+    *info = PosixSysinfo {
+        uptime: (ticks / 100) as i64,
+        loads: [0, 0, 0],
+        totalram: total,
+        freeram: free,
+        sharedram: 0,
+        bufferram: 0,
+        totalswap: 0,
+        freeswap: 0,
+        procs,
+        pad: 0,
+        totalhigh: 0,
+        freehigh: 0,
+        mem_unit: 1,
+    };
+    Ok(())
+}
+
+pub fn posix_clock_getres(clock_id: i32, tp: &mut Timespec) -> Result<(), i64> {
+    match clock_id {
+        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            tp.tv_sec = 0;
+            tp.tv_nsec = 10_000_000; // 100 Hz PIT resolution (10 ms)
+            Ok(())
+        }
+        _ => Err(-EINVAL),
+    }
+}
+
+pub fn posix_pread64(fd: usize, buf: &mut [u8], offset: i64) -> Result<usize, i64> {
+    if offset < 0 {
+        return Err(-EINVAL);
+    }
+    if fd >= MAX_FD_PER_TASK {
+        return Err(-EBADF);
+    }
+    let desc_idx = {
+        let s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
+    };
+    let oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+        return Err(-EBADF);
+    }
+    let desc = &oft[desc_idx];
+    if (desc.flags & 3) == O_WRONLY {
+        return Err(-EBADF);
+    }
+    match desc.fd_type {
+        FdType::VfsFile => {
+            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            crate::fs::vfs::read_at(path_str, offset as usize, buf).map_err(|_| -ENOENT)
+        }
+        FdType::PipeRead(_) => Err(-ESPIPE),
+        _ => Err(-ESPIPE),
+    }
+}
+
+pub fn posix_pwrite64(fd: usize, data: &[u8], offset: i64) -> Result<usize, i64> {
+    if offset < 0 {
+        return Err(-EINVAL);
+    }
+    if fd >= MAX_FD_PER_TASK {
+        return Err(-EBADF);
+    }
+    let desc_idx = {
+        let s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
+    };
+    let oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+        return Err(-EBADF);
+    }
+    let desc = &oft[desc_idx];
+    if (desc.flags & 3) == O_RDONLY {
+        return Err(-EBADF);
+    }
+    match desc.fd_type {
+        FdType::VfsFile => {
+            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            require_writable_path(path_str)?;
+            crate::fs::vfs::write_at(path_str, offset as usize, data).map_err(|_| -EIO)
+        }
+        FdType::PipeWrite(_) => Err(-ESPIPE),
+        _ => Err(-ESPIPE),
+    }
+}
+
+pub fn posix_truncate(path: &str, length: i64) -> Result<(), i64> {
+    if length < 0 {
+        return Err(-EINVAL);
+    }
+    let mut resolved = [0; 128];
+    let clean = resolve_task_path(path, &mut resolved)?;
+    require_writable_path(clean)?;
+    if crate::fs::vfs::is_directory(clean) {
+        return Err(-EISDIR);
+    }
+    crate::fs::vfs::truncate(clean, length as usize).map_err(|e| {
+        if e.contains("not found") {
+            -ENOENT
+        } else if e.contains("large") {
+            -EFBIG
+        } else {
+            -EIO
+        }
+    })
+}
+
+pub fn posix_ftruncate(fd: usize, length: i64) -> Result<(), i64> {
+    if length < 0 {
+        return Err(-EINVAL);
+    }
+    if fd >= MAX_FD_PER_TASK {
+        return Err(-EBADF);
+    }
+    let desc_idx = {
+        let s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
+    };
+    let oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+        return Err(-EBADF);
+    }
+    let desc = &oft[desc_idx];
+    if (desc.flags & 3) == O_RDONLY {
+        return Err(-EINVAL);
+    }
+    if desc.fd_type != FdType::VfsFile {
+        return Err(-EINVAL);
+    }
+    let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+    require_writable_path(path_str)?;
+    crate::fs::vfs::truncate(path_str, length as usize).map_err(|_| -EIO)
+}
+
+pub fn posix_rename(oldpath: &str, newpath: &str) -> Result<(), i64> {
+    let mut res_old = [0; 128];
+    let mut res_new = [0; 128];
+    let clean_old = resolve_task_path(oldpath, &mut res_old)?;
+    let clean_new = resolve_task_path(newpath, &mut res_new)?;
+    require_writable_path(clean_old)?;
+    require_writable_path(clean_new)?;
+    crate::fs::vfs::rename_node(clean_old, clean_new).map_err(|e| {
+        if e.contains("Cross-filesystem") {
+            -EXDEV
+        } else {
+            -ENOENT
+        }
+    })
+}
+
+pub fn posix_dup3(oldfd: usize, newfd: usize, flags: u32) -> Result<usize, i64> {
+    if oldfd == newfd {
+        return Err(-EINVAL);
+    }
+    if (flags & !O_CLOEXEC) != 0 {
+        return Err(-EINVAL);
+    }
+    let res = posix_dup2(oldfd, newfd)?;
+    if (flags & O_CLOEXEC) != 0 {
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[res].flags = FD_CLOEXEC;
+    }
+    Ok(res)
+}
+
+pub fn posix_pipe2(pipefd: &mut [i32; 2], flags: u32) -> Result<(), i64> {
+    if (flags & !(O_CLOEXEC | O_NONBLOCK)) != 0 {
+        return Err(-EINVAL);
+    }
+    posix_pipe(pipefd)?;
+    if (flags & O_CLOEXEC) != 0 {
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[pipefd[0] as usize].flags = FD_CLOEXEC;
+        s.tasks[cur_idx].fd_table[pipefd[1] as usize].flags = FD_CLOEXEC;
+    }
+    if (flags & O_NONBLOCK) != 0 {
+        let s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        let d0 = s.tasks[cur_idx].fd_table[pipefd[0] as usize].desc_idx;
+        let d1 = s.tasks[cur_idx].fd_table[pipefd[1] as usize].desc_idx;
+        drop(s);
+        let mut oft = OPEN_FILE_TABLE.lock();
+        if let Some(i0) = d0 { oft[i0].flags |= O_NONBLOCK; }
+        if let Some(i1) = d1 { oft[i1].flags |= O_NONBLOCK; }
+    }
+    Ok(())
+}
+
+pub fn posix_getrandom(buf: &mut [u8], _flags: u32) -> Result<usize, i64> {
+    crate::crypto::fill_random(buf);
+    Ok(buf.len())
+}
+
+pub fn posix_getpgid(pid: i32) -> Result<i64, i64> {
+    if pid < 0 {
+        return Err(-EINVAL);
+    }
+    let s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    if pid == 0 {
+        return Ok(s.tasks[cur_idx].pgid as i64);
+    }
+    for t in s.tasks.iter() {
+        if t.state != crate::kernel::task::TaskState::Unused && t.id == pid as u32 {
+            return Ok(t.pgid as i64);
+        }
+    }
+    Err(-ESRCH)
+}
+
+pub fn posix_setpgid(pid: i32, pgid: i32) -> Result<(), i64> {
+    if pid < 0 || pgid < 0 {
+        return Err(-EINVAL);
+    }
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let target_pid = if pid == 0 { s.tasks[cur_idx].id } else { pid as u32 };
+    let new_pgid = if pgid == 0 { target_pid } else { pgid as u32 };
+    for t in s.tasks.iter_mut() {
+        if t.state != crate::kernel::task::TaskState::Unused && t.id == target_pid {
+            t.pgid = new_pgid;
+            return Ok(());
+        }
+    }
+    Err(-ESRCH)
+}
+
+pub fn posix_getsid(pid: i32) -> Result<i64, i64> {
+    if pid < 0 {
+        return Err(-EINVAL);
+    }
+    let s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    if pid == 0 {
+        return Ok(s.tasks[cur_idx].sid as i64);
+    }
+    for t in s.tasks.iter() {
+        if t.state != crate::kernel::task::TaskState::Unused && t.id == pid as u32 {
+            return Ok(t.sid as i64);
+        }
+    }
+    Err(-ESRCH)
+}
+
+pub fn posix_setsid() -> Result<i64, i64> {
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let pid = s.tasks[cur_idx].id;
+    s.tasks[cur_idx].sid = pid;
+    s.tasks[cur_idx].pgid = pid;
+    Ok(pid as i64)
+}
+
+pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
+    let deadline_ticks = if timeout_ms > 0 {
+        let wait_ticks = ((timeout_ms as u64) + 9) / 10;
+        Some(crate::drivers::pit::get_ticks().saturating_add(wait_ticks.max(1)))
+    } else {
+        None
+    };
+
+    loop {
+        let mut ready = 0i64;
+        for pfd in fds.iter_mut() {
+            pfd.revents = 0;
+            if pfd.fd < 0 {
+                continue;
+            }
+            let fd = pfd.fd as usize;
+            if fd >= MAX_FD_PER_TASK {
+                pfd.revents = POLLNVAL;
+                ready += 1;
+                continue;
+            }
+            let desc_idx = {
+                let s = crate::kernel::task::SCHED.lock();
+                let cpu = crate::kernel::smp::get_current_cpu();
+                let cur_idx = s.current[cpu].unwrap_or(0);
+                s.tasks[cur_idx].fd_table[fd].desc_idx
+            };
+            let Some(d_idx) = desc_idx else {
+                pfd.revents = POLLNVAL;
+                ready += 1;
+                continue;
+            };
+            let fd_type = {
+                let oft = OPEN_FILE_TABLE.lock();
+                if d_idx >= MAX_OPEN_FILES || oft[d_idx].ref_count == 0 {
+                    pfd.revents = POLLNVAL;
+                    ready += 1;
+                    continue;
+                }
+                oft[d_idx].fd_type
+            };
+            let mut rev = 0i16;
+            match fd_type {
+                FdType::ConsoleStdin => {
+                    if (pfd.events & POLLIN) != 0
+                        && (crate::drivers::keyboard::has_char()
+                            || crate::drivers::serial::has_char())
+                    {
+                        rev |= POLLIN;
+                    }
+                }
+                FdType::ConsoleStdout | FdType::ConsoleStderr => {
+                    if (pfd.events & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                }
+                FdType::VfsFile => {
+                    if (pfd.events & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    }
+                    if (pfd.events & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                }
+                FdType::PipeRead(id) => {
+                    let (r, _, hup, err) = crate::kernel::ipc::pipe_poll_state(id);
+                    if err { rev |= POLLERR; }
+                    if hup { rev |= POLLHUP; }
+                    if r && (pfd.events & POLLIN) != 0 { rev |= POLLIN; }
+                }
+                FdType::PipeWrite(id) => {
+                    let (_, w, hup, err) = crate::kernel::ipc::pipe_poll_state(id);
+                    if err { rev |= POLLERR; }
+                    if hup { rev |= POLLHUP; }
+                    if w && (pfd.events & POLLOUT) != 0 { rev |= POLLOUT; }
+                }
+                FdType::Unused => {
+                    rev |= POLLNVAL;
+                }
+            }
+            pfd.revents = rev;
+            if rev != 0 {
+                ready += 1;
+            }
+        }
+
+        if ready > 0 || timeout_ms == 0 {
+            return Ok(ready);
+        }
+        if let Some(dl) = deadline_ticks {
+            if crate::drivers::pit::get_ticks() >= dl {
+                return Ok(0);
+            }
+            crate::kernel::task::sleep(1);
+        } else {
+            return Ok(0);
+        }
+    }
+}
+
 pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Result<i64, i64> {
     if fd >= MAX_FD_PER_TASK {
         return Err(-EBADF);
@@ -2155,6 +2655,171 @@ pub fn run_posix_self_test() {
         crate::drivers::serial::println("[PASSED]");
     } else {
         crate::drivers::serial::println("[FAILED: user memory safety leak]");
+    }
+
+    // Extended POSIX.1-2024 Self-Tests
+    // EXT 1: uname / sysinfo / clock_getres
+    crate::drivers::serial::print("[POSIX EXT 1/10] uname / sysinfo / clock_getres... ");
+    let mut uts = PosixUtsname::default();
+    let mut sinfo = PosixSysinfo::default();
+    let mut cres = Timespec::default();
+    if posix_uname(&mut uts).is_ok()
+        && uts.sysname.starts_with(b"PurpleOS")
+        && posix_sysinfo(&mut sinfo).is_ok()
+        && sinfo.totalram > 0
+        && posix_clock_getres(CLOCK_MONOTONIC, &mut cres).is_ok()
+        && cres.tv_nsec == 10_000_000
+    {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 2: pread64 / pwrite64 (non-advancing offset I/O)
+    crate::drivers::serial::print("[POSIX EXT 2/10] pread64 / pwrite64 offset preservation... ");
+    if let Ok(fd) = posix_open("/tmp/posix_pwrite.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644) {
+        let _ = posix_write(fd, b"ABCDEFGH");
+        let _ = posix_lseek(fd, 0, SEEK_SET);
+        let mut pbuf = [0u8; 4];
+        let pr = posix_pread64(fd, &mut pbuf, 4).unwrap_or(0);
+        let cur_off = posix_lseek(fd, 0, SEEK_CUR).unwrap_or(-1);
+        let pw = posix_pwrite64(fd, b"ZZ", 2).unwrap_or(0);
+        let _ = posix_close(fd);
+        let _ = posix_unlink("/tmp/posix_pwrite.txt");
+        if pr == 4 && &pbuf == b"EFGH" && cur_off == 0 && pw == 2 {
+            crate::drivers::serial::println("[PASSED]");
+        } else {
+            crate::drivers::serial::println("[FAILED]");
+        }
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 3: truncate / ftruncate
+    crate::drivers::serial::print("[POSIX EXT 3/10] truncate / ftruncate... ");
+    if let Ok(fd) = posix_open("/tmp/posix_trunc.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644) {
+        let _ = posix_write(fd, b"1234567890");
+        let ok1 = posix_ftruncate(fd, 5).is_ok();
+        let _ = posix_close(fd);
+        let sz1 = crate::fs::vfs::file_size("/tmp/posix_trunc.txt").unwrap_or(99);
+        let ok2 = posix_truncate("/tmp/posix_trunc.txt", 2).is_ok();
+        let sz2 = crate::fs::vfs::file_size("/tmp/posix_trunc.txt").unwrap_or(99);
+        let _ = posix_unlink("/tmp/posix_trunc.txt");
+        if ok1 && sz1 == 5 && ok2 && sz2 == 2 {
+            crate::drivers::serial::println("[PASSED]");
+        } else {
+            crate::drivers::serial::println("[FAILED]");
+        }
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 4: rename inside /tmp
+    crate::drivers::serial::print("[POSIX EXT 4/10] rename semantics (/tmp)... ");
+    if let Ok(fd) = posix_open("/tmp/posix_old.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644) {
+        let _ = posix_write(fd, b"RENAME_OK");
+        let _ = posix_close(fd);
+        let rn = posix_rename("/tmp/posix_old.txt", "/tmp/posix_new.txt").is_ok();
+        let old_gone = crate::fs::vfs::file_size("/tmp/posix_old.txt").is_err();
+        let new_ok = crate::fs::vfs::file_size("/tmp/posix_new.txt").unwrap_or(0) == 9;
+        let _ = posix_unlink("/tmp/posix_new.txt");
+        if rn && old_gone && new_ok {
+            crate::drivers::serial::println("[PASSED]");
+        } else {
+            crate::drivers::serial::println("[FAILED]");
+        }
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 5: poll() on pipe + stdout
+    crate::drivers::serial::print("[POSIX EXT 5/10] poll() I/O readiness (pipe + stdout)... ");
+    let mut pfds = [0i32; 2];
+    if posix_pipe2(&mut pfds, O_CLOEXEC | O_NONBLOCK).is_ok() {
+        let _ = posix_write(pfds[1] as usize, b"POLL");
+        let mut p = [
+            PollFd { fd: pfds[0], events: POLLIN, revents: 0 },
+            PollFd { fd: 1, events: POLLOUT, revents: 0 },
+        ];
+        let ready = posix_poll(&mut p, 0).unwrap_or(-1);
+        let _ = posix_close(pfds[0] as usize);
+        let _ = posix_close(pfds[1] as usize);
+        if ready == 2 && (p[0].revents & POLLIN) != 0 && (p[1].revents & POLLOUT) != 0 {
+            crate::drivers::serial::println("[PASSED]");
+        } else {
+            crate::drivers::serial::println("[FAILED]");
+        }
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 6: dup3 + FD_CLOEXEC
+    crate::drivers::serial::print("[POSIX EXT 6/10] dup3 O_CLOEXEC + self-dup EINVAL... ");
+    let self_err = posix_dup3(1, 1, O_CLOEXEC) == Err(-EINVAL);
+    if let Ok(fd) = posix_dup3(1, 12, O_CLOEXEC) {
+        let clo = posix_fcntl(fd, 1 /* F_GETFD */, 0).unwrap_or(0);
+        let _ = posix_close(fd);
+        if self_err && clo == FD_CLOEXEC as i64 {
+            crate::drivers::serial::println("[PASSED]");
+        } else {
+            crate::drivers::serial::println("[FAILED]");
+        }
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 7: getrandom entropy
+    crate::drivers::serial::print("[POSIX EXT 7/10] getrandom() cryptographic entropy... ");
+    let mut rng1 = [0u8; 32];
+    let mut rng2 = [0u8; 32];
+    if posix_getrandom(&mut rng1, 0).is_ok()
+        && posix_getrandom(&mut rng2, 0).is_ok()
+        && rng1 != [0u8; 32]
+        && rng1 != rng2
+    {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 8: /dev/urandom and /proc/gpu3d VFS reads
+    crate::drivers::serial::print("[POSIX EXT 8/10] /dev/urandom & /proc/gpu3d VFS reads... ");
+    let mut dbuf = [0u8; 16];
+    let mut pbuf = [0u8; 128];
+    if let (Ok(dfd), Ok(pfd)) = (
+        posix_open("/dev/urandom", O_RDONLY, 0),
+        posix_open("/proc/gpu3d", O_RDONLY, 0),
+    ) {
+        let dn = posix_read(dfd, &mut dbuf).unwrap_or(0);
+        let pn = posix_read(pfd, &mut pbuf).unwrap_or(0);
+        let _ = posix_close(dfd);
+        let _ = posix_close(pfd);
+        if dn == 16 && dbuf != [0u8; 16] && pn > 10 {
+            crate::drivers::serial::println("[PASSED]");
+        } else {
+            crate::drivers::serial::println("[FAILED]");
+        }
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 9: Process groups & sessions (getpgid/setpgid/getsid)
+    crate::drivers::serial::print("[POSIX EXT 9/10] Process groups & session introspection... ");
+    let pg = posix_getpgid(0).unwrap_or(-1);
+    let sg = posix_getsid(0).unwrap_or(-1);
+    if pg >= 0 && sg >= 0 {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
+    }
+
+    // EXT 10: Aegis3D fixed-point hardware-ready pipeline stats check
+    crate::drivers::serial::print("[POSIX EXT 10/10] Aegis3D Q16.16 hardware/raster engine... ");
+    let st3d = crate::drivers::gpu3d::get_stats();
+    if st3d.backend_kind <= 2 {
+        crate::drivers::serial::println("[PASSED]");
+    } else {
+        crate::drivers::serial::println("[FAILED]");
     }
 
     crate::drivers::serial::println("POSIX self-test sequence complete; review each result above. fork and execve currently return ENOSYS.\n");

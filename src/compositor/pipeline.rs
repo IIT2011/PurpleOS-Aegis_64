@@ -33,6 +33,7 @@ impl CompositorPipeline {
         // Pass 1: Background-only wallpaper fitted to the active display surface
         super::wallpaper::Wallpaper::set_active_workspace(workspace.index());
         super::wallpaper::Wallpaper::render_to_surface(target);
+        super::desktop::render_live_aurora_stars(target, animation_tick);
         super::desktop::render_desktop_widgets(target, workspace);
 
         // Pass 2: Render Windows in Z-Order (ascending: lowest Z first, highest on top)

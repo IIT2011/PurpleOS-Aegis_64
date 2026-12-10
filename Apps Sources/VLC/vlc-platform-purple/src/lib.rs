@@ -9,7 +9,9 @@ pub mod syscall;
 pub mod audio;
 pub mod video;
 pub mod accel;
+pub mod fs;
 
 pub use audio::PurpleAudioOutput;
 pub use video::{GuiEvent, PurpleVideoOutput, PurpleWindow};
 pub use accel::PurpleHardwareAccelerator;
+pub use fs::PurpleFileStream;

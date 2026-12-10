@@ -5,7 +5,18 @@ const DNS_PORT: u16 = 53;
 const HEADER: usize = 12;
 const MAX_NAME: usize = 255;
 const TIMEOUT_MS: u64 = 1500;
+const CACHE_SIZE: usize = 16;
+const CACHE_TTL_MS: u64 = 60_000;
 static QUERY: Spinlock<Option<Query>> = Spinlock::new(None);
+static DNS_CACHE: Spinlock<[Option<DnsCacheEntry>; CACHE_SIZE]> = Spinlock::new([None; CACHE_SIZE]);
+
+#[derive(Copy, Clone)]
+struct DnsCacheEntry {
+    host: [u8; 64],
+    host_len: usize,
+    ip: [u8; 4],
+    ticks: u64,
+}
 
 struct Query {
     server: [u8; 4],
@@ -48,24 +59,88 @@ fn encode(host: &str, out: &mut [u8; MAX_NAME]) -> Option<usize> {
 }
 
 fn random() -> Option<u32> {
-    if cpuid(0, 0).eax < 1 || cpuid(1, 0).ecx & (1 << 30) == 0 {
-        return None;
-    }
-    for _ in 0..10 {
-        let value: u32;
-        let success: u8;
-        unsafe {
-            core::arch::asm!("rdrand {value:e}", "setc {success}", value = out(reg) value,
-                success = out(reg_byte) success, options(nostack, nomem));
+    if cpuid(0, 0).eax >= 1 && cpuid(1, 0).ecx & (1 << 30) != 0 {
+        for _ in 0..10 {
+            let value: u32;
+            let success: u8;
+            unsafe {
+                core::arch::asm!("rdrand {value:e}", "setc {success}", value = out(reg) value,
+                    success = out(reg_byte) success, options(nostack, nomem));
+            }
+            if success != 0 {
+                return Some(value);
+            }
         }
-        if success != 0 {
-            return Some(value);
+    }
+    let mut bytes = [0u8; 4];
+    crate::crypto::fill_random(&mut bytes);
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn cache_lookup(host: &str) -> Option<[u8; 4]> {
+    let now = pit::get_ticks();
+    let cache = DNS_CACHE.lock();
+    for entry in cache.iter().flatten() {
+        if pit::ticks_to_millis(now.saturating_sub(entry.ticks)) < CACHE_TTL_MS {
+            if let Ok(name) = core::str::from_utf8(&entry.host[..entry.host_len]) {
+                if name.eq_ignore_ascii_case(host) {
+                    return Some(entry.ip);
+                }
+            }
         }
     }
     None
 }
 
+fn cache_store(host: &str, ip: [u8; 4]) {
+    if host.len() > 64 {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    buf[..host.len()].copy_from_slice(host.as_bytes());
+    let now = pit::get_ticks();
+    let new_entry = DnsCacheEntry {
+        host: buf,
+        host_len: host.len(),
+        ip,
+        ticks: now,
+    };
+    let mut cache = DNS_CACHE.lock();
+    for slot in cache.iter_mut() {
+        if let Some(existing) = slot {
+            if let Ok(n) = core::str::from_utf8(&existing.host[..existing.host_len]) {
+                if n.eq_ignore_ascii_case(host) {
+                    *slot = Some(new_entry);
+                    return;
+                }
+            }
+        } else {
+            *slot = Some(new_entry);
+            return;
+        }
+    }
+    cache[0] = Some(new_entry);
+}
+
+pub fn resolve_auto(host: &str) -> Result<[u8; 4], &'static str> {
+    if let Some(ip) = super::parse_ipv4(host) {
+        return Ok(ip);
+    }
+    if let Some(cached) = cache_lookup(host) {
+        return Ok(cached);
+    }
+    let cfg = *NET_CONFIG.lock();
+    let server = cfg
+        .dns
+        .or_else(|| if cfg.ip[..3] == [10, 0, 2] { Some([10, 0, 2, 3]) } else { None })
+        .unwrap_or([1, 1, 1, 1]);
+    resolve(host, server)
+}
+
 pub fn resolve(host: &str, server: [u8; 4]) -> Result<[u8; 4], &'static str> {
+    if let Some(cached) = cache_lookup(host) {
+        return Ok(cached);
+    }
     let mut name = [0; MAX_NAME];
     let len = encode(host, &mut name).ok_or("Invalid hostname or HTTP(S) address")?;
     let config = *NET_CONFIG.lock();
@@ -94,6 +169,9 @@ pub fn resolve(host: &str, server: [u8; 4]) -> Result<[u8; 4], &'static str> {
     drop(pending);
     let result = exchange(config, mac, server, port, id, &name[..len]);
     *QUERY.lock() = None;
+    if let Ok(ip) = result {
+        cache_store(host, ip);
+    }
     result
 }
 

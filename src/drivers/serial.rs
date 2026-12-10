@@ -5,17 +5,24 @@ use core::fmt;
 const COM1: u16 = 0x3F8;
 
 pub const CAPTURE_LIMIT: usize = 4096;
+pub const KMSG_CAPACITY: usize = 8192;
 
 struct Capture {
     cpu: Option<usize>,
     buffer: [u8; CAPTURE_LIMIT],
     length: usize,
+    kmsg: [u8; KMSG_CAPACITY],
+    kmsg_head: usize,
+    kmsg_total: usize,
 }
 
 static SERIAL_LOCK: Spinlock<Capture> = Spinlock::new(Capture {
     cpu: None,
     buffer: [0; CAPTURE_LIMIT],
     length: 0,
+    kmsg: [0; KMSG_CAPACITY],
+    kmsg_head: 0,
+    kmsg_total: 0,
 });
 
 pub(crate) fn capturing_here() -> bool {
@@ -51,6 +58,11 @@ impl Capture {
             return;
         }
         for &byte in bytes {
+            if byte != b'\r' {
+                self.kmsg[self.kmsg_head] = byte;
+                self.kmsg_head = (self.kmsg_head + 1) % KMSG_CAPACITY;
+                self.kmsg_total = self.kmsg_total.saturating_add(1);
+            }
             unsafe {
                 while (inb(COM1 + 5) & 0x20) == 0 {
                     core::hint::spin_loop();
@@ -70,6 +82,28 @@ impl Capture {
             }
         }
     }
+}
+
+pub fn kmsg_len() -> usize {
+    SERIAL_LOCK.lock().kmsg_total.min(KMSG_CAPACITY)
+}
+
+pub fn read_kmsg(offset: usize, out: &mut [u8]) -> usize {
+    let serial = SERIAL_LOCK.lock();
+    let avail = serial.kmsg_total.min(KMSG_CAPACITY);
+    if offset >= avail || out.is_empty() {
+        return 0;
+    }
+    let start = if serial.kmsg_total <= KMSG_CAPACITY {
+        0
+    } else {
+        serial.kmsg_head
+    };
+    let count = (avail - offset).min(out.len());
+    for i in 0..count {
+        out[i] = serial.kmsg[(start + offset + i) % KMSG_CAPACITY];
+    }
+    count
 }
 
 pub fn init() {

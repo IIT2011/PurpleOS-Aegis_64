@@ -95,35 +95,53 @@ enum StatusTone {
 #[derive(Clone, Copy)]
 struct SidebarPlace {
     label: &'static [u8],
-    path: &'static [u8],
+    suffix: Option<&'static [u8]>,
+    abs: Option<&'static [u8]>,
     protected: bool,
 }
 
-const PERSONAL_PLACES: [SidebarPlace; 5] = [
+const PERSONAL_PLACES: [SidebarPlace; 7] = [
     SidebarPlace {
         label: b"Home",
-        path: b"/Users/aegis",
+        suffix: Some(b""),
+        abs: None,
         protected: false,
     },
     SidebarPlace {
         label: b"Desktop",
-        path: b"/Users/aegis/Desktop",
+        suffix: Some(b"/Desktop"),
+        abs: None,
         protected: false,
     },
     SidebarPlace {
         label: b"Documents",
-        path: b"/Users/aegis/Documents",
+        suffix: Some(b"/Documents"),
+        abs: None,
         protected: false,
     },
     SidebarPlace {
         label: b"Apps",
-        path: b"/Users/aegis/Applications",
+        suffix: Some(b"/Applications"),
+        abs: None,
         protected: false,
     },
     SidebarPlace {
         label: b"Temp (/tmp)",
-        path: b"/tmp",
+        suffix: None,
+        abs: Some(b"/tmp"),
         protected: false,
+    },
+    SidebarPlace {
+        label: b"System",
+        suffix: None,
+        abs: Some(b"/System"),
+        protected: true,
+    },
+    SidebarPlace {
+        label: b"Kernel (/proc)",
+        suffix: None,
+        abs: Some(b"/proc"),
+        protected: true,
     },
 ];
 
@@ -135,6 +153,7 @@ pub struct AppState {
     pub is_maximized: bool,
 
     // Navigation & policy
+    pub home_dir: StackStr<MAX_PATH>,
     pub cwd: StackStr<MAX_PATH>,
     pub root_rw: bool,
     pub history: [StackStr<MAX_PATH>; 24],
@@ -197,9 +216,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(w: u32, h: u32) -> Self {
+        let home_dir = fs::active_home();
         let mut cwd = fs::get_initial_cwd();
         if cwd.as_bytes() == b"/" {
-            cwd = StackStr::from_bytes(b"/Users/aegis");
+            cwd = home_dir;
         }
         let root_rw = query_root_rw();
         let mut st = Self {
@@ -209,6 +229,7 @@ impl AppState {
             dirty: true,
             is_maximized: false,
 
+            home_dir,
             cwd,
             root_rw,
             history: [StackStr::new(); 24],
@@ -561,7 +582,7 @@ impl AppState {
             ModalKind::NewFolder => {
                 if !z.allows_dir_create() {
                     self.set_status(
-                        b"AegisDetect: Folders can only be created under /Users/aegis",
+                        b"AegisDetect: Folders can only be created under user home",
                         StatusTone::Warn,
                     );
                     return;
@@ -945,7 +966,8 @@ impl AppState {
             for (i, place) in PERSONAL_PLACES.iter().enumerate() {
                 let py = p_start + (i as i32) * 30;
                 if y >= py && y < py + 26 {
-                    self.navigate_to(place.path);
+                    let target = self.place_path(place);
+                    self.navigate_to(target.as_bytes());
                     return;
                 }
             }
@@ -1843,7 +1865,7 @@ impl AppState {
 
         // Bottom Volume & AegisDetect Status Card
         let card_y = bh - STATUSBAR_H - 50;
-        if card_y > p_start + 150 {
+        if card_y > p_start + (PERSONAL_PLACES.len() as i32) * 30 + 8 {
             fill_rounded_rect(
                 buf,
                 bw,
@@ -1903,8 +1925,20 @@ impl AppState {
         }
     }
 
+    fn place_path(&self, place: &SidebarPlace) -> StackStr<MAX_PATH> {
+        if let Some(abs) = place.abs {
+            return StackStr::from_bytes(abs);
+        }
+        let mut out = self.home_dir;
+        if let Some(suffix) = place.suffix {
+            let _ = out.push_str(suffix);
+        }
+        out
+    }
+
     fn draw_sidebar_item(&self, buf: &mut [u32], bw: i32, bh: i32, py: i32, place: &SidebarPlace) {
-        let active = self.cwd.as_bytes() == place.path;
+        let p = self.place_path(place);
+        let active = self.cwd.as_bytes() == p.as_bytes();
         if active {
             fill_rounded_rect_vgrad(
                 buf,

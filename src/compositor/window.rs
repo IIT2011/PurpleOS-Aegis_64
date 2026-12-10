@@ -9,7 +9,7 @@ use super::surface::{Rect, Surface};
 pub const MAX_WINDOWS: usize = 16;
 pub const TITLEBAR_HEIGHT: usize = 32;
 pub const BORDER_WIDTH: usize = 1;
-pub const SHADOW_MARGIN: usize = 12;
+pub const SHADOW_MARGIN: usize = 18;
 
 // Modern PurpleOS Dark Desktop Theme Palette
 pub const COLOR_TITLE_ACTIVE_TOP: u32 = 0xFF5D289D;
@@ -64,7 +64,7 @@ const CONTROLS: [(WindowHitArea, u32); 3] = [
     (WindowHitArea::MinimizeButton, COLOR_BTN_MIN),
 ];
 
-fn draw_control(target: &mut Surface, bounds: Rect, color: u32) {
+fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitArea, focused: bool) {
     const SAMPLES: i32 = 4;
     let radius = CONTROL_DIAMETER as i32 * SAMPLES;
     for y in 0..CONTROL_DIAMETER as i32 {
@@ -82,12 +82,38 @@ fn draw_control(target: &mut Surface, bounds: Rect, color: u32) {
                 }
             }
             if hits > 0 {
+                let c = if focused { color } else { super::blend::interpolate_color(color, 0xFF443B52, 2, 3) };
                 target.blend_pixel(
                     px as usize,
                     py as usize,
-                    scale_alpha(color, (hits * 255 / (SAMPLES * SAMPLES)) as u8),
+                    scale_alpha(c, (hits * 255 / (SAMPLES * SAMPLES)) as u8),
                 );
             }
+        }
+    }
+    if focused {
+        let cx = (bounds.x + 7).max(0) as usize;
+        let cy = (bounds.y + 7).max(0) as usize;
+        let glyph_col = 0xAA240B14u32;
+        match kind {
+            WindowHitArea::CloseButton => {
+                for d in -2i32..=2 {
+                    target.blend_pixel((cx as i32 + d) as usize, (cy as i32 + d) as usize, glyph_col);
+                    target.blend_pixel((cx as i32 + d) as usize, (cy as i32 - d) as usize, glyph_col);
+                }
+            }
+            WindowHitArea::MaximizeButton => {
+                for d in -2i32..=2 {
+                    target.blend_pixel((cx as i32 + d) as usize, cy, glyph_col);
+                    target.blend_pixel(cx, (cy as i32 + d) as usize, glyph_col);
+                }
+            }
+            WindowHitArea::MinimizeButton => {
+                for d in -2i32..=2 {
+                    target.blend_pixel((cx as i32 + d) as usize, cy, glyph_col);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -110,6 +136,11 @@ pub struct Window {
     /// Client draws its own titlebar and window controls.
     pub is_csd: bool,
     pub is_visible: bool,
+    pub anim_step: u8,
+    pub anim_dx: i32,
+    pub anim_dy: i32,
+    pub focus_pulse: u8,
+    pub minimizing: bool,
     pub workspace: super::workspaces::WorkspaceId,
     pub surface: Surface,
     pub(crate) owner: Option<u32>,
@@ -151,6 +182,11 @@ impl Window {
             is_glass: false,
             is_csd: false,
             is_visible: true,
+            anim_step: 0,
+            anim_dx: 0,
+            anim_dy: 24,
+            focus_pulse: 6,
+            minimizing: false,
             workspace: super::workspaces::WorkspaceId::MAIN,
             surface,
             owner: None,
@@ -347,25 +383,72 @@ impl Window {
         WindowHitArea::None
     }
 
+    /// Cubic-bezier ease-out curve (q8: 256 -> 0 over 8 frames).
+    #[inline]
+    fn ease_out_q8(step: u8) -> i32 {
+        const EASE_OUT_Q8: [i32; 9] = [256, 176, 114, 70, 38, 18, 7, 2, 0];
+        EASE_OUT_Q8[step.min(8) as usize]
+    }
+
+    /// Trigger a smooth geometry glide from `(from_x, from_y)` to `(self.x, self.y)`.
+    pub fn trigger_glide(&mut self, from_x: i32, from_y: i32) {
+        self.anim_dx = (from_x - self.x).clamp(-480, 480);
+        self.anim_dy = (from_y - self.y).clamp(-360, 360);
+        self.anim_step = 0;
+    }
+
+    /// Smoothly interpolate X offset using cubic-bezier ease-out.
+    #[inline]
+    pub fn anim_x_offset(&self) -> i32 {
+        (self.anim_dx * Self::ease_out_q8(self.anim_step)) / 256
+    }
+
+    /// Smoothly interpolate Y offset (ease-out on open/move, ease-in on minimize).
+    #[inline]
+    pub fn anim_y_offset(&self) -> i32 {
+        if self.minimizing {
+            let p = 256 - Self::ease_out_q8(self.anim_step);
+            (self.anim_dy * p) / 256
+        } else {
+            (self.anim_dy * Self::ease_out_q8(self.anim_step)) / 256
+        }
+    }
+
     /// Render window drop shadow, borders, titlebar, and control buttons
     pub fn render_decorations(&self, dst: &mut Surface) {
         if !self.is_visible || self.is_minimized || !dst.is_valid() {
             return;
         }
 
-        let tot = self.total_rect();
+        let dx = self.anim_x_offset();
+        let dy = self.anim_y_offset();
+        let mut tot = self.total_rect();
+        tot.x += dx;
+        tot.y += dy;
 
-        // 1. Soft Alpha Drop Shadow
+        // 1. Soft Alpha Drop Shadow (+ subtle Aero/Hyprland focus pulse halo)
         render_drop_shadow(dst, tot, SHADOW_MARGIN);
+        if self.is_focused && self.focus_pulse > 0 {
+            let glow = scale_alpha(crate::kernel::preferences::desktop_accent(), self.focus_pulse * 22);
+            let ring = Rect::new(tot.x - 1, tot.y - 1, tot.w + 2, tot.h + 2);
+            dst.fill_rect(Rect::new(ring.x, ring.y, ring.w, 1), glow);
+            dst.fill_rect(Rect::new(ring.x, ring.bottom() - 1, ring.w, 1), glow);
+            dst.fill_rect(Rect::new(ring.x, ring.y, 1, ring.h), glow);
+            dst.fill_rect(Rect::new(ring.right() - 1, ring.y, 1, ring.h), glow);
+        }
 
-        // 2. Window Frame Border
+        // 2. Refined Frosted Glass Border & Specular Rim
         let light = crate::kernel::preferences::desktop_light_theme();
         let minimal = crate::kernel::preferences::desktop_minimal_theme();
         let accent = crate::kernel::preferences::desktop_accent();
         let border_color = if self.is_focused {
-            accent
+            super::blend::interpolate_color(accent, 0xFFFFFFFF, 1, 4)
+        } else if light {
+            0xFFB8AFC8
+        } else if minimal {
+            0xFF38343F
         } else {
-            if light { 0xFFB8AFC8 } else if minimal { 0xFF38343F } else { COLOR_BORDER_INACTIVE }
+            0xFF423654
         };
         for edge in [
             Rect::new(tot.x, tot.y, tot.w, BORDER_WIDTH),
@@ -390,24 +473,24 @@ impl Window {
             return;
         }
 
-        // 3. Titlebar Gradient
+        // 3. Frosted Obsidian-Amethyst Titlebar with Specular Top Highlight & Win7 Aero Diagonal Sheen
         let title_rect = Rect::new(
-            self.x + BORDER_WIDTH as i32,
-            self.y + BORDER_WIDTH as i32,
+            self.x + dx + BORDER_WIDTH as i32,
+            self.y + dy + BORDER_WIDTH as i32,
             self.client_w,
             TITLEBAR_HEIGHT,
         );
 
         let tint = if light {
-            if self.is_focused { 0xDDEBE3F5 } else { 0xDDE3DDEB }
+            if self.is_focused { 0xE6EFE8F8 } else { 0xDCE3DDEB }
         } else if minimal {
-            if self.is_focused { 0xF1141119 } else { 0xE5101014 }
+            if self.is_focused { 0xF215121A } else { 0xE6101014 }
         } else if self.is_focused {
-            0xA83F2164
+            0xCF261B38
         } else {
-            0xA7272033
+            0xC41A1524
         };
-        frost_backdrop(dst, title_rect, 0);
+        frost_backdrop(dst, title_rect, 6);
         super::desktop::render_rounded_glass_rect(
             dst,
             title_rect.x,
@@ -416,8 +499,33 @@ impl Window {
             title_rect.h,
             0,
             tint,
-            border_color,
+            0x28FFFFFF,
         );
+        // Win7 Aero-inspired diagonal glass reflection band on focused titlebars
+        if self.is_focused && !minimal && title_rect.w > 120 {
+            let sheen_x0 = title_rect.x + (title_rect.w as i32) / 5;
+            for row in 0..title_rect.h as i32 {
+                let sx = sheen_x0 + row * 2;
+                let span = (title_rect.w as i32 / 6).min(120);
+                let py = title_rect.y + row;
+                if py >= 0 && py < dst.height as i32 {
+                    for ox in 0..span {
+                        let px = sx + ox;
+                        if px > title_rect.x && px < title_rect.right() - 1 && px >= 0 {
+                            let edge = (ox.min(span - 1 - ox)).min(10);
+                            let alpha = ((edge * 18) / 10) as u8;
+                            if alpha > 0 {
+                                dst.blend_pixel(px as usize, py as usize, (alpha as u32) << 24 | 0x00FF_FFFF);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Subtle 1px specular sheen across top of titlebar
+        if title_rect.w > 4 {
+            dst.fill_rect(Rect::new(title_rect.x + 1, title_rect.y, title_rect.w - 2, 1), 0x36FFFFFF);
+        }
 
         // 4. Titlebar Text
         let text_color = if self.is_focused {
@@ -442,8 +550,11 @@ impl Window {
             FontWeight::Bold,
         );
 
-        for (index, (_, color)) in CONTROLS.iter().enumerate() {
-            draw_control(dst, self.control_bounds(index), *color);
+        for (index, (kind, color)) in CONTROLS.iter().enumerate() {
+            let mut b = self.control_bounds(index);
+            b.x += dx;
+            b.y += dy;
+            draw_control(dst, b, *color, *kind, self.is_focused);
         }
     }
 
@@ -453,8 +564,8 @@ impl Window {
             return;
         }
 
-        let dst_x = self.x + BORDER_WIDTH as i32;
-        let dst_y = self.y + (self.titlebar_height() + BORDER_WIDTH) as i32;
+        let dst_x = self.x + self.anim_x_offset() + BORDER_WIDTH as i32;
+        let dst_y = self.y + self.anim_y_offset() + (self.titlebar_height() + BORDER_WIDTH) as i32;
         let src_rect = Rect::new(0, 0, self.client_w, self.client_h);
         let glass = self.is_glass;
         if glass {

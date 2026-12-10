@@ -35,14 +35,20 @@ else
     fi
 fi
 
-TERM_PUB="$(openssl pkey -in "$KEY_DIR/terminal_publisher.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
-FILES_PUB="$(openssl pkey -in "$KEY_DIR/purple_files_publisher.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
-SETTINGS_PUB="$(openssl pkey -in "$KEY_DIR/purple_settings_publisher.pem" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
+TERM_PUB="$(openssl pkey -in "$KEY_DIR/terminal_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+FILES_PUB="$(openssl pkey -in "$KEY_DIR/purple_files_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+SETTINGS_PUB="$(openssl pkey -in "$KEY_DIR/purple_settings_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 VLC_PUB="$(awk '$1 == "vlc" { print $2 }' build/applications/trust.policy)"
+if [[ -f "$KEY_DIR/vlc_publisher.pem" ]]; then
+    VLC_PUB="$(openssl pkey -in "$KEY_DIR/vlc_publisher.pem" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+fi
 
 cp "Apps Sources/Terminal/build/terminal.apapplication" "build/applications/terminal.apapplication"
 cp "Apps Sources/Purple Files/build/purple.files.apapplication" "build/applications/purple.files.apapplication"
 cp "Apps Sources/purple-settings/build/purple.settings.apapplication" "build/applications/purple.settings.apapplication"
+if [[ -f "Apps Sources/VLC/build/vlc.apapplication" ]]; then
+    cp "Apps Sources/VLC/build/vlc.apapplication" "build/applications/vlc.apapplication"
+fi
 
 cat > build/applications/trust.policy <<EOF
 APTRUST1
