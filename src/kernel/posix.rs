@@ -753,6 +753,7 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
             }
         }
         FdType::PipeWrite(id) => {
+            drop(oft);
             match crate::kernel::ipc::pipe_write(id, data) {
                 Ok(n) => Ok(n),
                 Err(e) if e == -EPIPE => {
@@ -763,7 +764,10 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
                 Err(e) => Err(e),
             }
         }
-        FdType::Socket(sid) => crate::net::socket::send(sid, data),
+        FdType::Socket(sid) => {
+            drop(oft);
+            crate::net::socket::send(sid, data)
+        }
         _ => Err(-EBADF),
     }
 }
@@ -1531,8 +1535,8 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                 let pid = t.id as i32;
                 let exit_code = t.exit_code;
                 let fd_indices = take_fd_indices(&mut t.fd_table);
-                crate::kernel::task::reclaim_task_memory_and_fds(t);
-                *t = crate::kernel::task::Task::empty();
+                crate::kernel::task::reclaim_task_at(&mut s, i);
+                s.tasks[i] = crate::kernel::task::Task::empty();
                 drop(s);
 
                 release_fd_indices(&fd_indices);
@@ -2195,6 +2199,7 @@ pub fn posix_nanosleep(req: &Timespec, _rem: Option<&mut Timespec>) -> Result<()
 #[derive(Copy, Clone)]
 struct FutexWaiter {
     active: bool,
+    cr3: u64,
     uaddr: u64,
     woken: bool,
 }
@@ -2202,6 +2207,7 @@ struct FutexWaiter {
 impl FutexWaiter {
     const EMPTY: Self = Self {
         active: false,
+        cr3: 0,
         uaddr: 0,
         woken: false,
     };
@@ -2215,36 +2221,44 @@ pub fn posix_futex(uaddr: u64, op: i32, val: u32) -> Result<i64, i64> {
     if uaddr == 0 || (uaddr & 3) != 0 {
         return Err(-EINVAL);
     }
+    let cr3 = crate::arch::x86_64::cpu::read_cr3();
     let cmd = op & 0x7F;
     match cmd {
         0 => {
             // FUTEX_WAIT
             let mut word = [0u8; 4];
-            crate::kernel::uaccess::copy_from_user(uaddr, &mut word)?;
-            if u32::from_le_bytes(word) != val {
-                return Err(-EAGAIN);
-            }
             let slot = {
                 let mut table = FUTEX_WAITERS.lock();
+                crate::kernel::uaccess::copy_from_user(uaddr, &mut word)?;
+                if u32::from_le_bytes(word) != val {
+                    return Err(-EAGAIN);
+                }
                 let idx = table
                     .iter()
                     .position(|w| !w.active)
                     .ok_or(-EAGAIN)?;
                 table[idx] = FutexWaiter {
                     active: true,
+                    cr3,
                     uaddr,
                     woken: false,
                 };
                 idx
             };
+            let mut did_wake = false;
             for _ in 0..500 {
                 if FUTEX_WAITERS.lock()[slot].woken {
+                    did_wake = true;
                     break;
                 }
                 crate::kernel::task::sleep(1);
             }
             FUTEX_WAITERS.lock()[slot] = FutexWaiter::EMPTY;
-            Ok(0)
+            if did_wake {
+                Ok(0)
+            } else {
+                Err(-110) // -ETIMEDOUT
+            }
         }
         1 => {
             // FUTEX_WAKE
@@ -2253,7 +2267,7 @@ pub fn posix_futex(uaddr: u64, op: i32, val: u32) -> Result<i64, i64> {
             let mut woken = 0u32;
             let mut table = FUTEX_WAITERS.lock();
             for entry in table.iter_mut() {
-                if entry.active && entry.uaddr == uaddr && !entry.woken {
+                if entry.active && entry.cr3 == cr3 && entry.uaddr == uaddr && !entry.woken {
                     entry.woken = true;
                     woken += 1;
                     if woken >= val {

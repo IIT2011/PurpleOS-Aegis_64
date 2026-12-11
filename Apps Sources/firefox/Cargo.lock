@@ -3,14 +3,24 @@
 version = 4
 
 [[package]]
-name = "adler"
-version = "1.0.2"
+name = "adler2"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f26201604c87b1e01bd3d98f8d5d9a8fcbb815e8cedb41ffccbeb4bf593a35fe"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "app_units"
-version = "0.7.3"
+version = "0.7.8"
+dependencies = [
+ "num-traits",
+ "serde",
+]
 
 [[package]]
 name = "app_units"
@@ -28,13 +38,22 @@ version = "1.1.0"
 
 [[package]]
 name = "base64"
-version = "0.21.3"
+version = "0.22.1"
+
+[[package]]
+name = "bincode"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bitflags"
-version = "2.6.0"
+version = "2.10.0"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -47,16 +66,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+name = "cfg-if"
+version = "1.0.0"
 
 [[package]]
-name = "cfg-if"
-version = "1.0.5"
+name = "core_detect"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "core_maths"
@@ -84,17 +101,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-channel"
-version = "0.5.13"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-utils"
-version = "0.8.20"
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -106,34 +112,11 @@ dependencies = [
 
 [[package]]
 name = "cssparser"
-version = "0.34.0"
+version = "0.38.0"
 dependencies = [
- "cssparser-macros",
  "dtoa-short",
  "itoa",
- "phf",
  "smallvec",
-]
-
-[[package]]
-name = "cssparser-macros"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13b588ba4ac1a99f7f2964d24b3d896ddc6bf847ee3855dbd4366f058cfcd331"
-dependencies = [
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "derive_more"
-version = "0.99.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6edb4b64a43d977b8e99788fe3a04d483834fba1215a7e02caa415b626497f7f"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -150,7 +133,7 @@ version = "0.2.4"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 2.0.106",
 ]
 
 [[package]]
@@ -170,41 +153,69 @@ dependencies = [
 
 [[package]]
 name = "encoding_rs"
-version = "0.8.35"
+version = "0.8.44"
 dependencies = [
  "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
 ]
 
 [[package]]
-name = "euclid"
-version = "0.22.14"
+name = "equivalent"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "euclid"
+version = "0.22.13"
 dependencies = [
  "num-traits",
  "serde",
 ]
 
 [[package]]
+name = "firefox"
+version = "0.2.0"
+dependencies = [
+ "app_units 0.7.8",
+ "base64",
+ "cssparser",
+ "encoding_rs",
+ "flate2",
+ "precomputed-hash",
+ "purple-gecko-shim",
+ "selectors",
+ "sha2",
+ "ttf-parser",
+ "unicode-bidi",
+ "url",
+ "webrender_api",
+ "xml-rs",
+]
+
+[[package]]
 name = "flate2"
-version = "1.0.30"
+version = "1.1.4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
 ]
 
 [[package]]
-name = "form_urlencoded"
-version = "1.2.1"
-dependencies = [
- "percent-encoding",
-]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
-name = "fxhash"
-version = "0.2.1"
+name = "form_urlencoded"
+version = "1.2.3"
 dependencies = [
- "byteorder",
+ "percent-encoding",
 ]
 
 [[package]]
@@ -218,18 +229,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.1"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash",
+]
+
+[[package]]
 name = "icu_collections"
-version = "1.5.0"
+version = "2.1.1"
 dependencies = [
  "displaydoc",
+ "potential_utf",
+ "utf16_iter",
+ "utf8_iter",
+ "utf_types",
  "yoke",
  "zerofrom",
  "zerovec",
 ]
 
 [[package]]
-name = "icu_locid"
-version = "1.5.0"
+name = "icu_locale_core"
+version = "2.1.1"
 dependencies = [
  "displaydoc",
  "litemap",
@@ -239,24 +263,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "icu_locid_transform"
-version = "1.5.0"
-dependencies = [
- "displaydoc",
- "icu_locid",
- "icu_locid_transform_data",
- "icu_provider",
- "tinystr",
- "zerovec",
-]
-
-[[package]]
-name = "icu_locid_transform_data"
-version = "1.5.0"
-
-[[package]]
 name = "icu_normalizer"
-version = "1.5.0"
+version = "2.1.1"
 dependencies = [
  "displaydoc",
  "icu_collections",
@@ -264,60 +272,46 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
- "utf16_iter",
- "utf8_iter",
- "write16",
+ "utf_types",
  "zerovec",
 ]
 
 [[package]]
 name = "icu_normalizer_data"
-version = "1.5.0"
+version = "2.1.1"
 
 [[package]]
 name = "icu_properties"
-version = "1.5.0"
+version = "2.1.2"
 dependencies = [
- "displaydoc",
  "icu_collections",
- "icu_locid_transform",
+ "icu_locale_core",
  "icu_properties_data",
  "icu_provider",
- "tinystr",
+ "zerotrie",
  "zerovec",
 ]
 
 [[package]]
 name = "icu_properties_data"
-version = "1.5.0"
+version = "2.1.2"
 
 [[package]]
 name = "icu_provider"
-version = "1.5.0"
+version = "2.1.1"
 dependencies = [
  "displaydoc",
- "icu_locid",
- "icu_provider_macros",
- "stable_deref_trait",
- "tinystr",
+ "icu_locale_core",
  "writeable",
  "yoke",
  "zerofrom",
+ "zerotrie",
  "zerovec",
 ]
 
 [[package]]
-name = "icu_provider_macros"
-version = "1.5.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "idna"
-version = "1.0.3"
+version = "1.1.0"
 dependencies = [
  "idna_adapter",
  "smallvec",
@@ -326,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "idna_adapter"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
@@ -352,27 +346,34 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "litemap"
-version = "0.7.3"
+version = "0.8.0"
 
 [[package]]
 name = "log"
-version = "0.4.20"
+version = "0.4.29"
 
 [[package]]
 name = "malloc_size_of_derive"
 version = "0.1.3"
 dependencies = [
  "proc-macro2",
- "syn 2.0.119",
- "synstructure",
+ "syn 2.0.106",
+ "synstructure 0.13.1",
 ]
 
 [[package]]
 name = "miniz_oxide"
-version = "0.7.1"
+version = "0.8.9"
 dependencies = [
- "adler",
+ "adler2",
+ "simd-adler32",
 ]
+
+[[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "new_debug_unreachable"
@@ -384,6 +385,12 @@ version = "0.2.19"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "once_cell"
+version = "1.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "peek-poke"
@@ -399,63 +406,21 @@ version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
- "synstructure",
- "unicode-xid",
+ "syn 2.0.106",
+ "synstructure 0.13.1",
 ]
 
 [[package]]
 name = "percent-encoding"
-version = "2.3.1"
+version = "2.3.2"
 
 [[package]]
-name = "phf"
-version = "0.11.3"
+name = "potential_utf"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
+checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
- "phf_macros",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_codegen"
-version = "0.11.2"
-dependencies = [
- "phf_generator",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
-dependencies = [
- "phf_shared",
- "rand",
-]
-
-[[package]]
-name = "phf_macros"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
-dependencies = [
- "phf_generator",
- "phf_shared",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
-dependencies = [
- "siphasher",
+ "zerovec",
 ]
 
 [[package]]
@@ -464,31 +429,9 @@ version = "0.1.1"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+version = "1.0.101"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "purple-gecko-browser"
-version = "0.2.0"
-dependencies = [
- "app_units 0.7.3",
- "base64",
- "cssparser",
- "encoding_rs",
- "flate2",
- "precomputed-hash",
- "purple-gecko-shim",
- "selectors",
- "sha2",
- "ttf-parser",
- "unicode-bidi",
- "url",
- "webrender_api",
- "xml-rs",
 ]
 
 [[package]]
@@ -505,19 +448,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
-dependencies = [
- "rand_core",
-]
+name = "rustc-hash"
+version = "2.1.1"
 
 [[package]]
-name = "rand_core"
-version = "0.6.4"
+name = "rustversion"
+version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "selectors"
@@ -525,13 +469,11 @@ version = "0.26.0"
 dependencies = [
  "bitflags",
  "cssparser",
- "derive_more",
- "fxhash",
+ "hashbrown",
  "log",
  "new_debug_unreachable",
- "phf",
- "phf_codegen",
  "precomputed-hash",
+ "rustc-hash",
  "servo_arc",
  "smallvec",
 ]
@@ -590,16 +532,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "siphasher"
-version = "1.0.5"
+name = "simd-adler32"
+version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+version = "1.15.2"
 
 [[package]]
 name = "stable_deref_trait"
@@ -607,9 +553,7 @@ version = "1.2.0"
 
 [[package]]
 name = "syn"
-version = "2.0.119"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
+version = "2.0.106"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -633,16 +577,23 @@ version = "0.13.1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 2.0.106",
 ]
 
 [[package]]
-name = "time"
-version = "0.1.45"
+name = "synstructure"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "tinystr"
-version = "0.7.6"
+version = "0.8.1"
 dependencies = [
  "displaydoc",
  "zerovec",
@@ -669,32 +620,37 @@ version = "0.3.15"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "unicode-xid"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+version = "1.0.12"
 
 [[package]]
 name = "url"
-version = "2.5.4"
+version = "2.5.9"
 dependencies = [
  "form_urlencoded",
  "idna",
  "percent-encoding",
+ "serde",
 ]
 
 [[package]]
 name = "utf16_iter"
-version = "1.0.5"
+version = "1.1.0"
+dependencies = [
+ "utf_types",
+]
 
 [[package]]
 name = "utf8_iter"
-version = "1.0.4"
+version = "1.1.0"
+dependencies = [
+ "utf_types",
+]
+
+[[package]]
+name = "utf_types"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "version_check"
@@ -706,35 +662,53 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "webrender_api"
 version = "0.62.0"
 dependencies = [
- "app_units 0.7.8",
+ "app_units 0.7.8 (registry+https://github.com/rust-lang/crates.io-index)",
+ "bincode",
  "bitflags",
- "byteorder",
- "crossbeam-channel",
  "euclid",
  "malloc_size_of_derive",
  "peek-poke",
+ "rustc-hash",
  "serde",
  "serde_bytes",
  "serde_derive",
- "time",
  "wr_malloc_size_of",
+ "zeitstempel",
 ]
 
 [[package]]
-name = "wr_malloc_size_of"
-version = "0.0.2"
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
 dependencies = [
- "app_units 0.7.8",
+ "winapi-i686-pc-windows-gnu",
+ "winapi-x86_64-pc-windows-gnu",
+]
+
+[[package]]
+name = "winapi-i686-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
+name = "winapi-x86_64-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+
+[[package]]
+name = "wr_malloc_size_of"
+version = "0.2.2"
+dependencies = [
+ "app_units 0.7.8 (registry+https://github.com/rust-lang/crates.io-index)",
  "euclid",
 ]
 
 [[package]]
-name = "write16"
-version = "1.0.0"
-
-[[package]]
 name = "writeable"
-version = "0.5.5"
+version = "0.6.2"
 
 [[package]]
 name = "xml-rs"
@@ -742,9 +716,10 @@ version = "0.8.4"
 
 [[package]]
 name = "yoke"
-version = "0.7.4"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3"
 dependencies = [
- "serde",
  "stable_deref_trait",
  "yoke-derive",
  "zerofrom",
@@ -752,34 +727,65 @@ dependencies = [
 
 [[package]]
 name = "yoke-derive"
-version = "0.7.4"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
- "synstructure",
+ "syn 3.0.10",
+ "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zeitstempel"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7082d20989e6410d2d1c304c8b73fb66aa2c8f68a169b94bf31d340e85b3a4f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "once_cell",
+ "winapi",
 ]
 
 [[package]]
 name = "zerofrom"
-version = "0.1.4"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272"
 dependencies = [
  "zerofrom-derive",
 ]
 
 [[package]]
 name = "zerofrom-derive"
-version = "0.1.3"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
- "synstructure",
+ "syn 3.0.10",
+ "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zerotrie"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
+dependencies = [
+ "displaydoc",
+ "yoke",
+ "zerofrom",
 ]
 
 [[package]]
 name = "zerovec"
-version = "0.10.4"
+version = "0.11.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40"
 dependencies = [
  "yoke",
  "zerofrom",
@@ -788,11 +794,13 @@ dependencies = [
 
 [[package]]
 name = "zerovec-derive"
-version = "0.10.3"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[patch.unused]]
@@ -800,8 +808,16 @@ name = "byteorder"
 version = "1.5.0"
 
 [[patch.unused]]
-name = "cfg-if"
-version = "1.0.4"
+name = "crossbeam-channel"
+version = "0.5.15"
+
+[[patch.unused]]
+name = "crossbeam-utils"
+version = "0.8.21"
+
+[[patch.unused]]
+name = "cssparser-macros"
+version = "0.7.1"
 
 [[patch.unused]]
 name = "derive_more"
@@ -809,11 +825,15 @@ version = "0.99.999"
 
 [[patch.unused]]
 name = "derive_more-impl"
-version = "1.0.0-beta.2"
+version = "2.0.1"
 
 [[patch.unused]]
-name = "euclid"
-version = "0.22.10"
+name = "icu_locale"
+version = "2.1.1"
+
+[[patch.unused]]
+name = "icu_locale_data"
+version = "2.1.1"
 
 [[patch.unused]]
 name = "lazy_static"
@@ -824,12 +844,20 @@ name = "memchr"
 version = "2.7.4"
 
 [[patch.unused]]
+name = "phf_codegen"
+version = "0.14.0"
+
+[[patch.unused]]
+name = "quote"
+version = "1.0.40"
+
+[[patch.unused]]
 name = "serde"
-version = "1.0.215"
+version = "1.0.228"
 
 [[patch.unused]]
 name = "serde_derive"
-version = "1.0.215"
+version = "1.0.228"
 
 [[patch.unused]]
 name = "svg_fmt"
@@ -837,4 +865,36 @@ version = "0.4.1"
 
 [[patch.unused]]
 name = "thin-vec"
-version = "0.2.12"
+version = "0.2.20"
+
+[[patch.unused]]
+name = "time"
+version = "0.1.45"
+
+[[patch.unused]]
+name = "write16"
+version = "1.0.0"
+
+[[patch.unused]]
+name = "yoke"
+version = "0.8.0"
+
+[[patch.unused]]
+name = "yoke-derive"
+version = "0.8.0"
+
+[[patch.unused]]
+name = "zerofrom"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "zerofrom-derive"
+version = "0.1.3"
+
+[[patch.unused]]
+name = "zerovec"
+version = "0.11.4"
+
+[[patch.unused]]
+name = "zerovec-derive"
+version = "0.11.1"

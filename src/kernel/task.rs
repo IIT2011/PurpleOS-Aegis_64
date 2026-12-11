@@ -312,34 +312,38 @@ pub fn init_ap(cpu_id: usize) {
     }
 }
 
-pub(crate) fn reclaim_task_memory_and_fds(task: &mut Task) {
-    let tid = task.id;
-    let stack_base = task.stack_base;
-    let stack_pages = if task.stack_pages > 0 {
-        task.stack_pages
+pub(crate) fn reclaim_task_at(s: &mut SchedState, idx: usize) {
+    let tid = s.tasks[idx].id;
+    let stack_base = s.tasks[idx].stack_base;
+    let stack_pages = if s.tasks[idx].stack_pages > 0 {
+        s.tasks[idx].stack_pages
     } else {
         TASK_STACK_PAGES
     };
-    let cr3 = task.cr3;
-    let owns_cr3 = task.owns_cr3;
-    let fd_indices = crate::kernel::posix::take_fd_indices(&mut task.fd_table);
-    task.stack_base = 0;
-    task.stack_pages = 0;
-    task.cr3 = 0;
-    task.owns_cr3 = false;
-    task.fs_base = 0;
-    task.clear_child_tid = 0;
+    let cr3 = s.tasks[idx].cr3;
+    let fd_indices = crate::kernel::posix::take_fd_indices(&mut s.tasks[idx].fd_table);
+    s.tasks[idx].stack_base = 0;
+    s.tasks[idx].stack_pages = 0;
+    s.tasks[idx].cr3 = 0;
+    s.tasks[idx].owns_cr3 = false;
+    s.tasks[idx].fs_base = 0;
+    s.tasks[idx].clear_child_tid = 0;
     if tid != 0 {
         crate::kernel::events::unsubscribe(tid);
         crate::kernel::purple_abi::release_fb_for_task(tid);
     }
-    crate::kernel::containers::unregister_task(task.cgroup_id);
+    crate::kernel::containers::unregister_task(s.tasks[idx].cgroup_id);
     crate::kernel::posix::release_fd_indices(&fd_indices);
     if stack_base != 0 {
         let _ = free_frames(stack_base as usize, stack_pages);
     }
-    if cr3 != 0 && owns_cr3 {
-        crate::mm::vmm::destroy_pml4(cr3 as *mut crate::mm::vmm::PageTable);
+    if cr3 != 0 {
+        let still_shared = s.tasks.iter().enumerate().any(|(j, other)| {
+            j != idx && !matches!(other.state, TaskState::Unused) && other.cr3 == cr3
+        });
+        if !still_shared {
+            crate::mm::vmm::destroy_pml4(cr3 as *mut crate::mm::vmm::PageTable);
+        }
     }
 }
 
@@ -362,7 +366,7 @@ pub(crate) fn alloc_task_slot(s: &mut SchedState) -> Option<usize> {
             if s.current.iter().any(|current| *current == Some(i)) {
                 continue;
             }
-            reclaim_task_memory_and_fds(&mut s.tasks[i]);
+            reclaim_task_at(s, i);
             s.tasks[i].state = TaskState::Unused;
             return Some(i);
         }
@@ -818,8 +822,8 @@ pub fn reap_native() {
         {
             continue;
         }
+        reclaim_task_at(&mut scheduler, index);
         let task = &mut scheduler.tasks[index];
-        reclaim_task_memory_and_fds(task);
         task.native = None;
         task.native_heap = alloc::vec::Vec::new();
         task.state = TaskState::Unused;

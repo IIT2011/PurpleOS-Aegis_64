@@ -10,6 +10,7 @@ target/
 /tmp/
 tmp/
 scratch/
+Apps Sources/*/out/
 *~
 *.swp
 __pycache__/
@@ -23,6 +24,7 @@ build/*.img
 # VLC source repository exception (per user directive)
 /vlc/
 vlc/
+/To be Ported Natively/
 /Reference/
 
 # Large raw disk images exceeding GitHub's 100 MB hard limit

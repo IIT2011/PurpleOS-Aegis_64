@@ -1,6 +1,6 @@
 # Purple OS / Aegis64 — ARM64 (AArch64) Porting Architecture
 
-**Status:** Architectural groundwork (`src/arch/aarch64/mod.rs`, `aarch64-aegis64.json`).  
+**Status:** Architectural groundwork (`src/arch/aarch64/mod.rs`, `aarch64-aegis64.json`). The target spec now declares `"os": "aegis64"` (previously `"none"`), matching `x86_64-aegis64.json` so `target_os = "aegis64"` cfg gates can be shared.
 **Boot Status:** **Not yet bootable / not yet QEMU-verified.** Only `x86_64` is boot-tested.
 
 ## Architecture Separation

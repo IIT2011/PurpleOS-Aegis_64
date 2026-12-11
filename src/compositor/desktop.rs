@@ -1332,8 +1332,20 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
             let border = if is_active { COLOR_NEON_VIOLET } else { 0x667C5AA8 };
             render_rounded_glass_rect(target, cx, cy, card_w, card_h, 12, fill, border);
             let label = win.title_str();
-            let short = if label.len() > 16 { &label[..16] } else { label };
-            text(target, cx + 10, cy + 16, short, COLOR_TEXT_PRIMARY, is_active);
+            target.draw_text_styled(
+                (cx + 10) as usize,
+                (cy + 16) as usize,
+                label,
+                COLOR_TEXT_PRIMARY,
+                0,
+                is_active,
+                (cx + card_w as i32 - 10) as usize,
+                if is_active {
+                    crate::drivers::font::FontWeight::Bold
+                } else {
+                    crate::drivers::font::FontWeight::Regular
+                },
+            );
             let sub = if win.is_minimized { "Minimized" } else if is_active { "Focused" } else { "Open" };
             text(target, cx + 10, cy + 42, sub, COLOR_TEXT_MUTED, false);
         }
