@@ -41,3 +41,15 @@ fn load() -> Result<Vec<u8>, &'static str> {
     }
     Ok(bytes)
 }
+
+pub fn bundle_len() -> Option<usize> {
+    AUTHENTICATED_BUNDLE.lock().as_ref().map(|b| b.len())
+}
+
+pub fn copy_bundle(out: &mut [u8]) -> Option<usize> {
+    let guard = AUTHENTICATED_BUNDLE.lock();
+    let bundle = guard.as_ref()?;
+    let n = out.len().min(bundle.len());
+    out[..n].copy_from_slice(&bundle[..n]);
+    Some(n)
+}

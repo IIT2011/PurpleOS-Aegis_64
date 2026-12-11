@@ -122,15 +122,25 @@ pub struct Surface {
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
+pub const MAX_SURFACE_DIM: usize = 4096;
+pub const MAX_SURFACE_BYTES: usize = 16 * 1024 * 1024;
+
 impl Surface {
     /// Allocate a new offscreen surface using coherent physical memory
     pub fn new(width: usize, height: usize) -> Option<Self> {
-        if width == 0 || height == 0 {
+        if width == 0
+            || height == 0
+            || width > MAX_SURFACE_DIM
+            || height > MAX_SURFACE_DIM
+        {
             return None;
         }
         let byte_size = width
-            .saturating_mul(height)
-            .saturating_mul(core::mem::size_of::<u32>());
+            .checked_mul(height)?
+            .checked_mul(core::mem::size_of::<u32>())?;
+        if byte_size > MAX_SURFACE_BYTES {
+            return None;
+        }
         let (ptr, _) = unsafe { alloc_coherent(byte_size)? };
 
         Some(Self {
@@ -184,7 +194,11 @@ impl Surface {
 
     #[inline(always)]
     pub fn is_valid(&self) -> bool {
-        !self.pixels.is_null() && self.width > 0 && self.height > 0
+        !self.pixels.is_null()
+            && self.width > 0
+            && self.height > 0
+            && self.stride >= self.width
+            && self.stride.checked_mul(self.height).is_some()
     }
 
     /// Clear entire surface with a solid color
@@ -192,10 +206,12 @@ impl Surface {
         if !self.is_valid() {
             return;
         }
-        let total_pixels = self.stride * self.height;
         unsafe {
-            for i in 0..total_pixels {
-                *self.pixels.add(i) = color;
+            for py in 0..self.height {
+                let row = self.pixels.add(py * self.stride);
+                for px in 0..self.width {
+                    *row.add(px) = color;
+                }
             }
         }
     }

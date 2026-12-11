@@ -60,6 +60,9 @@ pub const SYS_SYSTEM_TICKS: u64 = 0x1118;
 pub const SYS_MONITOR_SNAPSHOT: u64 = 0x1119;
 pub const SYS_TASK_CONTROL: u64 = 0x111a;
 pub const SYS_SLEEP_TICKS: u64 = 0x111b;
+pub const SYS_SPAWN_APP: u64 = 0x111c;
+pub const SYS_DNS_RESOLVE: u64 = 0x111d;
+pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
 const MAX_LAUNCHERS: usize = 32;
@@ -601,6 +604,14 @@ fn load_user_applications() {
 }
 
 pub fn launch(id: &str) -> Result<u32, &'static str> {
+    launch_with_parent(id, 0, None)
+}
+
+pub fn launch_with_parent(
+    id: &str,
+    parent_pid: u32,
+    stdio: Option<[i32; 3]>,
+) -> Result<u32, &'static str> {
     let path = application_path(id)?;
     let mut app_id = AppId {
         bytes: [0; MAX_ID],
@@ -699,7 +710,7 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
             slot.copy_from_slice(&field.to_le_bytes());
         }
         space.map_data(STARTUP_ADDRESS, PAGE, &record, PAGE_NO_EXECUTE)?;
-        space.install(
+        space.install_with_parent(
             app.bundle.name,
             task::TaskPriority::from_u32(app.bundle.priority),
             (app.image.entry, apexec::STACK_TOP - 16),
@@ -707,6 +718,8 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
                 capabilities: app.bundle.capabilities,
                 app_id,
             },
+            parent_pid,
+            stdio,
         )
     })();
     let Some(id) = committed else {
@@ -864,6 +877,9 @@ pub fn dispatch(
             task::sleep(a.clamp(1, 100));
             Ok(0)
         }
+        SYS_SPAWN_APP => spawn_app_sys(owner, a, b, c),
+        SYS_DNS_RESOLVE => dns_resolve_sys(a, b, c),
+        SYS_HTTPS_ROOTS => https_roots_sys(a, b),
         SYS_NOTIFICATION_SEND => notification_send(a, b, c),
         SYS_CLIPBOARD_PUSH => clipboard_push(a, b),
         SYS_CLIPBOARD_GET => clipboard_get(owner, a, b, c),
@@ -879,6 +895,69 @@ pub fn dispatch(
         _ => Err(-posix::EPERM),
     };
     result.unwrap_or_else(|error| error)
+}
+
+fn spawn_app_sys(owner: u32, id_ptr: u64, id_len: u64, stdio_ptr: u64) -> Result<i64, i64> {
+    if id_len == 0 || id_len > 128 {
+        return Err(-posix::EINVAL);
+    }
+    let mut raw = [0u8; 128];
+    let len = id_len as usize;
+    uaccess::copy_from_user(id_ptr, &mut raw[..len])?;
+    let mut id_str = core::str::from_utf8(&raw[..len]).map_err(|_| -posix::EINVAL)?;
+    if let Some(rest) = id_str.strip_prefix("/system/applications/") {
+        id_str = rest;
+    } else if let Some(rest) = id_str.strip_prefix("/apps/") {
+        id_str = rest;
+    }
+    if let Some(stripped) = id_str.strip_suffix(".apapplication") {
+        id_str = stripped;
+    }
+    let stdio = if stdio_ptr != 0 {
+        let mut buf = [0u8; 12];
+        uaccess::copy_from_user(stdio_ptr, &mut buf)?;
+        Some([
+            i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        ])
+    } else {
+        None
+    };
+    match launch_with_parent(id_str, owner, stdio) {
+        Ok(child_pid) => Ok(child_pid as i64),
+        Err("Application signer is not trusted") | Err("Invalid application ID") => Err(-posix::EACCES),
+        Err(_) => Err(-posix::ENOENT),
+    }
+}
+
+fn dns_resolve_sys(host_ptr: u64, host_len: u64, out_ip_ptr: u64) -> Result<i64, i64> {
+    if host_len == 0 || host_len > 253 {
+        return Err(-posix::EINVAL);
+    }
+    let mut raw = [0u8; 253];
+    let len = host_len as usize;
+    uaccess::copy_from_user(host_ptr, &mut raw[..len])?;
+    let host = core::str::from_utf8(&raw[..len]).map_err(|_| -posix::EINVAL)?;
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        [127, 0, 0, 1]
+    } else {
+        crate::net::dns::resolve_auto(host).map_err(|_| -posix::ENOENT)?
+    };
+    uaccess::copy_to_user(&ip, out_ip_ptr)?;
+    Ok(0)
+}
+
+fn https_roots_sys(buf_ptr: u64, buf_len: u64) -> Result<i64, i64> {
+    let total = crate::net::https_roots::bundle_len().ok_or(-posix::ENOENT)?;
+    if buf_ptr == 0 && buf_len == 0 {
+        return Ok(total as i64);
+    }
+    let cap = (buf_len as usize).min(total).min(1024 * 1024);
+    let mut tmp = alloc::vec![0u8; cap];
+    let copied = crate::net::https_roots::copy_bundle(&mut tmp).ok_or(-posix::ENOENT)?;
+    uaccess::copy_to_user(&tmp[..copied], buf_ptr)?;
+    Ok(copied as i64)
 }
 
 fn notification_send(title_ptr: u64, body_ptr: u64, level: u64) -> Result<i64, i64> {
@@ -1005,12 +1084,23 @@ fn map_memory(length: u64) -> Result<i64, i64> {
     }
     let length = length.next_multiple_of(PAGE);
     let mut scheduler = task::SCHED.lock();
-    let index = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
-    let task = &mut scheduler.tasks[index];
-    if task.native_heap.len() >= task::NATIVE_MAPPINGS {
+    let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
+    let target_cr3 = scheduler.tasks[cur_idx].cr3;
+    let owner_idx = scheduler
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+        })
+        .min_by_key(|(_, t)| t.id)
+        .map(|(i, _)| i)
+        .unwrap_or(cur_idx);
+    if scheduler.tasks[owner_idx].native_heap.len() >= task::NATIVE_MAPPINGS {
         return Err(-posix::ENOSPC);
     }
-    task.native_heap
+    scheduler.tasks[owner_idx]
+        .native_heap
         .try_reserve(1)
         .map_err(|_| -posix::ENOMEM)?;
     let limit = apexec::HEAP_BASE + apexec::HEAP_SIZE;
@@ -1020,9 +1110,13 @@ fn map_memory(length: u64) -> Result<i64, i64> {
         if end > limit {
             return Err(-posix::ENOMEM);
         }
-        let overlap = task
-            .native_heap
+        // Check across all tasks sharing this CR3 (including unreaped threads) so
+        // concurrent or exited threads never cause HEAP_BASE address reuse.
+        let overlap = scheduler
+            .tasks
             .iter()
+            .filter(|t| t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused))
+            .flat_map(|t| t.native_heap.iter())
             .filter(|&&(base, size)| address < base + size && base < end)
             .map(|&(base, size)| base + size)
             .max();
@@ -1032,29 +1126,34 @@ fn map_memory(length: u64) -> Result<i64, i64> {
         address = after;
     }
     apexec::map_private(
-        task.cr3 as *mut _,
+        target_cr3 as *mut _,
         address,
         length,
         &[],
         PAGE_WRITABLE | PAGE_NO_EXECUTE,
     )
     .ok_or(-posix::ENOMEM)?;
-    task.native_heap.push((address, length));
+    scheduler.tasks[owner_idx].native_heap.push((address, length));
     Ok(address as i64)
 }
 
 fn unmap_memory(address: u64) -> Result<i64, i64> {
     let mut scheduler = task::SCHED.lock();
-    let index = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
-    let task = &mut scheduler.tasks[index];
-    let index = task
-        .native_heap
-        .iter()
-        .position(|&(base, _)| base == address)
-        .ok_or(-posix::EINVAL)?;
-    let (_, length) = task.native_heap.swap_remove(index);
-    crate::mm::vmm::free_user_range(task.cr3 as *mut _, address, address + length);
-    Ok(0)
+    let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
+    let target_cr3 = scheduler.tasks[cur_idx].cr3;
+    for t in scheduler.tasks.iter_mut() {
+        if t.cr3 != target_cr3
+            || matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+        {
+            continue;
+        }
+        if let Some(pos) = t.native_heap.iter().position(|&(base, _)| base == address) {
+            let (_, length) = t.native_heap.swap_remove(pos);
+            crate::mm::vmm::free_user_range(target_cr3 as *mut _, address, address + length);
+            return Ok(0);
+        }
+    }
+    Err(-posix::EINVAL)
 }
 
 fn write_console(source: u64, length: u64) -> Result<i64, i64> {

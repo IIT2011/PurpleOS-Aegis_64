@@ -273,7 +273,7 @@ unsafe fn handoff(
     if !table.configuration.is_null() && table.configuration_count <= 1024 {
         let configuration = slice::from_raw_parts(table.configuration, table.configuration_count);
         if let Some(acpi) = configuration.iter().find(|item| item.guid == ACPI_2) {
-            if (0x1000..LIMIT - 20).contains(&acpi.address) {
+            if (0x1000..LIMIT - 36).contains(&acpi.address) {
                 info.config_table = acpi.address as u32;
                 info.flags |= boot::AEGIS_UEFI_ACPI_RSDP;
             }

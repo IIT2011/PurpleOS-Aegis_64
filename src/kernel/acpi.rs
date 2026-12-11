@@ -90,13 +90,17 @@ pub fn init(mbi: Option<&MultibootInfo>) -> Result<(), &'static str> {
         let mut count = 0;
         let mut lapic = 0xFEE00000;
 
-        // Search BIOS ROM area 0xE0000..0xFFFFF for "RSD PTR "
-        let (start, limit) = mbi
-            .filter(|info| info.flags & AEGIS_UEFI_ACPI_RSDP != 0)
-            .map_or((0xE0000, 0x100000), |info| {
-                let rsdp = info.config_table as usize;
+        // Search BIOS ROM area 0xE0000..0xFFFFF for "RSD PTR " unless UEFI provided a validated RSDP.
+        let (start, limit) = if let Some(info) = mbi.filter(|info| info.flags & AEGIS_UEFI_ACPI_RSDP != 0) {
+            let rsdp = info.config_table as usize;
+            if (0x1000..=0xFE00_0000 - 36).contains(&rsdp) {
                 (rsdp, rsdp + 16)
-            });
+            } else {
+                (0xE0000, 0x100000)
+            }
+        } else {
+            (0xE0000, 0x100000)
+        };
         let mut addr = start as *const u8;
         let end = limit as *const u8;
 
@@ -104,8 +108,15 @@ pub fn init(mbi: Option<&MultibootInfo>) -> Result<(), &'static str> {
             if core::slice::from_raw_parts(addr, 8) == b"RSD PTR " {
                 let rsdp_bytes = core::slice::from_raw_parts(addr, 20);
                 let sum: u8 = rsdp_bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-                if sum == 0 {
-                    let rsdp = &*(addr as *const RsdpDescriptor);
+                let rsdp = &*(addr as *const RsdpDescriptor);
+                let v2_ok = if rsdp.revision >= 2 {
+                    let rsdp_v2 = core::slice::from_raw_parts(addr, 36);
+                    let len = u32::from_le_bytes(rsdp_v2[20..24].try_into().unwrap()) as usize;
+                    len >= 36 && rsdp_v2.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+                } else {
+                    true
+                };
+                if sum == 0 && v2_ok {
                     let rsdt_phys =
                         core::ptr::read_unaligned(core::ptr::addr_of!(rsdp.rsdt_address)) as usize;
                     crate::drivers::serial::print("ACPI: RSDP at 0x");

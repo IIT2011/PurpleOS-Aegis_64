@@ -1,0 +1,22 @@
+# Test Results
+
+- **`sdk/purple_gecko_shim` Host Unit Tests (`cargo test --offline --target aarch64-linux-android`):** `4 passed; 0 failed` (`test_capabilities_honesty`, `test_widget_bounds_and_overflow`, `test_wx_policy`, `test_ffi_invalid_args`).
+- **Live UEFI OVMF QEMU (`native test` with `-device e1000`, `task-4173`):** `25/25` Subsystem checks passed (`skipped: 0`), including Check 6 (`Raw Layer-2 Network Device Telemetry & Stats... [PASSED]`) and `SYS_FUTEX` pointer validation.
+- **`purple.stdprobe.apapplication` (Live UEFI OVMF QEMU, `task-4451`):** Executed natively on Purple OS and printed `[PURPLE_STD_PROBE] std+thread+TLS+time(100ms)+fs+readdir+env+net+dns+proc+roots+stdio+app_units+cssparser+encoding_rs+euclid+bidi+url+selectors+webrender_api+etagere+plane_split+sha2+flate2+bincode+regex PASSED` over serial (visual capture at `screenshots/stdprobe_phase4.png`), verifying:
+  - `std::thread::spawn` (3 concurrent OS threads via `SYS_CLONE = 56`), `JoinHandle::join` (`SYS_FUTEX = 202`), `Mutex`, `Condvar`, and `Arc`
+  - Per-thread `IA32_FS_BASE` `thread_local!` (`SYS_ARCH_PRCTL = 158`) isolated across main and worker threads
+  - `std::time::{Instant, SystemTime}` (`SYS_CLOCK_GETTIME = 228`) and `std::thread::sleep` (`SYS_NANOSLEEP = 35`)
+  - `std::fs::{write, read_to_string, metadata, remove_file, read_dir}` on PurpleFS `/tmp` and `/`
+  - `std::env::{set_var, var, current_dir, temp_dir}` (`SYS_GETCWD = 79`)
+  - `std::net::{TcpListener, TcpStream, UdpSocket, ToSocketAddrs}` (`SYS_SOCKET = 41`, `SYS_BIND = 49`, `SYS_LISTEN = 50`, `SYS_ACCEPT = 43`, `SYS_CONNECT = 42`, `SYS_GETSOCKNAME = 51`, `SYS_DNS_RESOLVE = 0x111d`: multi-threaded `127.0.0.1` `PING-AEGIS64`/`PONG-AEGIS64` loopback roundtrip, `ECONNREFUSED` check, and `("localhost", 8080)` resolution)
+  - `std::process::{id, Command::output}` (`SYS_GETPID = 39`, `SYS_SPAWN_APP = 0x111c`, `SYS_PIPE2 = 293`, `SYS_WAIT4 = 61`: real child `.apapplication` spawn, stdout pipe capture `"CHILD_OK"`, and `ENOENT` on nonexistent app)
+  - `SYS_HTTPS_ROOTS` (`0x111e`): read AegisDetect-authenticated 113-cert CA bundle (`build/https-roots.pem`) from userspace
+  - `std::io::Stdout` (`println!`)
+  - Upstream `../firefox-135.0/` crates: `app_units v0.7.3`, `cssparser v0.34.0`, `encoding_rs v0.8.35`, `euclid v0.22.10`, `unicode-bidi v0.3.15`, `url v2.5.4`, `selectors v0.26.0`, `webrender_api v0.62.0` (`DisplayListBuilder::begin` -> `push_rect` -> `end` -> `BuiltDisplayListIter`), `etagere v0.2.13` (`AtlasAllocator`), `plane-split v0.18.0` (`BspSplitter`), `sha2 v0.10.8` (`Sha256` digest over `SYS_HTTPS_ROOTS`), `flate2 v1.0.30` (Pure-Rust `miniz_oxide` gzip roundtrip), `bincode v1.3.3`, and `regex v1.9.4`.
+- **Live UEFI OVMF QEMU (`posix test`, `task-4173`):** `12/12` core + `15/15` extended checks `[PASSED]` (`fork` and `execve` currently return `ENOSYS`).
+- **`purple.gecko.apapplication` (Live UEFI OVMF QEMU, `task-4861`):** Executed on `x86_64-aegis64` `std` with `-device e1000` + DHCP (`10.0.2.15`) against live HTTP/gzip/XML server (`10.0.2.2:18086`):
+  - `GET /` (`NS_OK 200 (561B+gz)`): verified `selectors` CSS specificity (`#hero` > `.accent` > `p`), captured at `screenshots/gecko_v3_home.png`.
+  - `[F] aegis\n` form submission -> `GET /search?q=aegis` (`NS_OK 200 (266B)`), captured at `screenshots/gecko_v3_search.png`.
+  - `GET /feed.xml` (`NS_OK 200 (370B)`, `nodes=3 links=1`): verified `xml-rs 0.8.4` XML parsing and kernel `map_memory()` thread-heap fix, captured at `screenshots/gecko_v3_xml.png`.
+  - Pure-Rust TLS 1.3 (`src/tls13.rs`): in `task-4896` reached TCP accept on OpenSSL 3.6.5 (`127.0.0.1:18443`) before closing during handshake (`UNEXPECTED_EOF_WHILE_READING`); end-to-end `https://` page loading remains **UNVERIFIED**.
+- **Firefox / Web Platform Tests / SpiderMonkey Tests:** **NOT RUN / BLOCKED** (Gates D/E incomplete).

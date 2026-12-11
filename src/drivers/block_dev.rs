@@ -177,16 +177,18 @@ pub fn find_by_canonical_path(path: &str) -> Option<usize> {
 
     let reg = REGISTRY.lock();
     for i in 0..reg.count {
-        let len = reg.canonical_lens[i];
-        if let Ok(canon) = core::str::from_utf8(&reg.canonical_paths[i][..len]) {
-            let canon_norm = canon.trim_start_matches('/');
-            if canon == clean || canon_norm == norm {
-                return Some(i);
+        if reg.devices[i].is_some() {
+            let len = reg.canonical_lens[i];
+            if let Ok(canon) = core::str::from_utf8(&reg.canonical_paths[i][..len]) {
+                let canon_norm = canon.trim_start_matches('/');
+                if canon == clean || canon_norm == norm {
+                    return Some(i);
+                }
             }
-        }
-        if let Some(ref d) = reg.devices[i] {
-            if d.name() == clean || d.name() == norm {
-                return Some(i);
+            if let Some(ref d) = reg.devices[i] {
+                if d.name() == clean || d.name() == norm {
+                    return Some(i);
+                }
             }
         }
     }
@@ -392,5 +394,48 @@ pub fn for_each_dev<F: FnMut(usize, &'static str, &dyn BlockDevice)>(mut f: F) {
             };
             f(i, canon, *d);
         }
+    }
+}
+
+/// Hot-unplug cleanup: detaches a block device by name or canonical path and
+/// invalidates all cached sectors associated with its slot.
+pub fn unregister_by_name(name: &str) -> bool {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let norm = clean.trim_start_matches('/');
+    let mut removed_idx = None;
+    {
+        let mut reg = REGISTRY.lock();
+        for i in 0..reg.count {
+            let matches_canon = {
+                let len = reg.canonical_lens[i];
+                core::str::from_utf8(&reg.canonical_paths[i][..len])
+                    .map(|c| c == clean || c.trim_start_matches('/') == norm)
+                    .unwrap_or(false)
+            };
+            let matches_name = reg.devices[i]
+                .as_ref()
+                .is_some_and(|d| d.name() == clean || d.name() == norm);
+            if reg.devices[i].is_some() && (matches_canon || matches_name) {
+                reg.devices[i] = None;
+                reg.canonical_lens[i] = 0;
+                reg.canonical_paths[i].fill(0);
+                removed_idx = Some(i);
+                break;
+            }
+        }
+    }
+    if let Some(dev_idx) = removed_idx {
+        let mut cache = BLOCK_CACHE.lock();
+        for slot in cache.slots.iter_mut() {
+            if slot.valid && slot.dev_idx == dev_idx {
+                slot.valid = false;
+            }
+        }
+        true
+    } else {
+        false
     }
 }

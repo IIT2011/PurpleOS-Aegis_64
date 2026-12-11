@@ -14,7 +14,7 @@ pub mod dns;
 pub mod eth;
 pub mod firewall;
 pub mod http;
-mod https_roots;
+pub mod https_roots;
 pub mod icmp;
 pub mod ipv4;
 pub mod socket;

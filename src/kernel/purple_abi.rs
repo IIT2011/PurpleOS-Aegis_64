@@ -103,6 +103,7 @@ pub const SYS_PURPLE_NET_RECV_RAW: u64 = 0x1062;
 pub const SYS_PURPLE_NET_GET_STATS: u64 = 0x1063;
 pub const SYS_PURPLE_NET_PING: u64 = 0x1064;
 pub const SYS_PURPLE_NET_SET_CONFIG: u64 = 0x1065;
+pub const SYS_PURPLE_NET_DNS_RESOLVE: u64 = 0x1066;
 
 // Category 7: Hardware Introspection, PurpleDetect & Device Telemetry (0x1070..0x107F)
 pub const SYS_PURPLE_DEVICE_COUNT: u64 = 0x1070;
@@ -1686,6 +1687,32 @@ pub fn dispatch_native_syscall(
             }
         }
 
+        SYS_PURPLE_NET_DNS_RESOLVE => {
+            let len = a2 as usize;
+            if a1 == 0 || a3 == 0 || len == 0 || len > 253 {
+                return -EINVAL;
+            }
+            let mut host_buf = [0u8; 253];
+            if let Err(e) = uaccess::copy_from_user(a1, &mut host_buf[..len]) {
+                return e;
+            }
+            let Ok(host) = core::str::from_utf8(&host_buf[..len]) else {
+                return -EINVAL;
+            };
+            let ip = if let Some(parsed) = crate::net::parse_ipv4(host) {
+                parsed
+            } else {
+                match crate::net::dns::resolve_auto(host) {
+                    Ok(ip) => ip,
+                    Err(_) => return -EIO,
+                }
+            };
+            if let Err(e) = uaccess::copy_to_user(&ip, a3) {
+                return e;
+            }
+            0
+        }
+
         /* =====================================================================
          * Category 7: Hardware Introspection, PurpleDetect & Device Telemetry
          * ===================================================================== */
@@ -2778,6 +2805,197 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     total += 1;
     serial::print("[NATIVE TEST 22/22] VMM Page-Table Ownership, Clone & Churn... ");
     if crate::mm::vmm::run_vmm_ownership_tests() {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 23: Graphics Bounds, Refresh Safety & Hardware Correctness
+    total += 1;
+    serial::print("[NATIVE TEST 23/23] Graphics Bounds, Refresh & Hardware Safety... ");
+    let mut g_hw_ok = true;
+    // Reject oversized / overflow surface allocations
+    if crate::compositor::surface::Surface::new(0, 100).is_some()
+        || crate::compositor::surface::Surface::new(16384, 16384).is_some()
+        || crate::compositor::surface::Surface::new(usize::MAX / 2, 4).is_some()
+    {
+        g_hw_ok = false;
+    }
+    // Dynamic refresh rate clamping
+    let orig_hz = crate::compositor::desktop::current_refresh_hz();
+    crate::compositor::desktop::set_refresh_hz(144);
+    if crate::compositor::desktop::current_refresh_hz() != 144 {
+        g_hw_ok = false;
+    }
+    crate::compositor::desktop::set_refresh_hz(0);
+    if crate::compositor::desktop::current_refresh_hz() != 30 {
+        g_hw_ok = false;
+    }
+    crate::compositor::desktop::set_refresh_hz(orig_hz);
+    // Reject non-existent PCI device power state & safe thermal query & hot-unplug miss
+    if crate::drivers::pci::set_power_state(255, 31, 7, 3).is_ok()
+        || crate::drivers::block_dev::unregister_by_name("/usb/nonexistent")
+    {
+        g_hw_ok = false;
+    }
+    let _ = crate::kernel::power::cpu_thermal_celsius();
+    if g_hw_ok {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 24: Motion Engine, Toast Suppression & io_ring Cross-PID DMA Guard
+    total += 1;
+    serial::print("[NATIVE TEST 24/25] Motion Engine, Toasts & io_ring Guard... ");
+    let mut m_ok = true;
+    let orig_tier = crate::compositor::motion::configured_tier();
+    crate::compositor::motion::set_quality_tier(crate::compositor::motion::QualityTier::Cinematic);
+    let mut tl = crate::compositor::motion::Timeline::settled(0);
+    tl.retarget(1000, 200, crate::compositor::motion::EaseCurve::EaseOutCubic);
+    let _ = tl.advance(100);
+    if tl.current <= 0 || tl.current >= 1000 {
+        m_ok = false;
+    }
+    tl.reverse();
+    if tl.to != 0 {
+        m_ok = false;
+    }
+    let mut sp = crate::compositor::motion::Spring::new(0, 220, 28);
+    sp.set_target(500);
+    let _ = sp.step(16);
+    if sp.value() <= 0 {
+        m_ok = false;
+    }
+    // Numerical easing curve & Minimal-tier verification
+    if crate::compositor::motion::EaseCurve::Linear.evaluate_permille(500) != 500
+        || crate::compositor::motion::EaseCurve::EaseOutCubic.evaluate_permille(500) != 875
+        || crate::compositor::motion::EaseCurve::EaseInOutCubic.evaluate_permille(500) != 500
+        || crate::compositor::motion::EaseCurve::EaseOutBack.evaluate_permille(1000) != 1000
+    {
+        m_ok = false;
+    }
+    tl.cancel();
+    if tl.active {
+        m_ok = false;
+    }
+    crate::compositor::motion::set_quality_tier(crate::compositor::motion::QualityTier::Minimal);
+    if crate::compositor::motion::blur_enabled() || crate::compositor::motion::duration_scale_pct() != 0 {
+        m_ok = false;
+    }
+    crate::compositor::motion::set_quality_tier(orig_tier);
+    if let (Ok(ring_id), Ok((buf_idx, _)), Ok((own_buf, _))) = (
+        crate::kernel::io_ring::setup(101),
+        crate::kernel::io_ring::register_dma_buf(1, 202),
+        crate::kernel::io_ring::register_dma_buf(1, 101),
+    ) {
+        let sqe_cross = crate::kernel::io_ring::IoSqe {
+            opcode: 1,
+            flags: 0,
+            fd: 0,
+            offset: 0,
+            addr: buf_idx as u64,
+            len: 16,
+            user_data: 77,
+        };
+        let sqe_bad_fd = crate::kernel::io_ring::IoSqe {
+            opcode: 1,
+            flags: 0,
+            fd: -1,
+            offset: 0,
+            addr: own_buf as u64,
+            len: 16,
+            user_data: 78,
+        };
+        let sqe_oob_len = crate::kernel::io_ring::IoSqe {
+            opcode: 2,
+            flags: 0,
+            fd: 1,
+            offset: 0,
+            addr: own_buf as u64,
+            len: 8192,
+            user_data: 79,
+        };
+        if crate::kernel::io_ring::push_sqe(ring_id, sqe_cross).is_err()
+            || crate::kernel::io_ring::push_sqe(ring_id, sqe_bad_fd).is_err()
+            || crate::kernel::io_ring::push_sqe(ring_id, sqe_oob_len).is_err()
+            || crate::kernel::io_ring::submit_and_process(ring_id, 3) != Ok(3)
+            || crate::kernel::io_ring::pop_cqe(ring_id).map(|c| c.res) != Some(-14)
+            || crate::kernel::io_ring::pop_cqe(ring_id).map(|c| c.res) != Some(-9)
+            || crate::kernel::io_ring::pop_cqe(ring_id).map(|c| c.res) != Some(-14)
+            || crate::kernel::io_ring::unregister_dma_buf(buf_idx, 101).is_ok()
+            || crate::kernel::io_ring::unregister_dma_buf(buf_idx, 202).is_err()
+            || crate::kernel::io_ring::unregister_dma_buf(own_buf, 101).is_err()
+            || crate::kernel::io_ring::destroy_ring(ring_id, 202).is_ok()
+            || crate::kernel::io_ring::destroy_ring(ring_id, 101).is_err()
+        {
+            m_ok = false;
+        }
+    }
+    if m_ok {
+        serial::println("[PASSED]");
+        passed += 1;
+    } else {
+        serial::println("[FAILED]");
+    }
+
+    // Test 25: Gaming Mode, Controller Deadzone & Transactional Updater
+    total += 1;
+    serial::print("[NATIVE TEST 25/25] Gaming Mode, Controllers & Updater... ");
+    let mut g2_ok = true;
+    let (_, before_policy) = crate::kernel::topology_sched::snapshot();
+    let before_active = crate::kernel::gaming::is_active();
+    crate::kernel::gaming::set_enabled(true);
+    if !crate::kernel::gaming::is_active() {
+        g2_ok = false;
+    }
+    // Toast overlay must be suppressed while Gaming Mode is active
+    if crate::kernel::desktop_services::latest_toast(u64::MAX / 2).is_some() {
+        g2_ok = false;
+    }
+    crate::kernel::gaming::set_enabled(before_active);
+    let (_, after_policy) = crate::kernel::topology_sched::snapshot();
+    if !before_active && after_policy != before_policy {
+        g2_ok = false;
+    }
+    if let Some(cidx) = crate::kernel::gaming::register_controller(0x045e, 0x02ea, 2048) {
+        let _ = crate::kernel::gaming::update_controller(cidx, 1000, -5000, 0, 0, 0x5);
+        if let Some(st) = crate::kernel::gaming::get_controller(cidx) {
+            if st.left_x != 0 || st.left_y != -5000 || st.buttons != 0x5 {
+                g2_ok = false;
+            }
+        } else {
+            g2_ok = false;
+        }
+        let _ = crate::kernel::gaming::unregister_controller(cidx);
+    }
+    if !crate::kernel::gaming::set_game_profile("purple-arena", 144, true) {
+        g2_ok = false;
+    }
+    let payload = b"purple-os-kernel-patch-v2";
+    let digest = crate::crypto::sha256::hash(payload);
+    let mut bad_digest = digest;
+    bad_digest[0] ^= 0xff;
+    if crate::kernel::updater::stage_and_verify("2.0.1", payload, &bad_digest).is_ok()
+        || crate::kernel::updater::stage_and_verify_signed("2.0.1", payload, &[0u8; 256]).is_ok()
+        || crate::kernel::updater::stage_and_verify("2.0.1", payload, &digest).is_err()
+        || crate::kernel::updater::commit().is_err()
+        || crate::kernel::updater::status().state != crate::kernel::updater::UpdateState::Committed
+        || crate::kernel::updater::rollback().is_err()
+        || crate::kernel::updater::status().state != crate::kernel::updater::UpdateState::RolledBack
+    {
+        g2_ok = false;
+    }
+    let _ = crate::kernel::updater::recovery_check();
+    // Verify SYS_FUTEX invalid/unaligned pointer rejection
+    if crate::kernel::posix::posix_futex(0, 0, 0).is_ok()
+        || crate::kernel::posix::posix_futex(3, 1, 1).is_ok()
+    {
+        g2_ok = false;
+    }
+    if g2_ok {
         serial::println("[PASSED]");
         passed += 1;
     } else {

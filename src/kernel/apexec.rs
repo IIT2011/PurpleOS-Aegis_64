@@ -203,10 +203,31 @@ impl AddressSpace {
         point: (u64, u64),
         context: crate::kernel::task::NativeContext,
     ) -> Option<u32> {
+        self.install_with_parent(name, priority, point, context, 0, None)
+    }
+
+    pub fn install_with_parent(
+        self,
+        name: &str,
+        priority: crate::kernel::task::TaskPriority,
+        point: (u64, u64),
+        context: crate::kernel::task::NativeContext,
+        parent_pid: u32,
+        stdio: Option<[i32; 3]>,
+    ) -> Option<u32> {
         let stack = crate::mm::pmm::alloc_frames(crate::kernel::task::TASK_STACK_PAGES)?;
         let pml4 = self.0;
         core::mem::forget(self);
-        crate::kernel::task::install_user_task(name, priority, pml4, stack, point, Some(context))
+        crate::kernel::task::install_user_task_with_parent(
+            name,
+            priority,
+            pml4,
+            stack,
+            point,
+            Some(context),
+            parent_pid,
+            stdio,
+        )
     }
 }
 
