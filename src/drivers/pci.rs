@@ -260,13 +260,17 @@ pub fn set_power_state(bus: u8, slot: u8, func: u8, d_state: u8) -> Result<(), &
     if d_state > 3 || d_state == 1 || d_state == 2 {
         return Err("Unsupported PCI power state (use D0=0 or D3hot=3)");
     }
+    let id_dword = read_config_u32(bus, slot, func, 0x00);
+    if (id_dword & 0xFFFF) == 0xFFFF {
+        return Err("PCI device not present");
+    }
     let status = (read_config_u32(bus, slot, func, 0x04) >> 16) as u16;
     if (status & (1 << 4)) == 0 {
         return Err("PCI device does not expose Capabilities List");
     }
     let mut cap_ptr = (read_config_u32(bus, slot, func, 0x34) & 0xFC) as u8;
     for _ in 0..48 {
-        if cap_ptr < 0x40 {
+        if cap_ptr < 0x40 || cap_ptr > 0xF8 {
             break;
         }
         let cap_dword = read_config_u32(bus, slot, func, cap_ptr);
@@ -276,9 +280,18 @@ pub fn set_power_state(bus: u8, slot: u8, func: u8, d_state: u8) -> Result<(), &
             let pmcsr = read_config_u32(bus, slot, func, pmcsr_off);
             let next = (pmcsr & !0x0003) | u32::from(d_state & 0x03);
             write_config_u32(bus, slot, func, pmcsr_off, next);
+            let readback = (read_config_u32(bus, slot, func, pmcsr_off) & 0x03) as u8;
+            if readback != (d_state & 0x03) {
+                write_config_u32(bus, slot, func, pmcsr_off, pmcsr);
+                return Err("PCI device failed power-state transition");
+            }
             return Ok(());
         }
-        cap_ptr = ((cap_dword >> 8) & 0xFC) as u8;
+        let next_ptr = ((cap_dword >> 8) & 0xFC) as u8;
+        if next_ptr == cap_ptr {
+            break;
+        }
+        cap_ptr = next_ptr;
     }
     Err("PCI Power Management capability not found")
 }

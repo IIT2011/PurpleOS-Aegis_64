@@ -202,6 +202,8 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
                 compositor.panel = Panel::Closed;
             }
             compositor.cycle_window_focus(reverse);
+            compositor.alt_tab_until = crate::drivers::pit::get_ticks().saturating_add(150);
+            compositor.mark_scene_dirty();
             return true;
         }
         Some(crate::kernel::desktop_services::DesktopAction::Launcher)
@@ -404,9 +406,15 @@ pub fn poll(owner: u32, handle: u64, destination: u64) -> Result<i64, i64> {
 }
 
 pub fn present(owner: u32, handle: u64, source: u64, length: u64) -> Result<i64, i64> {
+    if !task::native_alive(owner) {
+        return Err(-posix::ESRCH);
+    }
     let mut engine = super::COMPOSITOR.lock();
     let window = owned_window(&mut engine, owner, handle)?;
     let surface = &mut window.surface;
+    if !surface.is_valid() || surface.stride != surface.width {
+        return Err(-posix::EFAULT);
+    }
     // Frames are tightly packed. Opaque windows use XRGB8888; glass windows use ARGB8888.
     let count = surface
         .width
@@ -416,6 +424,7 @@ pub fn present(owner: u32, handle: u64, source: u64, length: u64) -> Result<i64,
     if length != count as u64 {
         return Err(-posix::EINVAL);
     }
+    uaccess::validate_user_range(source, count, false)?;
     let destination =
         unsafe { core::slice::from_raw_parts_mut(surface.pixels.cast::<u8>(), count) };
     uaccess::copy_from_user(source, destination)?;

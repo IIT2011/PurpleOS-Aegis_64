@@ -16,6 +16,7 @@ pub mod cursor;
 pub mod desktop;
 pub mod icons;
 pub mod lock_screen;
+pub mod motion;
 pub mod pipeline;
 pub mod surface;
 pub mod wallpaper;
@@ -94,6 +95,7 @@ pub struct CompositorEngine {
     dock_bounce: [u8; desktop::DOCK_CAPACITY],
     panel_anim_step: u8,
     last_titlebar_click: (usize, u64),
+    pub(crate) alt_tab_until: u64,
 }
 
 unsafe impl Send for CompositorEngine {}
@@ -145,6 +147,7 @@ impl CompositorEngine {
             dock_bounce: [0; desktop::DOCK_CAPACITY],
             panel_anim_step: 8,
             last_titlebar_click: (0, 0),
+            alt_tab_until: 0,
         }
     }
 
@@ -428,6 +431,10 @@ impl CompositorEngine {
             if self.resize_gesture.is_some_and(|g| g.id == id) {
                 self.resize_gesture = None;
             }
+            if self.client_dirty_window == Some(id) {
+                self.client_dirty_window = None;
+            }
+            self.scene_dirty = true;
             if self.running {
                 self.render_frame();
             }
@@ -1158,6 +1165,7 @@ impl CompositorEngine {
         if !self.running {
             return;
         }
+        self.reap_client_windows();
 
         let preference_generation = crate::kernel::preferences::generation();
         if preference_generation != self.preference_generation {
@@ -1165,7 +1173,8 @@ impl CompositorEngine {
             self.scene_dirty = true;
         }
 
-        let tick = self.animation_tick();
+        let refresh_hz = desktop::current_refresh_hz();
+        let tick = self.animation_tick_with_hz(refresh_hz);
         let prev_tick = self.rendered_tick;
         let elapsed = tick
             .saturating_sub(prev_tick)
@@ -1213,8 +1222,8 @@ impl CompositorEngine {
         let panel_hover_changed = cursor_moved
             && (panel_area.contains(self.cursor.x, self.cursor.y)
                 || panel_area.contains(self.last_cursor.0, self.last_cursor.1));
-        let blink_changed =
-            (tick / (desktop::ANIMATION_HZ / 2)) != (prev_tick / (desktop::ANIMATION_HZ / 2));
+        let half_hz = (refresh_hz / 2).max(1);
+        let blink_changed = (tick / half_hz) != (prev_tick / half_hz);
         let mut window_animating = false;
         let mut restore_focus = false;
         for win in self.windows.iter_mut().flatten() {
@@ -1267,9 +1276,14 @@ impl CompositorEngine {
             || self.panel.is_power()
             || self.painted_panel.is_power();
 
+        let now_pit = crate::drivers::pit::get_ticks();
+        let _dt_ms = motion::begin_frame_dt_ms(now_pit);
+        let alt_tab_active = self.alt_tab_until > now_pit;
+        let toast_active = !crate::kernel::desktop_lock::is_locked()
+            && crate::kernel::desktop_services::latest_toast(now_pit).is_some();
         let lock_animating =
             crate::kernel::desktop_lock::is_locked() && lock_screen::needs_animation_frame();
-        let force_scene = force_scene || lock_animating;
+        let force_scene = force_scene || lock_animating || alt_tab_active || toast_active;
 
         if !force_scene && !cursor_moved && !dock_changed && !blink_changed {
             return;
@@ -1470,6 +1484,19 @@ impl CompositorEngine {
             if crate::kernel::desktop_lock::is_locked() {
                 lock_screen::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
                 self.cursor.draw(&mut self.back_buffer);
+            } else {
+                let now_pit = crate::drivers::pit::get_ticks();
+                if self.alt_tab_until > now_pit {
+                    desktop::render_alt_tab_strip(
+                        &mut self.back_buffer,
+                        &self.windows,
+                        self.focused_window_id,
+                    );
+                }
+                desktop::render_toast_overlay(&mut self.back_buffer, now_pit);
+                if self.alt_tab_until > now_pit || crate::kernel::desktop_services::latest_toast(now_pit).is_some() {
+                    self.cursor.draw(&mut self.back_buffer);
+                }
             }
             self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
         }
@@ -1478,9 +1505,14 @@ impl CompositorEngine {
         self.painted_panel = self.panel;
     }
 
-    fn animation_tick(&self) -> u64 {
+    fn animation_tick_with_hz(&self, hz: u64) -> u64 {
         let elapsed = crate::drivers::pit::get_ticks().wrapping_sub(self.animation_start);
-        crate::drivers::pit::ticks_to_millis(elapsed).saturating_mul(desktop::ANIMATION_HZ) / 1_000
+        crate::drivers::pit::ticks_to_millis(elapsed).saturating_mul(hz.clamp(30, 240)) / 1_000
+    }
+
+    #[allow(dead_code)]
+    fn animation_tick(&self) -> u64 {
+        self.animation_tick_with_hz(desktop::current_refresh_hz())
     }
 
     /// Copy damaged rectangles from the back buffer to the linear framebuffer.
@@ -1489,7 +1521,14 @@ impl CompositorEngine {
             return;
         }
 
+        if regions.iter().any(|r| r.w >= self.width / 2 || r.h >= self.height / 2) {
+            crate::drivers::video::wait_for_vblank_bounded();
+        }
+
         let copy = |fb: *mut u32, width: usize, height: usize, pitch: usize| {
+            if width == 0 || height == 0 || pitch < width || pitch.checked_mul(height).is_none() {
+                return;
+            }
             let screen = Rect::new(
                 0,
                 0,

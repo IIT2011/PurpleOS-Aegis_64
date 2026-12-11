@@ -688,8 +688,14 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
                 Err(_) => Err(-ENOENT),
             }
         }
-        FdType::PipeRead(id) => crate::kernel::ipc::pipe_read(id, buf),
-        FdType::Socket(sid) => crate::net::socket::recv(sid, buf),
+        FdType::PipeRead(id) => {
+            drop(oft);
+            crate::kernel::ipc::pipe_read(id, buf)
+        }
+        FdType::Socket(sid) => {
+            drop(oft);
+            crate::net::socket::recv(sid, buf)
+        }
         _ => Err(-EBADF),
     }
 }
@@ -938,6 +944,17 @@ pub(crate) fn take_fd_indices(
     out
 }
 
+pub(crate) fn retain_fd_table_refs(fd_table: &mut [FileDescriptor; MAX_FD_PER_TASK]) {
+    let mut oft = OPEN_FILE_TABLE.lock();
+    for slot in fd_table.iter_mut() {
+        if let Some(desc_idx) = slot.desc_idx {
+            if desc_idx >= 3 && desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
+                oft[desc_idx].ref_count = oft[desc_idx].ref_count.saturating_add(1);
+            }
+        }
+    }
+}
+
 pub(crate) fn release_fd_indices(indices: &[Option<usize>; MAX_FD_PER_TASK]) {
     let mut oft = OPEN_FILE_TABLE.lock();
     for slot in indices.iter().flatten() {
@@ -1124,6 +1141,69 @@ pub fn posix_connect(fd: usize, addr: &[u8]) -> Result<(), i64> {
     let ip = [addr[4], addr[5], addr[6], addr[7]];
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::connect(sid, ip, port)
+}
+
+pub fn posix_listen(fd: usize, backlog: i32) -> Result<(), i64> {
+    let sid = socket_id_for_fd(fd)?;
+    crate::net::socket::listen(sid, backlog)
+}
+
+pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 8]), i64> {
+    let sid = socket_id_for_fd(fd)?;
+    let (child_sid, rip, rport) = crate::net::socket::accept(sid)?;
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let task = &mut s.tasks[cur_idx];
+    let Some(new_fd) = (0..MAX_FD_PER_TASK).find(|&i| task.fd_table[i].desc_idx.is_none()) else {
+        drop(s);
+        crate::net::socket::close(child_sid);
+        return Err(-EMFILE);
+    };
+    let mut oft = OPEN_FILE_TABLE.lock();
+    let Some(d_slot) = (3..MAX_OPEN_FILES).find(|&i| oft[i].ref_count == 0) else {
+        drop(oft);
+        drop(s);
+        crate::net::socket::close(child_sid);
+        return Err(-ENFILE);
+    };
+    oft[d_slot] = OpenFileDescription {
+        fd_type: FdType::Socket(child_sid),
+        path: [0; 128],
+        path_len: 0,
+        flags: O_RDWR,
+        offset: 0,
+        ref_count: 1,
+    };
+    task.fd_table[new_fd] = FileDescriptor {
+        desc_idx: Some(d_slot),
+        flags: 0,
+    };
+    let mut sa = [0u8; 8];
+    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+    sa[2..4].copy_from_slice(&rport.to_be_bytes());
+    sa[4..8].copy_from_slice(&rip);
+    Ok((new_fd, sa))
+}
+
+pub fn posix_getsockname(fd: usize) -> Result<[u8; 8], i64> {
+    let sid = socket_id_for_fd(fd)?;
+    let (ip, port) = crate::net::socket::local_addr(sid)?;
+    let mut sa = [0u8; 8];
+    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    Ok(sa)
+}
+
+pub fn posix_getpeername(fd: usize) -> Result<[u8; 8], i64> {
+    let sid = socket_id_for_fd(fd)?;
+    let (ip, port) = crate::net::socket::peer_addr(sid)?;
+    let mut sa = [0u8; 8];
+    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    Ok(sa)
 }
 
 pub fn posix_dup(oldfd: usize) -> Result<usize, i64> {
@@ -2080,7 +2160,7 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
 }
 
 pub fn posix_clock_gettime(clock_id: i32, tp: &mut Timespec) -> Result<(), i64> {
-    let ticks = crate::drivers::pit::get_ticks();
+    let ticks = crate::kernel::task::get_ticks();
     match clock_id {
         CLOCK_REALTIME => {
             let rtc = crate::drivers::rtc::get_time();
@@ -2110,6 +2190,81 @@ pub fn posix_nanosleep(req: &Timespec, _rem: Option<&mut Timespec>) -> Result<()
         crate::kernel::task::sleep(ticks);
     }
     Ok(())
+}
+
+#[derive(Copy, Clone)]
+struct FutexWaiter {
+    active: bool,
+    uaddr: u64,
+    woken: bool,
+}
+
+impl FutexWaiter {
+    const EMPTY: Self = Self {
+        active: false,
+        uaddr: 0,
+        woken: false,
+    };
+}
+
+const MAX_FUTEX_WAITERS: usize = 32;
+static FUTEX_WAITERS: crate::sync::Spinlock<[FutexWaiter; MAX_FUTEX_WAITERS]> =
+    crate::sync::Spinlock::new([FutexWaiter::EMPTY; MAX_FUTEX_WAITERS]);
+
+pub fn posix_futex(uaddr: u64, op: i32, val: u32) -> Result<i64, i64> {
+    if uaddr == 0 || (uaddr & 3) != 0 {
+        return Err(-EINVAL);
+    }
+    let cmd = op & 0x7F;
+    match cmd {
+        0 => {
+            // FUTEX_WAIT
+            let mut word = [0u8; 4];
+            crate::kernel::uaccess::copy_from_user(uaddr, &mut word)?;
+            if u32::from_le_bytes(word) != val {
+                return Err(-EAGAIN);
+            }
+            let slot = {
+                let mut table = FUTEX_WAITERS.lock();
+                let idx = table
+                    .iter()
+                    .position(|w| !w.active)
+                    .ok_or(-EAGAIN)?;
+                table[idx] = FutexWaiter {
+                    active: true,
+                    uaddr,
+                    woken: false,
+                };
+                idx
+            };
+            for _ in 0..500 {
+                if FUTEX_WAITERS.lock()[slot].woken {
+                    break;
+                }
+                crate::kernel::task::sleep(1);
+            }
+            FUTEX_WAITERS.lock()[slot] = FutexWaiter::EMPTY;
+            Ok(0)
+        }
+        1 => {
+            // FUTEX_WAKE
+            let mut word = [0u8; 4];
+            crate::kernel::uaccess::copy_from_user(uaddr, &mut word)?;
+            let mut woken = 0u32;
+            let mut table = FUTEX_WAITERS.lock();
+            for entry in table.iter_mut() {
+                if entry.active && entry.uaddr == uaddr && !entry.woken {
+                    entry.woken = true;
+                    woken += 1;
+                    if woken >= val {
+                        break;
+                    }
+                }
+            }
+            Ok(woken as i64)
+        }
+        _ => Err(-ENOSYS),
+    }
 }
 
 pub fn posix_getpid() -> i64 {

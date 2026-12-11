@@ -44,41 +44,57 @@ pub static VIDEO: Spinlock<VideoState> = Spinlock::new(VideoState {
     text_buf: [0; 128 * 64],
 });
 
+pub const VIDEO_MAX_FB_DIM: usize = 8192;
+pub const VIDEO_MAX_FB_BYTES: usize = 128 * 1024 * 1024;
+
 pub fn has_boot_framebuffer(info: &MultibootInfo) -> bool {
-    info.flags & MULTIBOOT_INFO_FRAMEBUFFER != 0
-        && info.framebuffer_addr != 0
-        && info.framebuffer_bpp == 32
-        && info.framebuffer_width > 0
-        && info.framebuffer_height > 0
-        && info.framebuffer_pitch % 4 == 0
-        && info.framebuffer_pitch / 4 >= info.framebuffer_width
+    if info.flags & MULTIBOOT_INFO_FRAMEBUFFER == 0
+        || info.framebuffer_addr == 0
+        || info.framebuffer_bpp != 32
+        || info.framebuffer_width == 0
+        || info.framebuffer_height == 0
+        || (info.framebuffer_width as usize) > VIDEO_MAX_FB_DIM
+        || (info.framebuffer_height as usize) > VIDEO_MAX_FB_DIM
+        || info.framebuffer_pitch % 4 != 0
+        || info.framebuffer_pitch / 4 < info.framebuffer_width
+    {
+        return false;
+    }
+    let Some(fb_bytes) = (info.framebuffer_pitch as usize).checked_mul(info.framebuffer_height as usize) else {
+        return false;
+    };
+    fb_bytes > 0
+        && fb_bytes <= VIDEO_MAX_FB_BYTES
+        && info.framebuffer_addr.checked_add(fb_bytes as u64).is_some()
 }
 
 pub fn init(mbi: Option<&MultibootInfo>) {
     let mut v = VIDEO.lock();
 
     if let Some(info) = mbi.filter(|info| has_boot_framebuffer(info)) {
-        let fb_bytes = (info.framebuffer_pitch as usize).saturating_mul(info.framebuffer_height as usize);
-        let _ = crate::mm::vmm::map_framebuffer_range(info.framebuffer_addr, fb_bytes);
-        v.fb_ptr = info.framebuffer_addr as *mut u32;
-        v.width = info.framebuffer_width as usize;
-        v.height = info.framebuffer_height as usize;
-        v.pitch = (info.framebuffer_pitch / 4) as usize;
-        v.bpp = info.framebuffer_bpp as usize;
-        v.cursor_col = 0;
-        v.cursor_row = 0;
-        v.fg_color = COLOR_WHITE;
-        v.bg_color = COLOR_PURPLE_BG;
-        v.available = true;
+        if let Some(fb_bytes) = (info.framebuffer_pitch as usize).checked_mul(info.framebuffer_height as usize) {
+            if crate::mm::vmm::map_framebuffer_range(info.framebuffer_addr, fb_bytes).is_ok() {
+                v.fb_ptr = info.framebuffer_addr as *mut u32;
+                v.width = info.framebuffer_width as usize;
+                v.height = info.framebuffer_height as usize;
+                v.pitch = (info.framebuffer_pitch / 4) as usize;
+                v.bpp = info.framebuffer_bpp as usize;
+                v.cursor_col = 0;
+                v.cursor_row = 0;
+                v.fg_color = COLOR_WHITE;
+                v.bg_color = COLOR_PURPLE_BG;
+                v.available = true;
 
-        crate::drivers::serial::print("Video: Linear Framebuffer initialized: ");
-        crate::drivers::serial::print_u64(v.width as u64);
-        crate::drivers::serial::print("x");
-        crate::drivers::serial::print_u64(v.height as u64);
-        crate::drivers::serial::print("@");
-        crate::drivers::serial::print_u64(v.bpp as u64);
-        crate::drivers::serial::println("bpp");
-        return;
+                crate::drivers::serial::print("Video: Linear Framebuffer initialized: ");
+                crate::drivers::serial::print_u64(v.width as u64);
+                crate::drivers::serial::print("x");
+                crate::drivers::serial::print_u64(v.height as u64);
+                crate::drivers::serial::print("@");
+                crate::drivers::serial::print_u64(v.bpp as u64);
+                crate::drivers::serial::println("bpp");
+                return;
+            }
+        }
     }
 
     // Hardware GPU fallback: probe Bochs / Intel / VirtIO GPU directly
@@ -112,16 +128,29 @@ pub fn is_available() -> bool {
     VIDEO.lock().available
 }
 
+/// Bounded non-blocking VGA vertical-retrace sync for tear-free presentation.
+pub fn wait_for_vblank_bounded() {
+    let mut spins = 0usize;
+    unsafe {
+        while (crate::arch::x86_64::io::inb(0x3DA) & 0x08) == 0 && spins < 1500 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+}
+
 pub fn clear_screen(color: u32) {
     let mut v = VIDEO.lock();
-    if !v.available || v.fb_ptr.is_null() {
+    if !v.available || v.fb_ptr.is_null() || v.pitch < v.width || v.pitch.checked_mul(v.height).is_none() {
         return;
     }
     v.text_buf.fill(0);
-    let total_pixels = v.pitch * v.height;
     unsafe {
-        for i in 0..total_pixels {
-            *v.fb_ptr.add(i) = color;
+        for py in 0..v.height {
+            let row = v.fb_ptr.add(py * v.pitch);
+            for px in 0..v.width {
+                *row.add(px) = color;
+            }
         }
     }
     v.cursor_col = 0;

@@ -291,6 +291,25 @@ pub fn unread_count() -> usize {
         .count()
 }
 
+/// Returns the newest active notification toast (within 4 seconds) if not
+/// suppressed by Focus Mode or Gaming Mode.
+pub fn latest_toast(now_ticks: u64) -> Option<Notification> {
+    let queue = NOTIFICATIONS.lock();
+    let suppress_routine = focus_mode_enabled() || crate::kernel::gaming::is_active();
+    for item in queue.entries[..queue.len].iter().rev() {
+        if item.id == 0 || !item.unread || now_ticks.saturating_sub(item.tick) >= 400 {
+            continue;
+        }
+        if suppress_routine
+            && matches!(item.level, NotificationLevel::Info | NotificationLevel::Success)
+        {
+            continue;
+        }
+        return Some(*item);
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 pub struct ClipboardItem {
     bytes: [u8; CLIPBOARD_BYTES],

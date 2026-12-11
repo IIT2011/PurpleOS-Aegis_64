@@ -141,6 +141,36 @@ pub fn register_dma_buf(pages: usize, owner_pid: u32) -> Result<(usize, usize), 
     Ok((idx, phys))
 }
 
+pub fn unregister_dma_buf(buf_idx: usize, owner_pid: u32) -> Result<(), &'static str> {
+    let mut bufs = DMA_BUFS.lock();
+    if buf_idx >= MAX_DMA_BUFS || !bufs[buf_idx].in_use {
+        return Err("Invalid DMA buffer index");
+    }
+    if bufs[buf_idx].owner_pid != owner_pid {
+        return Err("DMA buffer ownership mismatch");
+    }
+    let phys = bufs[buf_idx].phys_addr;
+    let pages = bufs[buf_idx].pages;
+    bufs[buf_idx] = RegisteredDmaBuf::EMPTY;
+    drop(bufs);
+    if phys != 0 && pages > 0 {
+        let _ = crate::mm::pmm::free_frames(phys, pages);
+    }
+    Ok(())
+}
+
+pub fn destroy_ring(ring_id: usize, owner_pid: u32) -> Result<(), &'static str> {
+    let mut rings = IO_RINGS.lock();
+    if ring_id >= MAX_IO_RINGS || !rings[ring_id].active {
+        return Err("Invalid io_ring ID");
+    }
+    if rings[ring_id].owner_pid != owner_pid {
+        return Err("io_ring ownership mismatch");
+    }
+    rings[ring_id] = IoRing::EMPTY;
+    Ok(())
+}
+
 pub fn push_sqe(ring_id: usize, sqe: IoSqe) -> Result<(), &'static str> {
     let mut rings = IO_RINGS.lock();
     if ring_id >= MAX_IO_RINGS || !rings[ring_id].active {
@@ -163,7 +193,7 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
     let limit = max_batch.min(IO_RING_DEPTH);
 
     while processed < limit {
-        let sqe = {
+        let (ring_owner_pid, sqe) = {
             let mut rings = IO_RINGS.lock();
             if ring_id >= MAX_IO_RINGS || !rings[ring_id].active {
                 return Err("Invalid io_ring ID");
@@ -177,7 +207,7 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
             let item = ring.sq[(head as usize) % IO_RING_DEPTH];
             ring.sq_head.store(head.wrapping_add(1), Ordering::Release);
             ring.total_submitted = ring.total_submitted.saturating_add(1);
-            item
+            (ring.owner_pid, item)
         };
 
         let res: i64 = match sqe.opcode {
@@ -186,15 +216,24 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
                 // ReadVfs using registered DMA buffer index in sqe.addr
                 let buf_idx = sqe.addr as usize;
                 let bufs = DMA_BUFS.lock();
-                if buf_idx < MAX_DMA_BUFS && bufs[buf_idx].in_use {
+                if sqe.fd < 0 {
+                    -9 // -EBADF
+                } else if buf_idx < MAX_DMA_BUFS
+                    && bufs[buf_idx].in_use
+                    && bufs[buf_idx].owner_pid == ring_owner_pid
+                {
                     let cap = bufs[buf_idx].pages * 4096;
-                    let len = (sqe.len as usize).min(cap);
-                    let dst = unsafe {
-                        core::slice::from_raw_parts_mut(bufs[buf_idx].phys_addr as *mut u8, len)
-                    };
-                    crate::kernel::posix::posix_pread64(sqe.fd as usize, dst, sqe.offset as i64)
-                        .map(|n| n as i64)
-                        .unwrap_or_else(|e| e)
+                    let len = sqe.len as usize;
+                    if len > cap {
+                        -14 // -EFAULT
+                    } else {
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut(bufs[buf_idx].phys_addr as *mut u8, len)
+                        };
+                        crate::kernel::posix::posix_pread64(sqe.fd as usize, dst, sqe.offset as i64)
+                            .map(|n| n as i64)
+                            .unwrap_or_else(|e| e)
+                    }
                 } else {
                     -14 // -EFAULT
                 }
@@ -203,15 +242,24 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
                 // WriteVfs from registered DMA buffer index
                 let buf_idx = sqe.addr as usize;
                 let bufs = DMA_BUFS.lock();
-                if buf_idx < MAX_DMA_BUFS && bufs[buf_idx].in_use {
+                if sqe.fd < 0 {
+                    -9 // -EBADF
+                } else if buf_idx < MAX_DMA_BUFS
+                    && bufs[buf_idx].in_use
+                    && bufs[buf_idx].owner_pid == ring_owner_pid
+                {
                     let cap = bufs[buf_idx].pages * 4096;
-                    let len = (sqe.len as usize).min(cap);
-                    let src = unsafe {
-                        core::slice::from_raw_parts(bufs[buf_idx].phys_addr as *const u8, len)
-                    };
-                    crate::kernel::posix::posix_write(sqe.fd as usize, src)
-                        .map(|n| n as i64)
-                        .unwrap_or_else(|e| e)
+                    let len = sqe.len as usize;
+                    if len > cap {
+                        -14 // -EFAULT
+                    } else {
+                        let src = unsafe {
+                            core::slice::from_raw_parts(bufs[buf_idx].phys_addr as *const u8, len)
+                        };
+                        crate::kernel::posix::posix_write(sqe.fd as usize, src)
+                            .map(|n| n as i64)
+                            .unwrap_or_else(|e| e)
+                    }
                 } else {
                     -14
                 }

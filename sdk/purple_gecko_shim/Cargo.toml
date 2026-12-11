@@ -1,0 +1,14 @@
+[package]
+name = "purple-gecko-shim"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Purple OS native Gecko/Firefox platform backend adapter shim (ABI groundwork)"
+
+[features]
+standalone-panic = []
+
+[lib]
+name = "purple_gecko_shim"
+path = "src/lib.rs"
+crate-type = ["rlib"]

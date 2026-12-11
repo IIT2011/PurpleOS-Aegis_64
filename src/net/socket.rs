@@ -19,6 +19,7 @@ pub enum SocketState {
     Unused,
     Open,
     Bound,
+    Listening,
     Connected,
 }
 
@@ -33,6 +34,9 @@ pub struct KernelSocket {
     pub rx_buf: [u8; 4096],
     pub rx_len: usize,
     pub rx_off: usize,
+    pub peer_sid: Option<usize>,
+    pub closed_by_peer: bool,
+    pub pending_accept: [Option<usize>; 8],
 }
 
 impl KernelSocket {
@@ -46,6 +50,9 @@ impl KernelSocket {
         rx_buf: [0; 4096],
         rx_len: 0,
         rx_off: 0,
+        peer_sid: None,
+        closed_by_peer: false,
+        pending_accept: [None; 8],
     };
 }
 
@@ -96,6 +103,57 @@ pub fn bind(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
     Ok(())
 }
 
+pub fn listen(sid: usize, _backlog: i32) -> Result<(), i64> {
+    let mut socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9); // -EBADF
+    }
+    if socks[sid].kind != SocketKind::Stream {
+        return Err(-95); // -EOPNOTSUPP
+    }
+    if socks[sid].state != SocketState::Bound && socks[sid].state != SocketState::Listening {
+        return Err(-22); // -EINVAL
+    }
+    socks[sid].state = SocketState::Listening;
+    Ok(())
+}
+
+pub fn accept(sid: usize) -> Result<(usize, [u8; 4], u16), i64> {
+    loop {
+        {
+            let mut socks = SOCKETS.lock();
+            if sid >= MAX_SOCKETS || socks[sid].state != SocketState::Listening {
+                return Err(-22); // -EINVAL
+            }
+            for slot in 0..socks[sid].pending_accept.len() {
+                if let Some(child_sid) = socks[sid].pending_accept[slot] {
+                    socks[sid].pending_accept[slot] = None;
+                    let rip = socks[child_sid].remote_ip;
+                    let rport = socks[child_sid].remote_port;
+                    return Ok((child_sid, rip, rport));
+                }
+            }
+        }
+        crate::kernel::task::sleep(1);
+    }
+}
+
+pub fn local_addr(sid: usize) -> Result<([u8; 4], u16), i64> {
+    let socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9);
+    }
+    Ok((socks[sid].local_ip, socks[sid].local_port))
+}
+
+pub fn peer_addr(sid: usize) -> Result<([u8; 4], u16), i64> {
+    let socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state != SocketState::Connected {
+        return Err(-107); // -ENOTCONN
+    }
+    Ok((socks[sid].remote_ip, socks[sid].remote_port))
+}
+
 pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
     let mut socks = SOCKETS.lock();
     if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
@@ -104,6 +162,41 @@ pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
     if port == 0 {
         return Err(-22); // -EINVAL
     }
+    if socks[sid].kind == SocketKind::Stream && (ip == [127, 0, 0, 1] || ip == [0, 0, 0, 0]) {
+        let listener_idx = socks.iter().position(|s| {
+            s.state == SocketState::Listening
+                && s.local_port == port
+                && (s.local_ip == [127, 0, 0, 1] || s.local_ip == [0, 0, 0, 0])
+        });
+        if let Some(lsid) = listener_idx {
+            let free_slot = socks[lsid].pending_accept.iter().position(|p| p.is_none());
+            let child_idx = socks
+                .iter()
+                .position(|s| s.state == SocketState::Unused);
+            if let (Some(q_slot), Some(csid)) = (free_slot, child_idx) {
+                let cport = socks[sid].local_port;
+                let mut child = KernelSocket::EMPTY;
+                child.state = SocketState::Connected;
+                child.kind = SocketKind::Stream;
+                child.local_ip = [127, 0, 0, 1];
+                child.local_port = port;
+                child.remote_ip = [127, 0, 0, 1];
+                child.remote_port = cport;
+                child.peer_sid = Some(sid);
+                socks[csid] = child;
+                socks[lsid].pending_accept[q_slot] = Some(csid);
+
+                socks[sid].local_ip = [127, 0, 0, 1];
+                socks[sid].remote_ip = [127, 0, 0, 1];
+                socks[sid].remote_port = port;
+                socks[sid].peer_sid = Some(csid);
+                socks[sid].state = SocketState::Connected;
+                return Ok(());
+            }
+            return Err(-11); // -EAGAIN
+        }
+        return Err(-111); // -ECONNREFUSED
+    }
     socks[sid].remote_ip = ip;
     socks[sid].remote_port = port;
     socks[sid].state = SocketState::Connected;
@@ -111,16 +204,28 @@ pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
 }
 
 pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
-    let (kind, local_port, remote_ip, remote_port, state) = {
+    let (kind, local_port, remote_ip, remote_port, state, peer_sid) = {
         let socks = SOCKETS.lock();
         if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
             return Err(-9);
         }
         let s = &socks[sid];
-        (s.kind, s.local_port, s.remote_ip, s.remote_port, s.state)
+        (s.kind, s.local_port, s.remote_ip, s.remote_port, s.state, s.peer_sid)
     };
     if state != SocketState::Connected {
         return Err(-107); // -ENOTCONN
+    }
+    if let Some(peer) = peer_sid {
+        let mut socks = SOCKETS.lock();
+        if peer >= MAX_SOCKETS || socks[peer].state == SocketState::Unused {
+            return Err(-32); // -EPIPE
+        }
+        let avail = socks[peer].rx_buf.len().saturating_sub(socks[peer].rx_len);
+        let n = data.len().min(avail);
+        let start = socks[peer].rx_len;
+        socks[peer].rx_buf[start..start + n].copy_from_slice(&data[..n]);
+        socks[peer].rx_len += n;
+        return Ok(n);
     }
     let cfg = *super::NET_CONFIG.lock();
     if cfg.ip == [0; 4] {
@@ -202,28 +307,40 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
 }
 
 pub fn recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
-    let mut socks = SOCKETS.lock();
-    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
-        return Err(-9);
+    loop {
+        {
+            let mut socks = SOCKETS.lock();
+            if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+                return Err(-9);
+            }
+            let s = &mut socks[sid];
+            if s.rx_off < s.rx_len {
+                let avail = s.rx_len - s.rx_off;
+                let n = avail.min(out.len());
+                out[..n].copy_from_slice(&s.rx_buf[s.rx_off..s.rx_off + n]);
+                s.rx_off += n;
+                if s.rx_off >= s.rx_len {
+                    s.rx_len = 0;
+                    s.rx_off = 0;
+                }
+                return Ok(n);
+            }
+            if s.peer_sid.is_none() || s.closed_by_peer {
+                return Ok(0);
+            }
+        }
+        crate::kernel::task::sleep(1);
     }
-    let s = &mut socks[sid];
-    if s.rx_off >= s.rx_len {
-        return Ok(0);
-    }
-    let avail = s.rx_len - s.rx_off;
-    let n = avail.min(out.len());
-    out[..n].copy_from_slice(&s.rx_buf[s.rx_off..s.rx_off + n]);
-    s.rx_off += n;
-    if s.rx_off >= s.rx_len {
-        s.rx_len = 0;
-        s.rx_off = 0;
-    }
-    Ok(n)
 }
 
 pub fn close(sid: usize) {
     let mut socks = SOCKETS.lock();
     if sid < MAX_SOCKETS {
+        if let Some(peer) = socks[sid].peer_sid {
+            if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
+                socks[peer].closed_by_peer = true;
+            }
+        }
         socks[sid] = KernelSocket::EMPTY;
     }
 }
