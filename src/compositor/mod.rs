@@ -1486,15 +1486,20 @@ impl CompositorEngine {
                 self.cursor.draw(&mut self.back_buffer);
             } else {
                 let now_pit = crate::drivers::pit::get_ticks();
-                if self.alt_tab_until > now_pit {
-                    desktop::render_alt_tab_strip(
-                        &mut self.back_buffer,
-                        &self.windows,
-                        self.focused_window_id,
-                    );
-                }
-                desktop::render_toast_overlay(&mut self.back_buffer, now_pit);
-                if self.alt_tab_until > now_pit || crate::kernel::desktop_services::latest_toast(now_pit).is_some() {
+                let show_alt = self.alt_tab_until > now_pit;
+                let show_toast = crate::kernel::desktop_services::latest_toast(now_pit).is_some();
+                if show_alt || show_toast {
+                    self.cursor.restore(&mut self.back_buffer);
+                    if show_alt {
+                        desktop::render_alt_tab_strip(
+                            &mut self.back_buffer,
+                            &self.windows,
+                            self.focused_window_id,
+                        );
+                    }
+                    if show_toast {
+                        desktop::render_toast_overlay(&mut self.back_buffer, now_pit);
+                    }
                     self.cursor.draw(&mut self.back_buffer);
                 }
             }

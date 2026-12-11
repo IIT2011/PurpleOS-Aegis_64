@@ -104,20 +104,89 @@ def main():
     env = os.environ.copy()
     env.setdefault("RUSTC_BOOTSTRAP", "1")
     python = sys.executable
-    app_source = ROOT / "Apps Sources/purple-settings"
-    generated_app_dir = ROOT / "target/generated-purple-settings"
-    app_env = env.copy()
-    app_env["PURPLE_OS_ROOT"] = str(ROOT)
-    app_env["PUBLISHER_KEY"] = str(publisher_key)
-    app_env["OUT_DIR"] = str(generated_app_dir)
+
+    # Unlock Creator key passphrase once if needed so sub-steps don't re-prompt
+    pass_file = key.parent / "creator_key.txt"
+    if pass_file.is_file():
+        env["AEGIS_CREATOR_KEY_PASSPHRASE"] = pass_file.read_text(encoding="utf-8").splitlines()[0]
+    elif "AEGIS_CREATOR_KEY_PASSPHRASE" not in env:
+        probe = subprocess.run(
+            ["openssl", "pkey", "-in", str(key), "-passin", "pass:", "-noout"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            import getpass
+            pw = getpass.getpass(f"Enter pass phrase for {key}: ")
+            check = subprocess.run(
+                ["openssl", "pkey", "-in", str(key), "-passin", "env:AEGIS_CREATOR_KEY_PASSPHRASE", "-noout"],
+                env={**env, "AEGIS_CREATOR_KEY_PASSPHRASE": pw},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if check.returncode != 0:
+                print("[FAILED] Wrong Creator key passphrase.", file=sys.stderr)
+                return 1
+            env["AEGIS_CREATOR_KEY_PASSPHRASE"] = pw
+
+    def find_pub_key(names):
+        for name in names:
+            for d in [key.parent, Path.home() / ".purpleos-keys", ROOT / ".purpleos-keys", ROOT / "keys"]:
+                p = d / name
+                if p.is_file():
+                    return p
+        return None
+
+    def pub_hex(pem_path):
+        der = subprocess.check_output(["openssl", "pkey", "-in", str(pem_path), "-pubout", "-outform", "DER"])
+        return der[-32:].hex()
+
+    app_specs = [
+        ("Terminal", "terminal.apapplication", "terminal", ["terminal_publisher.pem"], "6 2"),
+        ("Purple Files", "purple.files.apapplication", "purple.files", ["purple_files_publisher.pem"], "6 2"),
+        ("purple-settings", "purple.settings.apapplication", "purple.settings", ["purple_settings_publisher.pem"], "6 2"),
+        ("purple-monitor", "purple.monitor.apapplication", "purple.monitor", ["purple_monitor_publisher.pem"], "2 2"),
+        ("VLC", "vlc.apapplication", "vlc", ["vlc_publisher.pem"], "2 2"),
+        ("firefox", "purple.gecko.apapplication", "purple.gecko", ["gecko_publisher.pem", "purple_settings_publisher.pem"], "2 2"),
+    ]
+
     try:
-        run_step("Build the updated Purple Settings application", [
-            "bash", app_source / "build.sh",
-        ], app_env, cwd=app_source)
-        generated_bundle = generated_app_dir / "purple.settings.apapplication"
-        source_bundle = app_source / "build/purple.settings.apapplication"
-        shutil.copy2(generated_bundle, source_bundle)
-        shutil.copy2(generated_bundle, applications / "purple.settings.apapplication")
+        policy_lines = ["APTRUST1"]
+        for dir_name, bundle_name, app_id, key_names, caps in app_specs:
+            app_source = ROOT / "Apps Sources" / dir_name
+            build_sh = app_source / "build.sh"
+            if not build_sh.is_file():
+                continue
+            pub_key = publisher_key if app_id == "purple.settings" else find_pub_key(key_names)
+            if pub_key is None:
+                continue
+            app_env = env.copy()
+            app_env["PURPLE_OS_ROOT"] = str(ROOT)
+            app_env["PUBLISHER_KEY"] = str(pub_key)
+            if app_id == "purple.settings":
+                out_dir = ROOT / "target/generated-purple-settings"
+                app_env["OUT_DIR"] = str(out_dir)
+            else:
+                out_dir = app_source / "build"
+            run_step(f"Build application: {dir_name}", [
+                "bash", build_sh,
+            ], app_env, cwd=app_source)
+            built_bundle = out_dir / bundle_name
+            if built_bundle.is_file():
+                if app_id == "purple.settings":
+                    shutil.copy2(built_bundle, app_source / "build" / bundle_name)
+                shutil.copy2(built_bundle, applications / bundle_name)
+                policy_lines.append(f"{app_id} {pub_hex(pub_key)} {caps}")
+
+        trust_policy.write_text("\n".join(policy_lines) + "\n", encoding="ascii")
+        run_step("Sign applications trust.policy", [
+            python, ROOT / "scripts/package_gui_app.py",
+            "sign-policy", trust_policy, "--key", key,
+        ], env)
+        run_step("Generate and sign cmd.dtbase", [
+            python, ROOT / "scripts/generate_cmd_dtbase.py", ROOT / "build/cmd.dtbase",
+        ], {**env, "AEGIS_CREATOR_PRIVATE_KEY": str(key)})
+        run_step("Build all APDRV hardware drivers", [
+            python, ROOT / "scripts/build_apdrv.py",
+        ], env)
         run_step("Build, sign, and verify the current kernel", [
             python, ROOT / "scripts/build_aegis_efi.py",
             "--build-kernel", "--build-std", "--development",

@@ -339,6 +339,25 @@ pub fn close(sid: usize) {
         if let Some(peer) = socks[sid].peer_sid {
             if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
                 socks[peer].closed_by_peer = true;
+                if socks[peer].peer_sid == Some(sid) {
+                    socks[peer].peer_sid = None;
+                }
+            }
+        }
+        let pending = socks[sid].pending_accept;
+        for child_opt in pending {
+            if let Some(child) = child_opt {
+                if child < MAX_SOCKETS && socks[child].state != SocketState::Unused {
+                    if let Some(cpeer) = socks[child].peer_sid {
+                        if cpeer < MAX_SOCKETS && socks[cpeer].state != SocketState::Unused {
+                            socks[cpeer].closed_by_peer = true;
+                            if socks[cpeer].peer_sid == Some(child) {
+                                socks[cpeer].peer_sid = None;
+                            }
+                        }
+                    }
+                    socks[child] = KernelSocket::EMPTY;
+                }
             }
         }
         socks[sid] = KernelSocket::EMPTY;
