@@ -40,7 +40,12 @@ pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
 pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
+pub const SYS_GETSOCKNAME: u64 = 51;
+pub const SYS_GETPEERNAME: u64 = 52;
+pub const SYS_CLONE: u64 = 56;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
@@ -67,6 +72,8 @@ pub const SYS_GETPPID: u64 = 110;
 pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETPGID: u64 = 121;
 pub const SYS_GETSID: u64 = 124;
+pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_FUTEX: u64 = 202;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_CLOCK_GETRES: u64 = 229;
@@ -207,7 +214,7 @@ pub extern "C" fn syscall_dispatch(
 ) -> i64 {
     if let Some((id, native)) = crate::kernel::task::current_native() {
         if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION
-            && sys_no <= crate::kernel::app_runtime::SYS_SLEEP_TICKS
+            && sys_no <= crate::kernel::app_runtime::SYS_HTTPS_ROOTS
         {
             crate::kernel::task::record_current_syscall();
             return crate::kernel::app_runtime::dispatch(id, native, sys_no, a1, a2, a3);
@@ -685,6 +692,68 @@ pub extern "C" fn syscall_dispatch(
             }
         }
 
+        // POSIX 43: sys_accept(fd, addr, addrlen)
+        SYS_ACCEPT => match posix::posix_accept(a1 as usize) {
+            Ok((new_fd, sa)) => {
+                if a2 != 0 {
+                    let _ = uaccess::copy_to_user(&sa, a2);
+                    if a3 != 0 {
+                        let _ = uaccess::copy_to_user(&(sa.len() as u32).to_le_bytes(), a3);
+                    }
+                }
+                new_fd as i64
+            }
+            Err(e) => e,
+        },
+
+        // POSIX 50: sys_listen(fd, backlog)
+        SYS_LISTEN => match posix::posix_listen(a1 as usize, a2 as i32) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+
+        // POSIX 51: sys_getsockname(fd, addr, addrlen)
+        SYS_GETSOCKNAME => match posix::posix_getsockname(a1 as usize) {
+            Ok(sa) => {
+                if let Err(e) = uaccess::copy_to_user(&sa, a2) {
+                    return e;
+                }
+                if a3 != 0 {
+                    let _ = uaccess::copy_to_user(&(sa.len() as u32).to_le_bytes(), a3);
+                }
+                0
+            }
+            Err(e) => e,
+        },
+
+        // POSIX 52: sys_getpeername(fd, addr, addrlen)
+        SYS_GETPEERNAME => match posix::posix_getpeername(a1 as usize) {
+            Ok(sa) => {
+                if let Err(e) = uaccess::copy_to_user(&sa, a2) {
+                    return e;
+                }
+                if a3 != 0 {
+                    let _ = uaccess::copy_to_user(&(sa.len() as u32).to_le_bytes(), a3);
+                }
+                0
+            }
+            Err(e) => e,
+        },
+
+        // Aegis64/Linux 56: sys_clone(flags, child_rsp, entry_rip, clear_child_tid, fs_base)
+        SYS_CLONE => {
+            const CLONE_VM: u64 = 0x0000_0100;
+            const CLONE_THREAD: u64 = 0x0001_0000;
+            if (a1 & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) {
+                -posix::EINVAL
+            } else {
+                match crate::kernel::task::spawn_user_thread(a3, a2, a5, a4) {
+                    Ok(tid) => tid as i64,
+                    Err(e) => e,
+                }
+            }
+        }
+
         // POSIX 57: sys_fork
         SYS_FORK => match posix::posix_fork() {
             Ok(child_pid) => child_pid as i64,
@@ -954,6 +1023,32 @@ pub extern "C" fn syscall_dispatch(
         },
         SYS_GETSID => match posix::posix_getsid(a1 as i32) {
             Ok(sid) => sid,
+            Err(e) => e,
+        },
+
+        // Linux/Aegis64 158: sys_arch_prctl(code, addr)
+        SYS_ARCH_PRCTL => {
+            const ARCH_SET_FS: u64 = 0x1002;
+            const ARCH_GET_FS: u64 = 0x1003;
+            match a1 {
+                ARCH_SET_FS => match crate::kernel::task::set_current_fs_base(a2) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                ARCH_GET_FS => {
+                    let fs = crate::kernel::task::get_current_fs_base();
+                    match uaccess::copy_to_user(&fs.to_ne_bytes(), a2) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    }
+                }
+                _ => -posix::EINVAL,
+            }
+        }
+
+        // POSIX 202: sys_futex(uaddr, op, val, ...)
+        SYS_FUTEX => match posix::posix_futex(a1, a2 as i32, a3 as u32) {
+            Ok(n) => n,
             Err(e) => e,
         },
 

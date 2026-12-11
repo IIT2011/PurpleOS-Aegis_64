@@ -148,6 +148,18 @@ pub const DOCK_PADDING_H: usize = 18;
 pub const DOCK_HEIGHT: usize = 62;
 pub const BAR_HEIGHT: usize = 28;
 pub const ANIMATION_HZ: u64 = 60;
+static DISPLAY_REFRESH_HZ: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(ANIMATION_HZ);
+
+pub fn current_refresh_hz() -> u64 {
+    DISPLAY_REFRESH_HZ
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .clamp(30, 240)
+}
+
+pub fn set_refresh_hz(hz: u64) {
+    DISPLAY_REFRESH_HZ.store(hz.clamp(30, 240), core::sync::atomic::Ordering::Release);
+}
 pub const DOCK_LIFT: u8 = 8;
 const EDGE_MARGIN: usize = 20;
 const BAR_ENTRANCE_TICKS: u64 = ANIMATION_HZ / 3;
@@ -1109,6 +1121,11 @@ fn app_appearance(id: &str) -> (&str, super::icons::TablerAppIcon, u32) {
             super::icons::TablerAppIcon::Monitor,
             0xFFFF9E44,
         ),
+        "purple.gecko" => (
+            "Purple Gecko",
+            super::icons::TablerAppIcon::Code,
+            0xFFB87BFF,
+        ),
         _ => (id, super::icons::TablerAppIcon::Code, COLOR_NEON_VIOLET),
     }
 }
@@ -1239,6 +1256,89 @@ pub fn set_panel_anim_step(step: u8) {
 fn panel_glide_offset() -> i32 {
     const EASE: [i32; 7] = [14, 9, 5, 3, 1, 0, 0];
     EASE[PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed).min(6) as usize]
+}
+
+pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
+    let Some(toast) = crate::kernel::desktop_services::latest_toast(now_ticks) else {
+        return;
+    };
+    let w = 312usize.min(target.width.saturating_sub(32));
+    let h = 66usize;
+    if w < 180 || target.height < BAR_HEIGHT + h + 24 {
+        return;
+    }
+    let elapsed_ms = crate::drivers::pit::ticks_to_millis(now_ticks.saturating_sub(toast.tick)) as i32;
+    let progress = ((elapsed_ms * 1000) / 220).clamp(0, 1000);
+    let eased = super::motion::EaseCurve::EaseOutCubic.evaluate_permille(progress);
+    let slide = if super::motion::duration_scale_pct() == 0 {
+        0
+    } else {
+        ((24 * (1000 - eased)) / 1000).max(0)
+    };
+    let x = (target.width.saturating_sub(w + 16)) as i32 + slide;
+    let y = (BAR_HEIGHT + 12) as i32;
+    let area = Rect::new(x, y, w, h);
+    if super::motion::blur_enabled() {
+        frost_backdrop(target, area, 14);
+    }
+    let accent = match toast.level {
+        crate::kernel::desktop_services::NotificationLevel::Warning => 0xFFF59E0B,
+        crate::kernel::desktop_services::NotificationLevel::Error => 0xFFF43F5E,
+        crate::kernel::desktop_services::NotificationLevel::Success => 0xFF34D399,
+        crate::kernel::desktop_services::NotificationLevel::Info => COLOR_AMETHYST_ACCENT,
+    };
+    render_rounded_glass_rect(target, x, y, w, h, 14, 0xDB19102A, accent);
+    text(target, x + 14, y + 12, toast.title(), COLOR_TEXT_PRIMARY, true);
+    text(target, x + 14, y + 36, toast.body(), COLOR_TEXT_MUTED, false);
+}
+
+pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], focused_id: Option<usize>) {
+    let mut visible_ids = [0usize; 6];
+    let mut count = 0usize;
+    for w in windows.iter().flatten() {
+        if w.is_visible && count < visible_ids.len() {
+            visible_ids[count] = w.id;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let card_w = 148usize;
+    let card_h = 74usize;
+    let gap = 12usize;
+    let total_w = (count * card_w + count.saturating_sub(1) * gap + 28).min(target.width.saturating_sub(32));
+    let total_h = card_h + 44;
+    if target.height < total_h + 32 || total_w < 160 {
+        return;
+    }
+    let sx = ((target.width - total_w) / 2) as i32;
+    let sy = ((target.height - total_h) / 2) as i32;
+    let strip = Rect::new(sx, sy, total_w, total_h);
+    if super::motion::blur_enabled() {
+        frost_backdrop(target, strip, 18);
+    }
+    render_rounded_glass_rect(target, sx, sy, total_w, total_h, 18, 0xDF180E29, 0xB89B6CFF);
+    text(target, sx + 16, sy + 10, "Window Switcher (Alt+Tab)", COLOR_TEXT_MUTED, false);
+    let mut cx = sx + 14;
+    let cy = sy + 32;
+    for &wid in &visible_ids[..count] {
+        if cx + card_w as i32 > sx + total_w as i32 - 10 {
+            break;
+        }
+        if let Some(win) = windows.iter().flatten().find(|w| w.id == wid) {
+            let is_active = Some(wid) == focused_id;
+            let fill = if is_active { 0xFF39235C } else { 0xCC221636 };
+            let border = if is_active { COLOR_NEON_VIOLET } else { 0x667C5AA8 };
+            render_rounded_glass_rect(target, cx, cy, card_w, card_h, 12, fill, border);
+            let label = win.title_str();
+            let short = if label.len() > 16 { &label[..16] } else { label };
+            text(target, cx + 10, cy + 16, short, COLOR_TEXT_PRIMARY, is_active);
+            let sub = if win.is_minimized { "Minimized" } else if is_active { "Focused" } else { "Open" };
+            text(target, cx + 10, cy + 42, sub, COLOR_TEXT_MUTED, false);
+        }
+        cx += (card_w + gap) as i32;
+    }
 }
 
 pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {

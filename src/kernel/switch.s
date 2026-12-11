@@ -63,12 +63,24 @@ task_trampoline:
 enter_user_mode:
     cli
 
+    /* Preserve IA32_FS_BASE across loading %fs selector (mov %ax, %fs zeroes FS.base) */
+    movl $0xC0000100, %ecx
+    rdmsr
+    pushq %rdx
+    pushq %rax
+
     /* Load user data segment selectors (GDT_USER_DS = 0x1B) */
     movw $0x1B, %ax
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %fs
     movw %ax, %gs
+
+    /* Restore IA32_FS_BASE after loading %fs */
+    popq %rax
+    popq %rdx
+    movl $0xC0000100, %ecx
+    wrmsr
 
     /* Push iretq stack frame */
     pushq $0x1B          /* SS: User Data Segment (DPL 3) */

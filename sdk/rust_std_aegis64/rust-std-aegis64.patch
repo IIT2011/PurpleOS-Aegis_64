@@ -1,0 +1,2749 @@
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/build.rs ../rust-std-aegis64/library/std/build.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/build.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/build.rs	2026-12-11 11:49:22.338396498 +0530
+@@ -18,6 +18,7 @@
+ 
+     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
+     if target_os == "linux"
++        || target_os == "aegis64"
+         || target_os == "android"
+         || target_os == "netbsd"
+         || target_os == "dragonfly"
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/lib.rs ../rust-std-aegis64/library/std/src/lib.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/lib.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/lib.rs	2026-12-11 11:48:55.606396508 +0530
+@@ -213,9 +213,9 @@
+ //! [array]: prim@array
+ //! [slice]: prim@slice
+ 
+-#![cfg_attr(not(restricted_std), stable(feature = "rust1", since = "1.0.0"))]
++#![cfg_attr(any(not(restricted_std), target_os = "aegis64"), stable(feature = "rust1", since = "1.0.0"))]
+ #![cfg_attr(
+-    restricted_std,
++    all(restricted_std, not(target_os = "aegis64")),
+     unstable(
+         feature = "restricted_std",
+         issue = "none",
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/alloc/aegis64.rs ../rust-std-aegis64/library/std/src/sys/alloc/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/alloc/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/alloc/aegis64.rs	2026-12-11 12:45:06.709979678 +0530
+@@ -0,0 +1,107 @@
++use crate::alloc::Layout;
++use crate::ptr::{copy_nonoverlapping, write_bytes};
++use crate::sync::atomic::{AtomicBool, Ordering};
++
++const SYS_ALLOC: u64 = 0x1108;
++const SYS_FREE: u64 = 0x1109;
++const CHUNK_SIZE: usize = 64 * 1024;
++const DIRECT_THRESHOLD: usize = 32 * 1024;
++
++static LOCK: AtomicBool = AtomicBool::new(false);
++static mut CUR_BASE: usize = 0;
++static mut CUR_POS: usize = 0;
++static mut CUR_END: usize = 0;
++
++#[inline(always)]
++unsafe fn sys1(num: u64, a1: u64) -> i64 {
++    let ret: i64;
++    unsafe {
++        core::arch::asm!(
++            "syscall",
++            inlateout("rax") num => ret,
++            in("rdi") a1,
++            lateout("rcx") _,
++            lateout("r11") _,
++            options(nostack)
++        );
++    }
++    ret
++}
++
++#[inline(always)]
++fn acquire() {
++    while LOCK
++        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
++        .is_err()
++    {
++        core::hint::spin_loop();
++    }
++}
++
++#[inline(always)]
++fn release() {
++    LOCK.store(false, Ordering::Release);
++}
++
++pub unsafe fn alloc(layout: Layout) -> *mut u8 {
++    let align = layout.align().max(16);
++    let size = layout.size().max(16);
++    if size > DIRECT_THRESHOLD || align > 4096 {
++        let req = size.max(align);
++        let ptr = unsafe { sys1(SYS_ALLOC, req as u64) };
++        return if ptr <= 0 { core::ptr::null_mut() } else { ptr as *mut u8 };
++    }
++
++    acquire();
++    let mut aligned = unsafe { (CUR_POS + align - 1) & !(align - 1) };
++    let mut next = aligned.saturating_add(size);
++    if unsafe { CUR_BASE == 0 || next > CUR_END } {
++        let chunk = unsafe { sys1(SYS_ALLOC, CHUNK_SIZE as u64) };
++        if chunk <= 0 {
++            release();
++            return core::ptr::null_mut();
++        }
++        unsafe {
++            CUR_BASE = chunk as usize;
++            CUR_POS = CUR_BASE;
++            CUR_END = CUR_BASE + CHUNK_SIZE;
++        }
++        aligned = (unsafe { CUR_POS } + align - 1) & !(align - 1);
++        next = aligned + size;
++    }
++    unsafe { CUR_POS = next };
++    release();
++    aligned as *mut u8
++}
++
++#[inline]
++pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
++    let p = unsafe { alloc(layout) };
++    if !p.is_null() {
++        unsafe { write_bytes(p, 0, layout.size()) };
++    }
++    p
++}
++
++#[inline]
++pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
++    if !ptr.is_null() && (layout.size().max(16) > DIRECT_THRESHOLD || layout.align().max(16) > 4096)
++    {
++        let _ = unsafe { sys1(SYS_FREE, ptr as u64) };
++    }
++}
++
++#[inline]
++pub unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++    let new_layout = match Layout::from_size_align(new_size, layout.align()) {
++        Ok(l) => l,
++        Err(_) => return core::ptr::null_mut(),
++    };
++    let new_ptr = unsafe { alloc(new_layout) };
++    if !new_ptr.is_null() && !ptr.is_null() {
++        let copy_len = layout.size().min(new_size);
++        unsafe { copy_nonoverlapping(ptr, new_ptr, copy_len) };
++        unsafe { dealloc(ptr, layout) };
++    }
++    new_ptr
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/alloc/mod.rs ../rust-std-aegis64/library/std/src/sys/alloc/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/alloc/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/alloc/mod.rs	2026-12-11 11:45:33.775410705 +0530
+@@ -108,6 +108,10 @@
+         mod zkvm;
+         use zkvm as imp;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        use aegis64 as imp;
++    }
+ }
+ 
+ pub use imp::{alloc, dealloc, realloc};
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/env/aegis64.rs ../rust-std-aegis64/library/std/src/sys/env/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/env/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/env/aegis64.rs	2026-12-11 12:41:34.081979760 +0530
+@@ -0,0 +1,47 @@
++use crate::collections::BTreeMap;
++use crate::ffi::{OsStr, OsString};
++use crate::io;
++use crate::sync::{Mutex, MutexGuard};
++
++pub use super::common::Env;
++
++static ENV: Mutex<Option<BTreeMap<OsString, OsString>>> = Mutex::new(None);
++
++fn lock_env() -> MutexGuard<'static, Option<BTreeMap<OsString, OsString>>> {
++    ENV.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++pub fn env() -> Env {
++    let guard = lock_env();
++    let pairs = match &*guard {
++        Some(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
++        None => Vec::new(),
++    };
++    Env::new(pairs)
++}
++
++pub fn getenv(k: &OsStr) -> Option<OsString> {
++    let guard = lock_env();
++    guard.as_ref().and_then(|map| map.get(k).cloned())
++}
++
++pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
++    if k.as_encoded_bytes().is_empty() || k.as_encoded_bytes().contains(&b'=') {
++        return Err(io::const_error!(
++            io::ErrorKind::InvalidInput,
++            "invalid environment variable name"
++        ));
++    }
++    let mut guard = lock_env();
++    let map = guard.get_or_insert_with(BTreeMap::new);
++    map.insert(k.to_os_string(), v.to_os_string());
++    Ok(())
++}
++
++pub unsafe fn unsetenv(k: &OsStr) -> io::Result<()> {
++    let mut guard = lock_env();
++    if let Some(map) = guard.as_mut() {
++        map.remove(k);
++    }
++    Ok(())
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/env/mod.rs ../rust-std-aegis64/library/std/src/sys/env/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/env/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/env/mod.rs	2026-12-11 12:41:34.165979759 +0530
+@@ -11,6 +11,7 @@
+     target_os = "uefi",
+     target_os = "wasi",
+     target_os = "xous",
++    target_os = "aegis64",
+ ))]
+ mod common;
+ 
+@@ -55,6 +56,10 @@
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/fs/aegis64.rs ../rust-std-aegis64/library/std/src/sys/fs/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/fs/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/fs/aegis64.rs	2026-12-11 12:48:04.457979611 +0530
+@@ -0,0 +1,526 @@
++use crate::ffi::OsString;
++use crate::fmt;
++use crate::fs::TryLockError;
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
++use crate::path::{Path, PathBuf};
++pub use crate::sys::fs::common::Dir;
++use crate::sys::pal::unsupported;
++use crate::sys::pal::syscall::{
++    O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PosixStat, S_IFDIR, S_IFLNK,
++    S_IFMT, S_IFREG, SEEK_CUR, SEEK_END, SEEK_SET, SYS_CLOSE, SYS_FSTAT, SYS_FTRUNCATE,
++    SYS_GETDENTS64, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_STAT,
++    SYS_UNLINK, SYS_WRITE, cvt, syscall3,
++};
++use crate::sys::time::{SystemTime, UNIX_EPOCH};
++use crate::time::Duration;
++
++fn with_cstr_path<T>(path: &Path, f: impl FnOnce(*const u8) -> io::Result<T>) -> io::Result<T> {
++    let bytes = path.as_os_str().as_encoded_bytes();
++    if bytes.contains(&0) {
++        return Err(io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte"));
++    }
++    if bytes.len() < 256 {
++        let mut buf = [0u8; 256];
++        buf[..bytes.len()].copy_from_slice(bytes);
++        f(buf.as_ptr())
++    } else {
++        let mut buf = Vec::with_capacity(bytes.len() + 1);
++        buf.extend_from_slice(bytes);
++        buf.push(0);
++        f(buf.as_ptr())
++    }
++}
++
++pub struct File {
++    fd: i32,
++}
++
++impl Drop for File {
++    fn drop(&mut self) {
++        let _ = unsafe { syscall3(SYS_CLOSE, self.fd as u64, 0, 0) };
++    }
++}
++
++#[derive(Clone)]
++pub struct FileAttr(PosixStat);
++
++#[repr(C)]
++#[derive(Copy, Clone)]
++struct LinuxDirent64 {
++    d_ino: u64,
++    d_off: i64,
++    d_reclen: u16,
++    d_type: u8,
++    d_name: [u8; 256],
++}
++
++pub struct ReadDir {
++    inner: crate::vec::IntoIter<DirEntry>,
++}
++
++pub struct DirEntry {
++    path: PathBuf,
++    name: OsString,
++    d_type: u8,
++}
++
++#[derive(Clone, Debug)]
++pub struct OpenOptions {
++    read: bool,
++    write: bool,
++    append: bool,
++    truncate: bool,
++    create: bool,
++    create_new: bool,
++}
++
++#[derive(Copy, Clone, Debug, Default)]
++pub struct FileTimes {}
++
++#[derive(Clone, PartialEq, Eq, Debug)]
++pub struct FilePermissions {
++    readonly: bool,
++}
++
++#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
++pub struct FileType {
++    mode: u32,
++}
++
++#[derive(Debug)]
++pub struct DirBuilder {}
++
++impl FileAttr {
++    pub fn size(&self) -> u64 {
++        self.0.st_size.max(0) as u64
++    }
++
++    pub fn perm(&self) -> FilePermissions {
++        FilePermissions { readonly: (self.0.st_mode & 0o200) == 0 }
++    }
++
++    pub fn file_type(&self) -> FileType {
++        FileType { mode: self.0.st_mode & S_IFMT }
++    }
++
++    pub fn modified(&self) -> io::Result<SystemTime> {
++        let secs = self.0.st_mtime.max(0) as u64;
++        UNIX_EPOCH
++            .checked_add_duration(&Duration::from_secs(secs))
++            .ok_or_else(|| io::const_error!(io::ErrorKind::Other, "time overflow"))
++    }
++
++    pub fn accessed(&self) -> io::Result<SystemTime> {
++        let secs = self.0.st_atime.max(0) as u64;
++        UNIX_EPOCH
++            .checked_add_duration(&Duration::from_secs(secs))
++            .ok_or_else(|| io::const_error!(io::ErrorKind::Other, "time overflow"))
++    }
++
++    pub fn created(&self) -> io::Result<SystemTime> {
++        let secs = self.0.st_ctime.max(0) as u64;
++        UNIX_EPOCH
++            .checked_add_duration(&Duration::from_secs(secs))
++            .ok_or_else(|| io::const_error!(io::ErrorKind::Other, "time overflow"))
++    }
++}
++
++impl FilePermissions {
++    pub fn readonly(&self) -> bool {
++        self.readonly
++    }
++
++    pub fn set_readonly(&mut self, readonly: bool) {
++        self.readonly = readonly;
++    }
++}
++
++impl FileTimes {
++    pub fn set_accessed(&mut self, _t: SystemTime) {}
++    pub fn set_modified(&mut self, _t: SystemTime) {}
++}
++
++impl FileType {
++    pub fn is_dir(&self) -> bool {
++        self.mode == S_IFDIR
++    }
++
++    pub fn is_file(&self) -> bool {
++        self.mode == S_IFREG
++    }
++
++    pub fn is_symlink(&self) -> bool {
++        self.mode == S_IFLNK
++    }
++}
++
++impl fmt::Debug for ReadDir {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("ReadDir").finish()
++    }
++}
++
++impl Iterator for ReadDir {
++    type Item = io::Result<DirEntry>;
++
++    fn next(&mut self) -> Option<io::Result<DirEntry>> {
++        self.inner.next().map(Ok)
++    }
++}
++
++impl DirEntry {
++    pub fn path(&self) -> PathBuf {
++        self.path.clone()
++    }
++
++    pub fn file_name(&self) -> OsString {
++        self.name.clone()
++    }
++
++    pub fn metadata(&self) -> io::Result<FileAttr> {
++        stat(&self.path)
++    }
++
++    pub fn file_type(&self) -> io::Result<FileType> {
++        let mode = match self.d_type {
++            4 => S_IFDIR,
++            10 => S_IFLNK,
++            _ => S_IFREG,
++        };
++        Ok(FileType { mode })
++    }
++}
++
++impl OpenOptions {
++    pub fn new() -> OpenOptions {
++        OpenOptions {
++            read: false,
++            write: false,
++            append: false,
++            truncate: false,
++            create: false,
++            create_new: false,
++        }
++    }
++
++    pub fn read(&mut self, read: bool) {
++        self.read = read;
++    }
++    pub fn write(&mut self, write: bool) {
++        self.write = write;
++    }
++    pub fn append(&mut self, append: bool) {
++        self.append = append;
++    }
++    pub fn truncate(&mut self, truncate: bool) {
++        self.truncate = truncate;
++    }
++    pub fn create(&mut self, create: bool) {
++        self.create = create;
++    }
++    pub fn create_new(&mut self, create_new: bool) {
++        self.create_new = create_new;
++    }
++
++    fn get_access_mode(&self) -> io::Result<u32> {
++        match (self.read, self.write, self.append) {
++            (true, false, false) => Ok(O_RDONLY),
++            (false, true, false) => Ok(O_WRONLY),
++            (true, true, false) => Ok(O_RDWR),
++            (false, _, true) => Ok(O_WRONLY | O_APPEND),
++            (true, _, true) => Ok(O_RDWR | O_APPEND),
++            (false, false, false) => Err(io::Error::from_raw_os_error(22)),
++        }
++    }
++
++    fn get_creation_mode(&self) -> io::Result<u32> {
++        match (self.write, self.append) {
++            (true, false) => {}
++            (false, false) => {
++                if self.truncate || self.create || self.create_new {
++                    return Err(io::Error::from_raw_os_error(22));
++                }
++            }
++            (_, true) => {
++                if self.truncate && !self.create_new {
++                    return Err(io::Error::from_raw_os_error(22));
++                }
++            }
++        }
++        Ok(match (self.create, self.truncate, self.create_new) {
++            (false, false, false) => 0,
++            (true, false, false) => O_CREAT,
++            (false, true, false) => O_TRUNC,
++            (true, true, false) => O_CREAT | O_TRUNC,
++            (_, _, true) => O_CREAT | O_EXCL,
++        })
++    }
++}
++
++impl File {
++    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
++        let flags = opts.get_access_mode()? | opts.get_creation_mode()?;
++        with_cstr_path(path, |cpath| {
++            let ret = unsafe { syscall3(SYS_OPEN, cpath as u64, flags as u64, 0o666) };
++            let fd = cvt(ret)? as i32;
++            Ok(File { fd })
++        })
++    }
++
++    pub fn file_attr(&self) -> io::Result<FileAttr> {
++        let mut st = PosixStat::default();
++        let ret = unsafe { syscall3(SYS_FSTAT, self.fd as u64, &raw mut st as u64, 0) };
++        cvt(ret)?;
++        Ok(FileAttr(st))
++    }
++
++    pub fn fsync(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn datasync(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn lock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn lock_shared(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn try_lock(&self) -> Result<(), TryLockError> {
++        Err(TryLockError::Error(io::Error::UNSUPPORTED_PLATFORM))
++    }
++
++    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
++        Err(TryLockError::Error(io::Error::UNSUPPORTED_PLATFORM))
++    }
++
++    pub fn unlock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn truncate(&self, size: u64) -> io::Result<()> {
++        let ret = unsafe { syscall3(SYS_FTRUNCATE, self.fd as u64, size, 0) };
++        cvt(ret).map(|_| ())
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let ret = unsafe {
++            syscall3(SYS_READ, self.fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
++        };
++        cvt(ret)
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        io::default_read_vectored(|b| self.read(b), bufs)
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let buf = unsafe { cursor.as_mut() };
++        let ret = unsafe {
++            syscall3(SYS_READ, self.fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
++        };
++        let n = cvt(ret)?;
++        unsafe { cursor.advance(n) };
++        Ok(())
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        let ret =
++            unsafe { syscall3(SYS_WRITE, self.fd as u64, buf.as_ptr() as u64, buf.len() as u64) };
++        cvt(ret)
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        io::default_write_vectored(|b| self.write(b), bufs)
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn flush(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
++        let (whence, offset) = match pos {
++            SeekFrom::Start(n) => (SEEK_SET, n as i64),
++            SeekFrom::End(n) => (SEEK_END, n),
++            SeekFrom::Current(n) => (SEEK_CUR, n),
++        };
++        let ret = unsafe { syscall3(SYS_LSEEK, self.fd as u64, offset as u64, whence as u64) };
++        cvt(ret).map(|v| v as u64)
++    }
++
++    pub fn size(&self) -> Option<io::Result<u64>> {
++        Some(self.file_attr().map(|a| a.size()))
++    }
++
++    pub fn tell(&self) -> io::Result<u64> {
++        self.seek(SeekFrom::Current(0))
++    }
++
++    pub fn duplicate(&self) -> io::Result<File> {
++        unsupported()
++    }
++
++    pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl DirBuilder {
++    pub fn new() -> DirBuilder {
++        DirBuilder {}
++    }
++
++    pub fn mkdir(&self, p: &Path) -> io::Result<()> {
++        with_cstr_path(p, |cpath| {
++            let ret = unsafe { syscall3(SYS_MKDIR, cpath as u64, 0o755, 0) };
++            cvt(ret).map(|_| ())
++        })
++    }
++}
++
++impl fmt::Debug for File {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("File").field("fd", &self.fd).finish()
++    }
++}
++
++pub fn readdir(p: &Path) -> io::Result<ReadDir> {
++    let fd = with_cstr_path(p, |cpath| {
++        let ret = unsafe { syscall3(SYS_OPEN, cpath as u64, O_RDONLY as u64, 0) };
++        cvt(ret).map(|v| v as i32)
++    })?;
++    let mut entries = Vec::new();
++    let mut buf = crate::vec![
++        LinuxDirent64 {
++            d_ino: 0,
++            d_off: 0,
++            d_reclen: 0,
++            d_type: 0,
++            d_name: [0u8; 256],
++        };
++        32
++    ];
++    let buf_bytes = buf.len() * core::mem::size_of::<LinuxDirent64>();
++    let ret = unsafe { syscall3(SYS_GETDENTS64, fd as u64, buf.as_mut_ptr() as u64, buf_bytes as u64) };
++    let n = match cvt(ret) {
++        Ok(n) => n,
++        Err(e) => {
++            let _ = unsafe { syscall3(SYS_CLOSE, fd as u64, 0, 0) };
++            return Err(e);
++        }
++    };
++    let count = n / core::mem::size_of::<LinuxDirent64>();
++    for ent in &buf[..count] {
++        let nul = ent.d_name.iter().position(|&b| b == 0).unwrap_or(ent.d_name.len());
++        let name_bytes = &ent.d_name[..nul];
++        if name_bytes == b"." || name_bytes == b".." || name_bytes.is_empty() {
++            continue;
++        }
++        let name = unsafe { OsString::from_encoded_bytes_unchecked(name_bytes.to_vec()) };
++        let mut path = p.to_path_buf();
++        path.push(&name);
++        entries.push(DirEntry { path, name, d_type: ent.d_type });
++    }
++    let _ = unsafe { syscall3(SYS_CLOSE, fd as u64, 0, 0) };
++    Ok(ReadDir { inner: entries.into_iter() })
++}
++
++pub fn unlink(p: &Path) -> io::Result<()> {
++    with_cstr_path(p, |cpath| {
++        let ret = unsafe { syscall3(SYS_UNLINK, cpath as u64, 0, 0) };
++        cvt(ret).map(|_| ())
++    })
++}
++
++pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
++    with_cstr_path(old, |cold| {
++        with_cstr_path(new, |cnew| {
++            let ret = unsafe { syscall3(SYS_RENAME, cold as u64, cnew as u64, 0) };
++            cvt(ret).map(|_| ())
++        })
++    })
++}
++
++pub fn set_perm(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_perm_nofollow(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn rmdir(p: &Path) -> io::Result<()> {
++    with_cstr_path(p, |cpath| {
++        let ret = unsafe { syscall3(SYS_RMDIR, cpath as u64, 0, 0) };
++        cvt(ret).map(|_| ())
++    })
++}
++
++pub fn remove_dir_all(_path: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn exists(path: &Path) -> io::Result<bool> {
++    match stat(path) {
++        Ok(_) => Ok(true),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
++        Err(e) => Err(e),
++    }
++}
++
++pub fn readlink(_p: &Path) -> io::Result<PathBuf> {
++    unsupported()
++}
++
++pub fn symlink(_original: &Path, _link: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn link(_src: &Path, _dst: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn stat(p: &Path) -> io::Result<FileAttr> {
++    with_cstr_path(p, |cpath| {
++        let mut st = PosixStat::default();
++        let ret = unsafe { syscall3(SYS_STAT, cpath as u64, &raw mut st as u64, 0) };
++        cvt(ret)?;
++        Ok(FileAttr(st))
++    })
++}
++
++pub fn lstat(p: &Path) -> io::Result<FileAttr> {
++    stat(p)
++}
++
++pub fn canonicalize(_p: &Path) -> io::Result<PathBuf> {
++    unsupported()
++}
++
++pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    crate::sys::fs::common::copy(from, to)
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/fs/mod.rs ../rust-std-aegis64/library/std/src/sys/fs/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/fs/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/fs/mod.rs	2026-12-11 12:07:32.801371532 +0530
+@@ -47,6 +47,10 @@
+         mod vexos;
+         use vexos as imp;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        use aegis64 as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs ../rust-std-aegis64/library/std/src/sys/io/error/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/io/error/mod.rs	2026-12-11 11:45:34.075410705 +0530
+@@ -31,7 +31,7 @@
+         mod xous;
+         pub use xous::*;
+     }
+-    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
++    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty", target_os = "aegis64") => {
+         mod generic;
+         pub use generic::*;
+     }
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/net/connection/aegis64.rs ../rust-std-aegis64/library/std/src/sys/net/connection/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/net/connection/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/net/connection/aegis64.rs	2026-12-11 13:07:56.593979156 +0530
+@@ -0,0 +1,474 @@
++use crate::fmt;
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
++use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, ToSocketAddrs};
++use crate::sys::net::connection::each_addr;
++use crate::sys::pal::syscall::{
++    SYS_ACCEPT, SYS_BIND, SYS_CLOSE, SYS_CONNECT, SYS_DNS_RESOLVE, SYS_GETSOCKNAME, SYS_LISTEN,
++    SYS_READ, SYS_SOCKET, SYS_WRITE, cvt, syscall3,
++};
++use crate::sys::unsupported;
++use crate::time::Duration;
++
++const AF_INET: u64 = 2;
++const SOCK_STREAM: u64 = 1;
++const SOCK_DGRAM: u64 = 2;
++
++fn encode_sockaddr_in(addr: &SocketAddr) -> io::Result<[u8; 8]> {
++    match addr {
++        SocketAddr::V4(v4) => {
++            let mut buf = [0u8; 8];
++            buf[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
++            buf[2..4].copy_from_slice(&v4.port().to_be_bytes());
++            buf[4..8].copy_from_slice(&v4.ip().octets());
++            Ok(buf)
++        }
++        SocketAddr::V6(_) => Err(io::Error::UNSUPPORTED_PLATFORM),
++    }
++}
++
++fn decode_sockaddr_in(buf: &[u8; 8]) -> SocketAddr {
++    let port = u16::from_be_bytes([buf[2], buf[3]]);
++    let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
++    SocketAddr::V4(SocketAddrV4::new(ip, port))
++}
++
++struct SocketFd(i32);
++
++impl Drop for SocketFd {
++    fn drop(&mut self) {
++        let _ = unsafe { syscall3(SYS_CLOSE, self.0 as u64, 0, 0) };
++    }
++}
++
++pub struct TcpStream {
++    fd: SocketFd,
++    peer: SocketAddr,
++}
++
++impl TcpStream {
++    pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
++        each_addr(addr, |a| Self::connect_timeout(a, Duration::ZERO))
++    }
++
++    pub fn connect_timeout(addr: &SocketAddr, _timeout: Duration) -> io::Result<TcpStream> {
++        let sa = encode_sockaddr_in(addr)?;
++        let fd = cvt(unsafe { syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM, 0) })? as i32;
++        let sock = SocketFd(fd);
++        cvt(unsafe { syscall3(SYS_CONNECT, fd as u64, sa.as_ptr() as u64, sa.len() as u64) })?;
++        Ok(TcpStream { fd: sock, peer: *addr })
++    }
++
++    pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
++        Ok(None)
++    }
++
++    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
++        Ok(None)
++    }
++
++    pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
++        unsupported()
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        cvt(unsafe {
++            syscall3(SYS_READ, self.fd.0 as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
++        })
++    }
++
++    pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let buf = unsafe { cursor.as_mut() };
++        let n = cvt(unsafe {
++            syscall3(SYS_READ, self.fd.0 as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
++        })?;
++        unsafe { cursor.advance(n) };
++        Ok(())
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        io::default_read_vectored(|b| self.read(b), bufs)
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        cvt(unsafe {
++            syscall3(SYS_WRITE, self.fd.0 as u64, buf.as_ptr() as u64, buf.len() as u64)
++        })
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        io::default_write_vectored(|b| self.write(b), bufs)
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
++        Ok(self.peer)
++    }
++
++    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
++        let mut sa = [0u8; 8];
++        let mut len = 8u32;
++        cvt(unsafe {
++            syscall3(
++                SYS_GETSOCKNAME,
++                self.fd.0 as u64,
++                sa.as_mut_ptr() as u64,
++                &raw mut len as u64,
++            )
++        })?;
++        Ok(decode_sockaddr_in(&sa))
++    }
++
++    pub fn shutdown(&self, _: Shutdown) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn duplicate(&self) -> io::Result<TcpStream> {
++        unsupported()
++    }
++
++    pub fn set_linger(&self, _: Option<Duration>) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn linger(&self) -> io::Result<Option<Duration>> {
++        Ok(None)
++    }
++
++    pub fn set_keepalive(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn keepalive(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn set_nodelay(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn nodelay(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn ttl(&self) -> io::Result<u32> {
++        Ok(64)
++    }
++
++    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
++        Ok(None)
++    }
++
++    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl fmt::Debug for TcpStream {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("TcpStream")
++            .field("fd", &self.fd.0)
++            .field("peer", &self.peer)
++            .finish()
++    }
++}
++
++pub struct TcpListener {
++    fd: SocketFd,
++    local: SocketAddr,
++}
++
++impl TcpListener {
++    pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
++        each_addr(addr, |a| {
++            let sa = encode_sockaddr_in(a)?;
++            let fd = cvt(unsafe { syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM, 0) })? as i32;
++            let sock = SocketFd(fd);
++            cvt(unsafe { syscall3(SYS_BIND, fd as u64, sa.as_ptr() as u64, sa.len() as u64) })?;
++            cvt(unsafe { syscall3(SYS_LISTEN, fd as u64, 16, 0) })?;
++            let mut bound_sa = [0u8; 8];
++            let mut len = 8u32;
++            cvt(unsafe {
++                syscall3(
++                    SYS_GETSOCKNAME,
++                    fd as u64,
++                    bound_sa.as_mut_ptr() as u64,
++                    &raw mut len as u64,
++                )
++            })?;
++            Ok(TcpListener {
++                fd: sock,
++                local: decode_sockaddr_in(&bound_sa),
++            })
++        })
++    }
++
++    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
++        Ok(self.local)
++    }
++
++    pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
++        let mut sa = [0u8; 8];
++        let mut len = 8u32;
++        let child_fd = cvt(unsafe {
++            syscall3(
++                SYS_ACCEPT,
++                self.fd.0 as u64,
++                sa.as_mut_ptr() as u64,
++                &raw mut len as u64,
++            )
++        })? as i32;
++        let peer = decode_sockaddr_in(&sa);
++        Ok((
++            TcpStream {
++                fd: SocketFd(child_fd),
++                peer,
++            },
++            peer,
++        ))
++    }
++
++    pub fn duplicate(&self) -> io::Result<TcpListener> {
++        unsupported()
++    }
++
++    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn ttl(&self) -> io::Result<u32> {
++        Ok(64)
++    }
++
++    pub fn set_only_v6(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn only_v6(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
++        Ok(None)
++    }
++
++    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl fmt::Debug for TcpListener {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("TcpListener")
++            .field("fd", &self.fd.0)
++            .field("local", &self.local)
++            .finish()
++    }
++}
++
++pub struct UdpSocket {
++    fd: SocketFd,
++    local: SocketAddr,
++}
++
++impl UdpSocket {
++    pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
++        each_addr(addr, |a| {
++            let sa = encode_sockaddr_in(a)?;
++            let fd = cvt(unsafe { syscall3(SYS_SOCKET, AF_INET, SOCK_DGRAM, 0) })? as i32;
++            let sock = SocketFd(fd);
++            cvt(unsafe { syscall3(SYS_BIND, fd as u64, sa.as_ptr() as u64, sa.len() as u64) })?;
++            Ok(UdpSocket { fd: sock, local: *a })
++        })
++    }
++
++    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
++        unsupported()
++    }
++
++    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
++        Ok(self.local)
++    }
++
++    pub fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
++        unsupported()
++    }
++
++    pub fn peek_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
++        unsupported()
++    }
++
++    pub fn send_to(&self, _: &[u8], _: &SocketAddr) -> io::Result<usize> {
++        unsupported()
++    }
++
++    pub fn duplicate(&self) -> io::Result<UdpSocket> {
++        unsupported()
++    }
++
++    pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
++        Ok(None)
++    }
++
++    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
++        Ok(None)
++    }
++
++    pub fn set_broadcast(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn broadcast(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn multicast_loop_v4(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
++        Ok(1)
++    }
++
++    pub fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn multicast_loop_v6(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn join_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn leave_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn ttl(&self) -> io::Result<u32> {
++        Ok(64)
++    }
++
++    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
++        Ok(None)
++    }
++
++    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
++        cvt(unsafe {
++            syscall3(SYS_READ, self.fd.0 as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
++        })
++    }
++
++    pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
++        unsupported()
++    }
++
++    pub fn send(&self, buf: &[u8]) -> io::Result<usize> {
++        cvt(unsafe {
++            syscall3(SYS_WRITE, self.fd.0 as u64, buf.as_ptr() as u64, buf.len() as u64)
++        })
++    }
++
++    pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
++        each_addr(addr, |a| {
++            let sa = encode_sockaddr_in(a)?;
++            cvt(unsafe {
++                syscall3(SYS_CONNECT, self.fd.0 as u64, sa.as_ptr() as u64, sa.len() as u64)
++            })
++            .map(|_| ())
++        })
++    }
++}
++
++impl fmt::Debug for UdpSocket {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("UdpSocket")
++            .field("fd", &self.fd.0)
++            .field("local", &self.local)
++            .finish()
++    }
++}
++
++pub struct LookupHost {
++    addr: Option<SocketAddr>,
++}
++
++impl Iterator for LookupHost {
++    type Item = SocketAddr;
++
++    fn next(&mut self) -> Option<SocketAddr> {
++        self.addr.take()
++    }
++}
++
++pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
++    if let Ok(ip) = host.parse::<Ipv4Addr>() {
++        return Ok(LookupHost {
++            addr: Some(SocketAddr::V4(SocketAddrV4::new(ip, port))),
++        });
++    }
++    let mut ip_bytes = [0u8; 4];
++    cvt(unsafe {
++        syscall3(
++            SYS_DNS_RESOLVE,
++            host.as_ptr() as u64,
++            host.len() as u64,
++            ip_bytes.as_mut_ptr() as u64,
++        )
++    })?;
++    let ip = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
++    Ok(LookupHost {
++        addr: Some(SocketAddr::V4(SocketAddrV4::new(ip, port))),
++    })
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/net/connection/mod.rs ../rust-std-aegis64/library/std/src/sys/net/connection/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/net/connection/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/net/connection/mod.rs	2026-12-11 12:31:07.802284635 +0530
+@@ -29,6 +29,10 @@
+         mod uefi;
+         pub use uefi::*;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/aegis64/common.rs ../rust-std-aegis64/library/std/src/sys/pal/aegis64/common.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/aegis64/common.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/pal/aegis64/common.rs	2026-12-11 12:08:19.861371515 +0530
+@@ -0,0 +1,23 @@
++use crate::io as std_io;
++
++// SAFETY: must be called only once during runtime initialization.
++// NOTE: this is not guaranteed to run, for example when Rust code is called externally.
++pub unsafe fn init(_argc: isize, _argv: *const *const u8, _sigpipe: u8) {
++    unsafe { crate::sys::thread_local::key::init_main_tls() };
++}
++
++// SAFETY: must be called only once during runtime cleanup.
++// NOTE: this is not guaranteed to run, for example when the program aborts.
++pub unsafe fn cleanup() {}
++
++pub fn unsupported<T>() -> std_io::Result<T> {
++    Err(unsupported_err())
++}
++
++pub fn unsupported_err() -> std_io::Error {
++    std_io::Error::UNSUPPORTED_PLATFORM
++}
++
++pub fn abort_internal() -> ! {
++    core::intrinsics::abort();
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/aegis64/mod.rs ../rust-std-aegis64/library/std/src/sys/pal/aegis64/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/aegis64/mod.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/pal/aegis64/mod.rs	2026-12-11 12:06:53.605371547 +0530
+@@ -0,0 +1,5 @@
++#![deny(unsafe_op_in_unsafe_fn)]
++
++mod common;
++pub(crate) mod syscall;
++pub use common::*;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/aegis64/syscall.rs ../rust-std-aegis64/library/std/src/sys/pal/aegis64/syscall.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/aegis64/syscall.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/pal/aegis64/syscall.rs	2026-12-11 13:07:46.061979160 +0530
+@@ -0,0 +1,169 @@
++#![allow(dead_code)]
++
++use crate::io;
++
++pub const SYS_READ: u64 = 0;
++pub const SYS_WRITE: u64 = 1;
++pub const SYS_OPEN: u64 = 2;
++pub const SYS_CLOSE: u64 = 3;
++pub const SYS_STAT: u64 = 4;
++pub const SYS_FSTAT: u64 = 5;
++pub const SYS_LSEEK: u64 = 8;
++pub const SYS_MMAP: u64 = 9;
++pub const SYS_MUNMAP: u64 = 11;
++pub const SYS_SCHED_YIELD: u64 = 24;
++pub const SYS_NANOSLEEP: u64 = 35;
++pub const SYS_GETPID: u64 = 39;
++pub const SYS_SOCKET: u64 = 41;
++pub const SYS_CONNECT: u64 = 42;
++pub const SYS_ACCEPT: u64 = 43;
++pub const SYS_BIND: u64 = 49;
++pub const SYS_LISTEN: u64 = 50;
++pub const SYS_GETSOCKNAME: u64 = 51;
++pub const SYS_GETPEERNAME: u64 = 52;
++pub const SYS_CLONE: u64 = 56;
++pub const SYS_EXIT: u64 = 60;
++pub const SYS_WAIT4: u64 = 61;
++pub const SYS_KILL: u64 = 62;
++pub const SYS_FTRUNCATE: u64 = 77;
++pub const SYS_GETCWD: u64 = 79;
++pub const SYS_CHDIR: u64 = 80;
++pub const SYS_RENAME: u64 = 82;
++pub const SYS_MKDIR: u64 = 83;
++pub const SYS_RMDIR: u64 = 84;
++pub const SYS_UNLINK: u64 = 87;
++pub const SYS_ARCH_PRCTL: u64 = 158;
++pub const SYS_FUTEX: u64 = 202;
++pub const SYS_GETDENTS64: u64 = 217;
++pub const SYS_CLOCK_GETTIME: u64 = 228;
++pub const SYS_PIPE2: u64 = 293;
++pub const SYS_GETRANDOM: u64 = 318;
++pub const SYS_SPAWN_APP: u64 = 0x111c;
++pub const SYS_DNS_RESOLVE: u64 = 0x111d;
++pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
++
++pub const WNOHANG: i32 = 1;
++pub const SIGKILL: i32 = 9;
++pub const O_CLOEXEC: u32 = 0x80000;
++
++pub const CLOCK_REALTIME: i32 = 0;
++pub const CLOCK_MONOTONIC: i32 = 1;
++
++pub const ARCH_SET_FS: u64 = 0x1002;
++pub const ARCH_GET_FS: u64 = 0x1003;
++
++pub const CLONE_VM: u64 = 0x0000_0100;
++pub const CLONE_THREAD: u64 = 0x0001_0000;
++
++pub const FUTEX_WAIT: i32 = 0;
++pub const FUTEX_WAKE: i32 = 1;
++
++pub const O_RDONLY: u32 = 0x0000;
++pub const O_WRONLY: u32 = 0x0001;
++pub const O_RDWR: u32 = 0x0002;
++pub const O_CREAT: u32 = 0x0040;
++pub const O_EXCL: u32 = 0x0080;
++pub const O_TRUNC: u32 = 0x0200;
++pub const O_APPEND: u32 = 0x0400;
++
++pub const S_IFMT: u32 = 0o170000;
++pub const S_IFLNK: u32 = 0o120000;
++pub const S_IFREG: u32 = 0o100000;
++pub const S_IFDIR: u32 = 0o040000;
++
++pub const SEEK_SET: i32 = 0;
++pub const SEEK_CUR: i32 = 1;
++pub const SEEK_END: i32 = 2;
++
++pub const PROT_READ: i32 = 0x1;
++pub const PROT_WRITE: i32 = 0x2;
++pub const MAP_PRIVATE: i32 = 0x02;
++pub const MAP_ANONYMOUS: i32 = 0x20;
++
++#[repr(C)]
++#[derive(Copy, Clone, Default)]
++pub struct Timespec {
++    pub tv_sec: i64,
++    pub tv_nsec: i64,
++}
++
++#[repr(C)]
++#[derive(Copy, Clone, Default)]
++pub struct PosixStat {
++    pub st_dev: u64,
++    pub st_ino: u64,
++    pub st_nlink: u64,
++    pub st_mode: u32,
++    pub st_uid: u32,
++    pub st_gid: u32,
++    pub __pad0: u32,
++    pub st_rdev: u64,
++    pub st_size: i64,
++    pub st_blksize: i64,
++    pub st_blocks: i64,
++    pub st_atime: i64,
++    pub st_atime_nsec: i64,
++    pub st_mtime: i64,
++    pub st_mtime_nsec: i64,
++    pub st_ctime: i64,
++    pub st_ctime_nsec: i64,
++    pub __unused: [i64; 3],
++}
++
++#[inline(always)]
++pub unsafe fn syscall3(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
++    let ret: i64;
++    unsafe {
++        core::arch::asm!(
++            "syscall",
++            inlateout("rax") num => ret,
++            in("rdi") a1,
++            in("rsi") a2,
++            in("rdx") a3,
++            lateout("rcx") _,
++            lateout("r11") _,
++            options(nostack)
++        );
++    }
++    ret
++}
++
++#[inline(always)]
++pub unsafe fn syscall6(
++    num: u64,
++    a1: u64,
++    a2: u64,
++    a3: u64,
++    a4: u64,
++    a5: u64,
++    a6: u64,
++) -> i64 {
++    let ret: i64;
++    unsafe {
++        core::arch::asm!(
++            "syscall",
++            inlateout("rax") num => ret,
++            in("rdi") a1,
++            in("rsi") a2,
++            in("rdx") a3,
++            in("r10") a4,
++            in("r8") a5,
++            in("r9") a6,
++            lateout("rcx") _,
++            lateout("r11") _,
++            options(nostack)
++        );
++    }
++    ret
++}
++
++#[inline]
++pub fn cvt(ret: i64) -> io::Result<usize> {
++    if ret < 0 && ret >= -4095 {
++        Err(io::Error::from_raw_os_error((-ret) as i32))
++    } else if ret < 0 {
++        Err(io::Error::from_raw_os_error(22))
++    } else {
++        Ok(ret as usize)
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/mod.rs ../rust-std-aegis64/library/std/src/sys/pal/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pal/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/pal/mod.rs	2026-12-11 11:45:33.527410705 +0530
+@@ -60,6 +60,10 @@
+         mod zkvm;
+         pub use self::zkvm::*;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use self::aegis64::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use self::unsupported::*;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/paths/aegis64.rs ../rust-std-aegis64/library/std/src/sys/paths/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/paths/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/paths/aegis64.rs	2026-12-11 12:41:47.325979754 +0530
+@@ -0,0 +1,35 @@
++use crate::ffi::OsString;
++use crate::io;
++use crate::path::{self, PathBuf};
++use crate::sys::pal::syscall::{SYS_CHDIR, SYS_GETCWD, cvt, syscall3};
++
++pub fn getcwd() -> io::Result<PathBuf> {
++    let mut buf = [0u8; 256];
++    let ret = unsafe { syscall3(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
++    let _ = cvt(ret)?;
++    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
++    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(buf[..nul].to_vec()) }))
++}
++
++pub fn chdir(p: &path::Path) -> io::Result<()> {
++    let bytes = p.as_os_str().as_encoded_bytes();
++    if bytes.contains(&0) {
++        return Err(io::const_error!(
++            io::ErrorKind::InvalidInput,
++            "path contained an unexpected NUL byte"
++        ));
++    }
++    let mut buf = Vec::with_capacity(bytes.len() + 1);
++    buf.extend_from_slice(bytes);
++    buf.push(0);
++    let ret = unsafe { syscall3(SYS_CHDIR, buf.as_ptr() as u64, 0, 0) };
++    cvt(ret).map(|_| ())
++}
++
++pub fn temp_dir() -> PathBuf {
++    PathBuf::from("/tmp")
++}
++
++pub fn home_dir() -> Option<PathBuf> {
++    Some(PathBuf::from("/"))
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/paths/mod.rs ../rust-std-aegis64/library/std/src/sys/paths/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/paths/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/paths/mod.rs	2026-12-11 12:41:34.005979760 +0530
+@@ -56,6 +56,17 @@
+         mod windows;
+         use windows as imp;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        #[expect(dead_code)]
++        mod unsupported;
++        mod imp {
++            pub use super::aegis64::{chdir, getcwd, home_dir, temp_dir};
++            pub use super::unsupported::{
++                JoinPathsError, SplitPaths, current_exe, join_paths, split_paths,
++            };
++        }
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pipe/aegis64.rs ../rust-std-aegis64/library/std/src/sys/pipe/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pipe/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/pipe/aegis64.rs	2026-12-11 13:43:51.302535965 +0530
+@@ -0,0 +1,101 @@
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
++use crate::sys::pal::syscall::{
++    O_CLOEXEC, SYS_CLOSE, SYS_PIPE2, SYS_READ, SYS_SCHED_YIELD, SYS_WRITE, cvt, syscall3,
++};
++
++#[derive(Debug)]
++pub struct Pipe {
++    fd: i32,
++}
++
++pub fn pipe() -> io::Result<(Pipe, Pipe)> {
++    let mut fds = [0i32; 2];
++    cvt(unsafe { syscall3(SYS_PIPE2, fds.as_mut_ptr() as u64, O_CLOEXEC as u64, 0) })?;
++    Ok((Pipe { fd: fds[0] }, Pipe { fd: fds[1] }))
++}
++
++impl Pipe {
++    pub fn raw_fd(&self) -> i32 {
++        self.fd
++    }
++
++    pub fn try_clone(&self) -> io::Result<Self> {
++        Err(io::Error::UNSUPPORTED_PLATFORM)
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        loop {
++            match cvt(unsafe {
++                syscall3(SYS_READ, self.fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
++            }) {
++                Err(e) if e.raw_os_error() == Some(11) => {
++                    unsafe { syscall3(SYS_SCHED_YIELD, 0, 0, 0) };
++                }
++                other => return other,
++            }
++        }
++    }
++
++    pub fn read_buf(&self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        crate::io::default_read_buf(|b| self.read(b), buf)
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        for b in bufs {
++            if !b.is_empty() {
++                return self.read(b);
++            }
++        }
++        Ok(0)
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn read_to_end(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
++        let mut total = 0;
++        let mut tmp = [0u8; 512];
++        loop {
++            match self.read(&mut tmp) {
++                Ok(0) => return Ok(total),
++                Ok(n) => {
++                    buf.extend_from_slice(&tmp[..n]);
++                    total += n;
++                }
++                Err(e) if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(11) => {
++                    unsafe { syscall3(SYS_SCHED_YIELD, 0, 0, 0) };
++                    continue;
++                }
++                Err(e) => return Err(e),
++            }
++        }
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        cvt(unsafe { syscall3(SYS_WRITE, self.fd as u64, buf.as_ptr() as u64, buf.len() as u64) })
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        for b in bufs {
++            if !b.is_empty() {
++                return self.write(b);
++            }
++        }
++        Ok(0)
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn diverge(&self) -> ! {
++        panic!("aegis64 pipe cannot diverge")
++    }
++}
++
++impl Drop for Pipe {
++    fn drop(&mut self) {
++        let _ = unsafe { syscall3(SYS_CLOSE, self.fd as u64, 0, 0) };
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pipe/mod.rs ../rust-std-aegis64/library/std/src/sys/pipe/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/pipe/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/pipe/mod.rs	2026-12-11 13:07:56.285979156 +0530
+@@ -13,6 +13,10 @@
+         mod motor;
+         pub use motor::{Pipe, pipe};
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::{Pipe, pipe};
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::{Pipe, pipe};
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/process/aegis64.rs ../rust-std-aegis64/library/std/src/sys/process/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/process/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/process/aegis64.rs	2026-12-11 13:11:33.689979073 +0530
+@@ -0,0 +1,353 @@
++use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
++pub use crate::ffi::OsString as EnvKey;
++use crate::ffi::{OsStr, OsString};
++use crate::num::NonZero;
++use crate::path::Path;
++use crate::process::StdioPipes;
++use crate::sys::fs::File;
++use crate::sys::pal::syscall::{
++    SIGKILL, SYS_GETPID, SYS_KILL, SYS_SPAWN_APP, SYS_WAIT4, WNOHANG, cvt, syscall3,
++};
++use crate::sys::pipe::{Pipe, pipe};
++use crate::{fmt, io};
++
++pub type ChildPipe = Pipe;
++
++pub struct Command {
++    program: OsString,
++    args: Vec<OsString>,
++    env: CommandEnv,
++    cwd: Option<OsString>,
++    stdin: Option<Stdio>,
++    stdout: Option<Stdio>,
++    stderr: Option<Stdio>,
++}
++
++#[derive(Debug)]
++pub enum Stdio {
++    Inherit,
++    Null,
++    MakePipe,
++    ParentStdout,
++    ParentStderr,
++    #[allow(dead_code)]
++    InheritFile(File),
++}
++
++impl Command {
++    pub fn new(program: &OsStr) -> Command {
++        Command {
++            program: program.to_owned(),
++            args: vec![program.to_owned()],
++            env: Default::default(),
++            cwd: None,
++            stdin: None,
++            stdout: None,
++            stderr: None,
++        }
++    }
++
++    pub fn arg(&mut self, arg: &OsStr) {
++        self.args.push(arg.to_owned());
++    }
++
++    pub fn env_mut(&mut self) -> &mut CommandEnv {
++        &mut self.env
++    }
++
++    pub fn cwd(&mut self, dir: &OsStr) {
++        self.cwd = Some(dir.to_owned());
++    }
++
++    pub fn stdin(&mut self, stdin: Stdio) {
++        self.stdin = Some(stdin);
++    }
++
++    pub fn stdout(&mut self, stdout: Stdio) {
++        self.stdout = Some(stdout);
++    }
++
++    pub fn stderr(&mut self, stderr: Stdio) {
++        self.stderr = Some(stderr);
++    }
++
++    pub fn get_program(&self) -> &OsStr {
++        &self.program
++    }
++
++    pub fn get_args(&self) -> CommandArgs<'_> {
++        let mut iter = self.args.iter();
++        iter.next();
++        CommandArgs { iter }
++    }
++
++    pub fn get_envs(&self) -> CommandEnvs<'_> {
++        self.env.iter()
++    }
++
++    pub fn get_env_clear(&self) -> bool {
++        self.env.does_clear()
++    }
++
++    pub fn get_resolved_envs(&self) -> CommandResolvedEnvs {
++        CommandResolvedEnvs::new(self.env.capture())
++    }
++
++    pub fn get_current_dir(&self) -> Option<&Path> {
++        self.cwd.as_ref().map(|cs| Path::new(cs))
++    }
++
++    pub fn spawn(
++        &mut self,
++        default: Stdio,
++        needs_stdin: bool,
++    ) -> io::Result<(Process, StdioPipes)> {
++        let mut child_pipes: [Option<Pipe>; 3] = [None, None, None];
++        let mut parent_pipes = StdioPipes {
++            stdin: None,
++            stdout: None,
++            stderr: None,
++        };
++        let mut stdio_fds = [-1i32; 3];
++
++        let in_mode = self.stdin.as_ref().unwrap_or(if needs_stdin { &default } else { &Stdio::Null });
++        if matches!(in_mode, Stdio::MakePipe) {
++            let (r, w) = pipe()?;
++            stdio_fds[0] = r.raw_fd();
++            child_pipes[0] = Some(r);
++            parent_pipes.stdin = Some(w);
++        }
++
++        let out_mode = self.stdout.as_ref().unwrap_or(&default);
++        if matches!(out_mode, Stdio::MakePipe) {
++            let (r, w) = pipe()?;
++            stdio_fds[1] = w.raw_fd();
++            child_pipes[1] = Some(w);
++            parent_pipes.stdout = Some(r);
++        }
++
++        let err_mode = self.stderr.as_ref().unwrap_or(&default);
++        if matches!(err_mode, Stdio::MakePipe) {
++            let (r, w) = pipe()?;
++            stdio_fds[2] = w.raw_fd();
++            child_pipes[2] = Some(w);
++            parent_pipes.stderr = Some(r);
++        }
++
++        let prog = self.program.as_encoded_bytes();
++        let pid = cvt(unsafe {
++            syscall3(
++                SYS_SPAWN_APP,
++                prog.as_ptr() as u64,
++                prog.len() as u64,
++                stdio_fds.as_ptr() as u64,
++            )
++        })? as u32;
++
++        // Close child pipe ends in parent so EOF is observed on child exit.
++        drop(child_pipes);
++
++        Ok((Process { pid, status: None }, parent_pipes))
++    }
++}
++
++pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
++    let (mut process, mut pipes) = cmd.spawn(Stdio::MakePipe, false)?;
++    drop(pipes.stdin.take());
++    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
++    if let Some(out) = pipes.stdout.take() {
++        out.read_to_end(&mut stdout)?;
++    }
++    if let Some(err) = pipes.stderr.take() {
++        err.read_to_end(&mut stderr)?;
++    }
++    let status = process.wait()?;
++    Ok((status, stdout, stderr))
++}
++
++impl From<ChildPipe> for Stdio {
++    fn from(_pipe: ChildPipe) -> Stdio {
++        Stdio::MakePipe
++    }
++}
++
++impl From<io::Stdout> for Stdio {
++    fn from(_: io::Stdout) -> Stdio {
++        Stdio::ParentStdout
++    }
++}
++
++impl From<io::Stderr> for Stdio {
++    fn from(_: io::Stderr) -> Stdio {
++        Stdio::ParentStderr
++    }
++}
++
++impl From<File> for Stdio {
++    fn from(file: File) -> Stdio {
++        Stdio::InheritFile(file)
++    }
++}
++
++impl fmt::Debug for Command {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Command")
++            .field("program", &self.program)
++            .field("args", &self.args)
++            .finish()
++    }
++}
++
++#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
++pub struct ExitStatus(i32);
++
++impl ExitStatus {
++    pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
++        let code = (self.0 >> 8) & 0xff;
++        if code == 0 {
++            Ok(())
++        } else {
++            Err(ExitStatusError(NonZero::new(code).unwrap()))
++        }
++    }
++
++    pub fn code(&self) -> Option<i32> {
++        Some((self.0 >> 8) & 0xff)
++    }
++}
++
++impl fmt::Display for ExitStatus {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "exit status: {}", self.code().unwrap_or(-1))
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct ExitStatusError(NonZero<i32>);
++
++impl Into<ExitStatus> for ExitStatusError {
++    fn into(self) -> ExitStatus {
++        ExitStatus((self.0.get() & 0xff) << 8)
++    }
++}
++
++impl ExitStatusError {
++    pub fn code(self) -> Option<NonZero<i32>> {
++        Some(self.0)
++    }
++}
++
++#[derive(PartialEq, Eq, Clone, Copy, Debug)]
++pub struct ExitCode(u8);
++
++impl ExitCode {
++    pub const SUCCESS: ExitCode = ExitCode(0);
++    pub const FAILURE: ExitCode = ExitCode(1);
++
++    pub fn as_i32(&self) -> i32 {
++        self.0 as i32
++    }
++}
++
++impl From<u8> for ExitCode {
++    fn from(code: u8) -> Self {
++        Self(code)
++    }
++}
++
++pub struct Process {
++    pid: u32,
++    status: Option<ExitStatus>,
++}
++
++impl Process {
++    pub fn id(&self) -> u32 {
++        self.pid
++    }
++
++    pub fn kill(&mut self) -> io::Result<()> {
++        if self.status.is_some() {
++            return Ok(());
++        }
++        cvt(unsafe { syscall3(SYS_KILL, self.pid as u64, SIGKILL as u64, 0) }).map(|_| ())
++    }
++
++    pub fn wait(&mut self) -> io::Result<ExitStatus> {
++        if let Some(st) = self.status {
++            return Ok(st);
++        }
++        let mut raw_status = 0i32;
++        cvt(unsafe {
++            syscall3(SYS_WAIT4, self.pid as u64, &mut raw_status as *mut i32 as u64, 0)
++        })?;
++        let st = ExitStatus(raw_status);
++        self.status = Some(st);
++        Ok(st)
++    }
++
++    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
++        if let Some(st) = self.status {
++            return Ok(Some(st));
++        }
++        let mut raw_status = 0i32;
++        let ret = cvt(unsafe {
++            syscall3(
++                SYS_WAIT4,
++                self.pid as u64,
++                &mut raw_status as *mut i32 as u64,
++                WNOHANG as u64,
++            )
++        })?;
++        if ret == 0 {
++            Ok(None)
++        } else {
++            let st = ExitStatus(raw_status);
++            self.status = Some(st);
++            Ok(Some(st))
++        }
++    }
++}
++
++pub struct CommandArgs<'a> {
++    iter: crate::slice::Iter<'a, OsString>,
++}
++
++impl<'a> Iterator for CommandArgs<'a> {
++    type Item = &'a OsStr;
++    fn next(&mut self) -> Option<&'a OsStr> {
++        self.iter.next().map(|os| &**os)
++    }
++    fn size_hint(&self) -> (usize, Option<usize>) {
++        self.iter.size_hint()
++    }
++}
++
++impl<'a> ExactSizeIterator for CommandArgs<'a> {
++    fn len(&self) -> usize {
++        self.iter.len()
++    }
++    fn is_empty(&self) -> bool {
++        self.iter.is_empty()
++    }
++}
++
++impl<'a> fmt::Debug for CommandArgs<'a> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_list().entries(self.iter.clone()).finish()
++    }
++}
++
++pub fn read_output(
++    out: ChildPipe,
++    stdout: &mut Vec<u8>,
++    err: ChildPipe,
++    stderr: &mut Vec<u8>,
++) -> io::Result<()> {
++    out.read_to_end(stdout)?;
++    err.read_to_end(stderr)?;
++    Ok(())
++}
++
++pub fn getpid() -> u32 {
++    unsafe { syscall3(SYS_GETPID, 0, 0, 0) as u32 }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/process/mod.rs ../rust-std-aegis64/library/std/src/sys/process/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/process/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/process/mod.rs	2026-12-11 13:08:11.881979150 +0530
+@@ -15,6 +15,10 @@
+         mod motor;
+         use motor as imp;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        use aegis64 as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/random/aegis64.rs ../rust-std-aegis64/library/std/src/sys/random/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/random/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/random/aegis64.rs	2026-12-11 11:45:18.769308420 +0530
+@@ -0,0 +1,24 @@
++const SYS_GETRANDOM: u64 = 318;
++
++pub fn fill_bytes(bytes: &mut [u8]) {
++    let mut off = 0usize;
++    while off < bytes.len() {
++        let n: isize;
++        unsafe {
++            core::arch::asm!(
++                "syscall",
++                inlateout("rax") SYS_GETRANDOM => n,
++                in("rdi") bytes[off..].as_mut_ptr() as u64,
++                in("rsi") (bytes.len() - off) as u64,
++                in("rdx") 0u64,
++                lateout("rcx") _,
++                lateout("r11") _,
++                options(nostack)
++            );
++        }
++        if n <= 0 {
++            break;
++        }
++        off += n as usize;
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs ../rust-std-aegis64/library/std/src/sys/random/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/random/mod.rs	2026-12-11 11:45:34.251410705 +0530
+@@ -97,6 +97,10 @@
+         mod zkvm;
+         pub use zkvm::fill_bytes;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::fill_bytes;
++    }
+     any(
+         all(target_family = "wasm", target_os = "unknown"),
+         target_os = "xous",
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/stdio/aegis64.rs ../rust-std-aegis64/library/std/src/sys/stdio/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/stdio/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/stdio/aegis64.rs	2026-12-11 12:07:04.133371543 +0530
+@@ -0,0 +1,89 @@
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
++use crate::sys::pal::syscall::{SYS_READ, SYS_WRITE, cvt, syscall3};
++
++pub struct Stdin;
++pub struct Stdout;
++pub struct Stderr;
++
++impl Stdin {
++    pub const fn new() -> Stdin {
++        Stdin
++    }
++}
++
++impl io::Read for Stdin {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let ret = unsafe { syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64) };
++        cvt(ret)
++    }
++
++    fn read_buf(&mut self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let buf = unsafe { cursor.as_mut() };
++        let ret = unsafe { syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64) };
++        let n = cvt(ret)?;
++        unsafe { cursor.advance(n) };
++        Ok(())
++    }
++
++    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        io::default_read_vectored(|b| self.read(b), bufs)
++    }
++}
++
++fn write_fd(fd: u64, buf: &[u8]) -> io::Result<usize> {
++    if buf.is_empty() {
++        return Ok(0);
++    }
++    let ret = unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64) };
++    cvt(ret)
++}
++
++impl Stdout {
++    pub const fn new() -> Stdout {
++        Stdout
++    }
++}
++
++impl io::Write for Stdout {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        write_fd(1, buf)
++    }
++
++    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        io::default_write_vectored(|b| self.write(b), bufs)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Stderr {
++    pub const fn new() -> Stderr {
++        Stderr
++    }
++}
++
++impl io::Write for Stderr {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        write_fd(2, buf)
++    }
++
++    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        io::default_write_vectored(|b| self.write(b), bufs)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++pub const STDIN_BUF_SIZE: usize = crate::sys::io::DEFAULT_BUF_SIZE;
++
++pub fn is_ebadf(err: &io::Error) -> bool {
++    err.raw_os_error() == Some(9)
++}
++
++pub fn panic_output() -> Option<impl io::Write> {
++    Some(Stderr::new())
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/stdio/mod.rs ../rust-std-aegis64/library/std/src/sys/stdio/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/stdio/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/stdio/mod.rs	2026-12-11 12:07:04.181371543 +0530
+@@ -45,6 +45,10 @@
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs ../rust-std-aegis64/library/std/src/sys/sync/condvar/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/condvar/mod.rs	2026-12-11 11:45:34.963410704 +0530
+@@ -10,6 +10,7 @@
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
++        target_os = "aegis64",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/futex/aegis64.rs ../rust-std-aegis64/library/std/src/sys/sync/futex/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/futex/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/futex/aegis64.rs	2026-12-11 11:45:18.913308420 +0530
+@@ -0,0 +1,46 @@
++use crate::sync::atomic::Atomic;
++use crate::time::Duration;
++
++pub type Futex = Atomic<Primitive>;
++pub type Primitive = u32;
++pub type SmallFutex = Atomic<SmallPrimitive>;
++pub type SmallPrimitive = u32;
++
++const SYS_FUTEX: u64 = 202;
++const FUTEX_WAIT: u64 = 0;
++const FUTEX_WAKE: u64 = 1;
++
++#[inline(always)]
++unsafe fn sys_futex(uaddr: *const u32, op: u64, val: u32) -> i64 {
++    let ret: i64;
++    unsafe {
++        core::arch::asm!(
++            "syscall",
++            inlateout("rax") SYS_FUTEX => ret,
++            in("rdi") uaddr as u64,
++            in("rsi") op,
++            in("rdx") val as u64,
++            lateout("rcx") _,
++            lateout("r11") _,
++            options(nostack)
++        );
++    }
++    ret
++}
++
++pub fn futex_wait(futex: &Atomic<u32>, expected: u32, _timeout: Option<Duration>) -> bool {
++    let r = unsafe { sys_futex(futex.as_ptr(), FUTEX_WAIT, expected) };
++    r >= 0 || r == -11 // 0 or -EAGAIN
++}
++
++#[inline]
++pub fn futex_wake(futex: &Atomic<u32>) -> bool {
++    unsafe { sys_futex(futex.as_ptr(), FUTEX_WAKE, 1) > 0 }
++}
++
++#[inline]
++pub fn futex_wake_all(futex: &Atomic<u32>) {
++    unsafe {
++        let _ = sys_futex(futex.as_ptr(), FUTEX_WAKE, u32::MAX);
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs ../rust-std-aegis64/library/std/src/sys/sync/futex/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/futex/mod.rs	2026-12-11 11:45:34.471410704 +0530
+@@ -19,6 +19,10 @@
+         mod hermit;
+         pub use hermit::*;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::*;
++    }
+     // The wasi-libc based futex is new enough that it's not present in older
+     // wasi-libc builds. For now that means it's only required on wasip3 (which
+     // requires a newer wasi-libc anyway). In the future this'll probably switch to
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs ../rust-std-aegis64/library/std/src/sys/sync/mutex/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/mutex/mod.rs	2026-12-11 11:45:34.755410704 +0530
+@@ -9,6 +9,7 @@
+         target_os = "dragonfly",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
++        target_os = "aegis64",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs ../rust-std-aegis64/library/std/src/sys/sync/once/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/once/mod.rs	2026-12-11 11:45:35.287410704 +0530
+@@ -19,6 +19,7 @@
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+         target_os = "hermit",
++        target_os = "aegis64",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs ../rust-std-aegis64/library/std/src/sys/sync/rwlock/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/rwlock/mod.rs	2026-12-11 11:45:35.467410704 +0530
+@@ -9,6 +9,7 @@
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
++        target_os = "aegis64",
+         target_os = "motor",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs ../rust-std-aegis64/library/std/src/sys/sync/thread_parking/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/sync/thread_parking/mod.rs	2026-12-11 11:45:35.715410704 +0530
+@@ -10,6 +10,7 @@
+         target_os = "fuchsia",
+         target_os = "motor",
+         target_os = "hermit",
++        target_os = "aegis64",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread/aegis64.rs ../rust-std-aegis64/library/std/src/sys/thread/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/thread/aegis64.rs	2026-12-11 12:08:19.889371515 +0530
+@@ -0,0 +1,171 @@
++use crate::ffi::CStr;
++use crate::io;
++use crate::num::NonZero;
++use crate::ptr;
++use crate::sync::atomic::{AtomicU32, Ordering};
++use crate::sys::pal::syscall::{
++    CLONE_THREAD, CLONE_VM, FUTEX_WAIT, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE,
++    SYS_CLONE, SYS_EXIT, SYS_FUTEX, SYS_GETPID, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP,
++    SYS_SCHED_YIELD, Timespec, cvt, syscall3, syscall6,
++};
++use crate::sys::thread_local::key::{ThreadTlsBlock, run_dtors};
++use crate::thread::ThreadInit;
++use crate::time::Duration;
++
++pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
++
++pub struct Thread {
++    tid_futex: Box<AtomicU32>,
++    stack_ptr: *mut u8,
++    stack_len: usize,
++    tls_block: *mut ThreadTlsBlock,
++    joined: bool,
++}
++
++unsafe impl Send for Thread {}
++unsafe impl Sync for Thread {}
++
++extern "C" fn thread_entry() -> ! {
++    let tcb: *mut ThreadTlsBlock;
++    unsafe {
++        core::arch::asm!("mov {}, fs:[0]", out(reg) tcb, options(nostack, readonly));
++    }
++    if !tcb.is_null() {
++        let init_ptr = unsafe { (*tcb).init_arg as *mut ThreadInit };
++        if !init_ptr.is_null() {
++            unsafe { (*tcb).init_arg = ptr::null_mut() };
++            let init = unsafe { Box::from_raw(init_ptr) };
++            let rust_start = init.init();
++            rust_start();
++        }
++    }
++    unsafe { run_dtors() };
++    unsafe {
++        let _ = syscall3(SYS_EXIT, 0, 0, 0);
++    }
++    loop {
++        core::hint::spin_loop();
++    }
++}
++
++impl Thread {
++    // unsafe: see thread::Builder::spawn_unchecked for safety requirements
++    pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
++        let stack_len = stack.max(DEFAULT_MIN_STACK_SIZE).next_multiple_of(4096);
++        let mapped = unsafe {
++            syscall6(
++                SYS_MMAP,
++                0,
++                stack_len as u64,
++                (PROT_READ | PROT_WRITE) as u64,
++                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
++                u64::MAX,
++                0,
++            )
++        };
++        let stack_addr = cvt(mapped)? as usize;
++        let stack_ptr = stack_addr as *mut u8;
++
++        let init_ptr = Box::into_raw(init) as *mut u8;
++        let mut tls_box = Box::new(ThreadTlsBlock::empty());
++        let tls_block = &raw mut *tls_box;
++        tls_box.self_ptr = tls_block;
++        tls_box.init_arg = init_ptr;
++        let _ = Box::into_raw(tls_box);
++
++        let tid_futex = Box::new(AtomicU32::new(1));
++        let futex_ptr = &*tid_futex as *const AtomicU32 as u64;
++
++        // System V x86_64 ABI requires RSP % 16 == 8 upon function entry.
++        let child_rsp = ((stack_addr + stack_len) & !0xF) - 8;
++        let ret = unsafe {
++            syscall6(
++                SYS_CLONE,
++                CLONE_VM | CLONE_THREAD,
++                child_rsp as u64,
++                thread_entry as *const () as usize as u64,
++                futex_ptr,
++                tls_block as u64,
++                0,
++            )
++        };
++        if let Err(err) = cvt(ret) {
++            unsafe {
++                let reclaimed_tcb = Box::from_raw(tls_block);
++                if !reclaimed_tcb.init_arg.is_null() {
++                    drop(Box::from_raw(reclaimed_tcb.init_arg as *mut ThreadInit));
++                }
++                let _ = syscall3(SYS_MUNMAP, stack_ptr as u64, stack_len as u64, 0);
++            }
++            return Err(err);
++        }
++
++        Ok(Thread {
++            tid_futex,
++            stack_ptr,
++            stack_len,
++            tls_block,
++            joined: false,
++        })
++    }
++
++    pub fn join(mut self) {
++        loop {
++            let val = self.tid_futex.load(Ordering::Acquire);
++            if val == 0 {
++                break;
++            }
++            unsafe {
++                let _ = syscall3(
++                    SYS_FUTEX,
++                    &*self.tid_futex as *const AtomicU32 as u64,
++                    FUTEX_WAIT as u64,
++                    val as u64,
++                );
++            }
++        }
++        unsafe {
++            drop(Box::from_raw(self.tls_block));
++            let _ = syscall3(SYS_MUNMAP, self.stack_ptr as u64, self.stack_len as u64, 0);
++        }
++        self.joined = true;
++    }
++}
++
++impl Drop for Thread {
++    fn drop(&mut self) {
++        if !self.joined && self.tid_futex.load(Ordering::Acquire) == 0 {
++            unsafe {
++                drop(Box::from_raw(self.tls_block));
++                let _ = syscall3(SYS_MUNMAP, self.stack_ptr as u64, self.stack_len as u64, 0);
++            }
++        }
++    }
++}
++
++pub fn available_parallelism() -> io::Result<NonZero<usize>> {
++    Ok(NonZero::new(1).unwrap())
++}
++
++pub fn current_os_id() -> Option<u64> {
++    let tid = unsafe { syscall3(SYS_GETPID, 0, 0, 0) };
++    if tid > 0 { Some(tid as u64) } else { None }
++}
++
++pub fn yield_now() {
++    unsafe {
++        let _ = syscall3(SYS_SCHED_YIELD, 0, 0, 0);
++    }
++}
++
++pub fn set_name(_name: &CStr) {}
++
++pub fn sleep(dur: Duration) {
++    let ts = Timespec {
++        tv_sec: dur.as_secs().min(i64::MAX as u64) as i64,
++        tv_nsec: dur.subsec_nanos() as i64,
++    };
++    unsafe {
++        let _ = syscall3(SYS_NANOSLEEP, &raw const ts as u64, 0, 0);
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread/mod.rs ../rust-std-aegis64/library/std/src/sys/thread/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/thread/mod.rs	2026-12-11 12:08:19.917371515 +0530
+@@ -126,6 +126,13 @@
+         mod unsupported;
+         pub use unsupported::{current_os_id, set_name};
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        pub use aegis64::{
++            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name, sleep,
++            yield_now,
++        };
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::{
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread_local/key/aegis64.rs ../rust-std-aegis64/library/std/src/sys/thread_local/key/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread_local/key/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/thread_local/key/aegis64.rs	2026-12-11 12:08:32.885371510 +0530
+@@ -0,0 +1,137 @@
++use crate::ptr;
++use crate::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
++use crate::sys::pal::syscall::{ARCH_SET_FS, SYS_ARCH_PRCTL, syscall3};
++
++pub type Key = usize;
++pub type Dtor = unsafe extern "C" fn(*mut u8);
++
++pub(crate) const MAX_KEYS: usize = 64;
++
++#[repr(C)]
++pub(crate) struct ThreadTlsBlock {
++    pub self_ptr: *mut ThreadTlsBlock,
++    pub slots: [*mut u8; MAX_KEYS],
++    pub init_arg: *mut u8,
++}
++
++impl ThreadTlsBlock {
++    pub const fn empty() -> Self {
++        Self {
++            self_ptr: ptr::null_mut(),
++            slots: [ptr::null_mut(); MAX_KEYS],
++            init_arg: ptr::null_mut(),
++        }
++    }
++}
++
++static mut MAIN_TLS_BLOCK: ThreadTlsBlock = ThreadTlsBlock::empty();
++static MAIN_TLS_READY: AtomicBool = AtomicBool::new(false);
++static USED: [AtomicBool; MAX_KEYS] = [const { AtomicBool::new(false) }; MAX_KEYS];
++static DTORS: [AtomicPtr<()>; MAX_KEYS] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_KEYS];
++
++pub(crate) unsafe fn init_main_tls() {
++    if MAIN_TLS_READY
++        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
++        .is_ok()
++    {
++        let main_ptr = &raw mut MAIN_TLS_BLOCK;
++        unsafe {
++            (*main_ptr).self_ptr = main_ptr;
++            let _ = syscall3(SYS_ARCH_PRCTL, ARCH_SET_FS, main_ptr as u64, 0);
++        }
++    }
++}
++
++#[inline(always)]
++unsafe fn current_tls_block() -> *mut ThreadTlsBlock {
++    if !MAIN_TLS_READY.load(Ordering::Acquire) {
++        unsafe { init_main_tls() };
++    }
++    let tcb: *mut ThreadTlsBlock;
++    unsafe {
++        core::arch::asm!(
++            "mov {}, fs:[0]",
++            out(reg) tcb,
++            options(nostack, readonly)
++        );
++    }
++    tcb
++}
++
++#[inline]
++pub fn create(dtor: Option<Dtor>) -> Key {
++    for i in 0..MAX_KEYS {
++        if USED[i]
++            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
++            .is_ok()
++        {
++            let dtor_ptr = match dtor {
++                Some(f) => f as *mut (),
++                None => ptr::null_mut(),
++            };
++            DTORS[i].store(dtor_ptr, Ordering::Release);
++            return i;
++        }
++    }
++    panic!("aegis64 TLS key limit reached")
++}
++
++#[inline]
++pub unsafe fn set(key: Key, value: *mut u8) {
++    if key < MAX_KEYS {
++        let tcb = unsafe { current_tls_block() };
++        if !tcb.is_null() {
++            unsafe { (*tcb).slots[key] = value };
++        }
++    }
++}
++
++#[inline]
++pub unsafe fn get(key: Key) -> *mut u8 {
++    if key < MAX_KEYS {
++        let tcb = unsafe { current_tls_block() };
++        if !tcb.is_null() {
++            return unsafe { (*tcb).slots[key] };
++        }
++    }
++    ptr::null_mut()
++}
++
++#[inline]
++pub unsafe fn destroy(key: Key) {
++    if key < MAX_KEYS {
++        DTORS[key].store(ptr::null_mut(), Ordering::Release);
++        USED[key].store(false, Ordering::Release);
++    }
++}
++
++pub(crate) unsafe fn run_dtors() {
++    let tcb = unsafe { current_tls_block() };
++    if tcb.is_null() {
++        return;
++    }
++    for _pass in 0..4 {
++        let mut any_run = false;
++        for key in 0..MAX_KEYS {
++            if !USED[key].load(Ordering::Acquire) {
++                continue;
++            }
++            let val = unsafe { (*tcb).slots[key] };
++            if val.is_null() {
++                continue;
++            }
++            let dtor_ptr = DTORS[key].load(Ordering::Acquire);
++            if !dtor_ptr.is_null() {
++                unsafe {
++                    (*tcb).slots[key] = ptr::null_mut();
++                    let dtor: Dtor = core::mem::transmute(dtor_ptr);
++                    dtor(val);
++                }
++                any_run = true;
++            }
++        }
++        if !any_run {
++            break;
++        }
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs ../rust-std-aegis64/library/std/src/sys/thread_local/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/thread_local/mod.rs	2026-12-11 12:22:21.358361036 +0530
+@@ -199,6 +199,14 @@
+             use moto_rt::tls::{create, destroy};
+             pub(super) use racy::LazyKey;
+         }
++        target_os = "aegis64" => {
++            mod aegis64;
++            mod racy;
++            pub(crate) use aegis64::{ThreadTlsBlock, init_main_tls, run_dtors};
++            pub(super) use aegis64::{Key, get, set};
++            use aegis64::{create, destroy};
++            pub(super) use racy::LazyKey;
++        }
+         _ => {}
+     }
+ }
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/time/aegis64.rs ../rust-std-aegis64/library/std/src/sys/time/aegis64.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/time/aegis64.rs	1970-01-01 05:30:00.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/time/aegis64.rs	2026-12-11 12:07:04.029371543 +0530
+@@ -0,0 +1,67 @@
++use crate::sys::pal::syscall::{CLOCK_MONOTONIC, CLOCK_REALTIME, SYS_CLOCK_GETTIME, Timespec, syscall3};
++use crate::time::Duration;
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct Instant(Duration);
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct SystemTime(Duration);
++
++pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
++
++fn clock_gettime(clock_id: i32) -> Duration {
++    let mut ts = Timespec::default();
++    let ret = unsafe {
++        syscall3(
++            SYS_CLOCK_GETTIME,
++            clock_id as u64,
++            &raw mut ts as u64,
++            0,
++        )
++    };
++    if ret == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
++        Duration::new(ts.tv_sec as u64, (ts.tv_nsec as u64).min(999_999_999) as u32)
++    } else {
++        Duration::ZERO
++    }
++}
++
++impl Instant {
++    pub fn now() -> Instant {
++        Instant(clock_gettime(CLOCK_MONOTONIC))
++    }
++
++    pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
++        self.0.checked_sub(other.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<Instant> {
++        Some(Instant(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<Instant> {
++        Some(Instant(self.0.checked_sub(*other)?))
++    }
++}
++
++impl SystemTime {
++    pub const MAX: SystemTime = SystemTime(Duration::MAX);
++
++    pub const MIN: SystemTime = SystemTime(Duration::ZERO);
++
++    pub fn now() -> SystemTime {
++        SystemTime(clock_gettime(CLOCK_REALTIME))
++    }
++
++    pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
++        self.0.checked_sub(other.0).ok_or_else(|| other.0 - self.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_sub(*other)?))
++    }
++}
+diff -ruN '--exclude=target' '--exclude=.git' /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/time/mod.rs ../rust-std-aegis64/library/std/src/sys/time/mod.rs
+--- /data/data/com.termux/files/usr/lib/rustlib/src/rust/library/std/src/sys/time/mod.rs	2026-11-29 18:13:41.000000000 +0530
++++ ../rust-std-aegis64/library/std/src/sys/time/mod.rs	2026-12-11 12:07:04.089371543 +0530
+@@ -36,6 +36,10 @@
+         mod xous;
+         use xous as imp;
+     }
++    target_os = "aegis64" => {
++        mod aegis64;
++        use aegis64 as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;

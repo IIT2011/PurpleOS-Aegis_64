@@ -1,0 +1,14 @@
+[package]
+name = "purple-crt"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Pure-Rust userspace libc + pthread ABI runtime for Purple OS / Aegis64"
+
+[lib]
+name = "purple_crt"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+purple-gecko-shim = { path = "../purple_gecko_shim" }
