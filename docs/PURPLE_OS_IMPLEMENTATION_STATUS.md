@@ -1,6 +1,6 @@
 # Purple OS / Aegis64 — Kernel Implementation Status
 
-See [current verification status](../STATUS.md#december-9-2026-update) for disk-backed UEFI boot, PCI discovery, APDRV provenance, and TmpFS copy behavior. The [December 8 update](../STATUS.md#december-8-2026-update) covers graphics and native applications.
+See [current verification status](../STATUS.md#december-11-2026-update) for the native Firefox application, multi-app signing pipeline, and the futex/socket/task-reclamation fixes. The [December 9 update](../STATUS.md#december-9-2026-update) covers disk-backed UEFI boot, PCI discovery, APDRV provenance, and TmpFS copy behavior. The [December 8 update](../STATUS.md#december-8-2026-update) covers graphics and native applications.
 
 ## Repository & Subsystem State
 - Repository: `IIT2011/PurpleOS-Aegis_64`
@@ -34,6 +34,7 @@ See [current verification status](../STATUS.md#december-9-2026-update) for disk-
 - `spawn_user_task()` creates an isolated 4-level PML4 page table frame via `create_pml4()`.
 - Higher-half kernel space (`0xFFFF_8000_0000_0000..`) and identity mappings are mirrored into task PML4 tables.
 - Hardware `switch_context` dynamically updates `%cr3` to the target task's address space.
+- `reclaim_task_at()` destroys a task PML4 only after confirming no other live task shares the same `cr3`, so a thread exiting does not free page tables still used by its siblings.
 
 ### D. Inter-Process Communication (IPC) (`src/kernel/ipc.rs`)
 - Thread-safe 4096-byte ring-buffered UNIX-style Pipes (`Pipe`).
@@ -48,6 +49,7 @@ See [current verification status](../STATUS.md#december-9-2026-update) for disk-
 - **Syscall Calling Convention:** Linux x86_64 ABI MSR-based `SYSCALL`/`SYSRET` (`RAX`=vector, `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9`).
 - **Standard Syscalls:** `open`, `close`, `read`, `write`, `lseek`, `stat`, `fstat`, `pipe`, `dup`, `dup2`, `wait4`, `kill`, `mmap`, `munmap`, `brk`, `clock_gettime`, `nanosleep`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `unlink`, `getpid`, `getppid`, `getuid`, `getgid`.
 - **Process creation:** `fork` and `execve` return `ENOSYS`.
+- **Futex:** `SYS_FUTEX (202)` waiters are scoped by the caller `CR3`; `FUTEX_WAKE` only wakes waiters in the same address space and an unwoken wait returns `-ETIMEDOUT`. The futex word is re-checked under the waiter-table lock before sleeping.
 - **Per-Task File Descriptor Table:** 32 descriptors per task (0=stdin, 1=stdout, 2=stderr, 3..31=VFS/pipes).
 - **Dynamic RTC Epoch:** Dynamic astronomical leap-year Gregorian calendar to Unix epoch seconds calculation from CMOS hardware RTC.
 - **Signals:** 32 POSIX signals supported (`SIGHUP`..`SIGSTOP`) with pending vectors, masks, and handler addresses.
@@ -63,6 +65,7 @@ See [current verification status](../STATUS.md#december-9-2026-update) for disk-
 - **Containers & Live Patching (`src/kernel/containers.rs`, `src/kernel/livepatch.rs`):** Per-task `cgroup` memory/task limits (`charge_memory` in `posix_mmap`), live kernel patching, hardware watchdog, and `kdump` panic snapshots in `idt.rs`.
 
 ### H. Native GUI Applications & Purple Monitor (`Apps Sources/purple-monitor/`)
+- **Firefox (`purple.gecko`, `Apps Sources/firefox/`):** Pure-Rust browser (`firefox` crate `v0.2.0`) with a Proton-style tabbed UI, `about:` pages, bookmarks/history/downloads/preferences, built-in themes, a WebExtensions runtime, `selectors`/`cssparser` CSS cascade, a step-budgeted JS engine with DOM bindings, HTTP/1.1 + HTTP/2 (HPACK) / HTTP/3 framing, cookie/cache/HSTS services, and TLS 1.3. Packaged as `purple.gecko.apapplication`.
 - **Purple Monitor (`purple.monitor`):** Signed `.apapplication` with Live Aero frosted glass, CSD headerbar, dynamic refresh-rate animation pacing, radial CPU/RAM/Heap gauges, 60-sample scrolling area sparklines, per-core P/E load bars, process filtering/sorting/control (`0x1118`–`0x111b`), and live scheduler policy switching.
 - **Desktop & Power Optimization:** `DockItem::Monitor` launches/focuses `purple.monitor` directly without duplicating Dock icons, the Quick Settings Monitor tile was removed, `src/main.rs` promotes PurpleFS to read-write after `aegis_detect` passes, and `AegisShell::run()` uses `task::sleep(1)` when idle so Core 0 enters `hlt()`.
 

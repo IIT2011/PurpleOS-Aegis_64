@@ -3,8 +3,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 //! HTML/CSS layout + WebRender DisplayListBuilder renderer targeting Purple OS ARGB32 surfaces.
 
-use crate::css_engine::{parse_stylesheet, resolve_colors, CssRule};
+use crate::css_engine::{parse_stylesheet, resolve_colors, resolve_style, ComputedStyle, CssRule, SimpleElement};
 use crate::inter::Inter;
+use crate::js_engine::{DomBridge, JsRuntime};
 use crate::nserror::nsresult;
 use app_units::Au;
 use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
@@ -18,6 +19,9 @@ pub enum NodeKind {
     Heading,
     Paragraph,
     Link,
+    ListItem,
+    Code,
+    Rule,
     InputBox,
     Button,
 }
@@ -25,21 +29,53 @@ pub enum NodeKind {
 #[derive(Clone)]
 pub struct DomNode {
     pub kind: NodeKind,
+    pub tag: String,
+    pub id: Option<String>,
     pub text: String,
     pub href: Option<String>,
     pub input_name: Option<String>,
     pub fg_color: u32,
     pub bg_color: Option<u32>,
+    pub border_color: Option<u32>,
+    pub border_width: i32,
+    pub border_radius: i32,
+    pub padding: i32,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub text_center: bool,
 }
 
 #[derive(Clone)]
 pub enum HitAction {
     FocusUrl,
     Back,
+    Forward,
     Reload,
+    Home,
+    ToggleBookmark,
+    ToggleTrackingShield,
+    ToggleExtensionsMenu,
+    ToggleDownloadsMenu,
+    ToggleAppMenu,
+    ToggleFindBar,
+    ToggleDevTools,
+    ToggleBookmarksBar,
+    SwitchTab(usize),
+    CloseTab(usize),
+    NewTab,
+    NewPrivateTab,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FindNext,
+    FindPrev,
+    FocusFind,
+    ClosePopovers,
+    ScrollTo(i32),
     Navigate(String),
     FocusInput,
     SubmitForm,
+    ToggleExt(String),
 }
 
 #[derive(Clone)]
@@ -86,6 +122,7 @@ pub struct ParsedDocument {
     pub links: Vec<String>,
     pub form_action: Option<String>,
     pub form_input_name: Option<String>,
+    pub console_logs: Vec<String>,
 }
 
 impl ParsedDocument {
@@ -98,6 +135,7 @@ impl ParsedDocument {
             links: Vec::new(),
             form_action: None,
             form_input_name: None,
+            console_logs: Vec::new(),
         }
     }
 
@@ -117,6 +155,7 @@ impl ParsedDocument {
         self.links.clear();
         self.form_action = None;
         self.form_input_name = None;
+        self.console_logs.clear();
 
         let trimmed = html.trim_start();
         if (trimmed.starts_with("<?xml")
@@ -134,6 +173,8 @@ impl ParsedDocument {
         let mut in_style = false;
         let mut in_title = false;
         let mut style_buf = String::new();
+        let mut script_buf = String::new();
+        let mut scripts: Vec<String> = Vec::new();
         let mut current_kind = NodeKind::Paragraph;
         let mut current_tag = String::from("p");
         let mut current_id: Option<String> = None;
@@ -142,6 +183,14 @@ impl ParsedDocument {
 
         while i < bytes.len() {
             if bytes[i] == b'<' {
+                if html[i..].starts_with("<!--") {
+                    if let Some(cend) = html[i + 4..].find("-->") {
+                        i = i + 4 + cend + 3;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
                 let end = bytes[i + 1..]
                     .iter()
                     .position(|&b| b == b'>')
@@ -157,14 +206,25 @@ impl ParsedDocument {
                     .unwrap_or("");
 
                 if name_slice.eq_ignore_ascii_case("script") {
-                    in_script = !closing;
+                    if !closing {
+                        in_script = true;
+                        script_buf.clear();
+                    } else {
+                        in_script = false;
+                        if !script_buf.trim().is_empty() {
+                            scripts.push(script_buf.clone());
+                        }
+                        script_buf.clear();
+                    }
                 } else if name_slice.eq_ignore_ascii_case("style") {
                     if !closing {
                         in_style = true;
                         style_buf.clear();
                     } else {
                         in_style = false;
+                        println!("[HTML] css len={}", style_buf.len());
                         self.apply_css_rules(&style_buf);
+                        println!("[HTML] css ok");
                     }
                 } else if name_slice.eq_ignore_ascii_case("title") {
                     in_title = !closing;
@@ -195,11 +255,34 @@ impl ParsedDocument {
                     } else if name_slice.eq_ignore_ascii_case("h1")
                         || name_slice.eq_ignore_ascii_case("h2")
                         || name_slice.eq_ignore_ascii_case("h3")
+                        || name_slice.eq_ignore_ascii_case("h4")
                     {
                         current_kind = NodeKind::Heading;
                         current_tag = name_slice.to_ascii_lowercase();
                         current_id = elem_id;
                         current_classes = elem_classes;
+                    } else if name_slice.eq_ignore_ascii_case("li") {
+                        current_kind = NodeKind::ListItem;
+                        current_tag = String::from("li");
+                        current_id = elem_id;
+                        current_classes = elem_classes;
+                    } else if name_slice.eq_ignore_ascii_case("pre")
+                        || name_slice.eq_ignore_ascii_case("code")
+                    {
+                        current_kind = NodeKind::Code;
+                        current_tag = name_slice.to_ascii_lowercase();
+                        current_id = elem_id;
+                        current_classes = elem_classes;
+                    } else if name_slice.eq_ignore_ascii_case("hr") {
+                        self.push_node_styled(
+                            NodeKind::Rule,
+                            "hr",
+                            elem_id.as_deref(),
+                            &elem_classes,
+                            "",
+                            None,
+                            None,
+                        );
                     } else if name_slice.eq_ignore_ascii_case("a") {
                         current_kind = NodeKind::Link;
                         current_tag = String::from("a");
@@ -251,6 +334,10 @@ impl ParsedDocument {
                 } else if name_slice.eq_ignore_ascii_case("h1")
                     || name_slice.eq_ignore_ascii_case("h2")
                     || name_slice.eq_ignore_ascii_case("h3")
+                    || name_slice.eq_ignore_ascii_case("h4")
+                    || name_slice.eq_ignore_ascii_case("li")
+                    || name_slice.eq_ignore_ascii_case("pre")
+                    || name_slice.eq_ignore_ascii_case("code")
                     || name_slice.eq_ignore_ascii_case("a")
                     || name_slice.eq_ignore_ascii_case("button")
                 {
@@ -271,7 +358,9 @@ impl ParsedDocument {
                 let text = &html[i..next_tag];
                 if in_style {
                     style_buf.push_str(text);
-                } else if !in_script {
+                } else if in_script {
+                    script_buf.push_str(text);
+                } else {
                     let collapsed = decode_entities(&collapse_ws(text));
                     if !collapsed.is_empty() {
                         if in_title {
@@ -293,7 +382,13 @@ impl ParsedDocument {
                         }
                     }
                 }
-                i = next_tag;
+            i = next_tag;
+        }
+        }
+        if !scripts.is_empty() {
+            let mut js = JsRuntime::new();
+            for sc in &scripts {
+                js.eval_script(sc, self);
             }
         }
     }
@@ -408,45 +503,72 @@ impl ParsedDocument {
         href: Option<String>,
         input_name: Option<String>,
     ) {
-        if self.nodes.len() >= 192 {
+        if self.nodes.len() >= 512 {
             return;
         }
         let default_fg = match kind {
             NodeKind::Heading => self.styles.h1_fg,
             NodeKind::Link => self.styles.link_fg,
+            NodeKind::Code => 0xFF0F_172A,
             _ => self.styles.body_fg,
         };
         let default_bg = match kind {
             NodeKind::InputBox => Some(0xFFFF_FFFF),
             NodeKind::Button => Some(self.styles.card_bg),
+            NodeKind::Code => Some(0xFFF1_F5F9),
             _ => None,
         };
-        let (fg_color, bg_color) = resolve_colors(
-            &self.css_rules,
+        let elem = SimpleElement {
             tag,
             id,
             classes,
-            kind == NodeKind::Link,
-            default_fg,
-            default_bg,
+            is_link: kind == NodeKind::Link,
+            is_root: tag.eq_ignore_ascii_case("html"),
+            is_empty: text.is_empty(),
+            opaque_id: self.nodes.len() + 2,
+            parent: None,
+        };
+        let computed = resolve_style(
+            &self.css_rules,
+            &elem,
+            ComputedStyle::with_defaults(default_fg, default_bg, kind == NodeKind::Heading),
         );
-        let mut display_text = text.to_string();
+        if computed.display_none {
+            return;
+        }
+        let mut display_text = match kind {
+            NodeKind::ListItem => format!("• {}", text),
+            _ => text.to_string(),
+        };
         if kind == NodeKind::Link {
             if let Some(ref target) = href {
-                if self.links.len() < 9 {
-                    let num = self.links.len() + 1;
-                    display_text = format!("[{}] {}", num, text);
+                let link_num = if let Some(pos) = self.links.iter().position(|l| l == target) {
+                    pos + 1
+                } else {
+                    self.links.push(target.clone());
+                    self.links.len()
+                };
+                if link_num <= 9 {
+                    display_text = format!("[{}] {}", link_num, text);
                 }
-                self.links.push(target.clone());
             }
         }
         self.nodes.push(DomNode {
             kind,
+            tag: tag.to_ascii_lowercase(),
+            id: id.map(|s| s.to_string()),
             text: display_text,
             href,
             input_name,
-            fg_color,
-            bg_color,
+            fg_color: computed.fg_color,
+            bg_color: computed.bg_color,
+            border_color: computed.border_color,
+            border_width: computed.border_width,
+            border_radius: computed.border_radius,
+            padding: computed.padding,
+            margin_top: computed.margin_top,
+            margin_bottom: computed.margin_bottom,
+            text_center: computed.text_center,
         });
     }
 }
@@ -509,18 +631,60 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn extract_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let idx = tag.find(key)?;
-    let rest = tag[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    let quote = rest.bytes().next()?;
-    if quote == b'"' || quote == b'\'' {
-        let inner = &rest[1..];
-        let end = inner.find(quote as char)?;
-        Some(&inner[..end])
-    } else {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        Some(&rest[..end])
+    let b = tag.as_bytes();
+    let k = key.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+        i += 1;
     }
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let name_start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'>' && b[i] != b'/' {
+            i += 1;
+        }
+        let attr_name = &b[name_start..i];
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= b.len() {
+                break;
+            }
+            let (val_start, val_end) = if b[i] == b'"' || b[i] == b'\'' {
+                let q = b[i];
+                i += 1;
+                let s = i;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                let e = i;
+                if i < b.len() {
+                    i += 1;
+                }
+                (s, e)
+            } else {
+                let s = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                (s, i)
+            };
+            if attr_name.len() == k.len() && attr_name.eq_ignore_ascii_case(k) {
+                return std::str::from_utf8(&b[val_start..val_end]).ok();
+            }
+        }
+    }
+    None
 }
 
 #[inline]
@@ -539,6 +703,126 @@ fn colorf_to_argb(c: ColorF) -> u32 {
     let g = (c.g.clamp(0.0, 1.0) * 255.0) as u32;
     let b = (c.b.clamp(0.0, 1.0) * 255.0) as u32;
     (a << 24) | (r << 16) | (g << 8) | b
+}
+
+impl DomBridge for ParsedDocument {
+    fn get_title(&self) -> String {
+        self.title.clone()
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.title = title.to_string();
+    }
+
+    fn find_by_id(&self, id: &str) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|n| n.id.as_deref().is_some_and(|nid| nid == id))
+    }
+
+    fn query_selector(&self, sel: &str) -> Option<usize> {
+        let s = sel.trim();
+        if let Some(id) = s.strip_prefix('#') {
+            return self.find_by_id(id);
+        }
+        self.nodes
+            .iter()
+            .position(|n| n.tag.eq_ignore_ascii_case(s))
+    }
+
+    fn get_text(&self, idx: usize) -> String {
+        self.nodes.get(idx).map(|n| n.text.clone()).unwrap_or_default()
+    }
+
+    fn set_text(&mut self, idx: usize, text: &str) {
+        if let Some(n) = self.nodes.get_mut(idx) {
+            n.text = text.to_string();
+        }
+    }
+
+    fn set_fg_color(&mut self, idx: usize, color: u32) {
+        if let Some(n) = self.nodes.get_mut(idx) {
+            n.fg_color = color;
+        }
+    }
+
+    fn set_bg_color(&mut self, idx: usize, color: u32) {
+        if let Some(n) = self.nodes.get_mut(idx) {
+            n.bg_color = Some(color);
+        }
+    }
+
+    fn create_paragraph(&mut self, text: &str) -> usize {
+        self.push_node_styled(NodeKind::Paragraph, "p", None, &[], text, None, None);
+        self.nodes.len().saturating_sub(1)
+    }
+
+    fn log(&mut self, msg: &str) {
+        if self.console_logs.len() < 128 {
+            self.console_logs.push(msg.to_string());
+        }
+    }
+}
+
+impl ParsedDocument {
+    pub fn inject_extension_css(&mut self, css: &str) {
+        if !css.trim().is_empty() {
+            self.apply_css_rules(css);
+            // Re-apply body/node colors from newly injected extension rules
+            let (bfg, bbg) = resolve_colors(
+                &self.css_rules,
+                "body",
+                None,
+                &[],
+                false,
+                self.styles.body_fg,
+                Some(self.styles.body_bg),
+            );
+            self.styles.body_fg = bfg;
+            if let Some(bg) = bbg {
+                self.styles.body_bg = bg;
+            }
+            for n in &mut self.nodes {
+                let (fg, bg) = resolve_colors(
+                    &self.css_rules,
+                    &n.tag,
+                    n.id.as_deref(),
+                    &[],
+                    n.kind == NodeKind::Link,
+                    n.fg_color,
+                    n.bg_color,
+                );
+                n.fg_color = fg;
+                if bg.is_some() {
+                    n.bg_color = bg;
+                }
+            }
+        }
+    }
+
+    pub fn inject_extension_js(&mut self, ext_name: &str, js: &str) {
+        if !js.trim().is_empty() {
+            let mut rt = JsRuntime::new();
+            rt.eval_script(js, self);
+            self.log(&format!("[WebExt: {}] executed", ext_name));
+        }
+    }
+}
+
+pub fn argb_to_colorf_pub(c: u32) -> ColorF {
+    argb_to_colorf(c)
+}
+
+pub fn fill_rect_pub(pixels: &mut [u32], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, col: u32) {
+    fill_rect(pixels, w, h, x, y, rw, rh, col);
+}
+
+pub fn draw_text_pub(pixels: &mut [u32], w: usize, h: usize, f: &Inter, x: i32, y: i32, s: &str, col: u32) {
+    draw_text(pixels, w, h, f, x, y, s, col);
+}
+
+pub fn wrap_words_pub(text: &str, max_chars: usize) -> Vec<String> {
+    wrap_words(text, max_chars)
 }
 
 pub fn render_browser_frame(
@@ -560,20 +844,25 @@ pub fn render_browser_frame(
     doc: &ParsedDocument,
     scroll_y: i32,
     hit_boxes: &mut Vec<HitBox>,
-) {
+) -> i32 {
     hit_boxes.clear();
     let pipeline = PipelineId(1, 1);
     let space_and_clip = SpaceAndClipInfo::root_scroll(pipeline);
     let mut dl = DisplayListBuilder::new(pipeline);
-    dl.begin();
+    dl.begin(60.0);
+    let mut wr_rects: Vec<(LayoutRect, u32)> = Vec::new();
 
-    let push_wr_rect = |builder: &mut DisplayListBuilder, x: f32, y: f32, rw: f32, rh: f32, col: u32| {
+    let mut push_wr_rect = |builder: &mut DisplayListBuilder, x: f32, y: f32, rw: f32, rh: f32, col: u32| {
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
         let bounds = LayoutRect::from_origin_and_size(LayoutPoint::new(x, y), LayoutSize::new(rw, rh));
         builder.push_rect(
             &CommonItemProperties::new(bounds, space_and_clip),
             bounds,
             argb_to_colorf(col),
         );
+        wr_rects.push((bounds, col));
     };
 
     // Chrome: Back [<], Reload [R], URL bar, status badge
@@ -609,6 +898,7 @@ pub fn render_browser_frame(
     }
 
     for node in &doc.nodes {
+        y_au += Au::from_px(node.margin_top);
         let y = y_au.to_px();
         if y > h as i32 - 28 {
             break;
@@ -621,6 +911,12 @@ pub fn render_browser_frame(
             .unwrap_or(false);
 
         match node.kind {
+            NodeKind::Rule => {
+                if y >= 76 {
+                    push_wr_rect(&mut dl, 32.0, y as f32 + 4.0, (w as f32 - 64.0).max(40.0), 1.0, 0xFFCB_D5E1);
+                }
+                y_au += Au::from_px(12 + node.margin_bottom);
+            }
             NodeKind::InputBox => {
                 if y >= 76 {
                     let bw = ((w as i32) - 240).max(160);
@@ -668,11 +964,41 @@ pub fn render_browser_frame(
             _ => {
                 let line_step = if node.kind == NodeKind::Heading { 28 } else { 22 };
                 let lines = wrap_words(&node.text, max_chars);
+                let pad = node.padding.max(if node.bg_color.is_some() { 6 } else { 0 });
                 let start_y = y_au.to_px();
+                let block_h = (lines.len() as i32) * line_step + pad * 2;
+                let block_x = 32.0;
+                let block_w = (w as f32 - 64.0).max(80.0);
+
+                if start_y + block_h > 76 && start_y < h as i32 - 28 {
+                    if let Some(bdc) = node.border_color {
+                        if node.border_width > 0 {
+                            push_wr_rect(&mut dl, block_x, (start_y - pad) as f32, block_w, block_h as f32, bdc);
+                        }
+                    }
+                    if let Some(bgc) = node.bg_color {
+                        let bw = if node.border_color.is_some() { node.border_width.max(1) } else { 0 };
+                        push_wr_rect(
+                            &mut dl,
+                            block_x + bw as f32,
+                            (start_y - pad + bw) as f32,
+                            (block_w - (bw * 2) as f32).max(1.0),
+                            (block_h - bw * 2).max(1) as f32,
+                            bgc,
+                        );
+                    }
+                }
+
                 for line in lines {
                     let ly = y_au.to_px();
                     if ly >= 76 && ly <= h as i32 - 28 {
-                        text_items.push((36, ly, line, node.fg_color));
+                        let tx = if node.text_center {
+                            let est_w = (line.len() as i32) * 8;
+                            ((w as i32 - est_w) / 2).max(36 + pad)
+                        } else {
+                            36 + pad
+                        };
+                        text_items.push((tx, ly, line, node.fg_color));
                     }
                     y_au += Au::from_px(line_step);
                 }
@@ -690,7 +1016,7 @@ pub fn render_browser_frame(
                         }
                     }
                 }
-                y_au += Au::from_px(4);
+                y_au += Au::from_px(4 + pad + node.margin_bottom);
             }
         }
     }
@@ -702,24 +1028,21 @@ pub fn render_browser_frame(
     let mut dl_items = 0usize;
     let mut iter = built_dl.iter();
     while let Some(item) = iter.next() {
-        if let DisplayItem::Rectangle(rect) = item.item() {
+        if matches!(item.item(), DisplayItem::Rectangle(_)) {
             dl_items += 1;
-            let b = rect.common.clip_rect;
-            let col = match rect.color {
-                webrender_api::PropertyBinding::Value(c) => colorf_to_argb(c),
-                webrender_api::PropertyBinding::Binding(_, c) => colorf_to_argb(c),
-            };
-            fill_rect(
-                pixels,
-                w,
-                h,
-                b.min.x as i32,
-                b.min.y as i32,
-                b.width() as i32,
-                b.height() as i32,
-                col,
-            );
         }
+    }
+    for (b, col) in wr_rects {
+        fill_rect(
+            pixels,
+            w,
+            h,
+            b.min.x as i32,
+            b.min.y as i32,
+            b.width() as i32,
+            b.height() as i32,
+            col,
+        );
     }
 
     if let Some(f) = font {
@@ -755,6 +1078,8 @@ pub fn render_browser_frame(
         );
         draw_text(pixels, w, h, f, 12, (h as i32 - 20).max(0), &footer, 0xFFC7_B8EA);
     }
+    let content_bottom = y_au.to_px() + scroll_y;
+    (content_bottom - (h as i32 - 40)).max(0)
 }
 
 fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
@@ -781,6 +1106,10 @@ fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 fn fill_rect(pixels: &mut [u32], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, col: u32) {
+    let a = ((col >> 24) & 0xFF) as u8;
+    if a == 0 {
+        return;
+    }
     let x0 = x.max(0) as usize;
     let y0 = y.max(0) as usize;
     let x1 = (x + rw).min(w as i32).max(0) as usize;
@@ -788,16 +1117,17 @@ fn fill_rect(pixels: &mut [u32], w: usize, h: usize, x: i32, y: i32, rw: i32, rh
     for py in y0..y1 {
         let row = &mut pixels[py * w..(py + 1) * w];
         for px in x0..x1 {
-            row[px] = col;
+            row[px] = if a == 255 { col } else { blend(row[px], col, a) };
         }
     }
 }
 
 fn draw_text(pixels: &mut [u32], w: usize, h: usize, inter: &Inter, mut x: i32, y: i32, text: &str, col: u32) {
-    for &b in text.as_bytes() {
+    for ch in text.chars() {
         if x >= w as i32 - 12 {
             break;
         }
+        let b = if ch.is_ascii() { ch as u8 } else { b'?' };
         let g = inter.glyph(b);
         for gy in 0..crate::inter::HEIGHT {
             let py = y + gy as i32;

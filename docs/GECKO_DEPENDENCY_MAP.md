@@ -1,6 +1,8 @@
 # Gecko / Firefox Dependency Map for Purple OS (`Aegis64`)
 
-**Upstream Reference:** `https://github.com/mozilla-firefox/firefox` (`c2d0c09e15789c8202dbc5fff072a3a579022264`)
+**Upstream Reference:** `https://github.com/mozilla-firefox/firefox` (`c2d0c09e15789c8202dbc5fff072a3a579022264`), vendored locally under the git-ignored `To be Ported Natively/firefox/` tree.
+
+> **Native alternative:** `Apps Sources/firefox/` is a from-scratch Pure-Rust browser that links the ready Rust crates below (`encoding_rs`, `app_units`, `cssparser`, `selectors`, `url`, `webrender_api`, `xml-rs`, `base64`, `sha2`, `flate2`, `unicode-bidi`) and ships its own HTML/CSS/JS/Necko/TLS layers. The matrix tracks upstream Firefox/Gecko compilation, not that application.
 
 ## 1. Subsystem Dependency & Readiness Matrix
 
@@ -14,7 +16,7 @@
 | **`servo/components/style` (Stylo)** | Rust (`std`) | `std`, `cssparser`, `selectors`, `rayon`, `bindgen` | **Blocked** | Needs `std`, `bindgen`/`cbindgen`, Gecko C++ headers |
 | **`parser/html`** | C++ (generated from Java/Rust) | XPCOM, `nsIDocument`, `encoding_rs`, `std` | **Blocked** | Needs C++20/libc/libcxx sysroot + XPCOM |
 | **`js/src` (SpiderMonkey)** | C++20 + Rust (`js/src/rust`) | `std`, `pthread`, W^X JIT / interpreter, ICU | **Blocked** | Needs `libc`/`libcxx`, `pthread`, ICU, W^X JIT path |
-| **`netwerk/` (Necko) & `security/nss`** | C++ + Rust (`neqo`, `viaduct`) | NSPR, NSS, `pthread`, POSIX sockets, TLS roots | **Blocked** | Needs NSPR/NSS port + userspace TLS + `std` |
+| **`netwerk/` (Necko) & `security/nss`** | C++ + Rust (`neqo`, `viaduct`) | NSPR, NSS, `pthread`, POSIX sockets, TLS roots | **Blocked** | Needs NSPR/NSS port + `std`; Purple `necko_h2.rs` (HTTP/2 + HPACK, HTTP/3 framing) and `tls13.rs` cover the native app only |
 | **`ipc/chromium` & Multiprocess** | C++20 | `fork()` / `execve()` / `socketpair` / shared mem | **Blocked** | `posix_fork()` & `posix_execve()` return `ENOSYS` |
 
 ## 2. Host Toolchain & OS Prerequisites Needed for Full Firefox Build

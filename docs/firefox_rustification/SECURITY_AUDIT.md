@@ -4,7 +4,7 @@
 - **Thread & `FSBASE` Isolation (`src/kernel/task.rs`, `src/kernel/syscall.rs`):**
   - `SYS_CLONE (56)` validates `entry_rip`, `child_rsp`, `fs_base`, and `clear_child_tid` against `USER_SPACE_MIN..USER_SPACE_MAX` via `uaccess::validate_user_range()` before creating any task.
   - `SYS_ARCH_PRCTL (158)` (`ARCH_SET_FS`) rejects non-zero `fs_base` outside `[USER_SPACE_MIN, USER_SPACE_MAX)` with `-EFAULT`.
-  - `reap_task()` only destroys `cr3` when `owns_cr3 == true`, preventing use-after-free of shared page tables on thread exit.
+  - `reap_task()` / `reclaim_task_at()` destroy a task `cr3` only when no other live task shares it, preventing use-after-free of shared page tables on thread exit.
 - **Executable & Application Signing (`AegisDetect`, `apexec`):**
   - `purple.stdprobe.apapplication` is Ed25519-signed and authorized in Creator-signed `trust.policy` (`trust.policy.sig`).
   - `apexec` enforces `W^X` (`PAGE_WRITABLE` vs executable segments).
