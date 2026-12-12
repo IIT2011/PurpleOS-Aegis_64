@@ -128,3 +128,89 @@ user_task_trampoline:
     call enter_user_mode
 3:  hlt
     jmp 3b
+
+/*
+ * user_fork_trampoline
+ * Entered via switch_context with the child's callee-saved registers already
+ * loaded from its kernel-stack frame (rbx, rbp, r12-r15 hold the parent's
+ * values at fork time). Kernel stack at entry:
+ *   [rsp+0]: user RIP (post-syscall resume point)
+ *   [rsp+8]: user RSP
+ * Preserves the callee-saved set across prepare_user_entry, then enters
+ * ring 3 via enter_user_mode_fork, which zeroes caller-saved registers and
+ * RAX (the fork child sees a 0 return value).
+ */
+.global user_fork_trampoline
+.type user_fork_trampoline, @function
+user_fork_trampoline:
+    popq %rdi           /* user RIP */
+    popq %rsi           /* user RSP */
+    pushq %rsi          /* preserve user RSP across call */
+    pushq %rdi          /* preserve user RIP across call */
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    call prepare_user_entry
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %rdi           /* restore user RIP */
+    popq %rsi           /* restore user RSP */
+    jmp enter_user_mode_fork
+4:  hlt
+    jmp 4b
+
+/*
+ * enter_user_mode_fork(entry_rip=rdi, user_rsp=rsi) -> !
+ * Like enter_user_mode, but preserves rbx/rbp/r12-r15 (fork child's
+ * callee-saved state) instead of zeroing them. RAX is zeroed: the child
+ * fork() returns 0. Remaining caller-saved registers are zeroed, which is
+ * ABI-safe because they are dead on return from fork() in the caller.
+ */
+.global enter_user_mode_fork
+.type enter_user_mode_fork, @function
+enter_user_mode_fork:
+    cli
+
+    /* Preserve IA32_FS_BASE across loading %fs selector */
+    movl $0xC0000100, %ecx
+    rdmsr
+    pushq %rdx
+    pushq %rax
+
+    movw $0x1B, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+
+    popq %rax
+    popq %rdx
+    movl $0xC0000100, %ecx
+    wrmsr
+
+    /* Push iretq frame (consumes %rdi/%rsi before they are zeroed) */
+    pushq $0x1B          /* SS */
+    pushq %rsi           /* RSP */
+    pushq $0x202         /* RFLAGS */
+    pushq $0x23          /* CS */
+    pushq %rdi           /* RIP */
+
+    xorq %rax, %rax      /* fork() returns 0 in the child */
+    xorq %rcx, %rcx
+    xorq %rdx, %rdx
+    xorq %rsi, %rsi
+    xorq %rdi, %rdi
+    xorq %r8, %r8
+    xorq %r9, %r9
+    xorq %r10, %r10
+    xorq %r11, %r11
+    /* rbx, rbp, r12-r15 intentionally preserved */
+
+    iretq

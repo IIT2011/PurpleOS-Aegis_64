@@ -464,6 +464,71 @@ impl PurpleChannel {
 static CHANNELS: Spinlock<[PurpleChannel; PURPLE_MAX_CHANNELS]> =
     Spinlock::new([const { PurpleChannel::empty() }; PURPLE_MAX_CHANNELS]);
 
+// ============================================================================
+// PurpleNative timers (SYS_PURPLE_TIMER_CREATE / TIMER_CANCEL).
+// Deadlines are PIT ticks (100 Hz). On expiry the owner task gets SIGALRM
+// (signal 14) pending; periodic timers re-arm from their original schedule.
+// ============================================================================
+
+pub const PURPLE_MAX_TIMERS: usize = 16;
+
+#[derive(Copy, Clone)]
+struct PurpleTimer {
+    active: bool,
+    owner_pid: u32,
+    deadline_tick: u64,
+    period_ticks: u64,
+}
+
+impl PurpleTimer {
+    const EMPTY: Self = Self {
+        active: false,
+        owner_pid: 0,
+        deadline_tick: 0,
+        period_ticks: 0,
+    };
+}
+
+static PURPLE_TIMERS: Spinlock<[PurpleTimer; PURPLE_MAX_TIMERS]> =
+    Spinlock::new([PurpleTimer::EMPTY; PURPLE_MAX_TIMERS]);
+
+/// Called from the scheduler tick. Fires due timers exactly once per period
+/// by setting the owner's SIGALRM pending bit.
+pub fn on_timer_tick() {
+    let now = pit::get_ticks();
+    let mut owners = [0u32; PURPLE_MAX_TIMERS];
+    let mut fired = 0usize;
+    {
+        let mut timers = PURPLE_TIMERS.lock();
+        for timer in timers.iter_mut() {
+            if timer.active && now >= timer.deadline_tick {
+                owners[fired] = timer.owner_pid;
+                fired += 1;
+                if timer.period_ticks > 0 {
+                    // Re-arm on the original schedule, skipping missed periods.
+                    let missed = (now - timer.deadline_tick) / timer.period_ticks + 1;
+                    timer.deadline_tick = timer
+                        .deadline_tick
+                        .saturating_add(missed.saturating_mul(timer.period_ticks));
+                } else {
+                    *timer = PurpleTimer::EMPTY;
+                }
+            }
+        }
+    }
+    if fired == 0 {
+        return;
+    }
+    let mut s = SCHED.lock();
+    for owner in owners[..fired].iter() {
+        for t in s.tasks.iter_mut() {
+            if t.id == *owner && t.state != TaskState::Unused {
+                t.sig_pending |= 1u64 << (crate::kernel::posix::SIGALRM - 1);
+            }
+        }
+    }
+}
+
 // Network Telemetry
 static NET_STATS: Spinlock<PurpleNetStats> = Spinlock::new(PurpleNetStats {
     tx_packets: 0,
@@ -491,6 +556,17 @@ fn is_caller_user() -> bool {
 
 fn current_task_id() -> u32 {
     task::get_current_task_id()
+}
+
+/// Returns `(cr3, is_user)` for the calling task, for address-space syscalls
+/// such as SHM_MAP which must refuse to operate on the kernel's own PML4.
+fn current_task_pml4() -> (u64, bool) {
+    let cpu_id = task::get_current_cpu();
+    let s = SCHED.lock();
+    match s.current[cpu_id] {
+        Some(idx) => (s.tasks[idx].cr3, s.tasks[idx].is_user),
+        None => (0, false),
+    }
 }
 
 fn current_task_has_cap_quiet(cap: u64) -> (bool, u32) {
@@ -1332,7 +1408,80 @@ pub fn dispatch_native_syscall(
             }
         }
 
-        SYS_PURPLE_SHM_CREATE | SYS_PURPLE_SHM_MAP | SYS_PURPLE_SHM_UNMAP => -EOPNOTSUPP,
+        // SHM ABI (external IDs are 1-based, like channels):
+        //   SHM_CREATE(key=a1, pages=a2)            -> id
+        //   SHM_MAP(id=a1, vaddr=a2, writable=a3)   -> mapped vaddr
+        //        a2 == 0 lets the kernel pick a free user range.
+        //   SHM_UNMAP(id=a1, vaddr=a2)              -> 0
+        SYS_PURPLE_SHM_CREATE => {
+            let key = a1;
+            let pages = a2 as usize;
+            if a2 == 0 || a2 > crate::kernel::ipc::MAX_SHM_PAGES as u64 {
+                return -EINVAL;
+            }
+            let owner = current_task_id();
+            match crate::kernel::ipc::shm_create(key, pages, owner) {
+                Ok(slot) => (slot + 1) as i64,
+                Err("Invalid shared memory page count") => -EINVAL,
+                Err(_) => -ENOMEM,
+            }
+        }
+
+        SYS_PURPLE_SHM_MAP => {
+            let ext_id = a1 as usize;
+            if ext_id == 0 || ext_id > PURPLE_MAX_SHM_REGIONS || a3 > 1 {
+                return -EINVAL;
+            }
+            let slot = ext_id - 1;
+            let (cr3, is_user) = current_task_pml4();
+            if !is_user || cr3 == 0 {
+                return -EPERM;
+            }
+            let pml4 = cr3 as *mut crate::mm::vmm::PageTable;
+            // Resolve the page count first so a hint of 0 can be allocated.
+            let vaddr = if a2 == 0 {
+                let pages = match crate::kernel::ipc::shm_pages(slot) {
+                    Some(p) => p,
+                    None => return -EBADF,
+                };
+                match crate::kernel::ipc::find_free_user_range(pml4, pages) {
+                    Some(addr) => addr,
+                    None => return -ENOMEM,
+                }
+            } else {
+                if a2 & 0xFFF != 0 {
+                    return -EINVAL;
+                }
+                a2
+            };
+            match crate::kernel::ipc::shm_map(slot, pml4, vaddr, a3 != 0) {
+                Ok(_) => vaddr as i64,
+                Err("Invalid SHM region") => -EBADF,
+                Err("Unaligned SHM virtual address") => -EINVAL,
+                Err(_) => -ENOMEM,
+            }
+        }
+
+        SYS_PURPLE_SHM_UNMAP => {
+            let ext_id = a1 as usize;
+            if ext_id == 0 || ext_id > PURPLE_MAX_SHM_REGIONS {
+                return -EINVAL;
+            }
+            let slot = ext_id - 1;
+            let (cr3, is_user) = current_task_pml4();
+            if !is_user || cr3 == 0 {
+                return -EPERM;
+            }
+            if a2 & 0xFFF != 0 {
+                return -EINVAL;
+            }
+            let pml4 = cr3 as *mut crate::mm::vmm::PageTable;
+            match crate::kernel::ipc::shm_unmap(slot, pml4, a2) {
+                Ok(()) => 0,
+                Err("Invalid SHM region") => -EBADF,
+                Err(_) => -ENOMEM,
+            }
+        }
 
         /* =====================================================================
          * Category 4: Multi-Core SMP Parallelism, Affinity & Execution Control
@@ -1524,7 +1673,46 @@ pub fn dispatch_native_syscall(
             tsc as i64
         }
 
-        SYS_PURPLE_TIMER_CREATE | SYS_PURPLE_TIMER_CANCEL => -EOPNOTSUPP,
+        // TIMER_CREATE(delay_ticks=a1, period_ticks=a2): a2 == 0 is one-shot.
+        // Returns a 1-based timer ID. Expiry sets SIGALRM pending on the owner.
+        // TIMER_CANCEL(timer_id=a1) -> 0, or -EBADF for an unknown ID.
+        SYS_PURPLE_TIMER_CREATE => {
+            if a1 == 0 || a1 > i64::MAX as u64 {
+                return -EINVAL;
+            }
+            let owner = current_task_id();
+            let now = pit::get_ticks();
+            let mut timers = PURPLE_TIMERS.lock();
+            let Some(slot) = timers.iter().position(|t| !t.active) else {
+                return -ENOMEM;
+            };
+            timers[slot] = PurpleTimer {
+                active: true,
+                owner_pid: owner,
+                deadline_tick: now.saturating_add(a1),
+                period_ticks: a2,
+            };
+            (slot + 1) as i64
+        }
+
+        SYS_PURPLE_TIMER_CANCEL => {
+            let ext_id = a1 as usize;
+            if ext_id == 0 || ext_id > PURPLE_MAX_TIMERS {
+                return -EINVAL;
+            }
+            let mut timers = PURPLE_TIMERS.lock();
+            let timer = &mut timers[ext_id - 1];
+            if !timer.active {
+                return -EBADF;
+            }
+            // Only the owner (or a SYS_ADMIN caller) may cancel a timer.
+            let (is_admin, caller) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
+            if timer.owner_pid != caller && !is_admin {
+                return -EPERM;
+            }
+            *timer = PurpleTimer::EMPTY;
+            0
+        }
 
         SYS_PURPLE_MICRO_SLEEP => {
             let us = a1.min(MAX_MICRO_SLEEP_US); // Maximum blocking delay
