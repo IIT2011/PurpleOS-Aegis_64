@@ -1,0 +1,19 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] config.sub: accept the aegis64 OS
+
+Gecko validates --target through its bundled config.sub before
+split_triplet() runs, so the Aegis64 OS must be a known basic system type.
+
+diff --git a/build/autoconf/config.sub b/build/autoconf/config.sub
+--- a/build/autoconf/config.sub
++++ b/build/autoconf/config.sub
+@@ -1964,7 +1964,8 @@
+ 		;;
+ 	# Now accept the basic system types.
+ 	# Each alternative MUST end in a * to match a version number.
+-	  abug \
++	  aegis64* \
++	| abug \
+ 	| aix* \
+ 	| amdhsa* \
+ 	| amigados* \

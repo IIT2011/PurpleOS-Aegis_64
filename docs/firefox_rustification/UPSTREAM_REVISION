@@ -1,4 +1,5 @@
-135.0 (archive.mozilla.org/pub/firefox/releases/135.0/source/firefox-135.0.source.tar.xz)
-SHA256: 827e12a962ef47511089af4498f65ebf42fa57ca31db790bfd7e9a820d16b960
-Size: 613526736 bytes
-Git reference inspected: c2d0c09e15789c8202dbc5fff072a3a579022264 (https://github.com/mozilla-firefox/firefox.git)
+162.0 (archive.mozilla.org/pub/firefox/releases/162.0/source/firefox-162.0.source.tar.xz)
+Published: 2026-12-08
+Size: 822339352 bytes
+SHA512: e4bc89859a07531fedfd84ce627656fc37fd3ad919d4344fd6770afcfb0303e9533a6ae986f4b8b8bc6954a0ce7a326a8638bee6fb2f8e026559ac967cea4e1d
+SHA256: a153aa09209517df35a7adf2c74a2b91d10f0a7f39603387e6cd926c3074d635

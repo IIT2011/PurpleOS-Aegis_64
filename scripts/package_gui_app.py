@@ -32,7 +32,7 @@ def app_id(value):
     return value
 
 
-def executable(path, stack_size):
+def executable(path, stack_size, abi=1):
     elf = path.read_bytes()
     if len(elf) < 64 or elf[:7] != b"\x7fELF\x02\x01\x01":
         raise ValueError("Expected a little-endian ELF64 executable")
@@ -45,10 +45,18 @@ def executable(path, stack_size):
     loads = []
     executable_entry = False
     ranges = []
+    phdr_vaddr = 0
     for index in range(count):
         kind, flags, off, address, _, size, mem, _ = struct.unpack_from("<IIQQQQQQ", elf, offset + stride * index)
-        if kind in (2, 3, 7):
-            raise ValueError("Dynamic linking, interpreters, and ELF TLS are unavailable")
+        if kind in (2, 3):
+            raise ValueError("Dynamic linking and interpreters are unavailable")
+        if kind == 7:
+            # PT_TLS: its template bytes live inside a PT_LOAD, so no
+            # segment is emitted; the phdr table itself (preserved in
+            # the first load) tells the guest libc about TLS. ABI v2.
+            if abi != 2:
+                raise ValueError("ELF TLS is unavailable in ABI v1 images")
+            continue
         if kind != 1 or mem == 0:
             continue
         if flags not in (4, 5, 6) or (size == 0 and flags != 6):
@@ -63,6 +71,10 @@ def executable(path, stack_size):
         ape_flags = 1 | (2 if flags == 6 else 4 if flags == 5 else 0)
         ape_kind = 4 if size == 0 else {4: 2, 5: 1, 6: 3}[flags]
         loads.append((ape_kind, ape_flags, address, mem, elf[off:off + size]))
+        if off <= offset < off + size:
+            phdr_vaddr = address + (offset - off)
+    if abi == 2 and not phdr_vaddr:
+        raise ValueError("ELF program headers are not inside a load segment")
     if not executable_entry or not 1 <= len(loads) <= 16:
         raise ValueError("ELF must contain up to 16 load segments and a file-backed entry point")
     if sum(end - begin for begin, end in ranges) > 64 * 1024 * 1024:
@@ -75,9 +87,13 @@ def executable(path, stack_size):
         descriptors.extend(struct.pack("<IIQQQQ", kind, flags, start + len(payload) if data else 0,
                                        len(data), address, mem))
         payload.extend(data)
-    header = struct.pack("<4sBBHIQQQHHII4I", b"\x7fAPE", 1, 1, 0x8664, 64, entry,
+    # ABI v2 reserved slots: program-header table address (lo, hi) and
+    # program-header count, used by the kernel to build AT_PHDR/AT_PHNUM
+    # for Linux-class (musl) guests. ABI v1 keeps them zero.
+    reserved = (phdr_vaddr & 0xFFFFFFFF, phdr_vaddr >> 32, count, 0) if abi == 2 else (0, 0, 0, 0)
+    header = struct.pack("<4sBBHIQQQHHII4I", b"\x7fAPE", 1, abi, 0x8664, 64, entry,
                          min(begin for begin, _ in ranges), start + len(payload), len(loads),
-                         0, stack_size, zlib.crc32(payload), 0, 0, 0, 0)
+                         0, stack_size, zlib.crc32(payload), *reserved)
     return header + descriptors + payload
 
 
@@ -95,7 +111,7 @@ def pack(args):
     if args.stack < 0 or args.stack > 1024 * 1024 or not 80 <= args.width <= 16384 or not 1 <= args.height <= 16384:
         raise ValueError("Invalid window or stack dimensions")
 
-    image = executable(args.elf, args.stack)
+    image = executable(args.elf, args.stack, abi=2 if args.linux_abi else 1)
     resources = args.resources.read_bytes() if args.resources else b""
     metadata = args.metadata.read_bytes() if args.metadata else b""
     if len(image) + len(resources) + len(metadata) + MANIFEST_SIZE > MAX_BUNDLE:
@@ -174,6 +190,8 @@ def main():
     package.add_argument("--stack", type=int, default=0)
     package.add_argument("--priority", type=int, choices=(1, 2), default=2)
     package.add_argument("--console", action="store_true")
+    package.add_argument("--linux-abi", action="store_true",
+                         help="Emit an ABI v2 image for Linux-class (musl CRT) guests: PT_TLS allowed, AT_PHDR preserved")
     package.add_argument("--shell", action="store_true")
     package.add_argument("--resources", type=Path)
     package.add_argument("--metadata", type=Path)

@@ -1,0 +1,28 @@
+# Headless-based widget backend for PurpleOS/Aegis64.
+#
+# Windows are HeadlessWidget instances (offscreen software rendering);
+# the native Purple framebuffer presentation replaces the compositor
+# surface in a later gate. The app shell is a poll() loop over a wake
+# pipe, matching the nsBaseAppShell contract.
+
+with Files("**"):
+    BUG_COMPONENT = ("Core", "Widget: Generic")
+
+EXPORTS += [
+    "nsAppShell.h",
+    "nsWidgetFactory.h",
+]
+
+LOCAL_INCLUDES += [
+    "/widget",
+    "/widget/headless",
+]
+
+UNIFIED_SOURCES += [
+    "nsAppShell.cpp",
+    "nsWidgetFactory.cpp",
+]
+
+FINAL_LIBRARY = "xul"
+
+include("/ipc/chromium/chromium-config.mozbuild")

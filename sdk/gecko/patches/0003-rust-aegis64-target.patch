@@ -1,0 +1,32 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] rust: allow the custom x86_64-aegis64 target
+
+rustc's built-in target list does not include custom JSON targets, so the
+autoconf-triplet to rustc-triplet lookup has no candidate for Aegis64. Return
+the sub-configure alias for that one raw OS, and skip the standalone rustc std
+probe: the Aegis64 std is built by cargo with -Zbuild-std and is not installed
+in the rustup sysroot, so a bare `rustc --target` cannot link it.
+
+diff --git a/build/moz.configure/rust.configure b/build/moz.configure/rust.configure
+--- a/build/moz.configure/rust.configure
++++ b/build/moz.configure/rust.configure
+@@ -483,6 +483,9 @@
+ 
+         return None
+ 
++    if host_or_target.raw_os == "aegis64":
++        return host_or_target.sub_configure_alias
++
+     rustc_target = find_candidate(candidates)
+ 
+     if rustc_target is None:
+@@ -498,6 +501,9 @@
+ def assert_rust_compile(host_or_target, rustc_target, rustc):
+     # Check to see whether our rustc has a reasonably functional stdlib
+     # for our chosen target.
++    if host_or_target.raw_os == "aegis64":
++        return
++
+     target_arg = "--target=" + rustc_target
+     with create_temporary_file(suffix=".rs") as in_path, create_temporary_file(
+         suffix=".rlib"

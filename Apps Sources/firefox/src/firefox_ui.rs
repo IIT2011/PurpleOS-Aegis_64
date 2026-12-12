@@ -13,10 +13,11 @@ use crate::html_render::{
 };
 use crate::inter::Inter;
 use crate::nserror::nsresult;
+use crate::real_engine::RealPage;
 use crate::themes::find_theme;
 use app_units::Au;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
-use webrender_api::{CommonItemProperties, DisplayItem, DisplayListBuilder, PipelineId, SpaceAndClipInfo};
+use crate::wr::units::{LayoutPoint, LayoutRect, LayoutSize};
+use crate::wr::{CommonItemProperties, DisplayItem, DisplayListBuilder, PipelineId, SpaceAndClipInfo};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ActivePopover {
@@ -54,6 +55,8 @@ pub struct FirefoxFrameState<'a> {
     pub was_gzip: bool,
     pub status: nsresult,
     pub doc: &'a ParsedDocument,
+    pub real_page: Option<&'a RealPage>,
+    pub real_font: Option<&'a ab_glyph::FontVec>,
     pub scroll_y: i32,
     pub max_scroll_y: i32,
     pub hover_x: i32,
@@ -938,6 +941,7 @@ pub fn render_firefox_frame(
     let max_chars = ((w.saturating_sub(92)) / 7).max(24);
     let q_low = st.find_query.to_ascii_lowercase();
 
+    if st.real_page.is_none() {
     for node in &st.doc.nodes {
         y_au += Au::from_px(node.margin_top);
         let y = y_au.to_px();
@@ -1066,6 +1070,7 @@ pub fn render_firefox_frame(
             }
         }
     }
+    }
 
     // 8. LIVE PROTON SCROLLBAR (on right edge of viewport)
     let vp_h = (content_bottom - content_top).max(1);
@@ -1156,6 +1161,35 @@ pub fn render_firefox_frame(
     for (b, col) in wr_rects {
         fill_rect_pub(pixels, w, h, b.min.x as i32, b.min.y as i32, b.width() as i32, b.height() as i32, col);
     }
+    // Real engine viewport (html5ever -> taffy -> tiny-skia/ab_glyph)
+    if let Some(page) = st.real_page {
+        let vp_h = (content_bottom - content_top).max(1);
+        page.render(
+            pixels,
+            w,
+            h,
+            0,
+            content_top,
+            w as i32,
+            vp_h,
+            st.scroll_y,
+            st.real_font,
+        );
+        // Clickable link regions from the real engine.
+        for link in &page.links {
+            let ly = content_top + link.y.round() as i32 - st.scroll_y;
+            let lh = link.h.round() as i32;
+            if ly + lh > content_top && ly < content_bottom {
+                hit_boxes.push(HitBox {
+                    x: link.x as i32,
+                    y: ly,
+                    w: link.w.ceil() as i32,
+                    h: lh.max(8),
+                    action: HitAction::Navigate(link.href.clone()),
+                });
+            }
+        }
+    }
     // Subtle Alpenglow/Nova gradient in Tab Strip
     if st.prefs.theme_id.contains("alpenglow") || st.prefs.theme_id.contains("nova") {
         fill_hgrad_rect(pixels, w, h, 0, 0, w as i32, 3, pal.tab_strip_bg, pal.accent);
@@ -1214,6 +1248,10 @@ pub fn render_firefox_frame(
         }
     }
 
+    if let Some(page) = st.real_page {
+        let vp_h = (content_bottom - content_top).max(1);
+        return (page.content_height() as i32 - vp_h).max(0);
+    }
     let content_bottom_px = y_au.to_px() + st.scroll_y;
     (content_bottom_px - (content_bottom - 20)).max(0)
 }

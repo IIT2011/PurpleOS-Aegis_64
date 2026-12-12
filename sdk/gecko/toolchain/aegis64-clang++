@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+args=()
+foreign_target=0
+prev=""
+for arg in "$@"; do
+    case "$arg" in
+        --target=*aegis64*) prev=""; continue ;;
+        --target=*) foreign_target=1 ;;
+    esac
+    if [ "$prev" = "--target" ]; then
+        case "$arg" in
+            *aegis64*) foreign_target=0 ;;
+            *) foreign_target=1 ;;
+        esac
+    fi
+    prev="$arg"
+    args+=("$arg")
+done
+
+# A non-Aegis64 --target (e.g. wasm32-wasi probes) must pass through
+# untouched: no x86_64 target or __aegis64__ shortcuts.
+if [ "$foreign_target" -eq 1 ]; then
+    exec "${AEGIS64_CLANGXX:-clang++}" "${args[@]}"
+fi
+
+sysroot=()
+resolved="${AEGIS64_SYSROOT:-}"
+if [ -z "$resolved" ]; then
+    here="$(cd "$(dirname "$0")" && pwd)"
+    candidate="$here/../../aegis64-sysroot/sysroot"
+    if [ -f "$candidate/lib/libc.a" ]; then
+        resolved="$candidate"
+    fi
+fi
+if [ -n "$resolved" ]; then
+    sysroot+=("--sysroot=$resolved")
+    # Once libc++ headers are installed in the sysroot, default to libc++
+    # instead of the driver's libstdc++ default (which does not exist here).
+    if [ -f "$resolved/include/c++/v1/vector" ]; then
+        # -nostdinc++ keeps the host clang installation's c++/v1 out of the
+        # search path (it would otherwise win over the sysroot headers).
+        sysroot+=(-stdlib=libc++ -nostdinc++ -isystem "$resolved/include/c++/v1")
+    fi
+fi
+
+exec "${AEGIS64_CLANGXX:-clang++}" --target=x86_64-unknown-linux-gnu -D__aegis64__=1 "${args[@]}" "${sysroot[@]}"

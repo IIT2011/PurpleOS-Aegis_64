@@ -1,0 +1,22 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] toolkit: offer aegis64 toolkit for Aegis64
+
+Aegis64 has no GTK stack. Offer a dedicated aegis64 toolkit (widget
+backend in widget/aegis64, built on the headless widget classes) so
+configure does not require GTK pkg-config modules; the native Purple
+widget backend will supersede the headless classes later.
+
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -651,6 +651,10 @@
+         return ("cairo-uikit",)
+     elif target.os == "Android":
+         return ("cairo-android",)
++    elif "aegis64" in target.alias:
++        # No GTK stack on Aegis64: use the dedicated aegis64 widget
++        # backend (widget/aegis64, on the headless widget classes).
++        return ("cairo-aegis64", "cairo-gtk3")
+     else:
+         # cairo-gtk3 - X11 backend with optional Wayland backend (auto detected)
+         # cairo-gtk3-wayland - Wayland backend with optional X11 backend (auto detected)

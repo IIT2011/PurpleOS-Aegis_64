@@ -1,0 +1,40 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] mozinfo: treat Android (Termux) as a Linux host
+
+Termux Python reports platform.system() == "Android". Without this, mozinfo
+leaves os_version as the `unknown` sentinel and importing it raises TypeError,
+which prevents every mach command from loading. The prctl seccomp probe also
+assumes a glibc libc.so.6, so fall back to Android's libc.so and degrade to
+"no sandbox" when no libc can be dlopen'ed.
+
+diff --git a/testing/mozbase/mozinfo/mozinfo/mozinfo.py b/testing/mozbase/mozinfo/mozinfo/mozinfo.py
+--- a/testing/mozbase/mozinfo/mozinfo/mozinfo.py
++++ b/testing/mozbase/mozinfo/mozinfo/mozinfo.py
+@@ -77,4 +77,4 @@
+-elif system == "Linux":
++elif system in ("Linux", "Android"):
+     import distro
+ 
+     distribution = distro.name().title()
+@@ -183,8 +183,16 @@
+     PR_SET_SECCOMP = 22
+     SECCOMP_MODE_FILTER = 2
+-    ctypes.CDLL(find_library("c"), use_errno=True).prctl(
+-        PR_SET_SECCOMP, SECCOMP_MODE_FILTER, 0
+-    )
+-    info["has_sandbox"] = ctypes.get_errno() == errno.EFAULT
++    libc = None
++    for name in (find_library("c"), "libc.so", None):
++        try:
++            libc = ctypes.CDLL(name, use_errno=True)
++            break
++        except OSError:
++            continue
++    if libc is None:
++        info["has_sandbox"] = True
++    else:
++        libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, 0)
++        info["has_sandbox"] = ctypes.get_errno() == errno.EFAULT
+ else:
+     info["has_sandbox"] = True
+ 

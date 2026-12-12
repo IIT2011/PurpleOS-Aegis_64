@@ -1,0 +1,20 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] configure: recognize the x86_64-aegis64 target
+
+Map the Aegis64 raw OS to the GNU userland / Linux kernel class so the existing
+Unix build paths are selected. The raw OS stays "aegis64" so the Rust target
+fallback below can identify it, and target.toolchain becomes
+"x86_64-aegis64", which the Aegis64 clang wrapper rewrites.
+
+diff --git a/build/moz.configure/init.configure b/build/moz.configure/init.configure
+--- a/build/moz.configure/init.configure
++++ b/build/moz.configure/init.configure
+@@ -531,4 +531,7 @@
+     elif os.startswith("wasi") and allow_wasi:
+         canonical_os = canonical_kernel = "WASI"
++    elif os.startswith("aegis64"):
++        canonical_os = "GNU"
++        canonical_kernel = "Linux"
+     else:
+         raise ValueError("Unknown OS: %s" % os)
+ 
