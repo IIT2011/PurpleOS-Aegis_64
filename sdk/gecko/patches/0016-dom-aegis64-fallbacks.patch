@@ -1,0 +1,74 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] dom: exclude Linux glib/DMABuf backends on aegis64
+
+OS_TARGET is "Linux" for aegis64 (canonical kernel), which selects
+backends that need glib/gio (webserial Posix service) and the
+gtk/wayland DMABufDevice export (webgpu shared textures). Route
+aegis64 to the existing fallbacks: TestSerialPlatformService for
+WebSerial and no DMABuf shared texture for WebGPU.
+
+--- a/dom/webgpu/moz.build
++++ b/dom/webgpu/moz.build
+@@ -85,7 +85,8 @@
+         "SharedTextureD3D11.cpp",
+     ]
+ 
+-if CONFIG["OS_TARGET"] == "Linux":
++if CONFIG["OS_TARGET"] == "Linux" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "aegis64":
++    # DMABufDevice is a gtk/wayland widget export; not available here.
+     EXPORTS.mozilla.webgpu += [
+         "SharedTextureDMABuf.h",
+     ]
+--- a/dom/webgpu/SharedTexture.cpp
++++ b/dom/webgpu/SharedTexture.cpp
+@@ -12,7 +12,7 @@
+ #  include "mozilla/webgpu/SharedTextureD3D11.h"
+ #endif
+ 
+-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && !defined(MOZ_WIDGET_AEGIS64)
+ #  include "mozilla/webgpu/SharedTextureDMABuf.h"
+ #endif
+ 
+@@ -34,7 +34,7 @@
+ #ifdef XP_WIN
+   texture = SharedTextureD3D11::Create(aParent, aDeviceId, aWidth, aHeight,
+                                        aFormat, aUsage);
+-#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && !defined(MOZ_WIDGET_AEGIS64)
+   texture = SharedTextureDMABuf::Create(aParent, aDeviceId, aWidth, aHeight,
+                                         aFormat, aUsage);
+ #elif defined(XP_MACOSX)
+--- a/dom/webgpu/CanvasContext.cpp
++++ b/dom/webgpu/CanvasContext.cpp
+@@ -152,7 +152,7 @@
+                        "WebRender is not using hardware acceleration";
+     mUseSharedTextureInSwapChain = false;
+   }
+-#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && !defined(MOZ_WIDGET_AEGIS64)
+   // When DMABufDevice is not enabled, disable shared texture in swap chain.
+   const auto& modifiers = gfx::gfxVars::DMABufModifiersARGB();
+   if (modifiers.IsEmpty()) {
+--- a/dom/webserial/moz.build
++++ b/dom/webserial/moz.build
+@@ -35,7 +35,7 @@
+ elif (
+     (CONFIG["OS_TARGET"] == "Darwin" and CONFIG["TARGET_OS"] != "iOS")
+     or CONFIG["OS_TARGET"] == "FreeBSD"
+-    or CONFIG["OS_TARGET"] == "Linux"
++    or (CONFIG["OS_TARGET"] == "Linux" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "aegis64")
+ ):
+     UNIFIED_SOURCES += [
+         "PosixSerialPlatformService.cpp",
+--- a/dom/webserial/SerialPlatformService.cpp
++++ b/dom/webserial/SerialPlatformService.cpp
+@@ -15,7 +15,7 @@
+ namespace mozilla::dom {
+ 
+ #if !defined(XP_WIN) && !defined(XP_MACOSX) && \
+-    !(defined(XP_LINUX) && !defined(ANDROID)) && !defined(XP_FREEBSD)
++    !(defined(XP_LINUX) && !defined(ANDROID) && !defined(MOZ_WIDGET_AEGIS64)) && !defined(XP_FREEBSD)
+ already_AddRefed<SerialPlatformService>
+ SerialPlatformService::GetInstanceImpl() {
+   return MakeAndAddRef<TestSerialPlatformService>();

@@ -1,0 +1,29 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] gfx/2d: build ScaledFontFreeType on aegis64
+
+Factory::CreateScaledFontForFreeTypeFont (enabled for aegis64 in
+0024) constructs ScaledFontFreeType, whose header include in
+Factory.cpp and sources in moz.build were Android-only. Widen both.
+
+--- a/gfx/2d/Factory.cpp
++++ b/gfx/2d/Factory.cpp
+@@ -29,7 +29,7 @@
+ #  include "UnscaledFontFreeType.h"
+ #endif
+ 
+-#ifdef MOZ_WIDGET_ANDROID
++#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_AEGIS64)
+ #  include "NativeFontResourceFreeType.h"
+ #  include "ScaledFontFreeType.h"
+ #  include "UnscaledFontFreeType.h"
+--- a/gfx/2d/moz.build
++++ b/gfx/2d/moz.build
+@@ -118,7 +118,7 @@
+         "ScaledFontFontconfig.h",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android"):
+     SOURCES += [
+         "ScaledFontFreeType.cpp",
+     ]

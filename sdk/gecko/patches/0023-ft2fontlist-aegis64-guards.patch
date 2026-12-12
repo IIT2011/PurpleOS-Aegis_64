@@ -1,0 +1,124 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] gfx: guard Android-only parts of FT2 font list
+
+gfxFT2FontList.cpp was previously compiled only for Android and
+includes <android/log.h>, gfxAndroidPlatform.h and the Android
+standard-fonts arrays unconditionally. Guard those for
+MOZ_WIDGET_ANDROID; on aegis64 use the Linux standard-fonts lists
+(make the constructor, FontVisibility and filtered-list queries
+platform-symmetric).
+
+--- a/gfx/thebes/gfxFT2FontList.cpp
++++ b/gfx/thebes/gfxFT2FontList.cpp
+@@ -2,12 +2,16 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-#include <android/log.h>
++#if defined(MOZ_WIDGET_ANDROID)
++#  include <android/log.h>
++#endif
+ #include <dirent.h>
+ 
+ #include <memory>
+ 
+-#include "gfxAndroidPlatform.h"
++#if defined(MOZ_WIDGET_ANDROID)
++#  include "gfxAndroidPlatform.h"
++#endif
+ #include "mozilla/Base64.h"
+ #include "mozilla/EndianUtils.h"
+ #include "mozilla/MemoryReporting.h"
+@@ -16,7 +20,11 @@
+ #include "mozilla/dom/ContentChild.h"
+ #include "nsReadableUtils.h"
+ #include "nsXULAppAPI.h"
+-#define ALOG(args...) __android_log_print(ANDROID_LOG_INFO, "Gecko", ##args)
++#if defined(MOZ_WIDGET_ANDROID)
++#  define ALOG(args...) __android_log_print(ANDROID_LOG_INFO, "Gecko", ##args)
++#else
++#  define ALOG(args...)
++#endif
+ 
+ #include "ft2build.h"
+ #include FT_FREETYPE_H
+@@ -30,9 +38,15 @@
+ #include "gfxFT2Utils.h"
+ #include "gfxFontUtils.h"
+ #include "gfxUserFontSet.h"
+-#define StandardFonts
+-#include "StandardFonts-android.inc"
+-#undef StandardFonts
++#if defined(MOZ_WIDGET_ANDROID)
++#  define StandardFonts
++#  include "StandardFonts-android.inc"
++#  undef StandardFonts
++#elif defined(MOZ_WIDGET_AEGIS64)
++#  define StandardFonts
++#  include "StandardFonts-linux.inc"
++#  undef StandardFonts
++#endif
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -957,12 +971,19 @@
+ }
+ 
+ gfxFT2FontList::gfxFT2FontList() : mJarModifiedTime(0) {
++#if defined(MOZ_WIDGET_ANDROID)
+   CheckFamilyList(kBaseFonts_Android);
+   CheckFamilyList(kBaseFonts_Android5_8);
+   CheckFamilyList(kBaseFonts_Android9_Higher);
+   CheckFamilyList(kBaseFonts_Android9_11);
+   CheckFamilyList(kBaseFonts_Android12_Higher);
+   CheckFamilyList(kLangPack_MFR_Android12_Higher);
++#elif defined(MOZ_WIDGET_AEGIS64)
++  CheckFamilyList(kBaseFonts_Ubuntu_22_04);
++  CheckFamilyList(kBaseFonts_Ubuntu_20_04);
++  CheckFamilyList(kBaseFonts_Fedora_39);
++  CheckFamilyList(kBaseFonts_Fedora_38);
++#endif
+ 
+   nsCOMPtr<nsIObserverService> obs = services::GetObserverService();
+   if (obs) {
+@@ -1275,6 +1296,12 @@
+     return FontVisibility::Unknown;
+   }
+ 
++#if defined(MOZ_WIDGET_AEGIS64)
++  if (FamilyInList(aName, kBaseFonts_Ubuntu_22_04)) {
++    return FontVisibility::Base;
++  }
++  return FontVisibility::User;
++#else
+   // Sanity Check
+   if (fontVisibilityDevice != Device::Android_sub_9 &&
+       fontVisibilityDevice != Device::Android_9_11 &&
+@@ -1311,6 +1338,7 @@
+   }
+ 
+   return FontVisibility::User;
++#endif
+ }
+ 
+ nsTArray<std::pair<const char**, uint32_t>>
+@@ -1332,6 +1360,11 @@
+     return fontLists;
+   }
+ 
++#if defined(MOZ_WIDGET_AEGIS64)
++  fontLists.AppendElement(std::make_pair(
++      kBaseFonts_Ubuntu_22_04, std::size(kBaseFonts_Ubuntu_22_04)));
++  return fontLists;
++#else
+   // Sanity Check
+   if (fontVisibilityDevice != Device::Android_sub_9 &&
+       fontVisibilityDevice != Device::Android_9_11 &&
+@@ -1362,6 +1395,7 @@
+   }
+ 
+   return fontLists;
++#endif
+ }
+ 
+ static void GetName(hb_face_t* aFace, hb_ot_name_id_t aNameID,

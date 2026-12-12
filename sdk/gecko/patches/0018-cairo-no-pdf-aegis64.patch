@@ -1,0 +1,19 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] cairo: skip PDF surface sources on aegis64
+
+The PDF sources are built for every non-cocoa toolkit, but
+CAIRO_HAS_PDF_SURFACE is only defined when MOZ_PDF_PRINTING is set
+(windows/gtk/android), so they fail to compile on aegis64. Exclude
+aegis64 like cocoa/uikit until PDF printing has a backend.
+
+--- a/gfx/cairo/cairo/src/moz.build
++++ b/gfx/cairo/cairo/src/moz.build
+@@ -13,7 +13,7 @@
+     'pixman-rename.h',
+ ]
+ 
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] not in ('cocoa', 'uikit'):
++if CONFIG['MOZ_WIDGET_TOOLKIT'] not in ('cocoa', 'uikit', 'aegis64'):
+     EXPORTS.cairo += [
+         'cairo-pdf.h',
+     ]

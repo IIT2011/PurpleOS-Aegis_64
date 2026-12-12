@@ -67,3 +67,8 @@ build/screenshots/tests/
 /sdk/aegis64-sysroot/src/
 /sdk/aegis64-sysroot/build/
 /sdk/aegis64-sysroot/sysroot/
+
+# Rust target specs are source, not build output: keep them despite the
+# generic `target/` rule above.
+!/sdk/gecko/target/
+!/sdk/gecko/target/*.json

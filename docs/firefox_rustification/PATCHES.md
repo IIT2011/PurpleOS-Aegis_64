@@ -53,9 +53,91 @@ Applied by `sdk/gecko/apply-patches.sh`; patch sources live in
     cfg-if/libc/memchr/rustc-demangle; multi-version directory-source
     entries for object/gimli/find-msvc-tools/miniz_oxide; adds addr2line).
 
+11. **`0011-getrandom-aegis64-backend.patch`** — vendored getrandom gets
+    an aegis64 backend issuing syscall 318 directly (vendored libc has
+    no aegis64 items). *Now inert:* since the target spec declares
+    `os="linux"` (see `sdk/gecko/target/*.json`), the upstream Linux
+    backend is selected instead. Kept for provenance; checksums updated.
+12. **`0012-url-aegis64-file-paths.patch`** — `Url::from_file_path` etc.
+    were `cfg(unix)`-gated (false for aegis64); added aegis64 to the
+    gates with `OsStr::as_encoded_bytes` fallbacks. *Now inert* under
+    `os="linux"` (unix gates pass natively). Kept; checksums updated.
+
+    (Numbers 0013/0014 were used same-session for libc/glean patches
+    that were reverted once the linux/musl target-spec route made them
+    unnecessary; the gap is intentional. Also note for `0010`:
+    `RUSTFLAGS` is captured at configure time, so it now also lives in
+    `mozconfig.aegis64.in`; the vendor script subsequently gained
+    rand/rand_core 0.9 multi-version entries and std-only crates
+    wasip1/2/3, wit-bindgen, dlmalloc, hermit-abi, moto-rt,
+    r-efi(-alloc), unwinding, vex-sdk, getopts, rustc-literal-escaper,
+    rand_xorshift, fortanix-sgx-abi — lock spelling has no second 'r'.)
+
+15. **`0015-gamepad-aegis64-fallback.patch`** — `dom/gamepad` Linux
+    backend needs glib/gio; route the aegis64 toolkit to the fallback
+    backend (no gamepads) like other non-Linux toolkits.
+16. **`0016-dom-aegis64-fallbacks.patch`** — WebGPU DMABuf shared
+    textures excluded on aegis64 (no DMABufDevice export outside
+    gtk/wayland; `SharedTexture.cpp`/`CanvasContext.cpp` guards widened
+    with `!MOZ_WIDGET_AEGIS64`); WebSerial Posix service excluded
+    (needs gio), falling back to `TestSerialPlatformService` via a
+    widened condition in `SerialPlatformService.cpp`.
+17. **`0017-webgpu-dmabuf-stubs-aegis64.patch`** — `WebGPUParent.cpp`
+    DMABuf FFI callbacks (`wgpu_server_get_dma_buf_fd/info`,
+    `..._dmabuf_modifiers`) stubbed to failure returns on aegis64;
+    Rust declares them under `cfg(target_os = "linux")` and handles
+    failure gracefully.
+18. **`0018-cairo-no-pdf-aegis64.patch`** — cairo PDF sources are built
+    for every non-cocoa toolkit but `CAIRO_HAS_PDF_SURFACE` needs
+    `MOZ_PDF_PRINTING` (windows/gtk/android only); exclude aegis64
+    like cocoa/uikit until PDF printing has a backend.
+19. **`0019-gfx-aegis64-platform.patch`** — new minimal
+    `gfxAegis64Platform` (FT2 font list, offscreen image surfaces,
+    software vsync, no acceleration), thebes `moz.build` branch,
+    `gfxPlatform.cpp` dispatch (`MOZ_WIDGET_AEGIS64`), and FT2
+    enumeration of `/fonts`, `/usr/share/fonts`, `/system/fonts`
+    (bundled omnijar fonts also apply).
+20. **`0020-widget-aegis64-ipdl.patch`** — generic stub
+    `PCompositorWidget.ipdl` gains `NotifyClientSizeChanged` +
+    `CleanupResources` (mirroring gtk), which
+    `HeadlessCompositorWidgetParent` overrides unconditionally.
+21. **`0021-gfx-tree-freetype-aegis64.patch`** — in-tree FreeType
+    enabled for aegis64 at configure level (`tree_freetype` in
+    `toolkit/moz.configure`, as for Android; no system freetype/
+    fontconfig), plus `aegis64` added to the `MOZ_ENABLE_FREETYPE` /
+    `CAIRO_FT_CFLAGS` toolkit tuples in thebes, 2d,
+    webrender_bindings and skia.
+22. **`0022-gfx-ft-exports-aegis64.patch`** — remaining FT gates:
+    `UnscaledFontFreeType` export/sources in gfx/2d and the skia FT
+    block in `generate_mozbuild.py`.
+23. **`0023-ft2fontlist-aegis64-guards.patch`** — `gfxFT2FontList.cpp`
+    was Android-only (unconditional `<android/log.h>`,
+    `gfxAndroidPlatform.h`, Android standard-fonts arrays). Guards
+    widened to Android; aegis64 uses `StandardFonts-linux.inc` lists
+    in the constructor, `GetVisibilityForFamily` and
+    `GetFilteredPlatformFontLists`.
+24. **`0024-gfx-ft-factory-aegis64.patch`** — `Factory::
+    CreateScaledFontForFreeTypeFont` declaration/definition widened
+    from `MOZ_WIDGET_ANDROID` to aegis64, and `MOZ_ENABLE_FREETYPE`
+    auto-defined in `2D.h` for aegis64.
+25. **`0025-gfx-scaledfont-ft-aegis64.patch`** — `ScaledFontFreeType`
+    include in `Factory.cpp` and its sources in gfx/2d `moz.build`
+    widened to aegis64.
+26. **`0026-staticprefs-ft-aegis64.patch`** — `gfx.font_rendering.
+    freetype.gamma/.enhanced_contrast` StaticPrefs (GTK/Android-gated
+    in `StaticPrefList.yaml`) also defined for aegis64;
+    `ScaledFontFreeType` reads them unconditionally.
+
+Overlay fixes (not patches, in `sdk/gecko/widget-aegis64/`): `moz.build`
+gained `XPCOM_MANIFESTS += ["components.conf"]` (without it GfxInfo/
+appshell were never registered) and `components.conf` sound/clipboard
+entries gained `'type'` (generator rejects factory-only entries
+defaulting to `nsISupports`).
+
 Host-only build ergonomics: the Gecko tree lives at `gecko-src/firefox/`
-(no spaces) and `To be Ported Natively/firefox` is a symlink to it, because
-`mach` rejects checkout paths containing spaces.
+(no spaces), because `mach` rejects checkout paths containing spaces.
+(The former `To be Ported Natively/firefox` 164.0a1 tree was deleted;
+the 162.0 tree is re-extracted from the official tarball as needed.)
 
 ## Rust `std` Fork (`../rust-std-aegis64/library/std/`)
 Isolated to `target_os = "aegis64"` `cfg_select!` arms and `aegis64.rs` platform modules:

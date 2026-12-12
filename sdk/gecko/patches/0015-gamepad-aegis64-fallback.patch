@@ -1,0 +1,20 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] dom/gamepad: use fallback backend on aegis64
+
+The Linux gamepad backend requires glib/gio, which Aegis64 does not
+have. Route the aegis64 toolkit to the fallback backend (reports no
+gamepads) instead of the OS_ARCH=Linux branch.
+
+--- a/dom/gamepad/moz.build
++++ b/dom/gamepad/moz.build
+@@ -57,6 +57,10 @@
+     UNIFIED_SOURCES += ["windows/WindowsGamepad.cpp"]
+ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+     UNIFIED_SOURCES += ["android/AndroidGamepad.cpp"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "aegis64":
++    # No glib/gamepad devices on Aegis64 (the Linux backend needs gio):
++    # use the fallback backend, which reports no gamepads.
++    UNIFIED_SOURCES += ["fallback/FallbackGamepad.cpp"]
+ elif CONFIG["OS_ARCH"] in ("Linux", "FreeBSD", "DragonFly"):
+     UNIFIED_SOURCES += ["linux/LinuxGamepad.cpp"]
+ else:

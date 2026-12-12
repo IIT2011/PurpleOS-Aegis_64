@@ -1,0 +1,394 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] gfx: add minimal aegis64 platform (FT2 font list)
+
+Build a small gfxPlatform subclass for the aegis64 toolkit, modeled
+on gfxAndroidPlatform but without NDK/Java dependencies: FreeType
+font list with directory-scanned system fonts (plus bundled omnijar
+fonts), offscreen image surfaces, software vsync, no hardware
+acceleration. Wire it into gfxPlatform.cpp dispatch and the FT2
+font list enumeration.
+
+--- a/gfx/thebes/gfxAegis64Platform.h
++++ b/gfx/thebes/gfxAegis64Platform.h
+@@ -0,0 +1,58 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef GFX_PLATFORM_AEGIS64_H
++#define GFX_PLATFORM_AEGIS64_H
++
++#include "gfxPlatform.h"
++#include "gfxUserFontSet.h"
++#include "nsCOMPtr.h"
++#include "nsTArray.h"
++
++// Minimal gfxPlatform for PurpleOS/Aegis64, modeled on gfxAndroidPlatform
++// but without the NDK/Java dependencies: FreeType-backed font list with
++// directory-scanned system fonts, offscreen image surfaces, and the
++// software vsync source. Native framebuffer presentation arrives with
++// the Purple widget gate.
++class gfxAegis64Platform final : public gfxPlatform {
++ public:
++  gfxAegis64Platform();
++  virtual ~gfxAegis64Platform();
++
++  static gfxAegis64Platform* GetPlatform() {
++    return (gfxAegis64Platform*)gfxPlatform::GetPlatform();
++  }
++
++  already_AddRefed<gfxASurface> CreateOffscreenSurface(
++      const IntSize& aSize, gfxImageFormat aFormat) override;
++
++  gfxImageFormat GetOffscreenFormat() override { return mOffscreenFormat; }
++
++  // platform implementations of font functions
++  bool CreatePlatformFontList() override;
++
++  void ReadSystemFontList(mozilla::dom::SystemFontList*) override;
++
++  void GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
++                              FontPresentation aPresentation,
++                              nsTArray<const char*>& aFontList) override;
++
++  bool FontHintingEnabled() override;
++  bool RequiresLinearZoom() override;
++
++  already_AddRefed<mozilla::gfx::VsyncSource> CreateGlobalHardwareVsyncSource()
++      override;
++
++  static bool CheckVariationFontSupport() { return true; }
++
++ protected:
++  void InitAcceleration() override;
++
++  bool AccelerateLayersByDefault() override { return false; }
++
++ private:
++  gfxImageFormat mOffscreenFormat;
++};
++
++#endif /* GFX_PLATFORM_AEGIS64_H */
+--- a/gfx/thebes/gfxAegis64Platform.cpp
++++ b/gfx/thebes/gfxAegis64Platform.cpp
+@@ -0,0 +1,239 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "gfxAegis64Platform.h"
++
++#include "GeckoProfiler.h"
++#include "VsyncSource.h"
++#include "cairo.h"
++#include "ft2build.h"
++#include "gfx2DGlue.h"
++#include "gfxFT2FontList.h"
++#include "gfxImageSurface.h"
++#include "gfxTextRun.h"
++#include "mozilla/CountingAllocatorBase.h"
++#include "mozilla/Preferences.h"
++#include "mozilla/StaticPtr.h"
++#include "mozilla/StaticPrefs_gfx.h"
++#include "mozilla/Utf16.h"
++#include "mozilla/gfx/2D.h"
++#include "mozilla/gfx/gfxVars.h"
++#include "mozilla/intl/LocaleService.h"
++#include "mozilla/intl/OSPreferences.h"
++#include "nsIScreen.h"
++#include "nsServiceManagerUtils.h"
++#include "nsUnicodeProperties.h"
++#include "nsXULAppAPI.h"
++#include FT_FREETYPE_H
++#include FT_MODULE_H
++
++using namespace mozilla;
++using namespace mozilla::dom;
++using namespace mozilla::gfx;
++using namespace mozilla::unicode;
++using mozilla::intl::LocaleService;
++using mozilla::intl::OSPreferences;
++
++static FT_Library gPlatformFTLibrary = nullptr;
++
++class FreetypeReporter final : public nsIMemoryReporter,
++                               public CountingAllocatorBase<FreetypeReporter> {
++ private:
++  ~FreetypeReporter() {}
++
++ public:
++  NS_DECL_ISUPPORTS
++
++  static void* Malloc(FT_Memory, long size) { return CountingMalloc(size); }
++
++  static void Free(FT_Memory, void* p) { return CountingFree(p); }
++
++  static void* Realloc(FT_Memory, long cur_size, long new_size, void* p) {
++    return CountingRealloc(p, new_size);
++  }
++
++  NS_IMETHOD CollectReports(nsIHandleReportCallback* aHandleReport,
++                            nsISupports* aData, bool aAnonymize) override {
++    MOZ_COLLECT_REPORT("explicit/freetype", KIND_HEAP, UNITS_BYTES,
++                       MemoryAllocated(), "Memory used by FreeType.");
++
++    return NS_OK;
++  }
++};
++
++NS_IMPL_ISUPPORTS(FreetypeReporter, nsIMemoryReporter)
++
++static FT_MemoryRec_ sFreetypeMemoryRecord;
++
++gfxAegis64Platform::gfxAegis64Platform() {
++  // A custom allocator.  It counts allocations, enabling memory reporting.
++  sFreetypeMemoryRecord.user = nullptr;
++  sFreetypeMemoryRecord.alloc = FreetypeReporter::Malloc;
++  sFreetypeMemoryRecord.free = FreetypeReporter::Free;
++  sFreetypeMemoryRecord.realloc = FreetypeReporter::Realloc;
++
++  // These two calls are equivalent to FT_Init_FreeType(), but allow us to
++  // provide a custom memory allocator.
++  FT_New_Library(&sFreetypeMemoryRecord, &gPlatformFTLibrary);
++  FT_Add_Default_Modules(gPlatformFTLibrary);
++
++  Factory::SetFTLibrary(gPlatformFTLibrary);
++
++  RegisterStrongMemoryReporter(MakeAndAddRef<FreetypeReporter>());
++
++  mOffscreenFormat = SurfaceFormat::X8R8G8B8_UINT32;
++}
++
++gfxAegis64Platform::~gfxAegis64Platform() {
++  FT_Done_Library(gPlatformFTLibrary);
++  gPlatformFTLibrary = nullptr;
++}
++
++void gfxAegis64Platform::InitAcceleration() {
++  gfxPlatform::InitAcceleration();
++}
++
++already_AddRefed<gfxASurface> gfxAegis64Platform::CreateOffscreenSurface(
++    const IntSize& aSize, gfxImageFormat aFormat) {
++  if (!Factory::AllowedSurfaceSize(aSize)) {
++    return nullptr;
++  }
++
++  RefPtr<gfxASurface> newSurface;
++  newSurface = new gfxImageSurface(aSize, aFormat);
++
++  return newSurface.forget();
++}
++
++static bool IsJapaneseLocale() {
++  static bool sInitialized = false;
++  static bool sIsJapanese = false;
++
++  if (!sInitialized) {
++    sInitialized = true;
++
++    nsAutoCString appLocale;
++    LocaleService::GetInstance()->GetAppLocaleAsBCP47(appLocale);
++
++    const nsDependentCSubstring lang(appLocale, 0, 2);
++    if (lang.EqualsLiteral("ja")) {
++      sIsJapanese = true;
++    } else {
++      OSPreferences::GetInstance()->GetSystemLocale(appLocale);
++
++      const nsDependentCSubstring lang(appLocale, 0, 2);
++      if (lang.EqualsLiteral("ja")) {
++        sIsJapanese = true;
++      }
++    }
++  }
++
++  return sIsJapanese;
++}
++
++void gfxAegis64Platform::GetCommonFallbackFonts(
++    uint32_t aCh, Script aRunScript, FontPresentation aPresentation,
++    nsTArray<const char*>& aFontList) {
++  static const char kDroidSansJapanese[] = "Droid Sans Japanese";
++  static const char kMotoyaLMaru[] = "MotoyaLMaru";
++  static const char kNotoSansCJKJP[] = "Noto Sans CJK JP";
++  static const char kNotoColorEmoji[] = "Noto Color Emoji";
++
++  if (PrefersColor(aPresentation)) {
++    aFontList.AppendElement(kNotoColorEmoji);
++  }
++
++  if (mozilla::IsInBMP(aCh)) {
++    // try language-specific "Noto Sans *" fonts for certain blocks;
++    // bundled fonts in the omnijar provide these on Aegis64
++    uint8_t block = (aCh >> 8) & 0xff;
++    switch (block) {
++      case 0x05:
++        aFontList.AppendElement("Noto Sans Hebrew");
++        aFontList.AppendElement("Noto Sans Armenian");
++        break;
++      case 0x06:
++        aFontList.AppendElement("Noto Sans Arabic");
++        break;
++      case 0x09:
++        aFontList.AppendElement("Noto Sans Devanagari");
++        aFontList.AppendElement("Noto Sans Bengali");
++        break;
++      case 0x0a:
++        aFontList.AppendElement("Noto Sans Gurmukhi");
++        aFontList.AppendElement("Noto Sans Gujarati");
++        break;
++      case 0x0b:
++        aFontList.AppendElement("Noto Sans Tamil");
++        aFontList.AppendElement("Noto Sans Oriya");
++        break;
++      case 0x0c:
++        aFontList.AppendElement("Noto Sans Telugu");
++        aFontList.AppendElement("Noto Sans Kannada");
++        break;
++      case 0x0d:
++        aFontList.AppendElement("Noto Sans Malayalam");
++        aFontList.AppendElement("Noto Sans Sinhala");
++        break;
++      case 0x0e:
++        aFontList.AppendElement("Noto Sans Thai");
++        aFontList.AppendElement("Noto Sans Lao");
++        break;
++      case 0x0f:
++        aFontList.AppendElement("Noto Sans Tibetan");
++        break;
++      case 0x10:
++      case 0x2d:
++        aFontList.AppendElement("Noto Sans Georgian");
++        break;
++      case 0x12:
++      case 0x13:
++        aFontList.AppendElement("Noto Sans Ethiopic");
++        break;
++      case 0x21:
++      case 0x23:
++      case 0x24:
++      case 0x26:
++      case 0x27:
++      case 0x29:
++        aFontList.AppendElement("Noto Sans Symbols");
++        break;
++      case 0xf9:
++      case 0xfa:
++        if (IsJapaneseLocale()) {
++          aFontList.AppendElement(kMotoyaLMaru);
++          aFontList.AppendElement(kNotoSansCJKJP);
++          aFontList.AppendElement(kDroidSansJapanese);
++        }
++        break;
++      default:
++        if (block >= 0x2e && block <= 0x9f && IsJapaneseLocale()) {
++          aFontList.AppendElement(kMotoyaLMaru);
++          aFontList.AppendElement(kNotoSansCJKJP);
++          aFontList.AppendElement(kDroidSansJapanese);
++        }
++        break;
++    }
++  }
++  // and try Droid Sans Fallback as a last resort
++  aFontList.AppendElement("Droid Sans Fallback");
++}
++
++bool gfxAegis64Platform::CreatePlatformFontList() {
++  return gfxPlatformFontList::Initialize(new gfxFT2FontList);
++}
++
++void gfxAegis64Platform::ReadSystemFontList(
++    mozilla::dom::SystemFontList* aFontList) {
++  gfxFT2FontList::PlatformFontList()->ReadSystemFontList(aFontList);
++}
++
++bool gfxAegis64Platform::FontHintingEnabled() { return true; }
++
++bool gfxAegis64Platform::RequiresLinearZoom() { return false; }
++
++already_AddRefed<mozilla::gfx::VsyncSource>
++gfxAegis64Platform::CreateGlobalHardwareVsyncSource() {
++  return GetSoftwareVsyncSource();
++}
+--- a/gfx/thebes/moz.build
++++ b/gfx/thebes/moz.build
+@@ -75,7 +75,25 @@
+     "ThebesRLBox.h",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "aegis64":
++    EXPORTS += [
++        "gfxAegis64Platform.h",
++        "gfxFT2FontBase.h",
++        "gfxFT2Fonts.h",
++    ]
++    SOURCES += [
++        "gfxAegis64Platform.cpp",
++        "gfxFT2FontBase.cpp",
++        "gfxFT2FontList.cpp",
++        "gfxFT2Fonts.cpp",
++        "gfxFT2Utils.cpp",
++    ]
++
++    SOURCE_HEADERS += [
++        "gfxFT2FontList.h",
++        "gfxFT2Utils.h",
++    ]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+     EXPORTS += [
+         "gfxAndroidPlatform.h",
+         "gfxFT2FontBase.h",
+--- a/gfx/thebes/gfxPlatform.cpp
++++ b/gfx/thebes/gfxPlatform.cpp
+@@ -82,6 +82,8 @@
+ #  include "gfxPlatformGtk.h"
+ #elif defined(ANDROID)
+ #  include "gfxAndroidPlatform.h"
++#elif defined(MOZ_WIDGET_AEGIS64)
++#  include "gfxAegis64Platform.h"
+ #endif
+ #if defined(MOZ_WIDGET_ANDROID)
+ #  include "mozilla/java/HardwareCodecCapabilityUtilsWrappers.h"
+@@ -787,6 +789,9 @@
+     sHasVariationFontSupport = gfxPlatformGtk::CheckVariationFontSupport();
+ #elif defined(ANDROID)
+     sHasVariationFontSupport = gfxAndroidPlatform::CheckVariationFontSupport();
++#elif defined(MOZ_WIDGET_AEGIS64)
++    sHasVariationFontSupport =
++        gfxAegis64Platform::CheckVariationFontSupport();
+ #else
+ #  error "No gfxPlatform implementation available"
+ #endif
+@@ -922,6 +927,8 @@
+   gPlatform = new gfxPlatformGtk;
+ #elif defined(ANDROID)
+   gPlatform = new gfxAndroidPlatform;
++#elif defined(MOZ_WIDGET_AEGIS64)
++  gPlatform = new gfxAegis64Platform;
+ #else
+ #  error "No gfxPlatform implementation available"
+ #endif
+--- a/gfx/thebes/gfxFT2FontList.cpp
++++ b/gfx/thebes/gfxFT2FontList.cpp
+@@ -1579,11 +1579,16 @@
+     }
+   }
+ 
+-  if (!useSystemFontAPI)
+-#endif
+-  {
++  if (!useSystemFontAPI) {
+     FindFontsInDir(androidFontsRoot, mFontNameCache.get());
+   }
++#elif defined(MOZ_WIDGET_AEGIS64)
++  // PurpleOS: scan conventional system font directories. Bundled fonts
++  // in the omnijar and the profile fonts directory are handled below.
++  for (const char* dir : {"/fonts", "/usr/share/fonts", "/system/fonts"}) {
++    FindFontsInDir(nsCString(dir), mFontNameCache.get());
++  }
++#endif
+ 
+   // Look for fonts stored in omnijar, unless we're on a low-memory
+   // device where we don't want to spend the RAM to decompress them.
