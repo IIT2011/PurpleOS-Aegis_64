@@ -38,6 +38,78 @@ pub fn init(frequency_hz: u32) {
     crate::drivers::serial::print("PIT: 8254 Timer Initialized at ");
     crate::drivers::serial::print_u64(actual_hz as u64);
     crate::drivers::serial::println(" Hz");
+
+    calibrate_tsc();
+}
+
+// ============================================================================
+// TSC-interpolated monotonic clock.
+// Calibrated once during pit::init (interrupts are briefly enabled there so
+// PIT ticks advance; calibrating inside a syscall would deadlock because
+// syscall entry clears IF). monotonic_nanos() itself never calibrates and
+// is safe to call with locks held or interrupts off: before calibration it
+// falls back to plain PIT tick conversion.
+// ============================================================================
+
+static TSC_READY: AtomicU32 = AtomicU32::new(0);
+static TSC_BASE_TSC: AtomicU64 = AtomicU64::new(0);
+static TSC_BASE_TICKS: AtomicU64 = AtomicU64::new(0);
+static TSC_PER_TICK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn rdtsc_now() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+fn calibrate_tsc() {
+    use crate::arch::x86_64::cpu;
+    cpu::sti();
+    // Bracket a 20-tick window between tick boundaries for accuracy.
+    let t0 = get_ticks();
+    while get_ticks() == t0 {
+        core::hint::spin_loop();
+    }
+    let base_tsc = rdtsc_now();
+    let base_ticks = get_ticks();
+    let target = base_ticks + 20;
+    while get_ticks() < target {
+        core::hint::spin_loop();
+    }
+    let end_tsc = rdtsc_now();
+    let end_ticks = get_ticks();
+    cpu::cli();
+    let dticks = end_ticks.saturating_sub(base_ticks);
+    if dticks == 0 {
+        return;
+    }
+    let per_tick = (end_tsc - base_tsc) / dticks;
+    if per_tick == 0 {
+        return;
+    }
+    TSC_BASE_TSC.store(base_tsc, Ordering::Relaxed);
+    TSC_BASE_TICKS.store(base_ticks, Ordering::Relaxed);
+    TSC_PER_TICK.store(per_tick, Ordering::Relaxed);
+    TSC_READY.store(1, Ordering::Release);
+}
+
+pub fn monotonic_nanos() -> u64 {
+    if TSC_READY.load(Ordering::Acquire) == 0 {
+        return ticks_to_nanos(get_ticks());
+    }
+    let per_tick = TSC_PER_TICK.load(Ordering::Relaxed);
+    let base_tsc = TSC_BASE_TSC.load(Ordering::Relaxed);
+    let base_ticks = TSC_BASE_TICKS.load(Ordering::Relaxed);
+    if per_tick == 0 {
+        return ticks_to_nanos(get_ticks());
+    }
+    let ns_per_tick = ticks_to_nanos(1) as u128;
+    let delta = rdtsc_now().saturating_sub(base_tsc) as u128;
+    let frac_ns = (delta * ns_per_tick / per_tick as u128) as u64;
+    ticks_to_nanos(base_ticks).saturating_add(frac_ns)
+}
+
+pub fn tsc_clock_ready() -> bool {
+    TSC_READY.load(Ordering::Acquire) != 0
 }
 
 fn on_tick(_frame: &mut crate::arch::x86_64::idt::InterruptFrame) {

@@ -17,7 +17,21 @@
 syscall_entry_asm:
     swapgs                      /* Swap user GS base with kernel per-CPU GS base */
     movq %rsp, %gs:8            /* Save user %rsp in per-CPU bridge */
+    movq %rcx, %gs:16           /* Save user %rip (fork resume point) */
+    movq %rbx, %gs:32           /* Save user callee-saved registers (fork) */
+    movq %rbp, %gs:40
+    movq %r12, %gs:48
+    movq %r13, %gs:56
+    movq %r14, %gs:64
+    movq %r15, %gs:72
+    incq %gs:24                 /* Bump per-CPU syscall entry sequence */
     movq %gs:0, %rsp            /* Load dedicated kernel stack top from per-CPU kernel_rsp */
+    /* Capture user CR3 for fork validation (push/pop on the kernel stack:
+       the user stack is not guaranteed writable at rsp-8). */
+    pushq %rax
+    movq %cr3, %rax
+    movq %rax, %gs:80
+    popq %rax
 
     pushq %gs:8                 /* Push user RSP onto dedicated task kernel stack */
     swapgs                      /* Dispatch can schedule; keep GS consistent across kernel contexts. */

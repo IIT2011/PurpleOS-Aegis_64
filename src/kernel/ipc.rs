@@ -269,6 +269,15 @@ pub fn shm_create(key: u64, pages: usize, owner_pid: u32) -> Result<usize, &'sta
     Ok(slot)
 }
 
+pub fn shm_pages(id: usize) -> Option<usize> {
+    let reg = SHM_REGISTRY.lock();
+    if id < MAX_SHM_REGIONS && reg[id].in_use {
+        Some(reg[id].pages)
+    } else {
+        None
+    }
+}
+
 pub fn shm_map(
     id: usize,
     pml4: *mut crate::mm::vmm::PageTable,
@@ -308,6 +317,64 @@ pub fn shm_map(
         }
     }
     Ok(pages * 4096)
+}
+
+/// Unmaps a previously mapped SHM region from `pml4` at `vaddr` and drops
+/// one attachment reference. The backing frames are intentionally left alive
+/// for the remaining attachers; use `shm_destroy` once `ref_count` reaches 0.
+pub fn shm_unmap(
+    id: usize,
+    pml4: *mut crate::mm::vmm::PageTable,
+    vaddr: u64,
+) -> Result<(), &'static str> {
+    if (vaddr & 0xFFF) != 0 {
+        return Err("Unaligned SHM virtual address");
+    }
+    let pages = {
+        let reg = SHM_REGISTRY.lock();
+        if id >= MAX_SHM_REGIONS || !reg[id].in_use {
+            return Err("Invalid SHM region");
+        }
+        reg[id].pages
+    };
+    for i in 0..pages {
+        crate::mm::vmm::unmap_page(pml4, vaddr + i as u64 * 4096)?;
+    }
+    let mut reg = SHM_REGISTRY.lock();
+    if id < MAX_SHM_REGIONS && reg[id].in_use {
+        reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+    }
+    Ok(())
+}
+
+/// Finds a free user virtual range of `pages` pages in `pml4`, scanning from
+/// a high scratch base that sits clear of the APEXEC image/heap/stack layout.
+pub fn find_free_user_range(
+    pml4: *mut crate::mm::vmm::PageTable,
+    pages: usize,
+) -> Option<u64> {
+    if pages == 0 || pages > MAX_SHM_PAGES {
+        return None;
+    }
+    let len = pages as u64 * 4096;
+    let mut candidate: u64 = 0x0000_2000_0000_0000;
+    const LIMIT: u64 = 0x0000_7000_0000_0000;
+    while candidate + len <= LIMIT {
+        let mut free = true;
+        let mut addr = candidate;
+        while addr < candidate + len {
+            if crate::mm::vmm::get_mapping(pml4, addr).is_some() {
+                free = false;
+                break;
+            }
+            addr += 4096;
+        }
+        if free {
+            return Some(candidate);
+        }
+        candidate += 4096;
+    }
+    None
 }
 
 pub fn shm_destroy(id: usize) -> Result<(), &'static str> {

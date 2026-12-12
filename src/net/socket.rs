@@ -37,6 +37,14 @@ pub struct KernelSocket {
     pub peer_sid: Option<usize>,
     pub closed_by_peer: bool,
     pub pending_accept: [Option<usize>; 8],
+    pub tcp_nodelay: bool,
+    pub reuse_addr: bool,
+    pub keepalive: bool,
+    pub recv_timeout_ticks: u64,
+    pub send_timeout_ticks: u64,
+    pub read_shutdown: bool,
+    pub write_shutdown: bool,
+    pub pending_fds: [Option<usize>; 8],
 }
 
 impl KernelSocket {
@@ -53,6 +61,14 @@ impl KernelSocket {
         peer_sid: None,
         closed_by_peer: false,
         pending_accept: [None; 8],
+        tcp_nodelay: false,
+        reuse_addr: false,
+        keepalive: false,
+        recv_timeout_ticks: 0,
+        send_timeout_ticks: 0,
+        read_shutdown: false,
+        write_shutdown: false,
+        pending_fds: [None; 8],
     };
 }
 
@@ -204,14 +220,25 @@ pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
 }
 
 pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
-    let (kind, local_port, remote_ip, remote_port, state, peer_sid) = {
+    let (kind, local_port, remote_ip, remote_port, state, peer_sid, write_shutdown) = {
         let socks = SOCKETS.lock();
         if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
             return Err(-9);
         }
         let s = &socks[sid];
-        (s.kind, s.local_port, s.remote_ip, s.remote_port, s.state, s.peer_sid)
+        (
+            s.kind,
+            s.local_port,
+            s.remote_ip,
+            s.remote_port,
+            s.state,
+            s.peer_sid,
+            s.write_shutdown,
+        )
     };
+    if write_shutdown {
+        return Err(-32); // -EPIPE
+    }
     if state != SocketState::Connected {
         return Err(-107); // -ENOTCONN
     }
@@ -260,53 +287,333 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
                 Err(_) => Err(-111), // -ECONNREFUSED
             }
         }
+        SocketKind::Dgram => send_dgram_frame(cfg.ip, local_port, remote_ip, remote_port, data),
+    }
+}
+
+/// Non-blocking send to a loopback peer: copies as much as fits in the
+/// peer buffer right now, or `-EAGAIN` when full.
+fn peer_try_send(sid: usize, data: &[u8]) -> Result<usize, i64> {
+    let (peer_sid, state, write_shutdown) = {
+        let socks = SOCKETS.lock();
+        if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+            return Err(-9);
+        }
+        let s = &socks[sid];
+        (s.peer_sid, s.state, s.write_shutdown)
+    };
+    if write_shutdown {
+        return Err(-32); // -EPIPE
+    }
+    if state != SocketState::Connected {
+        return Err(-107); // -ENOTCONN
+    }
+    let peer = peer_sid.ok_or(-107i64)?;
+    let mut socks = SOCKETS.lock();
+    if peer >= MAX_SOCKETS || socks[peer].state == SocketState::Unused {
+        return Err(-32); // -EPIPE
+    }
+    let avail = socks[peer].rx_buf.len().saturating_sub(socks[peer].rx_len);
+    if avail == 0 {
+        return Err(-11); // -EAGAIN
+    }
+    let n = data.len().min(avail);
+    let start = socks[peer].rx_len;
+    socks[peer].rx_buf[start..start + n].copy_from_slice(&data[..n]);
+    socks[peer].rx_len += n;
+    Ok(n)
+}
+
+/// `send` with a `MSG_DONTWAIT` option: loopback peers get true non-blocking
+/// semantics; remote stream sockets fall back to `send` (the exchange-based
+/// TCP path has no kernel TX buffer to absorb would-block sends).
+pub fn send_with_flags(sid: usize, data: &[u8], dontwait: bool) -> Result<usize, i64> {
+    if dontwait {
+        let has_peer = {
+            let socks = SOCKETS.lock();
+            if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+                return Err(-9);
+            }
+            socks[sid].peer_sid.is_some()
+        };
+        if has_peer {
+            return peer_try_send(sid, data);
+        }
+    }
+    send(sid, data)
+}
+
+fn send_dgram_frame(
+    src_ip: [u8; 4],
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    data: &[u8],
+) -> Result<usize, i64> {
+    let cfg = *super::NET_CONFIG.lock();
+    let my_mac = super::get_my_mac().ok_or(-101i64)?;
+    let next_hop = super::resolve_next_hop(&cfg, remote_ip).map_err(|_| -101i64)?;
+    let dst_mac = super::resolve_mac_blocking(next_hop, 1500).map_err(|_| -113i64)?;
+    let payload_len = data.len().min(1400);
+    let udp_len = udp::UDP_HEADER_LEN + payload_len;
+    let ip_len = ipv4::IPV4_HEADER_MIN_LEN + udp_len;
+    let mut frame = [0u8; 1514];
+    let eth_len = eth::EthHeader {
+        dst_mac,
+        src_mac: my_mac,
+        ether_type: eth::ETHERTYPE_IPV4,
+    }
+    .write_to(&mut frame);
+    let ip_hdr = ipv4::Ipv4Header {
+        version_ihl: 0x45,
+        dscp_ecn: 0,
+        total_len: ip_len as u16,
+        id: 1,
+        flags_frag: 0x4000,
+        ttl: 64,
+        protocol: ipv4::IP_PROTO_UDP,
+        checksum: 0,
+        src_ip,
+        dst_ip: remote_ip,
+    };
+    ip_hdr.write_to(&mut frame[eth_len..eth_len + ipv4::IPV4_HEADER_MIN_LEN]);
+    let udp_start = eth_len + ipv4::IPV4_HEADER_MIN_LEN;
+    udp::UdpHeader {
+        src_port: local_port,
+        dst_port: remote_port,
+        length: udp_len as u16,
+        checksum: 0,
+    }
+    .write_ipv4(
+        &data[..payload_len],
+        src_ip,
+        remote_ip,
+        &mut frame[udp_start..udp_start + udp_len],
+    );
+    super::send_raw(&frame[..eth_len + ip_len]).map_err(|_| -5i64)?;
+    Ok(payload_len)
+}
+
+/// Sends to an explicit destination (`sendto` semantics). Connected stream
+/// sockets delegate to `send`; unconnected stream sockets connect first
+/// (matching Linux); connected datagram sockets reject a different dest.
+pub fn send_to(
+    sid: usize,
+    ip: [u8; 4],
+    port: u16,
+    data: &[u8],
+    dontwait: bool,
+) -> Result<usize, i64> {
+    let (kind, state, remote_ip, remote_port, peer_sid, write_shutdown) = {
+        let socks = SOCKETS.lock();
+        if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+            return Err(-9);
+        }
+        let s = &socks[sid];
+        (
+            s.kind,
+            s.state,
+            s.remote_ip,
+            s.remote_port,
+            s.peer_sid,
+            s.write_shutdown,
+        )
+    };
+    if write_shutdown {
+        return Err(-32); // -EPIPE
+    }
+    if peer_sid.is_some() {
+        return if dontwait {
+            peer_try_send(sid, data)
+        } else {
+            send(sid, data)
+        };
+    }
+    match kind {
+        SocketKind::Stream => {
+            if state != SocketState::Connected {
+                connect(sid, ip, port)?;
+            } else if remote_ip != ip || remote_port != port {
+                return Err(-106); // -EISCONN
+            }
+            send(sid, data)
+        }
         SocketKind::Dgram => {
-            let my_mac = super::get_my_mac().ok_or(-101i64)?;
-            let next_hop = super::resolve_next_hop(&cfg, remote_ip).map_err(|_| -101i64)?;
-            let dst_mac = super::resolve_mac_blocking(next_hop, 1500).map_err(|_| -113i64)?;
-            let payload_len = data.len().min(1400);
-            let udp_len = udp::UDP_HEADER_LEN + payload_len;
-            let ip_len = ipv4::IPV4_HEADER_MIN_LEN + udp_len;
-            let mut frame = [0u8; 1514];
-            let eth_len = eth::EthHeader {
-                dst_mac,
-                src_mac: my_mac,
-                ether_type: eth::ETHERTYPE_IPV4,
+            if state == SocketState::Connected && (remote_ip != ip || remote_port != port) {
+                return Err(-106); // -EISCONN
             }
-            .write_to(&mut frame);
-            let ip_hdr = ipv4::Ipv4Header {
-                version_ihl: 0x45,
-                dscp_ecn: 0,
-                total_len: ip_len as u16,
-                id: 1,
-                flags_frag: 0x4000,
-                ttl: 64,
-                protocol: ipv4::IP_PROTO_UDP,
-                checksum: 0,
-                src_ip: cfg.ip,
-                dst_ip: remote_ip,
+            let cfg = *super::NET_CONFIG.lock();
+            if cfg.ip == [0; 4] {
+                return Err(-101); // -ENETUNREACH
+            }
+            let local_port = {
+                let socks = SOCKETS.lock();
+                socks[sid].local_port
             };
-            ip_hdr.write_to(&mut frame[eth_len..eth_len + ipv4::IPV4_HEADER_MIN_LEN]);
-            let udp_start = eth_len + ipv4::IPV4_HEADER_MIN_LEN;
-            udp::UdpHeader {
-                src_port: local_port,
-                dst_port: remote_port,
-                length: udp_len as u16,
-                checksum: 0,
-            }
-            .write_ipv4(
-                &data[..payload_len],
+            if !firewall::check_packet(
+                firewall::FwDirection::Outbound,
+                17,
                 cfg.ip,
-                remote_ip,
-                &mut frame[udp_start..udp_start + udp_len],
-            );
-            super::send_raw(&frame[..eth_len + ip_len]).map_err(|_| -5i64)?;
-            Ok(payload_len)
+                ip,
+                local_port,
+                port,
+            ) {
+                return Err(-1); // -EPERM (blocked by firewall)
+            }
+            send_dgram_frame(cfg.ip, local_port, ip, port, data)
         }
     }
 }
 
+/// One non-blocking receive attempt: `-EAGAIN` instead of sleeping.
+pub fn try_recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
+    let mut socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9);
+    }
+    let s = &mut socks[sid];
+    if s.rx_off < s.rx_len {
+        let avail = s.rx_len - s.rx_off;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&s.rx_buf[s.rx_off..s.rx_off + n]);
+        s.rx_off += n;
+        if s.rx_off >= s.rx_len {
+            s.rx_len = 0;
+            s.rx_off = 0;
+        }
+        return Ok(n);
+    }
+    if s.peer_sid.is_none() || s.closed_by_peer || s.read_shutdown {
+        return Ok(0);
+    }
+    Err(-11) // -EAGAIN
+}
+
+/// Receives and reports the source address (`recvfrom` semantics).
+pub fn recv_from(
+    sid: usize,
+    out: &mut [u8],
+    dontwait: bool,
+) -> Result<(usize, [u8; 4], u16), i64> {
+    let n = if dontwait {
+        try_recv(sid, out)?
+    } else if recv_timeout_ticks_of(sid) > 0 {
+        recv_with_timeout(sid, out, recv_timeout_ticks_of(sid))?
+    } else {
+        recv(sid, out)?
+    };
+    let (ip, port) = {
+        let socks = SOCKETS.lock();
+        if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+            return Err(-9);
+        }
+        let s = &socks[sid];
+        if let Some(peer) = s.peer_sid {
+            if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
+                (socks[peer].local_ip, socks[peer].local_port)
+            } else {
+                (s.remote_ip, s.remote_port)
+            }
+        } else {
+            (s.remote_ip, s.remote_port)
+        }
+    };
+    Ok((n, ip, port))
+}
+
+fn recv_timeout_ticks_of(sid: usize) -> u64 {
+    let socks = SOCKETS.lock();
+    if sid < MAX_SOCKETS {
+        socks[sid].recv_timeout_ticks
+    } else {
+        0
+    }
+}
+
+fn recv_with_timeout(sid: usize, out: &mut [u8], timeout_ticks: u64) -> Result<usize, i64> {
+    let start = crate::drivers::pit::get_ticks();
+    loop {
+        match try_recv(sid, out) {
+            Err(-11) => {
+                if crate::drivers::pit::get_ticks().saturating_sub(start) >= timeout_ticks {
+                    return Err(-11); // -EAGAIN
+                }
+                crate::kernel::task::sleep(1);
+            }
+            other => return other,
+        }
+    }
+}
+
+pub fn shutdown(sid: usize, how: i32) -> Result<(), i64> {
+    // SHUT_RD = 0, SHUT_WR = 1, SHUT_RDWR = 2
+    if !(0..=2).contains(&how) {
+        return Err(-22); // -EINVAL
+    }
+    let mut socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9); // -EBADF
+    }
+    if how == 0 || how == 2 {
+        socks[sid].read_shutdown = true;
+    }
+    if how == 1 || how == 2 {
+        socks[sid].write_shutdown = true;
+        if let Some(peer) = socks[sid].peer_sid {
+            if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
+                socks[peer].closed_by_peer = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub const SOL_SOCKET: i32 = 1;
+pub const IPPROTO_TCP: i32 = 6;
+pub const SO_REUSEADDR: i32 = 2;
+pub const SO_KEEPALIVE: i32 = 9;
+pub const SO_RCVTIMEO: i32 = 20;
+pub const SO_SNDTIMEO: i32 = 21;
+pub const TCP_NODELAY: i32 = 1;
+
+pub fn set_option(sid: usize, level: i32, name: i32, value: u32, ticks: u64) -> Result<(), i64> {
+    let mut socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9);
+    }
+    let s = &mut socks[sid];
+    match (level, name) {
+        (SOL_SOCKET, SO_REUSEADDR) => s.reuse_addr = value != 0,
+        (SOL_SOCKET, SO_KEEPALIVE) => s.keepalive = value != 0,
+        (SOL_SOCKET, SO_RCVTIMEO) => s.recv_timeout_ticks = ticks,
+        (SOL_SOCKET, SO_SNDTIMEO) => s.send_timeout_ticks = ticks,
+        (IPPROTO_TCP, TCP_NODELAY) => s.tcp_nodelay = value != 0,
+        _ => return Err(-92), // -ENOPROTOOPT
+    }
+    Ok(())
+}
+
+pub fn get_option(sid: usize, level: i32, name: i32) -> Result<u32, i64> {
+    let socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9);
+    }
+    let s = &socks[sid];
+    match (level, name) {
+        (SOL_SOCKET, SO_REUSEADDR) => Ok(s.reuse_addr as u32),
+        (SOL_SOCKET, SO_KEEPALIVE) => Ok(s.keepalive as u32),
+        (SOL_SOCKET, SO_RCVTIMEO) => Ok(s.recv_timeout_ticks.min(u32::MAX as u64) as u32),
+        (SOL_SOCKET, SO_SNDTIMEO) => Ok(s.send_timeout_ticks.min(u32::MAX as u64) as u32),
+        (IPPROTO_TCP, TCP_NODELAY) => Ok(s.tcp_nodelay as u32),
+        _ => Err(-92), // -ENOPROTOOPT
+    }
+}
+
 pub fn recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
+    let timeout = recv_timeout_ticks_of(sid);
+    if timeout > 0 {
+        return recv_with_timeout(sid, out, timeout);
+    }
     loop {
         {
             let mut socks = SOCKETS.lock();
@@ -325,7 +632,7 @@ pub fn recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
                 }
                 return Ok(n);
             }
-            if s.peer_sid.is_none() || s.closed_by_peer {
+            if s.peer_sid.is_none() || s.closed_by_peer || s.read_shutdown {
                 return Ok(0);
             }
         }
@@ -333,9 +640,56 @@ pub fn recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
     }
 }
 
-pub fn close(sid: usize) {
+/// Queues open-file-description indices received via SCM_RIGHTS for the
+/// next recvmsg on the peer socket (control data travels with the data to
+/// the receiver; without a loopback peer it queues on the sender itself,
+/// which is a documented loopback-only simplification). The caller holds
+/// one OFD reference per queued descriptor (transferred here).
+pub fn queue_pass_fds(sid: usize, descs: &[usize]) -> Result<(), i64> {
     let mut socks = SOCKETS.lock();
-    if sid < MAX_SOCKETS {
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return Err(-9);
+    }
+    let target = socks[sid].peer_sid.unwrap_or(sid);
+    if target >= MAX_SOCKETS || socks[target].state == SocketState::Unused {
+        return Err(-32); // -EPIPE
+    }
+    let free = socks[target].pending_fds.iter().filter(|o| o.is_none()).count();
+    if descs.len() > free {
+        return Err(-28); // -ENOSPC
+    }
+    let mut it = descs.iter();
+    for slot in socks[target].pending_fds.iter_mut() {
+        if slot.is_none() {
+            if let Some(d) = it.next() {
+                *slot = Some(*d);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drains queued SCM_RIGHTS descriptors (ownership of the transferred
+/// references passes to the caller).
+pub fn take_pass_fds(sid: usize, out: &mut [usize; 8]) -> usize {
+    let mut socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return 0;
+    }
+    let mut n = 0usize;
+    for slot in socks[sid].pending_fds.iter_mut() {
+        if let Some(d) = slot.take() {
+            out[n] = d;
+            n += 1;
+        }
+    }
+    n
+}
+
+pub fn close(sid: usize) {
+    let passed = {
+        let mut socks = SOCKETS.lock();
+        if sid < MAX_SOCKETS {
         if let Some(peer) = socks[sid].peer_sid {
             if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
                 socks[peer].closed_by_peer = true;
@@ -360,6 +714,17 @@ pub fn close(sid: usize) {
                 }
             }
         }
-        socks[sid] = KernelSocket::EMPTY;
+            let passed = socks[sid].pending_fds;
+            socks[sid] = KernelSocket::EMPTY;
+            passed
+        } else {
+            [None; 8]
+        }
+    };
+    // Release queued SCM_RIGHTS references that were never received.
+    let mut indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
+    for (i, d) in passed.iter().flatten().enumerate() {
+        indices[i] = Some(*d);
     }
+    crate::kernel::posix::release_fd_indices(&indices);
 }
