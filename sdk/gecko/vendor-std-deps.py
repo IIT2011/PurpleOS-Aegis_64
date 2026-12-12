@@ -41,10 +41,32 @@ MULTI = {
     "gimli": "0.32.3",
     "miniz_oxide": "0.8.9",
     "object": "0.36.4",
+    # std (rustc 1.100) uses rand 0.9 / rand_core 0.9; Gecko pins 0.8/0.6.
+    "rand": "0.8.6",
+    "rand_core": "0.6.4",
 }
 
-# std-only crates to add as plain vendor dirs.
-ADD = ["addr2line"]
+# std-only crates to add as plain vendor dirs. Frozen cargo resolution needs
+# every crate in std's resolve graph present in the vendor source, even
+# target-gated ones (wasip1/2/3, r-efi, ...) that are never compiled here.
+ADD = [
+    "addr2line",
+    "dlmalloc",
+    "fortanix-sgx-abi",
+    "getopts",
+    "hermit-abi",
+    "moto-rt",
+    "r-efi",
+    "r-efi-alloc",
+    "rand_xorshift",
+    "rustc-literal-escaper",
+    "unwinding",
+    "vex-sdk",
+    "wasip1",
+    "wasip2",
+    "wasip3",
+    "wit-bindgen",
+]
 
 CRATE_CACHE = Path("/tmp/opencode/crates")
 

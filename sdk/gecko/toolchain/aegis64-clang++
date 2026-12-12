@@ -35,7 +35,14 @@ if [ -z "$resolved" ]; then
     fi
 fi
 if [ -n "$resolved" ]; then
-    sysroot+=("--sysroot=$resolved")
+    sysroot+=("--sysroot=$resolved" "-L$resolved/lib" "-B$resolved/lib")
+    # When the sysroot carries GCC-style startup objects (created by
+    # build-runtimes.sh under lib/gcc/<triple>/<ver>/), pin the driver to
+    # them: on hosts with a native GCC install, clang would otherwise put
+    # the host libgcc_s.so/libgcc_eh.a ahead of the sysroot ones.
+    if [ -d "$resolved/lib/gcc" ]; then
+        sysroot+=("--gcc-toolchain=$resolved")
+    fi
     # Once libc++ headers are installed in the sysroot, default to libc++
     # instead of the driver's libstdc++ default (which does not exist here).
     if [ -f "$resolved/include/c++/v1/vector" ]; then
@@ -43,6 +50,22 @@ if [ -n "$resolved" ]; then
         # search path (it would otherwise win over the sysroot headers).
         sysroot+=(-stdlib=libc++ -nostdinc++ -isystem "$resolved/include/c++/v1")
     fi
+fi
+
+# Aegis64 has no dynamic loader, so executable links default to -static.
+# Compile-only invocations and explicitly requested shared/PIE links pass
+# through unchanged.
+link_mode=1
+for arg in "${args[@]}"; do
+    case "$arg" in
+        -c|-E|-S|-M|-MM|-MMD|-MD|-MP|-MG|-fsyntax-only|-shared|--shared|-pie|-static-pie|-r|--relocatable|-Wl,-shared*|-Wl,*pie*)
+            link_mode=0 ;;
+        -M*|-print-*|-dump*)
+            link_mode=0 ;;
+    esac
+done
+if [ "$link_mode" -eq 1 ]; then
+    sysroot+=(-static)
 fi
 
 exec "${AEGIS64_CLANGXX:-clang++}" --target=x86_64-unknown-linux-gnu -D__aegis64__=1 "${args[@]}" "${sysroot[@]}"

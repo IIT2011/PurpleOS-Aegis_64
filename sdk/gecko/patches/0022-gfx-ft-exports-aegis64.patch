@@ -1,0 +1,29 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] gfx: export FreeType font classes for aegis64
+
+Missed two toolkit gates in the tree-freetype enablement: the
+UnscaledFontFreeType export/sources in gfx/2d and the skia FT
+include block in its generator.
+
+--- a/gfx/2d/moz.build
++++ b/gfx/2d/moz.build
+@@ -97,7 +97,7 @@
+         "ScaledFontDWrite.h",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android", "gtk"):
+     EXPORTS.mozilla.gfx += [
+         "UnscaledFontFreeType.h",
+     ]
+--- a/gfx/skia/generate_mozbuild.py
++++ b/gfx/skia/generate_mozbuild.py
+@@ -101,7 +101,7 @@
+     "/gfx/harfbuzz/src",
+ ]
+ 
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android'):
++if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('aegis64', 'gtk', 'android'):
+     LOCAL_INCLUDES += [
+         "/gfx/cairo/cairo/src",
+     ]

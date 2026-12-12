@@ -29,9 +29,9 @@ merely compiles on the host.
 | **G1** | Host build environment | `mach` runs; `cmake`, `ninja`, `nasm`, `node`, `npm` present; `configure` reaches target compiler validation | **COMPLETE** |
 | **G2** | Aegis64 C/C++ toolchain + sysroot | `clang`/`clang++` compile and link a C++17 program against the Aegis64 sysroot | **COMPLETE** |
 | **G3** | C runtime + C++ runtime | Static `libc`, `libc++`, `libc++abi`, `libunwind` provide the symbols Gecko's configure probes require | **COMPLETE** (musl 1.2.5 PIC + LLVM 21.1.8 runtimes; full `mach configure` exit 0) |
-| **G4** | NSPR + NSS | `nsprpub` and `security/nss` build for `x86_64-aegis64` | **IN PROGRESS** (inside unified `mach build`; resume `sdk/gecko/build.sh -j4`) |
-| **G5** | SpiderMonkey | `js/src` builds and `js` shell links; JIT disabled; interpreter works | **IN PROGRESS** (same build) |
-| **G6** | Gecko platform layer | `toolkit/xre`, `xpcom`, `widget`, `gfx`, `netwerk`, `dom` link with Aegis64 backends | **IN PROGRESS** (`widget/aegis64` overlay staged; link errors expected next) |
+| **G4** | NSPR + NSS | `nsprpub` and `security/nss` build for `x86_64-aegis64` | **COMPILING** in unified `mach build` (resume `sdk/gecko/build.sh -j4`; see `AI_RESUME.md`) |
+| **G5** | SpiderMonkey | `js/src` builds and `js` shell links; JIT disabled; interpreter works | **COMPILING** in unified `mach build` (`--disable-jit`) |
+| **G6** | Gecko platform layer | `toolkit/xre`, `xpcom`, `widget`, `gfx`, `netwerk`, `dom` link with Aegis64 backends | **IN PROGRESS** (patches through `0026`: widget overlay + manifest registration, minimal `gfxAegis64Platform` with in-tree FreeType, Linux-backend fallbacks; thebes/widget compile + libxul link still to verify) |
 | **G7** | Single-process browser | `firefox` binary links with e10s, sandbox, updater, and crash reporter disabled | **BLOCKED on G6** |
 | **G8** | Live Aegis64 launch | Browser window opens in QEMU, renders a local page, and exits cleanly | **BLOCKED on G7** |
 
