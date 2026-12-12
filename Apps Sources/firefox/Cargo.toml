@@ -23,83 +23,24 @@ strip = "symbols"
 
 [dependencies]
 purple-gecko-shim = { path = "../../sdk/purple_gecko_shim" }
-app_units = { path = "../../To be Ported Natively/firefox/third_party/rust/app_units" }
-base64 = { path = "../../To be Ported Natively/firefox/third_party/rust/base64" }
-cssparser = { path = "../../To be Ported Natively/firefox/third_party/rust/cssparser", default-features = false }
-encoding_rs = { path = "../../To be Ported Natively/firefox/third_party/rust/encoding_rs" }
-flate2 = { path = "../../To be Ported Natively/firefox/third_party/rust/flate2", default-features = false, features = ["rust_backend"] }
-precomputed-hash = { path = "../../To be Ported Natively/firefox/third_party/rust/precomputed-hash" }
-selectors = { path = "../../To be Ported Natively/firefox/servo/components/selectors", default-features = false }
-sha2 = { path = "../../To be Ported Natively/firefox/third_party/rust/sha2" }
-ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }
-unicode-bidi = { path = "../../To be Ported Natively/firefox/third_party/rust/unicode-bidi" }
-url = { path = "../../To be Ported Natively/firefox/third_party/rust/url" }
-webrender_api = { path = "../../To be Ported Natively/firefox/gfx/wr/webrender_api" }
-xml-rs = { path = "../../To be Ported Natively/firefox/third_party/rust/xml-rs" }
 
-[patch.crates-io]
-autocfg = { path = "../../To be Ported Natively/firefox/third_party/rust/autocfg" }
-bitflags = { path = "../../To be Ported Natively/firefox/third_party/rust/bitflags" }
-byteorder = { path = "../../To be Ported Natively/firefox/third_party/rust/byteorder" }
-cfg-if = { path = "../../To be Ported Natively/firefox/third_party/rust/cfg-if" }
-crc32fast = { path = "../../To be Ported Natively/firefox/third_party/rust/crc32fast" }
-crossbeam-channel = { path = "../../To be Ported Natively/firefox/third_party/rust/crossbeam-channel" }
-crossbeam-utils = { path = "../../To be Ported Natively/firefox/third_party/rust/crossbeam-utils" }
-cssparser = { path = "../../To be Ported Natively/firefox/third_party/rust/cssparser" }
-cssparser-macros = { path = "../../To be Ported Natively/firefox/third_party/rust/cssparser-macros" }
-proc-macro2 = { path = "../../To be Ported Natively/firefox/third_party/rust/proc-macro2" }
-quote = { path = "../../To be Ported Natively/firefox/third_party/rust/quote" }
-syn = { path = "../../To be Ported Natively/firefox/third_party/rust/syn" }
-unicode-ident = { path = "../../To be Ported Natively/firefox/third_party/rust/unicode-ident" }
-derive_more = { path = "../../sdk/purple_gecko_vendor/derive_more_099" }
-derive_more-impl = { path = "../../To be Ported Natively/firefox/third_party/rust/derive_more-impl" }
-digest = { path = "../../To be Ported Natively/firefox/third_party/rust/digest" }
-displaydoc = { path = "../../To be Ported Natively/firefox/third_party/rust/displaydoc" }
-euclid = { path = "../../To be Ported Natively/firefox/third_party/rust/euclid" }
-form_urlencoded = { path = "../../To be Ported Natively/firefox/third_party/rust/form_urlencoded" }
-hashbrown = { path = "../../To be Ported Natively/firefox/third_party/rust/hashbrown" }
-icu_collections = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_collections" }
-icu_locale = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_locale" }
-icu_locale_core = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_locale_core" }
-icu_locale_data = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_locale_data" }
-icu_normalizer = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_normalizer" }
-icu_normalizer_data = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_normalizer_data" }
-icu_properties = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_properties" }
-icu_properties_data = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_properties_data" }
-icu_provider = { path = "../../To be Ported Natively/firefox/third_party/rust/icu_provider" }
-idna = { path = "../../To be Ported Natively/firefox/third_party/rust/idna" }
-idna_adapter = { path = "../../To be Ported Natively/firefox/third_party/rust/idna_adapter" }
-lazy_static = { path = "../../To be Ported Natively/firefox/third_party/rust/lazy_static" }
-litemap = { path = "../../To be Ported Natively/firefox/third_party/rust/litemap" }
-log = { path = "../../To be Ported Natively/firefox/third_party/rust/log" }
-malloc_size_of_derive = { path = "../../To be Ported Natively/firefox/xpcom/rust/malloc_size_of_derive" }
-memchr = { path = "../../To be Ported Natively/firefox/third_party/rust/memchr" }
-miniz_oxide = { path = "../../To be Ported Natively/firefox/third_party/rust/miniz_oxide" }
-new_debug_unreachable = { path = "../../To be Ported Natively/firefox/third_party/rust/new_debug_unreachable" }
-num-traits = { path = "../../To be Ported Natively/firefox/third_party/rust/num-traits" }
-percent-encoding = { path = "../../To be Ported Natively/firefox/third_party/rust/percent-encoding" }
-phf_codegen = { path = "../../To be Ported Natively/firefox/third_party/rust/phf_codegen" }
-precomputed-hash = { path = "../../To be Ported Natively/firefox/third_party/rust/precomputed-hash" }
-rustc-hash = { path = "../../To be Ported Natively/firefox/third_party/rust/rustc-hash" }
-serde = { path = "../../To be Ported Natively/firefox/third_party/rust/serde" }
-serde_bytes = { path = "../../To be Ported Natively/firefox/third_party/rust/serde_bytes" }
-serde_derive = { path = "../../To be Ported Natively/firefox/third_party/rust/serde_derive" }
-servo_arc = { path = "../../To be Ported Natively/firefox/servo/components/servo_arc" }
-smallvec = { path = "../../To be Ported Natively/firefox/third_party/rust/smallvec" }
-stable_deref_trait = { path = "../../To be Ported Natively/firefox/third_party/rust/stable_deref_trait" }
-svg_fmt = { path = "../../To be Ported Natively/firefox/third_party/rust/svg_fmt" }
-synstructure = { path = "../../To be Ported Natively/firefox/third_party/rust/synstructure" }
-thin-vec = { path = "../../To be Ported Natively/firefox/third_party/rust/thin-vec" }
-time = { path = "../../sdk/purple_gecko_vendor/time_01" }
-tinystr = { path = "../../To be Ported Natively/firefox/third_party/rust/tinystr" }
-url = { path = "../../To be Ported Natively/firefox/third_party/rust/url" }
-utf16_iter = { path = "../../To be Ported Natively/firefox/third_party/rust/utf16_iter" }
-utf8_iter = { path = "../../To be Ported Natively/firefox/third_party/rust/utf8_iter" }
-write16 = { path = "../../To be Ported Natively/firefox/third_party/rust/write16" }
-writeable = { path = "../../To be Ported Natively/firefox/third_party/rust/writeable" }
-yoke = { path = "../../To be Ported Natively/firefox/third_party/rust/yoke" }
-yoke-derive = { path = "../../To be Ported Natively/firefox/third_party/rust/yoke-derive" }
-zerofrom = { path = "../../To be Ported Natively/firefox/third_party/rust/zerofrom" }
-zerofrom-derive = { path = "../../To be Ported Natively/firefox/third_party/rust/zerofrom-derive" }
-zerovec = { path = "../../To be Ported Natively/firefox/third_party/rust/zerovec" }
-zerovec-derive = { path = "../../To be Ported Natively/firefox/third_party/rust/zerovec-derive" }
+# --- Engine (pure Rust) -----------------------------------------------------
+html5ever = "0.40.1"
+markup5ever_rcdom = "0.40.1"
+taffy = "0.16.1"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std"] }
+ab_glyph = { version = "0.2.33", default-features = false, features = ["std"] }
+
+# --- Existing platform / parser support -------------------------------------
+app_units = "0.7.8"
+base64 = "0.22"
+cssparser = { version = "0.34", default-features = false }
+encoding_rs = "0.8"
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+precomputed-hash = "0.1.1"
+selectors = { version = "0.26", default-features = false }
+sha2 = "0.10"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }
+unicode-bidi = "0.3"
+url = "2"
+xml-rs = "0.8"

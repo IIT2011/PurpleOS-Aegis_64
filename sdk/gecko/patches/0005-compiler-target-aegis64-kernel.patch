@@ -1,0 +1,19 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] configure: identify __aegis64__ as a Linux-class kernel
+
+Gecko's compiler probe derives the target kernel from preprocessor macros and
+requires it to match --target. Aegis64 uses the Linux-class kernel paths in the
+build system, so accept __aegis64__ alongside __linux__.
+
+diff --git a/python/mozbuild/mozbuild/configure/constants.py b/python/mozbuild/mozbuild/configure/constants.py
+--- a/python/mozbuild/mozbuild/configure/constants.py
++++ b/python/mozbuild/mozbuild/configure/constants.py
+@@ -139,7 +139,7 @@
+     "DragonFly": "__DragonFly__",
+     "FreeBSD": "__FreeBSD__",
+     "kFreeBSD": "__FreeBSD_kernel__",
+-    "Linux": "__linux__",
++    "Linux": "__linux__ || __aegis64__",
+     "NetBSD": "__NetBSD__",
+     "OpenBSD": "__OpenBSD__",
+     "SunOS": "__sun__",
