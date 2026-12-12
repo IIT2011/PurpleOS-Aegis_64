@@ -236,6 +236,7 @@ extern "C" {
     );
     fn task_trampoline();
     fn user_task_trampoline();
+    fn user_fork_trampoline();
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64) -> !;
 }
 
@@ -1040,6 +1041,193 @@ pub fn spawn_user_thread(
     Ok(tid)
 }
 
+/// Creates a fork child: a deep copy of the caller's address space
+/// (`clone_pml4`) and process state, resuming at the parent's post-syscall
+/// user RIP/RSP with its callee-saved registers (rbx, rbp, r12-r15) intact
+/// and RAX = 0. Unlike `spawn_user_thread` the child owns its own PML4.
+pub fn spawn_fork_child(
+    entry_rip: u64,
+    user_rsp: u64,
+    callee_saved: &[u64; 6],
+) -> Result<u32, i64> {
+    use crate::kernel::posix::{EAGAIN, EINVAL, ENOMEM};
+    use crate::kernel::uaccess::{USER_SPACE_MAX, USER_SPACE_MIN, validate_user_range};
+    use crate::mm::vmm;
+
+    validate_user_range(entry_rip, 1, false)?;
+    if user_rsp < USER_SPACE_MIN.saturating_add(8) || user_rsp >= USER_SPACE_MAX {
+        return Err(-EINVAL);
+    }
+    validate_user_range(user_rsp - 8, 8, true)?;
+
+    let cpu_id = get_current_cpu();
+    let parent_cr3: u64 = {
+        let s = SCHED.lock();
+        let cur_idx = s.current[cpu_id].ok_or(-EINVAL)?;
+        if !s.tasks[cur_idx].is_user || s.tasks[cur_idx].cr3 == 0 {
+            return Err(-EINVAL);
+        }
+        s.tasks[cur_idx].cr3
+    };
+    let cloned = vmm::clone_pml4(parent_cr3 as *mut vmm::PageTable).map_err(|_| -ENOMEM)?;
+
+    let kernel_stack_phys = match alloc_frames(TASK_STACK_PAGES) {
+        Some(p) => p,
+        None => {
+            vmm::destroy_pml4(cloned);
+            return Err(-ENOMEM);
+        }
+    };
+    let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
+    let mut fork_cgroup: u16 = 0;
+    let mut fork_vma_bytes: u64 = 0;
+
+    let (tid, idx) = {
+        let mut s = SCHED.lock();
+        let cur_idx = match s.current[cpu_id] {
+            Some(i) => i,
+            None => {
+                drop(s);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+                vmm::destroy_pml4(cloned);
+                return Err(-EINVAL);
+            }
+        };
+        let parent = &s.tasks[cur_idx];
+        let parent_id = parent.id;
+        let parent_pgid = parent.pgid;
+        let parent_sid = parent.sid;
+        let parent_uid = parent.uid;
+        let parent_gid = parent.gid;
+        let parent_cwd = parent.cwd;
+        let parent_cwd_len = parent.cwd_len;
+        let parent_umask = parent.umask;
+        let parent_brk_start = parent.brk_start;
+        let parent_brk_current = parent.brk_current;
+        let parent_cap_mask = parent.cap_mask;
+        let parent_cgroup = parent.cgroup_id;
+        let parent_native = parent.native;
+        let parent_prio = parent.priority;
+        let parent_name = parent.name;
+        let parent_fds = parent.fd_table;
+        let parent_vmas = parent.vmas;
+        let parent_fs_base = parent.fs_base;
+        let parent_affinity = parent.cpu_affinity;
+        let parent_sig_handlers = parent.sig_handlers;
+        let parent_sig_mask = parent.sig_mask;
+
+        let idx = match alloc_task_slot(&mut s) {
+            Some(i) => i,
+            None => {
+                drop(s);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+                vmm::destroy_pml4(cloned);
+                return Err(-EAGAIN);
+            }
+        };
+        let tid = s.next_id;
+        let Some(next_id) = tid.checked_add(1) else {
+            drop(s);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+            vmm::destroy_pml4(cloned);
+            return Err(-EAGAIN);
+        };
+        s.next_id = next_id;
+
+        s.tasks[idx] = Task::empty();
+        let t = &mut s.tasks[idx];
+        t.id = tid;
+        t.name = parent_name;
+        t.stack_base = kernel_stack_phys as u64;
+        t.stack_pages = TASK_STACK_PAGES;
+        t.state = TaskState::Blocked;
+        t.priority = parent_prio;
+        t.time_slice_ticks = match parent_prio {
+            TaskPriority::High => 20,
+            TaskPriority::Normal => 10,
+            TaskPriority::Low => 5,
+            TaskPriority::Idle => 1,
+        };
+        t.ticks_remaining = t.time_slice_ticks;
+        t.cpu_affinity = parent_affinity;
+        t.last_cpu = cpu_id as u32;
+        t.is_user = true;
+        t.cr3 = cloned as u64;
+        t.owns_cr3 = true;
+        t.fs_base = parent_fs_base;
+        t.clear_child_tid = 0;
+        t.ppid = parent_id;
+        t.pgid = parent_pgid;
+        t.sid = parent_sid;
+        t.uid = parent_uid;
+        t.gid = parent_gid;
+        t.cwd = parent_cwd;
+        t.cwd_len = parent_cwd_len;
+        t.umask = parent_umask;
+        t.brk_start = parent_brk_start;
+        t.brk_current = parent_brk_current;
+        t.cap_mask = parent_cap_mask;
+        t.cgroup_id = parent_cgroup;
+        t.native = parent_native;
+        t.fd_table = parent_fds;
+        t.vmas = parent_vmas;
+        // Fork semantics: the child inherits handlers/mask but no pending
+        // signals, and starts with a clean syscall/cpu accounting slate
+        // (Task::empty above already zeroed the counters).
+        t.sig_handlers = parent_sig_handlers;
+        t.sig_mask = parent_sig_mask;
+        t.sig_pending = 0;
+        fork_cgroup = parent_cgroup;
+        fork_vma_bytes = parent_vmas
+            .iter()
+            .filter(|v| v.in_use)
+            .map(|v| v.end.saturating_sub(v.start))
+            .sum();
+
+        unsafe {
+            let mut sp = kernel_stack_top as *mut u64;
+            sp = sp.sub(1);
+            *sp = user_rsp;
+            sp = sp.sub(1);
+            *sp = entry_rip;
+            sp = sp.sub(1);
+            *sp = user_fork_trampoline as *const () as usize as u64;
+            sp = sp.sub(1);
+            *sp = 0x202; // RFLAGS with IF enabled
+            sp = sp.sub(1);
+            *sp = callee_saved[0]; // RBX
+            sp = sp.sub(1);
+            *sp = callee_saved[1]; // RBP
+            sp = sp.sub(1);
+            *sp = callee_saved[2]; // R12
+            sp = sp.sub(1);
+            *sp = callee_saved[3]; // R13
+            sp = sp.sub(1);
+            *sp = callee_saved[4]; // R14
+            sp = sp.sub(1);
+            *sp = callee_saved[5]; // R15
+            t.rsp = sp as u64;
+        }
+        (tid, idx)
+    };
+
+    crate::kernel::posix::retain_fd_table_refs(&mut SCHED.lock().tasks[idx].fd_table);
+
+    // The cloned VMAs are new mappings in the child's cgroup accounting.
+    if fork_vma_bytes > 0 {
+        let _ = crate::kernel::containers::charge_memory(fork_cgroup, fork_vma_bytes);
+    }
+
+    {
+        let mut s = SCHED.lock();
+        if s.tasks[idx].id == tid {
+            s.tasks[idx].state = TaskState::Ready;
+        }
+    }
+    crate::kernel::smp::broadcast_resched();
+    Ok(tid)
+}
+
 pub fn exit() -> ! {
     exit_with_code(0)
 }
@@ -1332,6 +1520,8 @@ pub fn timer_tick() {
         }
     }
     drop(s);
+
+    crate::kernel::purple_abi::on_timer_tick();
 
     if needs_sched {
         schedule();

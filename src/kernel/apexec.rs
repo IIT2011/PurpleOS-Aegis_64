@@ -250,6 +250,14 @@ impl AddressSpace {
             stdio,
         )
     }
+
+    /// Hands ownership of the PML4 to the caller (used by execve, which
+    /// installs the space into the *current* task instead of a new one).
+    pub fn into_pml4(self) -> *mut crate::mm::vmm::PageTable {
+        let pml4 = self.0;
+        core::mem::forget(self);
+        pml4
+    }
 }
 
 pub(crate) fn map_private(

@@ -234,10 +234,11 @@ Aegis64 contains a Rust POSIX compatibility layer for future applications. The k
 
 - **Hardware Syscall Vector:** Standard x86_64 Linux ABI (`SYSCALL`/`SYSRET` with syscall ID in `RAX`, arguments in `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9`).
 - **Standard Syscalls Supported:**
-  - File I/O: `open` (2), `close` (3), `read` (0), `write` (1), `lseek` (8), `stat` (4), `fstat` (5), `pipe` (22), `dup` (32), `dup2` (33).
-  - Process Control: `wait4` (61), `kill` (62), `getpid` (39), `getppid` (110), `getuid` (102), `getgid` (104). `fork` and `execve` currently return `ENOSYS`.
+  - File I/O: `open` (2), `close` (3), `read` (0), `write` (1), `readv` (19), `writev` (20), `lseek` (8), `stat` (4), `fstat` (5), `openat` (257), `newfstatat` (262), `faccessat` (269), `statx` (332), `fsync`/`fdatasync` (74/75), `pipe` (22), `dup` (32), `dup2` (33).
+  - Process Control: `wait4` (61), `kill` (62), `getpid` (39), `gettid` (186), `getppid` (110), `getuid` (102), `getgid` (104), `sched_setaffinity`/`sched_getaffinity` (203/204). `fork` (57) deep-clones the address space and resumes the child at the post-syscall RIP with RAX = 0; `execve` (59) loads APEX images (ABI v1/v2 stacks) into the current task.
+  - Sockets & Events: `socket`/`bind`/`listen`/`accept`/`connect` (41–52), `sendto`/`recvfrom`, `sendmsg`/`recvmsg` (with `SCM_RIGHTS` fd passing over loopback), `shutdown`, `setsockopt`/`getsockopt` (54/55); `epoll_create1`/`epoll_ctl`/`epoll_wait` (291/233/232, level- and edge-triggered), `eventfd2` (290), `timerfd_*` (283/286/287), `ppoll` (271), `pselect6` (270).
   - Virtual Memory: `brk` (12), `mmap` (9), `munmap` (11).
-  - Time & Clock: `clock_gettime` (228), `nanosleep` (35) with astronomical Gregorian leap-year CMOS RTC epoch calculation.
+  - Time & Clock: `clock_gettime` (228), `nanosleep` (35) with astronomical Gregorian leap-year CMOS RTC epoch calculation; `CLOCK_MONOTONIC` is TSC-interpolated (1 ns resolution).
   - Directories & Path: `getcwd` (79), `chdir` (80), `mkdir` (83), `rmdir` (84), `unlink` (87).
 - **Per-Task File Descriptor Table:** 32 slots per task, initialized with standard console streams:
   - FD 0: `stdin` (keyboard/serial)
