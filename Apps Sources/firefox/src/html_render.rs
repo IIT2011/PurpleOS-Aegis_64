@@ -8,8 +8,8 @@ use crate::inter::Inter;
 use crate::js_engine::{DomBridge, JsRuntime};
 use crate::nserror::nsresult;
 use app_units::Au;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
-use webrender_api::{
+use crate::wr::units::{LayoutPoint, LayoutRect, LayoutSize};
+use crate::wr::{
     ColorF, CommonItemProperties, DisplayItem, DisplayListBuilder, PipelineId, SpaceAndClipInfo,
 };
 use xml::reader::{EventReader, XmlEvent};

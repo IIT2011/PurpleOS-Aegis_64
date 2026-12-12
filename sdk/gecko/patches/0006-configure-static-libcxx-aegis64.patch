@@ -1,0 +1,24 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] configure: skip static-libstdc++ check for Aegis64
+
+Aegis64 has no dynamic loader, so libc++ is always linked statically into
+the single executable image. Gecko's NEEDED-based heuristic for detecting
+static libstdc++ linkage would always fire on this target; skip it when an
+Aegis64 sysroot is in use.
+
+diff --git a/build/moz.configure/flags.configure b/build/moz.configure/flags.configure
+--- a/build/moz.configure/flags.configure
++++ b/build/moz.configure/flags.configure
+@@ -46,6 +46,12 @@
+         if "LDFLAGS" in os.environ:
+             env_flags.extend(shell_split(os.environ["LDFLAGS"]))
+ 
++        # Aegis64 has no dynamic loader: the C++ runtime is always linked
++        # statically into the single executable image, so the NEEDED-based
++        # heuristic below does not apply.
++        if os.environ.get("AEGIS64_SYSROOT"):
++            return False
++
+         if (
+             try_invoke_compiler(
+                 None,

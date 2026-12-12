@@ -1,0 +1,30 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] rust: build std for aegis64 with -Zbuild-std
+
+There is no installed std for x86_64-pc-aegis64 in the rustup sysroot.
+Like the TSan case, pass -Zbuild-std=std,panic_abort to cargo so the
+Aegis64 std source tree (sdk/gecko/build.sh sets
+__CARGO_TESTS_ONLY_SRC_ROOT) is built for the target. The target spec
+is provided under both x86_64-aegis64 and x86_64-pc-aegis64 names via
+RUST_TARGET_PATH.
+
+diff --git a/build/moz.configure/rust.configure b/build/moz.configure/rust.configure
+--- a/build/moz.configure/rust.configure
++++ b/build/moz.configure/rust.configure
+@@ -1066,7 +1066,18 @@
+ # With TSan, we also need to rebuild the rust stdlib so that it's instrumented.
+ # Because build-std is still pretty experimental, we need to explicitly request
+ # the panic_abort crate for `panic = "abort"` support.
+-set_config("MOZ_CARGO_BUILD_STD_ARGS", ["-Zbuild-std=std,panic_abort"], when=tsan)
++# Aegis64 likewise has no installed std in the rustup sysroot, so build it
++# from the aegis64 std source tree (see sdk/gecko/build.sh).
++@depends(target)
++def aegis64_build_std(target):
++    return "aegis64" in target.alias
++
++
++set_config(
++    "MOZ_CARGO_BUILD_STD_ARGS",
++    ["-Zbuild-std=std,panic_abort"],
++    when=tsan | aegis64_build_std,
++)

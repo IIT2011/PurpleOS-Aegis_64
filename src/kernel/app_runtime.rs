@@ -603,6 +603,109 @@ fn load_user_applications() {
     *USER_APPLICATIONS.lock() = entries;
 }
 
+/// Build the Linux x86-64 initial process stack (argc, argv, envp, auxv)
+/// for an ABI v2 image at the top of its mapped stack, returning the
+/// initial rsp. musl's `_start`/`__libc_start_main` parses this layout;
+/// AT_PHDR points at the ELF program headers preserved by the packer so
+/// static TLS initialization finds PT_TLS. The whole blob fits in the
+/// top stack page, which is remapped with its contents.
+fn linux_initial_stack(
+    space: &apexec::AddressSpace,
+    image: &apexec::Image<'_>,
+    argv0: &str,
+) -> Option<u64> {
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
+    const AT_PAGESZ: u64 = 6;
+    const AT_FLAGS: u64 = 8;
+    const AT_ENTRY: u64 = 9;
+    const AT_UID: u64 = 11;
+    const AT_EUID: u64 = 12;
+    const AT_GID: u64 = 13;
+    const AT_EGID: u64 = 14;
+    const AT_HWCAP: u64 = 16;
+    const AT_CLKTCK: u64 = 17;
+    const AT_SECURE: u64 = 23;
+    const AT_RANDOM: u64 = 25;
+    const AT_EXECFN: u64 = 31;
+    const AT_NULL: u64 = 0;
+
+    let top_page = apexec::STACK_TOP - PAGE;
+    let mut page = [0u8; PAGE as usize];
+    let slot = |addr: u64| -> usize { (addr - top_page) as usize };
+    let mut put_word = |page: &mut [u8; PAGE as usize], addr: u64, value: u64| {
+        let at = slot(addr);
+        page[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+
+    let mut cursor = apexec::STACK_TOP;
+    // AT_RANDOM bytes.
+    cursor -= 16;
+    let random_addr = cursor;
+    let mut seed = task::get_ticks() ^ image.entry.rotate_left(7) ^ image.phdr ^ 0x9e37_79b9_7f4a_7c15;
+    {
+        let at = slot(random_addr);
+        for chunk in page[at..at + 16].chunks_exact_mut(8) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            chunk.copy_from_slice(&seed.to_le_bytes());
+        }
+    }
+    // argv[0] string.
+    cursor -= (argv0.len() + 1) as u64;
+    if cursor < top_page {
+        return None;
+    }
+    let argv0_addr = cursor;
+    {
+        let at = slot(argv0_addr);
+        page[at..at + argv0.len()].copy_from_slice(argv0.as_bytes());
+    }
+    // Align down to 16 bytes for the vector block.
+    cursor &= !0xfu64;
+    // Words: argc, argv[0], NULL, envp NULL, auxv pairs, AT_NULL pair.
+    let aux: [(u64, u64); 15] = [
+        (AT_PHDR, image.phdr),
+        (AT_PHENT, 56),
+        (AT_PHNUM, image.phnum),
+        (AT_PAGESZ, PAGE),
+        (AT_ENTRY, image.entry),
+        (AT_FLAGS, 0),
+        (AT_HWCAP, 0),
+        (AT_CLKTCK, 100),
+        (AT_UID, 0),
+        (AT_EUID, 0),
+        (AT_GID, 0),
+        (AT_EGID, 0),
+        (AT_SECURE, 0),
+        (AT_EXECFN, argv0_addr),
+        (AT_RANDOM, random_addr),
+    ];
+    let words = 1 + 2 + 1 + (aux.len() + 1) * 2;
+    cursor -= (words * 8) as u64;
+    if cursor < top_page {
+        return None;
+    }
+    let rsp = cursor;
+    put_word(&mut page, rsp, 1);
+    put_word(&mut page, rsp + 8, argv0_addr);
+    put_word(&mut page, rsp + 16, 0);
+    put_word(&mut page, rsp + 24, 0);
+    let mut at = rsp + 32;
+    for (kind, value) in aux {
+        put_word(&mut page, at, kind);
+        put_word(&mut page, at + 8, value);
+        at += 16;
+    }
+    put_word(&mut page, at, AT_NULL);
+    put_word(&mut page, at + 8, 0);
+
+    space.map_data(top_page, PAGE, &page, PAGE_WRITABLE | PAGE_NO_EXECUTE)?;
+    Some(rsp)
+}
+
 pub fn launch(id: &str) -> Result<u32, &'static str> {
     launch_with_parent(id, 0, None)
 }
@@ -694,6 +797,11 @@ pub fn launch_with_parent(
             is_csd,
         )
         .ok_or("Unable to allocate initial window")?;
+    let rsp = if app.image.abi == 2 {
+        linux_initial_stack(&space, &app.image, id).ok_or("Unable to build guest initial stack")?
+    } else {
+        apexec::STACK_TOP - 16
+    };
     let committed = (|| {
         let fields = [
             ABI_VERSION,
@@ -713,7 +821,7 @@ pub fn launch_with_parent(
         space.install_with_parent(
             app.bundle.name,
             task::TaskPriority::from_u32(app.bundle.priority),
-            (app.image.entry, apexec::STACK_TOP - 16),
+            (app.image.entry, rsp),
             task::NativeContext {
                 capabilities: app.bundle.capabilities,
                 app_id,

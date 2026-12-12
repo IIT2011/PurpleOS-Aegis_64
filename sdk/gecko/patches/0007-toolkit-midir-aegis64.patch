@@ -1,0 +1,20 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] toolkit: exclude Aegis64 from midir-ALSA WebMIDI
+
+The midir-based WebMIDI implementation pulls in ALSA via pkg-config on
+Linux-class targets. Aegis64 has no ALSA, so WebMIDI reports as
+unsupported instead of failing configure.
+
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -360,7 +360,10 @@
+ @depends(target)
+ def midir_linux_support(target):
+     return (
+-        target.kernel == "Linux" and target.os != "Android" and target.cpu != "riscv64"
++        target.kernel == "Linux"
++        and target.os != "Android"
++        and target.cpu != "riscv64"
++        and "aegis64" not in target.alias
+     )

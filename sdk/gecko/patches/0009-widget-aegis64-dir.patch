@@ -1,0 +1,16 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] widget: build widget/aegis64 for the aegis64 toolkit
+
+The aegis64 widget backend lives in widget/aegis64 (overlay sources in
+sdk/gecko/widget-aegis64). Add it to the per-toolkit directory list.
+
+diff --git a/widget/moz.build b/widget/moz.build
+--- a/widget/moz.build
++++ b/widget/moz.build
+@@ -53,7 +53,7 @@
+     "components.conf",
+ ]
+ 
+-if toolkit in ("android", "cocoa", "gtk", "uikit", "windows"):
++if toolkit in ("aegis64", "android", "cocoa", "gtk", "uikit", "windows"):
+     DIRS += [toolkit]

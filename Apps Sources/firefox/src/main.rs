@@ -14,16 +14,20 @@ mod js_engine;
 mod necko_h2;
 mod necko_services;
 mod net_http;
+mod real_engine;
 mod nserror;
 mod themes;
 mod tls13;
+mod wr;
 
 use about_pages::{render_about_page, BookmarkEntry, DownloadEntry, FirefoxPrefs, HistoryEntry};
+use ab_glyph::FontVec;
 use core::arch::{asm, naked_asm};
 use extensions::ExtensionManager;
 use firefox_ui::{render_firefox_frame, ActivePopover, FirefoxFrameState, TabViewInfo};
 use html_render::{HitAction, HitBox, ParsedDocument};
 use necko_services::NeckoContext;
+use real_engine::RealPage;
 use themes::find_theme;
 use purple_gecko_shim::{
     purple_gecko_capabilities, purple_widget_poll_event, purple_widget_present_argb32,
@@ -82,6 +86,7 @@ struct BrowserTab {
     back_history: Vec<String>,
     forward_history: Vec<String>,
     doc: ParsedDocument,
+    real_page: Option<RealPage>,
     resp: net_http::HttpResponse,
     pending_rx: Option<std::sync::mpsc::Receiver<net_http::HttpResponse>>,
     scroll_y: i32,
@@ -99,6 +104,7 @@ impl BrowserTab {
             back_history: Vec::new(),
             forward_history: Vec::new(),
             doc: ParsedDocument::empty(),
+            real_page: None,
             resp: net_http::HttpResponse::err(nserror::NS_OK, &url),
             pending_rx: None,
             scroll_y: 0,
@@ -119,14 +125,131 @@ fn spawn_fetch(
     let _ = std::thread::Builder::new()
         .name(String::from("gecko-fetch"))
         .spawn(move || {
-            let resp = net_http::http_get_url_with_opts(
+            let mut resp = net_http::http_get_url_with_opts(
                 &url,
                 cookie_hdr.as_deref(),
                 if_none_match.as_deref(),
             );
+            if resp.status == nserror::NS_OK && !resp.body_utf8.is_empty() {
+                resp.body_utf8 = inline_external_stylesheets(&resp.body_utf8, &resp.final_url);
+            }
             let _ = tx.send(resp);
         });
     rx
+}
+
+/// Split the attributes of a single HTML tag into `(lowercased name, value)`.
+fn html_tag_attrs(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_' || bytes[i] == b':')
+        {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_' || bytes[i] == b':')
+        {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let name = tag[start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = tag[vstart..i].to_string();
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = tag[vstart..i].to_string();
+            }
+        }
+        out.push((name, value));
+    }
+    out
+}
+
+/// Fetch up to four same-page `<link rel=stylesheet>` resources and splice them
+/// into the document as inline `<style>` blocks before the real engine sees it.
+fn inline_external_stylesheets(html: &str, base_url: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    let mut fetched = 0usize;
+    let mut css = String::new();
+    while fetched < 4 {
+        let Some(rel) = lower[pos..].find("<link") else { break };
+        let start = pos + rel;
+        let Some(gt) = lower[start..].find('>') else { break };
+        let end = start + gt;
+        let tag = &html[start..end];
+        pos = end + 1;
+        let attrs = html_tag_attrs(tag);
+        let is_css = attrs.iter().any(|(k, v)| {
+            k == "rel" && v.to_ascii_lowercase().split_whitespace().any(|x| x == "stylesheet")
+        });
+        if !is_css {
+            continue;
+        }
+        let Some((_, href)) = attrs.iter().find(|(k, _)| k == "href") else { continue };
+        if href.is_empty() {
+            continue;
+        }
+        let target = resolve_href(base_url, href);
+        if !target.starts_with("http://") && !target.starts_with("https://") {
+            continue;
+        }
+        let sheet = net_http::http_get_url(&target);
+        fetched += 1;
+        if sheet.status == nserror::NS_OK
+            && sheet.http_status >= 200
+            && sheet.http_status < 300
+            && !sheet.body_utf8.is_empty()
+            && sheet.body_utf8.len() < 512 * 1024
+        {
+            css.push_str("\n/* inline: ");
+            css.push_str(&target);
+            css.push_str(" */\n");
+            css.push_str(&sheet.body_utf8);
+        }
+    }
+    if css.is_empty() {
+        return html.to_string();
+    }
+    let block = format!("<style>{}</style>", css);
+    match lower.rfind("</head>") {
+        Some(idx) => {
+            let mut out = String::with_capacity(html.len() + block.len());
+            out.push_str(&html[..idx]);
+            out.push_str(&block);
+            out.push_str(&html[idx..]);
+            out
+        }
+        None => format!("{}{}", block, html),
+    }
 }
 
 fn resolve_href(base: &str, href: &str) -> String {
@@ -225,6 +348,7 @@ fn apply_fetch_result(
     }
     if !resp.body_utf8.is_empty() {
         tab.doc.parse_html(&resp.body_utf8);
+        tab.real_page = RealPage::parse(&resp.body_utf8);
         let ext_css = ext_mgr.collect_injected_css(&resp.final_url);
         tab.doc.inject_extension_css(&ext_css);
         if prefs.javascript_enabled {
@@ -270,6 +394,7 @@ fn apply_fetch_result(
             resp.status.name()
         );
         tab.doc.parse_html(&fallback);
+        tab.real_page = RealPage::parse(&fallback);
     }
     tab.resp = resp;
 }
@@ -303,6 +428,7 @@ fn navigate_tab(
     tab.url_input = target_url.clone();
     tab.active_input.clear();
     tab.scroll_y = 0;
+    tab.real_page = None;
 
     if target_url.starts_with("about:") {
         println!("[FF] about_render {}", target_url);
@@ -499,7 +625,19 @@ extern "C" fn rust_main() -> u64 {
             })
             .is_some();
     let font_ref = if font_ok { Some(&*font) } else { None };
-    println!("[FIREFOX] font_ok={} {}x{}", font_ok, w, h);
+    // ab_glyph needs its own owned font data for vector outlines.
+    let real_font: Option<FontVec> = if info.resource_addr != 0
+        && (1..=1024 * 1024).contains(&(info.resource_size as usize))
+    {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(info.resource_addr as *const u8, info.resource_size as usize)
+        }
+        .to_vec();
+        FontVec::try_from_vec(bytes).ok()
+    } else {
+        None
+    };
+    println!("[FIREFOX] font_ok={} {}x{} real_font={}", font_ok, w, h, real_font.is_some());
 
     let mut prefs = FirefoxPrefs::default();
     let mut ext_mgr = ExtensionManager::new();
@@ -1170,6 +1308,9 @@ extern "C" fn rust_main() -> u64 {
         }
 
         if dirty {
+            if let Some(page) = tabs[active_tab].real_page.as_mut() {
+                page.ensure_layout(w as f32, real_font.as_ref());
+            }
             let tab_views: Vec<TabViewInfo<'_>> = tabs
                 .iter()
                 .map(|t| TabViewInfo {
@@ -1200,6 +1341,8 @@ extern "C" fn rust_main() -> u64 {
                 was_gzip: cur.resp.was_gzip,
                 status: cur.resp.status,
                 doc: &cur.doc,
+                real_page: cur.real_page.as_ref(),
+                real_font: real_font.as_ref(),
                 scroll_y: cur.scroll_y,
                 max_scroll_y: cur.max_scroll_y,
                 hover_x,

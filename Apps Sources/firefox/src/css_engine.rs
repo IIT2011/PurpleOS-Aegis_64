@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 //! CSS selector matching, cascade & style resolution powered by Mozilla's `selectors` + `cssparser`.
 
-use cssparser::{Parser, ToCss, Token};
+use cssparser::{Parser, ParserInput, ToCss, Token};
 use precomputed_hash::PrecomputedHash;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BloomFilter;
@@ -65,6 +65,7 @@ impl ToCss for SimplePseudoClass {
 }
 
 impl NonTSPseudoClass for SimplePseudoClass {
+    type Impl = GeckoSelectorImpl;
     fn is_active_or_hover(&self) -> bool {
         false
     }
@@ -82,7 +83,9 @@ impl ToCss for SimplePseudoElement {
     }
 }
 
-impl PseudoElement for SimplePseudoElement {}
+impl PseudoElement for SimplePseudoElement {
+    type Impl = GeckoSelectorImpl;
+}
 
 #[derive(Clone, Debug)]
 pub struct GeckoSelectorImpl;
@@ -104,7 +107,7 @@ struct SimpleSelectorParser;
 
 impl<'i> selectors::parser::Parser<'i> for SimpleSelectorParser {
     type Impl = GeckoSelectorImpl;
-    type Error = selectors::parser::SelectorParseErrorKind;
+    type Error = selectors::parser::SelectorParseErrorKind<'i>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,12 +413,14 @@ fn parse_rule_stream(src: &str, rules: &mut Vec<CssRule>) {
                     parse_rule_stream(body, rules);
                 }
             } else if !header.is_empty() {
-                let mut sel_parser = Parser::new(header);
+                let mut sel_input = ParserInput::new(header);
+                let mut sel_parser = Parser::new(&mut sel_input);
                 if let Ok(selectors) =
                     SelectorList::parse(&SimpleSelectorParser, &mut sel_parser, ParseRelative::No)
                 {
                     let mut decls = RuleDeclarations::default();
-                    let mut decl_parser = Parser::new(body);
+                    let mut decl_input = ParserInput::new(body);
+                    let mut decl_parser = Parser::new(&mut decl_input);
                     parse_declarations(&mut decl_parser, &mut decls);
                     if decls.has_any() {
                         rules.push(CssRule { selectors, decls });
@@ -466,7 +471,7 @@ pub fn resolve_style(
     for (order, rule) in rules.iter().enumerate() {
         let mut matched_spec: Option<u32> = None;
         for sel in rule.selectors.slice() {
-            if matches_selector(sel, 0, None, *elem, &mut ctx) {
+            if matches_selector(sel, 0, None, elem, &mut ctx) {
                 let sp = sel.specificity();
                 matched_spec = Some(matched_spec.map_or(sp, |cur| cur.max(sp)));
             }
@@ -581,7 +586,7 @@ pub fn resolve_colors(
     (st.fg_color, st.bg_color)
 }
 
-fn parse_declarations<'i>(block: &mut Parser<'i>, decls: &mut RuleDeclarations) {
+fn parse_declarations<'i, 't>(block: &mut Parser<'i, 't>, decls: &mut RuleDeclarations) {
     while let Ok(tok) = block.next() {
         let Token::Ident(prop) = tok else {
             continue;
@@ -696,7 +701,7 @@ fn parse_declarations<'i>(block: &mut Parser<'i>, decls: &mut RuleDeclarations) 
     }
 }
 
-fn parse_px_value<'i>(parser: &mut Parser<'i>) -> Option<i32> {
+fn parse_px_value<'i, 't>(parser: &mut Parser<'i, 't>) -> Option<i32> {
     match parser.next().ok()? {
         Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("px") => {
             Some((*value as i32).max(0))
@@ -714,14 +719,14 @@ fn parse_token_color(tok: &Token<'_>) -> Option<u32> {
     }
 }
 
-pub fn parse_css_color<'i>(parser: &mut Parser<'i>) -> Option<u32> {
+pub fn parse_css_color<'i, 't>(parser: &mut Parser<'i, 't>) -> Option<u32> {
     let tok = parser.next().ok()?.clone();
     match tok {
         Token::IDHash(hex) | Token::Hash(hex) => parse_hex_color(&hex),
         Token::Ident(name) => parse_named_color(&name),
         Token::Function(name) if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") => {
             parser
-                .parse_nested_block(|args| -> Result<u32, cssparser::ParseError<()>> {
+                .parse_nested_block(|args| -> Result<u32, cssparser::ParseError<'i, ()>> {
                     let r = parse_channel(args)?;
                     let _ = args.try_parse(|p| p.expect_comma());
                     let g = parse_channel(args)?;
@@ -748,12 +753,12 @@ pub fn parse_css_color<'i>(parser: &mut Parser<'i>) -> Option<u32> {
     }
 }
 
-fn parse_channel<'i>(p: &mut Parser<'i>) -> Result<u32, cssparser::ParseError<()>> {
+fn parse_channel<'i, 't>(p: &mut Parser<'i, 't>) -> Result<u32, cssparser::ParseError<'i, ()>> {
     let tok = p.next()?.clone();
     match tok {
         Token::Number { value, .. } => Ok((value.clamp(0.0, 255.0)) as u32),
         Token::Percentage { unit_value, .. } => Ok(((unit_value * 255.0).clamp(0.0, 255.0)) as u32),
-        _ => Err(cssparser::BasicParseError::unexpected_token().into()),
+        _ => Err(p.new_unexpected_token_error(tok)),
     }
 }
 
