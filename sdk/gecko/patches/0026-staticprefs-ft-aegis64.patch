@@ -1,0 +1,18 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] libpref: define FreeType rendering prefs on aegis64
+
+gfx.font_rendering.freetype.gamma / .enhanced_contrast are gated to
+GTK/Android widgets, but ScaledFontFreeType (now built for aegis64)
+reads them via StaticPrefs. Add MOZ_WIDGET_AEGIS64 to the gate.
+
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -8121,7 +8121,7 @@
+   value: false
+   mirror: always
+ 
+-#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_AEGIS64)
+   # -1 = disabled (no preblend, original behavior)
+   #  0 = sRGB transfer
+   # >0 = value/100.0 exponent

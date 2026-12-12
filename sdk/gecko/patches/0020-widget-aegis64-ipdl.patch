@@ -1,0 +1,32 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] widget: add size/cleanup messages to generic protocol
+
+HeadlessCompositorWidgetParent overrides RecvNotifyClientSizeChanged
+and RecvCleanupResources unconditionally, but the generic stub
+PCompositorWidget protocol (selected for aegis64) lacks both
+messages, so gfx/layers fails to compile. Add them, mirroring the
+gtk protocol definition.
+
+--- a/widget/generic/PCompositorWidget.ipdl
++++ b/widget/generic/PCompositorWidget.ipdl
+@@ -4,6 +4,10 @@
+ 
+ include protocol PCompositorBridge;
+ 
++include "mozilla/GfxMessageUtils.h";
++
++using mozilla::LayoutDeviceIntSize from "Units.h";
++
+ // This file is a stub, for platforms that do not yet support out-of-process
+ // compositing or do not need specialized types to do so.
+ 
+@@ -18,6 +22,9 @@
+ parent:
+   async __delete__();
+ 
++  async NotifyClientSizeChanged(LayoutDeviceIntSize aClientSize);
++  async CleanupResources();
++
+ child:
+   async ObserveVsync();
+   async UnobserveVsync();

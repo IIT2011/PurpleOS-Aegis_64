@@ -1,0 +1,70 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] dom/webgpu: stub DMABuf FFI callbacks on aegis64
+
+WebGPUParent.cpp includes SharedTextureDMABuf.h under XP_LINUX, but
+the DMABuf backend is not built for the aegis64 toolkit (no
+DMABufDevice). Keep the wgpu FFI callbacks defined (Rust declares
+them under cfg(target_os = "linux")) but return failure values on
+aegis64, which the Rust callers already handle.
+
+--- a/dom/webgpu/ipc/WebGPUParent.cpp
++++ b/dom/webgpu/ipc/WebGPUParent.cpp
+@@ -26,7 +26,7 @@
+ #  include "mozilla/webgpu/SharedTextureD3D11.h"
+ #endif
+ 
+-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && !defined(MOZ_WIDGET_AEGIS64)
+ #  include "mozilla/webgpu/SharedTextureDMABuf.h"
+ #endif
+ 
+@@ -108,6 +108,12 @@
+ #if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
+ extern int32_t wgpu_server_get_dma_buf_fd(WGPUWebGPUParentPtr aParent,
+                                           WGPUTextureId aId) {
++#ifdef MOZ_WIDGET_AEGIS64
++  // No DMABuf shared textures on Aegis64; Rust treats fd < 0 as failure.
++  (void)aParent;
++  (void)aId;
++  return -1;
++#else
+   auto* parent = static_cast<WebGPUParent*>(aParent);
+ 
+   auto texture = parent->GetSharedTexture(aId);
+@@ -124,10 +130,16 @@
+   auto fd = textureDMABuf->CloneDmaBufFd();
+   // fd should be closed by the caller.
+   return fd.release();
++#endif
+ }
+ 
+ extern "C" bool wgpu_server_get_linux_dmabuf_modifiers(
+     const uint64_t** aModifiers, uint32_t* aModifierCount) {
++#ifdef MOZ_WIDGET_AEGIS64
++  (void)aModifiers;
++  (void)aModifierCount;
++  return false;
++#endif
+   if (!aModifiers || !aModifierCount) {
+     return false;
+   }
+@@ -152,6 +164,11 @@
+ extern ffi::WGPUDMABufInfo wgpu_server_get_dma_buf_info(
+     WGPUWebGPUParentPtr aParent, WGPUTextureId aId) {
+   ffi::WGPUDMABufInfo info = {};
++#ifdef MOZ_WIDGET_AEGIS64
++  (void)aParent;
++  (void)aId;
++  return info;
++#else
+ 
+   auto* parent = static_cast<WebGPUParent*>(aParent);
+ 
+@@ -166,6 +183,7 @@
+     return info;
+   }
+   return textureDMABuf->GetDMABufInfo();
++#endif
+ }
+ #endif
+ 

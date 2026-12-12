@@ -30,3 +30,13 @@ export RANLIB=llvm-ranlib
 export LD=ld.lld
 export RUST_TARGET_PATH=@ROOT@/sdk/gecko/target
 export AEGIS64_SYSROOT=@ROOT@/sdk/aegis64-sysroot/sysroot
+# The custom JSON target spec is unstable: cargo/rustc need -Zunstable-options
+# (captured into the build config at configure time, so it must live here,
+# not only in build.sh's environment).
+export RUSTFLAGS="-Zunstable-options"
+# bindgen parses C++ headers through libclang, bypassing the compiler
+# wrappers: give it the same cross target/sysroot the wrappers synthesize
+# (otherwise __linux__ is undefined and libc++/NSPR headers misdetect the
+# platform). --target= is also force-propagated to every bindgen caller.
+export BINDGEN_CFLAGS="--target=x86_64-unknown-linux-gnu --sysroot=@ROOT@/sdk/aegis64-sysroot/sysroot -nostdinc++ -isystem @ROOT@/sdk/aegis64-sysroot/sysroot/include/c++/v1 -stdlib=libc++ -D_GNU_SOURCE=1"
+export RUSTC_BOOTSTRAP=1

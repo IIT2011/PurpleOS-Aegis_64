@@ -1,0 +1,74 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] gfx: build in-tree FreeType for aegis64
+
+There is no system freetype2/fontconfig on Aegis64. Enable the
+in-tree freetype2 (as on Android) at configure level and add the
+aegis64 toolkit to the MOZ_ENABLE_FREETYPE / CAIRO_FT_CFLAGS gates
+in thebes, 2d, webrender_bindings and skia.
+
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -1366,6 +1366,9 @@
+ def tree_freetype(target):
+     if target.os == "Android":
+         return True
++    if "aegis64" in target.alias:
++        # No system freetype/fontconfig on Aegis64: build in-tree FT2.
++        return True
+ 
+ 
+ set_define("MOZ_TREE_FREETYPE", tree_freetype)
+--- a/gfx/thebes/moz.build
++++ b/gfx/thebes/moz.build
+@@ -289,10 +289,10 @@
+     "/widget/gtk",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android", "gtk"):
+     DEFINES["MOZ_ENABLE_FREETYPE"] = True
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+--- a/gfx/2d/moz.build
++++ b/gfx/2d/moz.build
+@@ -224,12 +224,12 @@
+ for var in ("USE_CAIRO", "MOZ2D_HAS_MOZ_CAIRO"):
+     DEFINES[var] = True
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android", "gtk"):
+     DEFINES["MOZ_ENABLE_FREETYPE"] = True
+ 
+ COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android", "gtk"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+ LOCAL_INCLUDES += CONFIG["SKIA_INCLUDES"]
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -107,7 +107,7 @@
+         "RenderCompositorNative.cpp",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("aegis64", "android", "gtk"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+ if CONFIG["COMPILE_ENVIRONMENT"]:
+--- a/gfx/skia/moz.build
++++ b/gfx/skia/moz.build
+@@ -653,7 +653,7 @@
+     "/gfx/harfbuzz/src",
+ ]
+ 
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android'):
++if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('aegis64', 'gtk', 'android'):
+     LOCAL_INCLUDES += [
+         "/gfx/cairo/cairo/src",
+     ]

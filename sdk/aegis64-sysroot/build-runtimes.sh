@@ -105,6 +105,32 @@ CRTEND=$(find "$SYSROOT/lib" -name 'clang_rt.crtend-x86_64.o' | head -n1 || true
 if [ -n "$BUILTINS" ]; then
     cp -f "$BUILTINS" "$SYSROOT/lib/libgcc.a"
     echo "libgcc.a <= $BUILTINS"
+else
+    # The runtimes CMake build does not always generate builtins rules
+    # (observed with the LLVM 21.1.8 runtimes meta-build: the phony
+    # `builtins` target has no work). Compile the freestanding builtins
+    # directly with the wrapper and archive them as libgcc.a.
+    echo "cmake produced no libclang_rt.builtins; building libgcc.a manually"
+    builtins_dir=$(mktemp -d)
+    for src in "$TREE/compiler-rt/lib/builtins"/*.c \
+               "$TREE/compiler-rt/lib/builtins/x86_64"/*.c; do
+        [ -f "$src" ] || continue
+        # crtbegin/crtend are startup objects, not builtins: including them
+        # in libgcc.a duplicates __EH_FRAME_LIST_END__ etc. at link time.
+        case "$src" in */crtbegin.c|*/crtend.c) continue ;; esac
+        "$HERE/../gecko/toolchain/aegis64-clang" -O2 -ffreestanding -fno-builtin \
+            -c "$src" -o "$builtins_dir/$(basename "${src%.c}").o"
+    done
+    for src in "$TREE/compiler-rt/lib/builtins/x86_64"/floatundis*.S; do
+        [ -f "$src" ] || continue
+        case "$src" in *chkstk*) continue ;; esac
+        "$HERE/../gecko/toolchain/aegis64-clang" -O2 -ffreestanding \
+            -c "$src" -o "$builtins_dir/$(basename "${src%.S}").o"
+    done
+    llvm-ar qc "$SYSROOT/lib/libgcc.a" "$builtins_dir"/*.o
+    llvm-ranlib "$SYSROOT/lib/libgcc.a"
+    rm -rf "$builtins_dir"
+    echo "libgcc.a <= manual compiler-rt builtins"
 fi
 if [ -f "$SYSROOT/lib/libunwind.a" ]; then
     cp -f "$SYSROOT/lib/libunwind.a" "$SYSROOT/lib/libgcc_eh.a"
@@ -124,7 +150,11 @@ if [ -f "$SYSROOT/lib/libc++.a" ] && [ -f "$SYSROOT/lib/libc++abi.a" ]; then
         && llvm-ranlib "$SYSROOT/lib/libc++_shared.a")
     rm -rf "$merged"
     cp -f "$SYSROOT/lib/libc++_shared.a" "$SYSROOT/lib/libstdc++.a"
-    echo "libc++_shared.a/libstdc++.a <= merged libc+++libc++abi+libunwind"
+    # Linux clang >= 19 links static libc++ with only `-lc++` and does not
+    # add `-lc++abi`; fold the ABI and unwinder into libc++.a as well so a
+    # plain `-lc++` resolves operator new/delete, __cxa_*, and _Unwind_*.
+    cp -f "$SYSROOT/lib/libc++_shared.a" "$SYSROOT/lib/libc++.a"
+    echo "libc++_shared.a/libstdc++.a/libc++.a <= merged libc+++libc++abi+libunwind"
 fi
 if [ -n "$CRTbegin" ]; then
     cp -f "$CRTbegin" "$SYSROOT/lib/crtbeginT.o"
@@ -135,6 +165,20 @@ if [ -n "$CRTEND" ]; then
     cp -f "$CRTEND" "$SYSROOT/lib/crtend.o"
     echo "crtend.o <= $CRTEND"
 fi
+
+# GCC-style directory layout for --gcc-toolchain: on hosts with a native
+# GCC install, clang otherwise searches the host GCC directories (and picks
+# up the host libgcc_s.so script) ahead of this sysroot. The toolchain
+# wrappers pass --gcc-toolchain=$SYSROOT when this directory exists, which
+# makes the driver use only the objects linked here.
+gcc_ver_dir="$SYSROOT/lib/gcc/x86_64-unknown-linux-gnu/16"
+mkdir -p "$gcc_ver_dir"
+for f in crtbeginT.o crtend.o libgcc.a libgcc_eh.a libgcc_s.a; do
+    if [ -f "$SYSROOT/lib/$f" ]; then
+        ln -sfn "../../$f" "$gcc_ver_dir/$f"
+    fi
+done
+echo "gcc-toolchain layout under $gcc_ver_dir"
 
 echo "runtimes installed under $SYSROOT"
 ls -l "$SYSROOT/lib/libc++".a "$SYSROOT/lib/libc++abi.a" "$SYSROOT/lib/libunwind.a" "$SYSROOT/lib/libgcc.a" 2>/dev/null | sed 's/^/  /'
