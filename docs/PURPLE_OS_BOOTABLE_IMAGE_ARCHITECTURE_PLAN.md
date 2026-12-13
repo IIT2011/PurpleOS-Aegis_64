@@ -2,6 +2,8 @@
 
 This document records the earlier image proposal. The implemented boot path uses AegisX64 on the EFI System Partition and a signed kernel under `/System/Kernel` on PurpleFS v2. Use the [boot trust guide](AEGISDETECT_BOOT_TRUST.md) for current image instructions.
 
+> **Update:** the kernel filesystem driver is now the unified PurpleFS v2/v3/v4 driver in `src/fs/purplefs_v4.rs` (renamed from `purplefs_v2.rs` 2026-12-13; boot loader in `boot/uefi/system_disk.rs` reads v2/v3/v4). See `docs/PURPLEFS_V3_CONTRACT.md`. Historical `.c` references below are as-found at plan time.
+
 **Document:** `docs/PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md`  
 **Classification:** Engineering Architecture & Staged Implementation Plan (Planning Only)  
 **Target Repository:** `<repository-root>`

@@ -40,7 +40,7 @@ See [current verification status](../STATUS.md#december-11-2026-update) for the 
 - Thread-safe 4096-byte ring-buffered UNIX-style Pipes (`Pipe`).
 - Atomic message channels for task-to-task synchronization.
 
-### E. Native Filesystem Operations (`src/fs/purplefs_v2.rs`)
+### E. Native Filesystem Operations (`src/fs/purplefs_v4.rs`)
 - `copy_file(src, dst)`: Reads source bytes, allocates data blocks, and persists destination file.
 - `move_file(src, dst)`: Renames dirents within directory tables.
 - `delete_file(file)`: Clears dirents, frees allocated data blocks in bitmap, and zeros inode.

@@ -66,7 +66,7 @@ AegisDetect never depends on ZYRIX.
   `/System/Applications/<id>.apapplication`.
 - **PurpleFS v2**: 128 MiB volume max, 256 inodes, **one 4 KiB root directory
   block for the whole volume**, 55-byte full-path limit, metadata redo journal
-  (≤7 blocks/tx, crash recovery on mount, `src/fs/purplefs_v2.rs`).
+  (≤7 blocks/tx on v2/v3, 63 on v4, crash recovery on mount, `src/fs/purplefs_v4.rs` — unified v2/v3/v4 driver).
 - **Tasks/IPC**: Ring-3 native GUI tasks (caps fixed at creation; no SYS_ADMIN
   reachable), Ring-0 `task::spawn` workers, POSIX fork/execve (APEX only,
   cap-preserving), pipes/channels/SHM/sockets+SCM_RIGHTS, kernel events.

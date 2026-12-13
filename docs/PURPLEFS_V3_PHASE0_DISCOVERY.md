@@ -6,11 +6,17 @@ builds; Gecko/browser files untouched). This document verifies prior claims
 against the actual code and records the forced design decisions. Completion
 claims for v3: **none** — see §9.
 
+> **Superseded by implementation:** PurpleFS v3 and v4 were subsequently
+> implemented and frozen in the unified driver `src/fs/purplefs_v4.rs`
+> (née `purplefs_v2.rs`; the `purplefs_v3.rs` stub noted in §2 was deleted).
+> Current contract and test evidence: `docs/PURPLEFS_V3_CONTRACT.md`.
+> File/line references below are as-found at discovery time.
+
 ## 1. Verification of prior discovery claims
 
 | Prior claim | Verdict | Evidence |
 |---|---|---|
-| 128 MiB / 32768 blocks, 256 inodes, one 4 KiB root-dir block, 55-byte paths | **Confirmed** (caveats below) | mount cap `purplefs_v2.rs:106-108`; consts `:3-20`; path checks `:697-699,794-796,972-974` |
+| 128 MiB / 32768 blocks, 256 inodes, one 4 KiB root-dir block, 55-byte paths | **Confirmed** (caveats below) | mount cap `purplefs_v4.rs` (née `purplefs_v2.rs`; line numbers as-found); consts `:3-20`; path checks `:697-699,794-796,972-974` |
 | Journal is metadata-only redo, ≤7 blocks/tx, recovery on every mount | **Confirmed** | `commit_metadata_tx:351-406`, cap `:20,358-365`, recovery `:275-349` called from `mount:150`; storage re-mounts per op (`storage.rs:161-185`) so recovery re-runs constantly |
 | Data blocks written in-place **before** metadata commit | **Confirmed** | data `:1105`, single-indirect `:1055`, double `:1081,1092`, pointer-block zeroing `:944` — all before final commit `:1112-1116` |
 | "No flush between data writes and COMMITTED" | **Corrected**: a whole-device flush exists at `:391` (after ACTIVE+staged payloads, before COMMITTED header `:393-395`), but it is the *journal staging* flush, not a data-specific step, and the trait default flush is a silent no-op (`block_dev.rs:22-24`) | §5 |
@@ -26,7 +32,7 @@ claims for v3: **none** — see §9.
 Additional verified limits/gaps found this round:
 
 - Mount validates superblock CRC/version/block-size/journal bounds
-  (`purplefs_v2.rs:56-152`) but **not** root inode, bitmap consistency, dirents,
+  (`purplefs_v4.rs`, née `purplefs_v2.rs:56-152`) but **not** root inode, bitmap consistency, dirents,
   or SB geometry fields (hardcoded blocks 0/1/2–9/10/11 everywhere).
 - Read path (`read_file_at:533-635`) does **not** range-check block pointers
   beyond `< total_blocks` — corrupt inodes can read superblock/journal/other
@@ -43,7 +49,7 @@ Additional verified limits/gaps found this round:
 
 ## 2. Current v3 state: stub + paper design, zero implementation
 
-- `src/fs/purplefs_v3.rs` (116 lines): `mount()` **always errors**
+- `src/fs/purplefs_v3.rs` (116 lines, **removed 2026-12-13** — unified driver is `src/fs/purplefs_v4.rs`): `mount()` **always errors**
   (`:17-23`, verified); `lookup_path`/`read_file` are a stripped v2 reader
   (block-10 root, 128 B inodes, 12 direct u32 pointers only, no indirect, no
   CRC, no bounds checks). `PFS3_MAGIC` is referenced nowhere. Zero call sites.
@@ -90,7 +96,7 @@ opcode 0); **USB MSC and SD inherit the trait-default no-op OK**
 Ordering available: synchronous single-outstanding I/O serialized by REGISTRY
 + STORAGE locks, one whole-device barrier per `flush()` call. No FUA/per-range
 barriers. The v2 journal protocol (ACTIVE→stage→flush→COMMITTED→flush→
-apply→flush→IDLE→flush, `purplefs_v2.rs:386-405`) is the correct template and
+apply→flush→IDLE→flush, `purplefs_v4.rs` (née `purplefs_v2.rs:386-405`)) is the correct template and
 is sector-atomicity-dependent (commit-critical fields live in sector 0).
 AHCI/NVMe latch `healthy=false` forever on first fatal error (no reset path);
 the `i32` device API cannot express short transfers — partial writes persist
@@ -122,7 +128,7 @@ despite returning error, which the current data path turns into torn files.
 ## 6. Existing tests (truth)
 
 - `src/fs/`: **zero** `#[cfg(test)]` tests (verified by grep).
-- In-kernel `run_journal_fault_tests` (`purplefs_v2.rs:1432-1556`, shell
+- In-kernel `run_journal_fault_tests` (`purplefs_v4.rs`, née `purplefs_v2.rs:1432-1556`, shell
   `native test`): FaultRamDisk with single write/flush failure injection,
   **instantly-durable RAM** (no volatile-cache/torn-write model). Covers 3
   hand-picked faults on `touch` only (write#2, write#5→replay, flush#3) plus
