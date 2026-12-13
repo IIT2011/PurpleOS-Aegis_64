@@ -1059,7 +1059,7 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
             Ok(written)
         }
         "filesystems" => {
-            write_str("purplefs_v2\npurplefs_v3\nfat32\next2\niso9660\ntmpfs\nprocfs\ndevfs\n");
+            write_str("purplefs_v2\nfat32\next2\niso9660\ntmpfs\nprocfs\ndevfs\n");
             Ok(written)
         }
         "partitions" => {

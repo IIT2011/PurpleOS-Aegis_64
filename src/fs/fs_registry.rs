@@ -19,7 +19,6 @@ use crate::fs::iso9660::Iso9660Driver;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FsDriverId {
     PurpleFsV2,
-    PurpleFsV3,
     Fat12,
     Fat16,
     Fat32,
@@ -50,22 +49,11 @@ pub const FS_DRIVERS: &[FsDriverEntry] = &[
         name: "purplefs_v2",
         category: "NATIVE",
         vendor: "Purple OS",
-        description: "PurpleFS v2 read-only filesystem reader",
-        version: "2.1.0",
+        description: "PurpleFS v2/v3/v4 unified journaled filesystem driver",
+        version: "4.0.0",
         active: true,
-        supports_write: false,
-        supports_journal: false,
-    },
-    FsDriverEntry {
-        id: FsDriverId::PurpleFsV3,
-        name: "purplefs_v3",
-        category: "NATIVE",
-        vendor: "Purple OS",
-        description: "PurpleFS v3 is a design-only format; no mount implementation is available",
-        version: "3.0.0",
-        active: false,
-        supports_write: false,
-        supports_journal: false,
+        supports_write: true,
+        supports_journal: true,
     },
     FsDriverEntry {
         id: FsDriverId::Fat32,
@@ -208,15 +196,13 @@ pub fn register_with_purple_detect() {
 
 /// Identify a filesystem format on a block device; this does not mount it.
 pub fn probe_filesystem(dev: &mut dyn BlockDevice, start_lba: u64) -> Option<&'static str> {
-    // 1. Probe PurpleFS v2 / v3
+    // 1. Probe PurpleFS v2 / v3 / v4 (single unified driver)
     let mut sb = [0u8; 512];
     if dev.read_blocks(start_lba, 1, &mut sb) == 0 {
         if &sb[0..8] == b"PURPLEFS" {
             let ver = u32::from_le_bytes([sb[16], sb[17], sb[18], sb[19]]);
-            if ver == 2 {
+            if ver == 2 || ver == 3 || ver == 4 {
                 return Some("purplefs_v2");
-            } else if ver == 3 {
-                return Some("purplefs_v3");
             }
             return Some("purplefs");
         }
