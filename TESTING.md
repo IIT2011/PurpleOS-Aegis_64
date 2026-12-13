@@ -3,7 +3,7 @@
 ## Current graphics and app checks
 
 - `cargo build --locked --offline` and `cargo check --locked --offline --features signed-components` verify the kernel configurations.
-- From `Apps Sources/VLC`, run `cargo test --workspace --locked --offline --target x86_64-unknown-linux-gnu`. Run `bash 'Apps Sources/VLC/build.sh'` from the repository root to produce a native ELF.
+- VLC source lives in the applications repository: from the sibling checkout's `applications/vlc/`, run `cargo test --workspace --locked --offline --target x86_64-unknown-linux-gnu`. Run its `build.sh` (with `PURPLE_OS_ROOT` pointing at this repo) to produce a native ELF/bundle. See `docs/APP_REPOSITORY_SEPARATION.md`.
 - In QEMU with a system disk attached in snapshot mode, run `launch terminal`, `launch purple.files`, and `launch purple.settings` in the serial shell. Then run `window list` to confirm all three windows opened. The installed signed VLC package can also be tested separately with `launch vlc`.
 - For Intel VFIO, use the host QEMU configuration that assigns the Iris Xe alongside Bochs VGA. The tested host PCI address was `00:02.0`. Run `gpu3d` in the guest and inspect the host serial output for `IGD ADL-P:` lines. Forcewake and GGTT entry readback are confirmed on `8086:46a6`. An aperture readback does not yet prove command execution. Command completion and pixel output have their own acceptance tests.
 - If `gpu3d` reports software rendering or no hardware queue, the desktop and

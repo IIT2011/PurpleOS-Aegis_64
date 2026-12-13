@@ -135,7 +135,7 @@ running-app dock, notifications, clipboard history, Focus Mode, window
 overview, screenshot capture, and per-app workspace rules. Purple Settings
 controls appearance, wallpaper, dock pins, accessibility, display, audio,
 power, app permissions, and user preferences. **Purple Monitor** (`purple.monitor`,
-in `Apps Sources/purple-monitor`) provides a native Live Aero glass System Monitor
+in the applications repository, `applications/purple-monitor/`) provides a native Live Aero glass System Monitor
 & Task Manager launched from the Dock, featuring dynamic refresh-rate (`X` FPS)
 damped animations, 270-degree radial gauges, 60-sample scrolling sparklines,
 per-core P/E topology bars, searchable/sortable process management (Pause,

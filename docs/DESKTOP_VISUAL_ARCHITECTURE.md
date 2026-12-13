@@ -17,7 +17,7 @@ driver. The visual layer does not modify the user's selected wallpaper asset.
 | `src/compositor/cursor.rs` | Draws the selected software cursor preset. |
 | `src/compositor/workspaces.rs` | Defines bounded workspace IDs and the Main, Work, Media, and Tools names. |
 | `src/kernel/preferences.rs` | Loads, validates, reads, updates, and persists bounded desktop preferences. |
-| `Apps Sources/purple-settings/src/ui.rs` | Exposes appearance, accessibility, wallpaper, and workspace controls. |
+| `applications/purple-settings/src/ui.rs` (applications repo) | Exposes appearance, accessibility, wallpaper, and workspace controls. |
 
 ## Render and interaction flow
 

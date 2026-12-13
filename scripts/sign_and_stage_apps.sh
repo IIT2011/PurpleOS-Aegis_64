@@ -59,16 +59,19 @@ if VLC_KEY="$(resolve_key vlc_publisher.pem 2>/dev/null)"; then
     VLC_PUB="$(openssl pkey -in "$VLC_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 fi
 
-cp "Apps Sources/Terminal/build/terminal.apapplication" "build/applications/terminal.apapplication"
-cp "Apps Sources/Purple Files/build/purple.files.apapplication" "build/applications/purple.files.apapplication"
-cp "Apps Sources/purple-settings/build/purple.settings.apapplication" "build/applications/purple.settings.apapplication"
-if [[ -f "Apps Sources/purple-monitor/build/purple.monitor.apapplication" ]]; then
-    cp "Apps Sources/purple-monitor/build/purple.monitor.apapplication" "build/applications/purple.monitor.apapplication"
+# Application sources live in the dedicated applications repository
+# (sibling checkout by default; override with PURPLE_APPS_DIR).
+PURPLE_APPS_DIR="${PURPLE_APPS_DIR:-../Aegis_Purple-Applications/applications}"
+cp "$PURPLE_APPS_DIR/purple-terminal/build/terminal.apapplication" "build/applications/terminal.apapplication"
+cp "$PURPLE_APPS_DIR/purple-files/build/purple.files.apapplication" "build/applications/purple.files.apapplication"
+cp "$PURPLE_APPS_DIR/purple-settings/build/purple.settings.apapplication" "build/applications/purple.settings.apapplication"
+if [[ -f "$PURPLE_APPS_DIR/purple-monitor/build/purple.monitor.apapplication" ]]; then
+    cp "$PURPLE_APPS_DIR/purple-monitor/build/purple.monitor.apapplication" "build/applications/purple.monitor.apapplication"
 fi
 mkdir -p build/user_applications
-if [[ -f "Apps Sources/VLC/build/vlc.apapplication" ]]; then
+if [[ -f "$PURPLE_APPS_DIR/vlc/build/vlc.apapplication" ]]; then
     # VLC is not core: preinstall it into each account's user apps folder.
-    cp "Apps Sources/VLC/build/vlc.apapplication" "build/user_applications/vlc.apapplication"
+    cp "$PURPLE_APPS_DIR/vlc/build/vlc.apapplication" "build/user_applications/vlc.apapplication"
 fi
 
 cat > build/applications/trust.policy <<EOF
