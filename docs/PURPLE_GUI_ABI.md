@@ -18,6 +18,8 @@ The policy is UTF-8 ASCII text. Its first line is `APTRUST1`. Each subsequent li
 
 Stage the bundle, `trust.policy` and `trust.policy.sig` using `build/mkpfs2_disk --applications-dir <directory> --signing-key <creator-key>`. The disk builder installs the files in `/System/Applications/` and includes them in the signed system component manifest. Rebuild the system image to deploy changes. Launch with the P menu or `launch <app-id>` in AegisShell. Menu entries come from the boot policy and installed filenames. Every launch still verifies the actual bundle and executable. The system launches with an empty application catalog when no trust policy is installed.
 
+VLC is the one exception: it is not a core system app. Stage it with `--user-applications-dir <directory>` (a `vlc.apapplication` found in `--applications-dir` is also diverted there) and the builder pre-installs it into every account's user apps folder at `/Users/<account>/A/00000001.apapplication` with a `USERAPPS1` index, outside the signed component manifest so it can be removed. The kernel launches that user copy even when its publisher signature does not match the trust policy, still enforcing bundle format, the `vlc` id, and the GUI capability/priority ceilings; all other apps, and VLC anywhere else, remain signature-checked.
+
 PurpleFS v2 limits the canonical app ID to 21 bytes. The signed bundle limit is 32 MiB, including the executable, resources, metadata and manifest. The first client window uses the signed title and dimensions, constrained by the active framebuffer. Up to four windows per task share the compositor's global window limit.
 
 ## Calls
@@ -74,7 +76,8 @@ user's home. The kernel accepts only app IDs and Ed25519 publisher keys
 authorized by the Creator-signed system trust policy, verifies the signed
 bundle before copying it, and places it in a per-user catalog. Signed user bundles
 can use up to the PurpleFS volume capacity (128 MiB). User-installed overrides and removals
-never modify the signed system application files.
+never modify the signed system application files. The preinstalled user copy
+of VLC is the sole unsigned exception (see above), for both install and launch.
 `0x1114` removes a per-user application selected from the account's `/A`
 directory. It refuses to remove a running app and restores the system version
 from the launcher when a per-user override is removed.
