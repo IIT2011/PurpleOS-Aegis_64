@@ -70,7 +70,7 @@ pub struct SnapshotDesc {
     pub name_len: u8,
 }
 
-pub struct PurpleFsV2<'a> {
+pub struct PurpleFsV4<'a> {
     pub dev: &'a mut dyn BlockDevice,
     pub start_lba: u64,
     pub partition_sector_count: u64,
@@ -97,7 +97,7 @@ pub struct PurpleFsV2<'a> {
     pub(crate) snap_bitmaps: alloc::vec::Vec<[u8; PFS2_BLOCK_SIZE]>,
 }
 
-/// Read-only integrity report from `PurpleFsV2::check_integrity`.
+/// Read-only integrity report from `PurpleFsV4::check_integrity`.
 /// `first_error` is a static diagnostic string (empty iff ok).
 #[derive(Clone, Copy)]
 pub struct FsckReport {
@@ -382,7 +382,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-impl<'a> PurpleFsV2<'a> {
+impl<'a> PurpleFsV4<'a> {
     pub fn mount(
         dev: &'a mut dyn BlockDevice,
         start_lba: u64,
@@ -3440,7 +3440,7 @@ impl<'a> PurpleFsV2<'a> {
         let layout = self.validate_tree_inode(ino, None)?;
         // Re-walk with logical positions (validate collected phys only).
         fn walk(
-            fs: &mut PurpleFsV2,
+            fs: &mut PurpleFsV4,
             blk: u64,
             level: u32,
             base: u64,
@@ -3449,7 +3449,7 @@ impl<'a> PurpleFsV2<'a> {
             let mut page =
                 crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             fs.read_fs_block(blk, (&mut *page).try_into().unwrap())?;
-            let child_span = PurpleFsV2::tree_span(level);
+            let child_span = PurpleFsV4::tree_span(level);
             for idx in 0..PFS4_PTRS_PER_BLOCK {
                 let entry = u64::from_le_bytes(page[idx * 8..idx * 8 + 8].try_into().unwrap());
                 if entry == 0 {
@@ -7726,7 +7726,7 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
     sb[64..68].copy_from_slice(&(journal_blocks as u32).to_le_bytes());
     sb[68..72].copy_from_slice(&1u32.to_le_bytes());
     sb[92..96].copy_from_slice(&1u32.to_le_bytes());
-    PurpleFsV2::patch_sb_ext4(
+    PurpleFsV4::patch_sb_ext4(
         &mut sb,
         PFS4_FEATURE_SNAPSHOTS | PFS4_FEATURE_COMPRESSION | PFS4_FEATURE_TREE | PFS4_FEATURE_SEGMAP,
         total_blocks,
@@ -7758,7 +7758,7 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
         dev.write_block(l3j_blk, &l3j);
         dev.write_block(segj_blk, &segj);
     }
-    let jhdr = PurpleFsV2::encode_journal_header_v4(1, PFS2_JRNL_IDLE, &[], 0);
+    let jhdr = PurpleFsV4::encode_journal_header_v4(1, PFS2_JRNL_IDLE, &[], 0);
     dev.write_block(journal_start, &jhdr);
 }
 
@@ -7776,7 +7776,7 @@ struct BoundsSamples {
 /// Verify size, retained-data readback, EOF, sample bitmap fates, and full
 /// pointer/bitmap consistency for a file truncated to `keep` blocks (Phase 1b-A).
 fn verify_bounds(
-    fs: &mut PurpleFsV2,
+    fs: &mut PurpleFsV4,
     ino: u32,
     keep: usize,
     s: &BoundsSamples,
@@ -8046,7 +8046,7 @@ pub fn run_journal_fault_tests() -> bool {
     format_test_volume(&mut backing);
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8054,7 +8054,7 @@ pub fn run_journal_fault_tests() -> bool {
         fs.dev.write_blocks(0, 0, &[]); // no-op to keep borrow simple
         drop(fs);
         dev.fail_on_write = Some(2);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8066,7 +8066,7 @@ pub fn run_journal_fault_tests() -> bool {
     // Remount cleanly: uncommitted.txt must NOT exist and journal must recover to IDLE.
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8081,7 +8081,7 @@ pub fn run_journal_fault_tests() -> bool {
     {
         let mut dev = FaultRamDisk::new(&mut backing);
         dev.fail_on_write = Some(5);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8093,7 +8093,7 @@ pub fn run_journal_fault_tests() -> bool {
     // Remount must replay the committed transaction so committed.txt exists!
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8110,7 +8110,7 @@ pub fn run_journal_fault_tests() -> bool {
     }
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        if PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64).is_ok() {
+        if PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64).is_ok() {
             return false;
         }
     }
@@ -8120,7 +8120,7 @@ pub fn run_journal_fault_tests() -> bool {
     {
         let mut dev = FaultRamDisk::new(&mut backing);
         dev.fail_on_flush = Some(3);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8131,7 +8131,7 @@ pub fn run_journal_fault_tests() -> bool {
     }
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8187,7 +8187,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
 
         let mut dev = FaultRamDisk::new(&mut backing2);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total2_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total2_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8291,7 +8291,7 @@ pub fn run_journal_fault_tests() -> bool {
         let chunk = [0xC3u8; PFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing3);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8364,7 +8364,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing3);
             dev.fail_on_write = Some(3);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8375,7 +8375,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing3);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8394,7 +8394,7 @@ pub fn run_journal_fault_tests() -> bool {
             // before any journal write, leaving no file behind.
             drop(fs);
             dev.durable = false;
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8438,7 +8438,7 @@ pub fn run_journal_fault_tests() -> bool {
         let chunk = [0xD2u8; PFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing4);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total4_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total4_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8532,7 +8532,7 @@ pub fn run_journal_fault_tests() -> bool {
         // transaction was committed by the rejected truncate).
         {
             let mut dev = FaultRamDisk::new(&mut backing4);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total4_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total4_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8573,7 +8573,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut fail_lba: u64 = 0;
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8607,7 +8607,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
             dev.fail_read_lba = Some(fail_lba);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8631,7 +8631,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8675,7 +8675,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut initial_bitmap = [0u8; PFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8740,7 +8740,7 @@ pub fn run_journal_fault_tests() -> bool {
             }
             let mut seen = [0u8; PFS2_BLOCK_SIZE];
             for &b in data_ptrs.iter().chain([samples.stable, samples.root, samples.leaf0, samples.leaf1].iter()) {
-                if PurpleFsV2::mark_block(&mut seen, b as u64) {
+                if PurpleFsV4::mark_block(&mut seen, b as u64) {
                     return false;
                 }
             }
@@ -8750,7 +8750,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8772,7 +8772,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8797,7 +8797,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8927,7 +8927,7 @@ pub fn run_journal_fault_tests() -> bool {
         // Success: overwrite, partial overwrite, sparse extension, zero-len.
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9078,7 +9078,7 @@ pub fn run_journal_fault_tests() -> bool {
             // (new impl: 4 per-block txs; the pre-1b-B code used 1 tx total).
             let w0 = dev.write_ops;
             let f0 = dev.flush_ops;
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9104,7 +9104,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
             dev.fail_on_write = Some(4);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9123,7 +9123,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9163,7 +9163,7 @@ pub fn run_journal_fault_tests() -> bool {
             // #14 aborts its tx before any payload is staged.
             let mut dev = FaultRamDisk::new(&mut backing7);
             dev.fail_on_write = Some(14);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9182,7 +9182,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9233,7 +9233,7 @@ pub fn run_journal_fault_tests() -> bool {
         // must error and leave the old content intact.
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9251,7 +9251,7 @@ pub fn run_journal_fault_tests() -> bool {
             let b5 = u32::from_le_bytes(iblock[ino_off + 0x2C + 5 * 4..ino_off + 0x2C + 6 * 4].try_into().unwrap());
             drop(fs);
             dev.fail_read_lba = Some(b5 as u64 * 8);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9263,7 +9263,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9283,7 +9283,7 @@ pub fn run_journal_fault_tests() -> bool {
         // stay coherent, and a further append fails without changing size.
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9372,7 +9372,7 @@ pub fn run_journal_fault_tests() -> bool {
 
         let chunk = [0x66u8; PFS2_BLOCK_SIZE];
         let mut dev = FaultRamDisk::new(&mut backing8);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total8_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total8_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -9397,7 +9397,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             return false;
         }
-        let healthy = |fs: &mut PurpleFsV2| {
+        let healthy = |fs: &mut PurpleFsV4| {
             let rep = fs.check_integrity();
             rep.ok && rep.errors == 0 && rep.orphan_blocks == 0 && rep.checked_inodes >= 2
         };
@@ -9539,13 +9539,13 @@ pub fn run_journal_fault_tests() -> bool {
         let chunk = [0x77u8; PFS2_BLOCK_SIZE];
         let expect_mount_err = |backing: &mut [u8]| -> bool {
             let mut dev = FaultRamDisk::new(backing);
-            PurpleFsV2::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64).is_err()
+            PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64).is_err()
         };
         let mut orig_hdr = [0u8; PFS2_BLOCK_SIZE];
         let mut orig_sb = [0u8; PFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing9);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9560,7 +9560,7 @@ pub fn run_journal_fault_tests() -> bool {
         // (a) Duplicate COMMITTED targets.
         {
             let mut dev = FaultRamDisk::new(&mut backing9);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9573,7 +9573,7 @@ pub fn run_journal_fault_tests() -> bool {
             };
             payload.fill(0);
             let pcrc = crc32(&payload);
-            let hdr = PurpleFsV2::encode_journal_header(99, PFS2_JRNL_COMMITTED, &[20, 20], pcrc);
+            let hdr = PurpleFsV4::encode_journal_header(99, PFS2_JRNL_COMMITTED, &[20, 20], pcrc);
             backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
                 .copy_from_slice(&hdr);
             if !expect_mount_err(&mut backing9) {
@@ -9585,7 +9585,7 @@ pub fn run_journal_fault_tests() -> bool {
         crate::drivers::serial::println("PHASE1C12 dup-ok");
         // (b) Oversized COMMITTED entry count (8 > 7-slot journal).
         {
-            let hdr = PurpleFsV2::encode_journal_header(100, PFS2_JRNL_COMMITTED, &[20, 21, 22, 23, 24, 25, 26, 27], 0);
+            let hdr = PurpleFsV4::encode_journal_header(100, PFS2_JRNL_COMMITTED, &[20, 21, 22, 23, 24, 25, 26, 27], 0);
             backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
                 .copy_from_slice(&hdr);
             if !expect_mount_err(&mut backing9) {
@@ -9597,7 +9597,7 @@ pub fn run_journal_fault_tests() -> bool {
         crate::drivers::serial::println("PHASE1C12 count-ok");
         // (c) Payload CRC corruption (valid header CRC, wrong payload CRC).
         {
-            let hdr = PurpleFsV2::encode_journal_header(101, PFS2_JRNL_COMMITTED, &[20], 0xDEAD_BEEF);
+            let hdr = PurpleFsV4::encode_journal_header(101, PFS2_JRNL_COMMITTED, &[20], 0xDEAD_BEEF);
             backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
                 .copy_from_slice(&hdr);
             if !expect_mount_err(&mut backing9) {
@@ -9632,7 +9632,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing9);
             dev.fail_on_write = Some(10);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9645,7 +9645,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         for _ in 0..2 {
             let mut dev = FaultRamDisk::new(&mut backing9);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9694,7 +9694,7 @@ pub fn run_journal_fault_tests() -> bool {
         let chunk = [0x66u8; PFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9751,7 +9751,7 @@ pub fn run_journal_fault_tests() -> bool {
             small[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
                 .copy_from_slice(&crc.to_le_bytes());
             let mut dev = FaultRamDisk::new(&mut small);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, ((32 * PFS2_BLOCK_SIZE) / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, ((32 * PFS2_BLOCK_SIZE) / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9767,7 +9767,7 @@ pub fn run_journal_fault_tests() -> bool {
         // Recovery interrupted during replay, then completed cleanly.
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9781,7 +9781,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
             dev.fail_on_write = Some(10);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9797,7 +9797,7 @@ pub fn run_journal_fault_tests() -> bool {
             // failing op 4 must fail this mount but leave replayable state.
             let mut dev = FaultRamDisk::new(&mut backing10);
             dev.fail_on_write = Some(4);
-            let mounted = PurpleFsV2::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64);
+            let mounted = PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64);
             if mounted.is_ok() {
                 return false;
             }
@@ -9805,7 +9805,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9859,7 +9859,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut snap_id: u64 = 0;
         {
             let mut dev = FaultRamDisk::new(&mut backing11);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total11_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total11_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9931,7 +9931,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             // Remount (fresh mount reads ext active set): snapshot state.
             let mut dev = FaultRamDisk::new(&mut backing11);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total11_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total11_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9993,7 +9993,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing12[bm12 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing12);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total12_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total12_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10138,7 +10138,7 @@ pub fn run_journal_fault_tests() -> bool {
             reformat13(&mut backing13);
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10155,7 +10155,7 @@ pub fn run_journal_fault_tests() -> bool {
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
                 dev.fail_on_write = Some(k);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10164,7 +10164,7 @@ pub fn run_journal_fault_tests() -> bool {
             }
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10188,7 +10188,7 @@ pub fn run_journal_fault_tests() -> bool {
             reformat13(&mut backing13);
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10205,7 +10205,7 @@ pub fn run_journal_fault_tests() -> bool {
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
                 dev.fail_on_flush = Some(k);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10214,7 +10214,7 @@ pub fn run_journal_fault_tests() -> bool {
             }
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10240,7 +10240,7 @@ pub fn run_journal_fault_tests() -> bool {
             reformat13(&mut backing13);
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10260,7 +10260,7 @@ pub fn run_journal_fault_tests() -> bool {
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
                 dev.fail_on_write = Some(k);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10269,7 +10269,7 @@ pub fn run_journal_fault_tests() -> bool {
             }
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10333,7 +10333,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut snap17: u64 = 0;
         {
             let mut dev = FaultRamDisk::new(&mut backing14);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total14_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total14_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10366,7 +10366,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing14);
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total14_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total14_bytes / PFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10429,7 +10429,7 @@ pub fn run_journal_fault_tests() -> bool {
         let pb = [0xB2u8; PFS2_BLOCK_SIZE];
         let pd = [0xD4u8; PFS2_BLOCK_SIZE];
         let mut dev = FaultRamDisk::new(&mut backing15);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total15_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total15_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10467,7 +10467,7 @@ pub fn run_journal_fault_tests() -> bool {
         // (a) Cross-file sharing: a.direct[1] = b.direct[0]. Truncate and
         // compress of a.bin must both reject; b.bin stays intact.
         aib[aoff + 0x2C + 4..aoff + 0x2C + 8].copy_from_slice(&(b_first as u32).to_le_bytes());
-        PurpleFsV2::stamp_inode_crc(&mut aib, aoff);
+        PurpleFsV4::stamp_inode_crc(&mut aib, aoff);
         if fs.write_raw_block(ablk, &aib).is_err() {
             return false;
         }
@@ -10488,7 +10488,7 @@ pub fn run_journal_fault_tests() -> bool {
         aib = a_saved;
         let a_d1 = (u32::from_le_bytes(aib[aoff + 0x2C + 4..aoff + 0x2C + 8].try_into().unwrap()) as u64);
         aib[aoff + 0x2C + 8..aoff + 0x2C + 12].copy_from_slice(&(a_d1 as u32).to_le_bytes());
-        PurpleFsV2::stamp_inode_crc(&mut aib, aoff);
+        PurpleFsV4::stamp_inode_crc(&mut aib, aoff);
         if fs.write_raw_block(ablk, &aib).is_err() || fs.truncate_file("a.bin", 0).is_ok() {
             return false;
         }
@@ -10508,7 +10508,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         let a_saved2 = aib;
         aib[aoff + 0x5C..aoff + 0x60].copy_from_slice(&504u32.to_le_bytes());
-        PurpleFsV2::stamp_inode_crc(&mut aib, aoff);
+        PurpleFsV4::stamp_inode_crc(&mut aib, aoff);
         crate::drivers::serial::println("PHASE1C18c corrupt-written");
         if fs.write_raw_block(ablk, &aib).is_err()
             || fs.truncate_file("a.bin", 0).is_ok()
@@ -10552,7 +10552,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing16[bm16 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing16);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total16_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total16_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10706,7 +10706,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing17[bm17 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing17);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, (total17_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total17_bytes / PFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10806,7 +10806,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut dev = SparseRamDisk::new(sectors21);
         format_sparse_v4(&mut dev, total21);
         {
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors21) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors21) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10867,12 +10867,12 @@ pub fn run_journal_fault_tests() -> bool {
         let crc = crc32(&sb[e4..e4 + 120]);
         sb[e4 + 120..e4 + 124].copy_from_slice(&crc.to_le_bytes());
         dev.write_block(0, &sb);
-        if PurpleFsV2::mount(&mut dev, 0, sectors21 + 4096 * 8).is_ok() {
+        if PurpleFsV4::mount(&mut dev, 0, sectors21 + 4096 * 8).is_ok() {
             return false;
         }
         crate::drivers::serial::println("PHASE1C21 beyond-rejected");
         dev.write_block(0, &good_sb);
-        if PurpleFsV2::mount(&mut dev, 0, sectors21).is_err() {
+        if PurpleFsV4::mount(&mut dev, 0, sectors21).is_err() {
             return false;
         }
     }
@@ -10886,7 +10886,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors22 = total22 * 8;
         let mut dev = SparseRamDisk::new(sectors22);
         format_sparse_v4(&mut dev, total22);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors22) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors22) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10895,7 +10895,7 @@ pub fn run_journal_fault_tests() -> bool {
         let pb = [0xB2u8; PFS2_BLOCK_SIZE];
         let pc = [0xC3u8; PFS2_BLOCK_SIZE];
         let pd = [0xD4u8; PFS2_BLOCK_SIZE];
-        let blk_ref = |fs: &mut PurpleFsV2, ino: u32, logical: u64, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
+        let blk_ref = |fs: &mut PurpleFsV4, ino: u32, logical: u64, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
             let mut blk = [0u8; PFS2_BLOCK_SIZE];
             fs.read_file_at(ino, (logical * PFS2_BLOCK_SIZE as u64) as usize, &mut blk) == PFS2_BLOCK_SIZE
                 && &blk[..] == &expect[..]
@@ -10988,7 +10988,7 @@ pub fn run_journal_fault_tests() -> bool {
         let pz = [0x5Au8; PFS2_BLOCK_SIZE];
         let mut snap23: u64 = 0;
         {
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors23) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors23) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -11049,7 +11049,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             // Remount: snapshot still listed and restorable identically.
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors23) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors23) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -11093,7 +11093,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut saved_ib = [0u8; PFS2_BLOCK_SIZE];
         let mut saved_sb = [0u8; PFS2_BLOCK_SIZE];
         {
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors24) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors24) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -11113,7 +11113,7 @@ pub fn run_journal_fault_tests() -> bool {
             // Bogus tree root -> journal_start: checker must fail and
             // truncate must refuse without freeing anything.
             saved_ib[aoff + 0x70..aoff + 0x78].copy_from_slice(&fs.journal_start.to_le_bytes());
-            PurpleFsV2::stamp_inode_crc(&mut saved_ib, aoff);
+            PurpleFsV4::stamp_inode_crc(&mut saved_ib, aoff);
             if fs.write_raw_block(ablk, &saved_ib).is_err() {
                 return false;
             }
@@ -11125,11 +11125,11 @@ pub fn run_journal_fault_tests() -> bool {
         let mut sb = saved_sb;
         sb[PFS4_EXT_OFFSET] ^= 0xFF;
         dev.write_block(0, &sb);
-        if PurpleFsV2::mount(&mut dev, 0, sectors24).is_ok() {
+        if PurpleFsV4::mount(&mut dev, 0, sectors24).is_ok() {
             return false;
         }
         dev.write_block(0, &saved_sb);
-        if PurpleFsV2::mount(&mut dev, 0, sectors24).is_err() {
+        if PurpleFsV4::mount(&mut dev, 0, sectors24).is_err() {
             return false;
         }
     }
@@ -11144,7 +11144,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors25 = total25 * 8;
         let mut dev = SparseRamDisk::new(sectors25);
         format_sparse_v4(&mut dev, total25);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors25) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors25) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11186,7 +11186,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         crate::drivers::serial::println("PHASE1C25 checked2");
         drop(fs);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors25) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors25) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11215,7 +11215,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors26 = total26 * 8;
         let mut dev = SparseRamDisk::new(sectors26);
         format_sparse_v4(&mut dev, total26);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors26) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors26) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11239,7 +11239,7 @@ pub fn run_journal_fault_tests() -> bool {
             Err(_) => return false,
         };
         let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
-        PurpleFsV2::txn_append_entries(&txn, &mut entries);
+        PurpleFsV4::txn_append_entries(&txn, &mut entries);
         entries.push((0, &sb));
         if fs.commit_metadata_tx(&entries).is_err() {
             return false;
@@ -11247,7 +11247,7 @@ pub fn run_journal_fault_tests() -> bool {
         drop(txn);
         drop(fs);
         // After remount the container is still not allocatable.
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors26) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors26) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11277,7 +11277,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors27 = total27 * 8;
         let mut dev = SparseRamDisk::new(sectors27);
         format_sparse_v4(&mut dev, total27);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors27) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors27) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11323,7 +11323,7 @@ pub fn run_journal_fault_tests() -> bool {
         format_sparse_v4(&mut dev, total28);
         let pa = [0xA1u8; PFS2_BLOCK_SIZE];
         let (snap28a, snap28b) = {
-            let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors28) {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors28) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -11367,7 +11367,7 @@ pub fn run_journal_fault_tests() -> bool {
         };
         let _ = (snap28a, snap28b);
         crate::drivers::serial::println("PHASE1C28 tampered");
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors28) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors28) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11388,7 +11388,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors29 = total29 * 8;
         let mut dev = SparseRamDisk::new(sectors29);
         format_sparse_v4(&mut dev, total29);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors29) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors29) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11461,7 +11461,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors30 = total30 * 8;
         let mut dev = SparseRamDisk::new(sectors30);
         format_sparse_v4(&mut dev, total30);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors30) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors30) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11512,7 +11512,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors31 = total31 * 8;
         let mut dev = SparseRamDisk::new(sectors31);
         format_sparse_v4(&mut dev, total31);
-        let mut fs = match PurpleFsV2::mount(&mut dev, 0, sectors31) {
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors31) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11584,7 +11584,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         drop(fs);
-        match PurpleFsV2::mount(&mut dev, 0, sectors31) {
+        match PurpleFsV4::mount(&mut dev, 0, sectors31) {
             Ok(mut fs2) => {
                 if fs2.check_integrity().ok {
                     return false;

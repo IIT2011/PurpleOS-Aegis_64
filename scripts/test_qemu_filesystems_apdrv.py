@@ -74,7 +74,7 @@ def run_test():
             ("PurpleDetect Peripherals", "PurpleDetect: Hardware inventory completed: 23 discovered peripherals registered"),
             ("APDRV Filesystems Load", "APDRV: Module 'filesystems' successfully loaded and verified with W^X enforcement"),
             ("LSMOD Filesystems Running", "filesystems                     RUNNING"),
-            ("PurpleDetect PurpleFS Entry", "purplefs_v2   FILESYSTEM"),
+            ("PurpleDetect PurpleFS Entry", "purplefs_v4   FILESYSTEM"),
             ("PurpleDetect FAT32 Entry", "fat32         FILESYSTEM"),
             ("PurpleDetect Ext4 Entry", "ext4          FILESYSTEM"),
             ("PurpleDetect ISO9660 Entry", "iso9660       FILESYSTEM"),
@@ -82,7 +82,7 @@ def run_test():
             ("Filesystem Drivers Command", "=== Purple OS Registered Filesystem Drivers (filesystems.apdrv) ==="),
             ("FAT32 in Table", "fat32"),
             ("Ext4 in Table", "ext4"),
-            ("PurpleFS in Table", "purplefs_v2"),
+            ("PurpleFS in Table", "purplefs_v4"),
             ("Dynamic Insmod FAT32", "APDRV: Module 'fat32' v1.0.0 loaded successfully"),
         ]
 
