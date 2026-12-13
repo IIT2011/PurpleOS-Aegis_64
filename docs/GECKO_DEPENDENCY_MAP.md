@@ -2,7 +2,7 @@
 
 **Upstream Reference:** `https://github.com/mozilla-firefox/firefox` (`c2d0c09e15789c8202dbc5fff072a3a579022264`), vendored locally under the git-ignored `To be Ported Natively/firefox/` tree.
 
-> **Native alternative:** `Apps Sources/firefox/` is a from-scratch Pure-Rust browser that links the ready Rust crates below (`encoding_rs`, `app_units`, `cssparser`, `selectors`, `url`, `webrender_api`, `xml-rs`, `base64`, `sha2`, `flate2`, `unicode-bidi`) and ships its own HTML/CSS/JS/Necko/TLS layers. The matrix tracks upstream Firefox/Gecko compilation, not that application.
+> **Native alternative (purged 2026-12-13):** the former `Apps Sources/firefox/` Pure-Rust browser was deleted; the Gecko port is canonical in the applications repository (`applications/firefox/`). It was a from-scratch Pure-Rust browser that links the ready Rust crates below (`encoding_rs`, `app_units`, `cssparser`, `selectors`, `url`, `webrender_api`, `xml-rs`, `base64`, `sha2`, `flate2`, `unicode-bidi`) and ships its own HTML/CSS/JS/Necko/TLS layers. The matrix tracks upstream Firefox/Gecko compilation, not that application.
 
 ## 1. Subsystem Dependency & Readiness Matrix
 

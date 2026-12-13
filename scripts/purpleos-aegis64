@@ -143,19 +143,23 @@ def main():
         der = subprocess.check_output(["openssl", "pkey", "-in", str(pem_path), "-pubout", "-outform", "DER"])
         return der[-32:].hex()
 
+    # Application sources live in the dedicated applications repository
+    # (sibling checkout by default; override with PURPLE_APPS_DIR).
+    apps_root = Path(os.environ.get(
+        "PURPLE_APPS_DIR", ROOT.parent / "Aegis_Purple-Applications" / "applications"))
     app_specs = [
-        ("Terminal", "terminal.apapplication", "terminal", ["terminal_publisher.pem"], "6 2"),
-        ("Purple Files", "purple.files.apapplication", "purple.files", ["purple_files_publisher.pem"], "6 2"),
+        ("purple-terminal", "terminal.apapplication", "terminal", ["terminal_publisher.pem"], "6 2"),
+        ("purple-files", "purple.files.apapplication", "purple.files", ["purple_files_publisher.pem"], "6 2"),
         ("purple-settings", "purple.settings.apapplication", "purple.settings", ["purple_settings_publisher.pem"], "6 2"),
         ("purple-monitor", "purple.monitor.apapplication", "purple.monitor", ["purple_monitor_publisher.pem"], "2 2"),
-        ("VLC", "vlc.apapplication", "vlc", ["vlc_publisher.pem"], "2 2"),
+        ("vlc", "vlc.apapplication", "vlc", ["vlc_publisher.pem"], "2 2"),
         ("firefox", "purple.gecko.apapplication", "purple.gecko", ["gecko_publisher.pem", "purple_settings_publisher.pem"], "2 2"),
     ]
 
     try:
         policy_lines = ["APTRUST1"]
         for dir_name, bundle_name, app_id, key_names, caps in app_specs:
-            app_source = ROOT / "Apps Sources" / dir_name
+            app_source = apps_root / dir_name
             build_sh = app_source / "build.sh"
             if not build_sh.is_file():
                 continue

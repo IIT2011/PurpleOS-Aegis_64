@@ -1,7 +1,9 @@
 # Firefox / Gecko Native Port Architecture for Purple OS
 
 ## Current Acceptance Stage
-**Stage 5 of 19 — A native Pure-Rust Firefox application (`Apps Sources/firefox/`, `package = "firefox"`, `v0.2.0`) is implemented, compiled on `x86_64-aegis64`, and packaged as `purple.gecko.apapplication`; the `#![no_std]` C-ABI platform shim (`libpurple_gecko_shim.a` + `include/purple_gecko_widget.h`) is built and unit-tested (`4/4`).**  
+**Stage 5 of 19 — A native Pure-Rust Firefox application (`Apps Sources/firefox/`, `package = "firefox"`, `v0.2.0`) is implemented, compiled on `x86_64-aegis64`, and packaged as `purple.gecko.apapplication`; the `#![no_std]` C-ABI platform shim (`libpurple_gecko_shim.a` + `include/purple_gecko_widget.h`) is built and unit-tested (`4/4`).**
+
+> **Superseded (2026-12-13):** the Pure-Rust fallback described below was purged by user decision; the Gecko port (incl. the shim, now at `applications/firefox/sdk/purple_gecko_shim/`) is canonical in the applications repository. This document is retained as historical record; see `docs/APP_REPOSITORY_SEPARATION.md`.  
 This is **not** an official Mozilla Firefox/Gecko build. Full upstream `mozilla-firefox/firefox` (revision `c2d0c09e15789c8202dbc5fff072a3a579022264`) still requires `nasm`, `cbindgen`, Node.js, an `x86_64-aegis64` C++20/libc/libcxx sysroot, and the OS process prerequisites listed below.
 
 ## Native Browser Application (`Apps Sources/firefox/`)
