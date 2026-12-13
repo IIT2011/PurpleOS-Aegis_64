@@ -2989,7 +2989,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     // Test 21: PurpleFS v2 Journal Durability & Power-Failure Injection
     total += 1;
     serial::print("[NATIVE TEST 21/22] PurpleFS Journal Fault-Injection & Recovery... ");
-    if crate::fs::purplefs_v2::run_journal_fault_tests() {
+    if crate::fs::purplefs_v4::run_journal_fault_tests() {
         serial::println("[PASSED]");
         passed += 1;
     } else {

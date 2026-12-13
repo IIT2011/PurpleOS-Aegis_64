@@ -1,7 +1,7 @@
 use crate::drivers::storage::ata_pio::{
     AtaDevice, ATA_PRIMARY_CTRL, ATA_PRIMARY_IO, ATA_SECONDARY_CTRL, ATA_SECONDARY_IO,
 };
-use crate::fs::purplefs_v2::PurpleFsV2;
+use crate::fs::purplefs_v4::PurpleFsV4;
 use crate::sync::Spinlock;
 
 static mut ATA_DEVICES: [AtaDevice; 4] = [
@@ -92,7 +92,7 @@ pub fn init() {
                         Some(length) => length,
                         None => return None,
                     };
-                    if let Ok(fs) = PurpleFsV2::mount(dev, part.start_lba, partition_sectors) {
+                    if let Ok(fs) = PurpleFsV4::mount(dev, part.start_lba, partition_sectors) {
                         return Some((
                             fs.volume_label,
                             fs.total_blocks,
@@ -160,7 +160,7 @@ pub fn set_read_write(rw: bool) {
 
 pub fn with_fs<F, R>(f: F) -> Option<R>
 where
-    F: FnOnce(&mut PurpleFsV2) -> R,
+    F: FnOnce(&mut PurpleFsV4) -> R,
 {
     let st = STORAGE.lock();
     if !st.fs_mounted {
@@ -172,7 +172,7 @@ where
     let rw = st.read_write;
 
     let res = crate::drivers::block_dev::with_dev(dev_idx, |dev| {
-        if let Ok(mut fs) = PurpleFsV2::mount(dev, start_lba, partition_sector_count) {
+        if let Ok(mut fs) = PurpleFsV4::mount(dev, start_lba, partition_sector_count) {
             fs.read_only = !rw;
             Some(f(&mut fs))
         } else {
@@ -188,7 +188,7 @@ where
 /// normal read-only mount policy for other callers.
 pub fn with_fs_writable<F, R>(f: F) -> Option<R>
 where
-    F: FnOnce(&mut PurpleFsV2) -> R,
+    F: FnOnce(&mut PurpleFsV4) -> R,
 {
     let st = STORAGE.lock();
     if !st.fs_mounted {
@@ -199,7 +199,7 @@ where
     let partition_sector_count = st.partition_sector_count;
 
     let res = crate::drivers::block_dev::with_dev(dev_idx, |dev| {
-        if let Ok(mut fs) = PurpleFsV2::mount(dev, start_lba, partition_sector_count) {
+        if let Ok(mut fs) = PurpleFsV4::mount(dev, start_lba, partition_sector_count) {
             fs.read_only = false;
             Some(f(&mut fs))
         } else {

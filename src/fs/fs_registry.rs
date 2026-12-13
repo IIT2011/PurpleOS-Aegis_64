@@ -18,7 +18,7 @@ use crate::fs::iso9660::Iso9660Driver;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FsDriverId {
-    PurpleFsV2,
+    PurpleFsV4,
     Fat12,
     Fat16,
     Fat32,
@@ -45,8 +45,8 @@ pub struct FsDriverEntry {
 
 pub const FS_DRIVERS: &[FsDriverEntry] = &[
     FsDriverEntry {
-        id: FsDriverId::PurpleFsV2,
-        name: "purplefs_v2",
+        id: FsDriverId::PurpleFsV4,
+        name: "purplefs_v4",
         category: "NATIVE",
         vendor: "Purple OS",
         description: "PurpleFS v2/v3/v4 unified journaled filesystem driver",
@@ -202,7 +202,7 @@ pub fn probe_filesystem(dev: &mut dyn BlockDevice, start_lba: u64) -> Option<&'s
         if &sb[0..8] == b"PURPLEFS" {
             let ver = u32::from_le_bytes([sb[16], sb[17], sb[18], sb[19]]);
             if ver == 2 || ver == 3 || ver == 4 {
-                return Some("purplefs_v2");
+                return Some("purplefs_v4");
             }
             return Some("purplefs");
         }

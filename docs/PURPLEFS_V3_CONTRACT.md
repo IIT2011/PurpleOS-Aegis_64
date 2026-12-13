@@ -1,7 +1,7 @@
 # PurpleFS v3 — Implemented Contract
 
 Describes only behavior implemented and tested in the current tree
-(`src/fs/purplefs_v2.rs`, UEFI loader in `boot/uefi/system_disk.rs`, builder
+(`src/fs/purplefs_v4.rs`, UEFI loader in `boot/uefi/system_disk.rs`, builder
 `build/mkpfs2_disk`). Hardware power-loss behavior is **not** claimed:
 evidence is RAM-disk fault injection + QEMU emulator flush semantics.
 This document supersedes the Phase 1a/1b v2 contract; all v2 guarantees
