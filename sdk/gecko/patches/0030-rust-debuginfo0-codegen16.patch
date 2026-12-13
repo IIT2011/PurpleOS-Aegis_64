@@ -1,0 +1,31 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] rust: debuginfo=0 codegen-units=16 (host RAM)
+
+Upstream release defaults (debuginfo=2, codegen-units=1) make
+single crates peak above the 11 GiB RAM of the Termux build
+host (firefox-on-glean rustc SIGKILLed). Emit no debuginfo and
+split codegen into 16 units to cut per-rustc peak memory;
+slower optimization is acceptable for the port.
+
+--- a/build/moz.configure/rust.configure
++++ b/build/moz.configure/rust.configure
+@@ -759,7 +759,9 @@
+     if debug_assertions is not None:
+         opts.append("debug-assertions=%s" % ("yes" if debug_assertions else "no"))
+     if debug_info is not None:
+-        opts.append("debuginfo=%s" % debug_info)
++        # Aegis64 port: hosts are RAM-constrained (11 GiB); debuginfo=2
++        # makes single crates (firefox-on-glean) exceed host memory.
++        opts.append("debuginfo=0")
+         opts.append("strip=none")
+         if target.kernel == "Darwin":
+             opts.append("split-debuginfo=unpacked")
+@@ -1222,7 +1224,7 @@
+ # If this is a release build we want rustc to generate one codegen unit per
+ # crate. This results in better optimization and less code duplication at the
+ # cost of longer compile times.
+-set_config("MOZ_RUSTFLAGS_CODEGEN", ["-C", "codegen-units=1"], when=~developer_options)
++set_config("MOZ_RUSTFLAGS_CODEGEN", ["-C", "codegen-units=16"], when=~developer_options)
+ 
+ # The rust wasi target defaults to statically link the wasi crt, but when we
+ # build static libraries from rust and link them with C/C++ code, we also link

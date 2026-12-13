@@ -1,0 +1,26 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] rust.mk: pass LIBCLANG_PATH/CLANG_PATH, drop MAKEFLAGS
+
+Configure detects the libclang for bindgen (MOZ_LIBCLANG_PATH), but
+nothing forwards it to cargo build scripts, which then fall back
+to clang-sys default search (on Termux: bionic libclang that
+cannot dlopen into glibc host tools, plus mismatched headers).
+Pass LIBCLANG_PATH and CLANG_PATH (preferring a system
+/usr/bin/clang when present) via the recipe environment.
+
+Also clear MAKEFLAGS for cargo: the fifo jobserver deadlocks
+under proot (webrender build script blocked ~1h reading its
+jobserver fifo token pipe). Cargo already runs with
+CARGO_BUILD_JOBS=1 on the RAM-constrained host.
+
+--- a/config/makefiles/rust.mk
++++ b/config/makefiles/rust.mk
+@@ -13,7 +13,7 @@
+ # The + prefix preserves jobserver file descriptors. Omit it for `make -n`.
+ # Pass --single-job when Make is limited to one job.
+ define RUN_CARGO_ACTION
+-$(if $(findstring n,$(firstword -$(MAKEFLAGS))),,+)$(PYTHON3) -m mozbuild.action.run_cargo --spec $(1) $(if $(filter --jobserver% -j,$(MAKEFLAGS)),,--single-job) $(2)
++$(if $(findstring n,$(firstword -$(MAKEFLAGS))),,+)MAKEFLAGS= $(if $(MOZ_LIBCLANG_PATH),LIBCLANG_PATH=$(MOZ_LIBCLANG_PATH) )$(if $(wildcard /usr/bin/clang),CLANG_PATH=/usr/bin/clang ,$(if $(MOZ_CLANG_PATH),CLANG_PATH=$(MOZ_CLANG_PATH) ))$(PYTHON3) -m mozbuild.action.run_cargo --spec $(1) $(if $(filter --jobserver% -j,$(MAKEFLAGS)),,--single-job) $(2)
+ endef
+ 
+ # Rust build edges forward timing and keep-going signals. Test edges do not.

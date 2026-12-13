@@ -6,12 +6,18 @@ foreign_target=0
 prev=""
 for arg in "$@"; do
     case "$arg" in
-        --target=*aegis64*) prev=""; continue ;;
-        --target=*) foreign_target=1 ;;
+        --target=*aegis64*|--target=x86_64-*-linux-musl*|--target=x86_64-*-linux-gnu*|-target=*aegis64*|-target=x86_64-*-linux-musl*|-target=x86_64-*-linux-gnu*)
+            # Our own target triples (cc-rs/mozbuild translate the
+            # linux/musl aegis64 spec to x86_64-*-linux-musl): drop
+            # and rewrite as x86_64-unknown-linux-gnu + sysroot below.
+            prev=""; continue ;;
+        --target=*|-target=*) foreign_target=1 ;;
     esac
-    if [ "$prev" = "--target" ]; then
+    if [ "$prev" = "--target" ] || [ "$prev" = "-target" ]; then
         case "$arg" in
-            *aegis64*) foreign_target=0 ;;
+            *aegis64*|x86_64-*-linux-musl*|x86_64-*-linux-gnu*)
+                args=("${args[@]:0:${#args[@]}-1}")
+                prev=""; continue ;;
             *) foreign_target=1 ;;
         esac
     fi

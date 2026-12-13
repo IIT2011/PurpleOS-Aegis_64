@@ -17,6 +17,24 @@ fi
 mozconfig="$gecko/mozconfig.aegis64"
 sed "s|@ROOT@|$root|g" "$root/sdk/gecko/mozconfig.aegis64.in" >"$mozconfig"
 
+# Termux/proot hosts: clang resolves to Termux's Android/bionic
+# clang, but rustc's host std is linux-gnu/glibc — host links
+# through bionic clang produce binaries bionic's loader rejects
+# (PT_TLS alignment 8 < 64) or that need bionic sonames. The glibc
+# cc/c++ in the same rootfs link consistent host binaries. Append
+# to the generated mozconfig (mach only honors top-level mozconfig
+# exports for HOST_CC; shell conditionals there are ignored).
+case "$(cc -dumpmachine 2>/dev/null)" in
+    *aarch64*linux-gnu*)
+        printf 'export HOST_CC=cc\nexport HOST_CXX=c++\nexport LIBCLANG_PATH=/usr/lib\nac_add_options --with-libclang-path=/usr/lib\n' >>"$mozconfig"
+        export HOST_CC="${HOST_CC:-cc}"
+        export HOST_CXX="${HOST_CXX:-c++}"
+        # glibc libclang for bindgen build scripts (Termux's bionic
+        # libclang.so cannot dlopen into glibc-linked host binaries).
+        export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib}"
+        ;;
+esac
+
 export MOZCONFIG="$mozconfig"
 export RUST_TARGET_PATH="$root/sdk/gecko/target"
 export AEGIS64_SYSROOT="${AEGIS64_SYSROOT:-$root/sdk/aegis64-sysroot/sysroot}"

@@ -119,6 +119,132 @@ Configure-only: `sdk/gecko/probe-configure.sh` (after mozconfig edits,
 6. **Native Purple widget** (later): replace HeadlessWidget top-levels
    with Purple surface widget + input into `nsAppShell` poll set.
 
+## Post-freeze commit — 2026-12-13 (user request)
+
+All working-tree changes through the PurpleFS v4 freeze were
+committed and pushed at user request (limits lifted): PurpleFS
+v2-hardening/v3/v4 (contract: `docs/PURPLEFS_V3_CONTRACT.md`,
+freeze verdict FROZEN — APPROVED, QEMU 24/25 on v3+v4 images,
+cases #1–#31), VLC user-apps move, Gecko patches 0027–0031 +
+pure-Rust fallback purge, storage flush-durability gating, and
+256 KiB boot/task stacks. Gecko build remains stopped at the
+FT2 wall per below; resume only when asked.
+
+## Frozen state — 2026-12-13 (user stop; READ FIRST)
+
+**Build is STOPPED by user request. Do not relaunch unless asked.**
+State of the Gecko port at freeze time:
+
+- **Verified complete:** configure, backend gen, bindgen, full cargo
+  (`Finished release profile in 23m45s`, `libgkrust.a`), C++ through
+  all of `dom/` + `gfx/cairo|layers|wr/swgl|webrender`. Zero errors
+  until the FT2 wall.
+- **Wall hit:** `gfx/thebes/gfxFT2FontList.o` — 20 errors
+  (`no member named 'faceName'` etc. on IPDL `SystemFontListEntry`).
+  Fix **patch 0031 applied in-tree** (Android-shape entry for
+  `MOZ_WIDGET_AEGIS64`) but **FT2 recompile NOT verified** — runs
+  27/28 died at reboots during backend regen before reaching it.
+- **Objdir retained** on this Termux host
+  (`gecko-src/firefox/obj-x86_64-pc-aegis64/`, ~2.1 GiB+, incremental).
+  Resume (only when user asks):
+  `setsid nohup env CARGO_BUILD_JOBS=1 timeout 28800 sdk/gecko/build.sh -j2 > "$PWD/gecko-build-bg.log" 2>&1 < /dev/null &`
+  then poll the newest `build_log_*.log` for `gfxFT2FontList.o` result,
+  then `widget/aegis64`, libxul link, firefox link.
+- **Fallback purged 2026-12-13 by user decision:** `Apps Sources/firefox/`
+  AND `Apps Source/firefox/` (identical copies, ~541 MiB each) deleted
+  from working tree. Committed/pushed 2026-12-13 at user request. There is
+  no fallback binary anymore; Gecko is the only track.
+- **Uncommitted session changes:** new patches `0027`–`0031`,
+  `sdk/gecko/{build.sh,probe-configure.sh,mozconfig.aegis64.in}`,
+  toolchain wrappers (musl-target handling), docs
+  (`PATCHES.md`, `BUILD_STATUS.md`, `GECKO_PORT_PLAN.md`, this file),
+  fallback deletions above. Host-side (not in repo): pacman
+  `llvm/clang-libs/clang` in proot rootfs; Termux-prefix `libgcc_s.a`
+  shim archive. Server reboots frequently kill detached builds and
+  poll calls; objdir survives; relaunch resumes.
+
+## Termux host addendum (2026-12-12, later session)
+
+This session runs on the **Termux/aarch64 proot** host (Debian
+aarch64 glibc rootfs, 5 cores), NOT the Arch host above. The Arch
+11 GiB objdir is not here and cannot be continued cross-host; this
+host's objdir (486 MiB, aarch64 host tools) was continued instead:
+re-apply patches (`build.sh` does), rm `config.cache`/`config.status`/
+`.rustc_info.json`, relaunch. Cross-compilation to `x86_64-aegis64`
+works from aarch64 exactly as from x86_64.
+
+Termux-host build walls found and fixed (all in-tree now):
+1. **`-lgcc_s` missing** — Termux ships no `libgcc_s`. Fix applied
+   *outside* the repo: `/data/data/com.termux/files/usr/lib/libgcc_s.a`
+   is now a real archive = copy of prefix `libunwind.a` + `bcmp`,
+   `__errno_location`, `__xpg_strerror_r` shims (glibc symbols rustup
+   linux-gnu std needs; bionic lacks them). Only matters while
+   Termux clang is the host linker.
+2. **Host Rust binaries abort at exec** — with Termux (bionic)
+   clang as host linker, binaries get `/system/bin/linker64`
+   interp (rejects PT_TLS align 8 from rustup std objects) or,
+   after patch 0027's lenient-loader interp, fail on bionic
+   sonames (`libc.so` vs Debian's ld script). Root cause: two
+   toolchains coexist (`/usr/sbin/cc` = glibc gcc; Termux clang =
+   bionic). Plain cargo works because it uses glibc `cc`.
+3. **Fix in tree**: `build.sh`/`probe-configure.sh` append
+   `export HOST_CC=cc` + `export HOST_CXX=c++` to the *generated*
+   mozconfig when `cc -dumpmachine` is `*aarch64*linux-gnu*`
+   (mach honors only top-level mozconfig exports for HOST_CC;
+   `case` blocks in mozconfig are ignored, and env HOST_CC is
+   scrubbed). Arch x86_64 unaffected (still clang). Patch 0027
+   (cargo-host-linker lenient loader) is now mostly redundant but
+   harmless; keep.
+4. **Stale-artifact trap**: cargo does not fingerprint linker
+   changes — after fixing the host linker, delete stale
+   `release/build/*/out/build_script_build` files with
+   `[libc.so]` NEEDED + their `.fingerprint` dirs, else cargo
+   re-runs the old binary forever.
+
+With those, run 10 (2026-12-12) got past `rust.mk`:
+`compiler_builtins` build script executes, cargo compiling
+(`proc-macro2`, `thiserror`, …). Remaining expected walls in
+order: thebes FT2 (0022–0026, still unverified), `widget/aegis64`
+compile, libxul undefined symbols, high-base firefox exe link.
+Full `mach build` on this host = hours (5 cores, proot).
+
+5. **bindgen libclang** — with glibc `cc` as host compiler, cargo
+   build scripts (bindgen) dlopen libclang at runtime and found
+   Termux's *bionic* `libclang.so` (fails: `libdl.so` bionic soname
+   missing). The proot rootfs is **Arch Linux ARM**: installed
+   `pacman -S llvm clang-libs clang` (glibc libclang 23.1.7 +
+   clang 23). `build.sh`/`probe-configure.sh` also append
+   `--with-libclang-path=/usr/lib`, and patch **0029** makes
+   `rust.mk` pass `LIBCLANG_PATH=$(MOZ_LIBCLANG_PATH)` +
+   `CLANG_PATH` (preferring `/usr/bin/clang`) into the cargo recipe
+   env — mozconfig/mach env otherwise never reaches cargo build
+   scripts. (`--with-clang-path` is rejected when the target
+   compiler is clang; don't use it.) Verified: `gecko-profiler`
+   bindgen build script compiles clean in run 17.
+6. **mach resource-monitor crash** — patch **0028**: proot denies
+   `/sys/block` + `/proc/net/dev`, so mozsystemmonitor's psutil
+   probes fail and it early-returns uninitialized. Patch hoists
+   defaults, widens helper fallbacks. (Jobs killed with SIGTERM
+   to the `setsid` process group; cargo does not fingerprint
+   linker/env changes — delete stale `build_script_build` +
+   `.fingerprint` dirs after toolchain-env fixes.)
+
+Run 17 state: past configure/backend/bindgen; cargo + C++ compiling
+through the tree (objdir growing; no errors yet). Next walls:
+thebes FT2 (0022–0026 unverified), `widget/aegis64`, libxul link,
+high-base firefox link. Poll:
+`L=$(ls -t gecko-src/firefox/obj-x86_64-pc-aegis64/.mozbuild/logs/build/build_log_*.log | head -1); grep -n ' E ' $L | grep -v TPW | tail`.
+
+7. **RAM (aggressive)** — host has 11 GiB; `firefox-on-glean` rustc
+   peaked 6.3 GB+ at upstream `debuginfo=2 codegen-units=1` and was
+   SIGKILLed. Patch **0030** sets `debuginfo=0` +
+   `codegen-units=16` (rust-only substs; C++ untouched). Build with
+   `CARGO_BUILD_JOBS=1 … build.sh -j2`. `swapon` unavailable under
+   proot (Function not implemented). Server reboots kill detached
+   builds — relaunch incrementally; a reboot mid-backend-gen can
+   leave `post-build step … [Errno 38]` errors that the next
+   backend regen repairs.
+
 ## Key files
 
 | Area | Files |

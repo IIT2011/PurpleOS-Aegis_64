@@ -1,0 +1,26 @@
+From: PurpleOS Aegis64 port
+Subject: [PATCH] ipdl: use Android SystemFontListEntry shape on aegis64
+
+gfxFT2FontList (enabled for aegis64 by 0022-0026) constructs and
+reads the 8-field SystemFontListEntry (faceName/filepath/index/
+ranges/visibility). The generated PContent.h selected the
+2-field Linux pattern variant because the guard is
+#if defined(ANDROID). Aegis64's FreeType platform is modeled
+on Android's, so select the same variant. Single-process
+build: the entry never crosses a process boundary.
+
+--- a/dom/ipc/PContent.ipdl
++++ b/dom/ipc/PContent.ipdl
+@@ -208,9 +208,10 @@
+ // SetXPCOMProcessAttributes passes an array of font data to the child,
+ // but each platform needs different details so we have platform-specific
+ // versions of the SystemFontListEntry type:
+-#if defined(ANDROID)
++#if defined(ANDROID) || defined(MOZ_WIDGET_AEGIS64)
+ // Used on Android to pass the list of fonts on the device
+-// to the child process
++// to the child process. Aegis64 uses the FreeType font list
++// modeled on Android's, so it needs the same entry shape.
+ struct SystemFontListEntry {
+     nsCString familyName;
+     nsCString faceName;
