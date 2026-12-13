@@ -2,6 +2,8 @@
 
 The native desktop retains a software rendering path while Intel and AMD hardware backends are developed. GPU category packaging and a verified render queue are separate concerns.
 
+> **Update (2026-12-13):** PurpleFS v3/v4 have since been implemented in the unified driver `src/fs/purplefs_v4.rs` (formerly `purplefs_v2.rs`); decision 3 below reflects the base commit audit time. See `docs/PURPLEFS_V3_CONTRACT.md`.
+
 ## Decision record
 1. Repository branch used for this audit: `Aegis_Purple`
 2. Base commit used for evidence: `409c0cd00a7a074d50f2b8e0838aff466145e017`
