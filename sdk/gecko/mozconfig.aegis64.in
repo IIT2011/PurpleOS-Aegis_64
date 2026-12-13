@@ -22,8 +22,13 @@ ac_add_options --disable-necko-wifi
 
 export CC=@ROOT@/sdk/gecko/toolchain/aegis64-clang
 export CXX=@ROOT@/sdk/gecko/toolchain/aegis64-clang++
-export HOST_CC=clang
-export HOST_CXX=clang++
+# HOST_CC/HOST_CXX are intentionally not set here: on Termux/proot
+# hosts build.sh exports the glibc cc/c++ (clang there is Android/
+# bionic-targeted and links host Rust binaries that bionic's loader
+# rejects). Elsewhere configure auto-detects clang from PATH.
+# (mach's mozconfig parser ignores shell conditionals, hence build.sh.)
+# HOST_CC/HOST_CXX: build.sh/probe-configure.sh append glibc cc/c++
+# exports to the generated mozconfig on Termux/proot hosts (see there).
 export AR=llvm-ar
 export NM=llvm-nm
 export RANLIB=llvm-ranlib

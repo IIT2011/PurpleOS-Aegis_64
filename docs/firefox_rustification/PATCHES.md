@@ -127,6 +127,71 @@ Applied by `sdk/gecko/apply-patches.sh`; patch sources live in
     freetype.gamma/.enhanced_contrast` StaticPrefs (GTK/Android-gated
     in `StaticPrefList.yaml`) also defined for aegis64;
     `ScaledFontFreeType` reads them unconditionally.
+27. **`0027-cargo-host-linker-termux-loader.patch`** — host-only:
+    on Termux (aarch64) build hosts, cargo host links pass
+    `--dynamic-linker,/lib/ld-linux-aarch64.so.1` when that loader
+    exists. Rustup's `aarch64-unknown-linux-gnu` std objects have
+    PT_TLS alignment 8, which bionic's `/system/bin/linker64`
+    rejects at exec time; Termux's loader (the interp plain cargo
+    links get) tolerates it. Inert on other hosts. (Related Termux
+    host fixes, outside the tree: `libgcc_s.a` in the Termux prefix
+    is a real archive — copy of `libunwind.a` plus `bcmp`,
+    `__errno_location`, `__xpg_strerror_r` shims — because rustup
+    host links pass `-lgcc_s`, which Termux does not ship; and the
+    Arch Linux ARM proot rootfs needs `pacman -S llvm clang-libs
+    clang` for a glibc libclang/clang pair. The HOST_CC=glibc-cc
+    selection lives in `build.sh`/`probe-configure.sh`, which append
+    `HOST_CC`/`HOST_CXX`/`LIBCLANG_PATH` exports and
+    `--with-libclang-path=/usr/lib` to the generated mozconfig on
+    aarch64-linux-gnu-cc hosts only.)
+28. **`0028-mozsystemmonitor-timestamps.patch`** — host tooling:
+    `BaseResourceMonitor` early-returns when psutil is missing or
+    its probes fail (proot denies `/sys/block`, `/proc/net/dev`)
+    without setting `start_timestamp`/`_pipe`/`_running`, crashing
+    mach in `_build_meta()`/`_drain_pipe()`. Hoists default init
+    above the early returns, widens the disk/net counter helpers
+    to fall back to `PsutilStub` on any exception, and makes
+    `start_streaming` a no-op in degraded mode.
+29. **`0029-rustmk-libclang-path.patch`** — build plumbing:
+    `RUN_CARGO_ACTION` now prefixes the cargo recipe env with
+    `LIBCLANG_PATH=$(MOZ_LIBCLANG_PATH)` and `CLANG_PATH`
+    (preferring a system `/usr/bin/clang` when present, else
+    `MOZ_CLANG_PATH`). Configure-detected libclang/clang were
+    previously never forwarded to cargo build scripts, which fell
+    back to clang-sys default search (on Termux: bionic libclang
+    that cannot dlopen into glibc host tools, plus mismatched
+    headers). Inert where detection already matches the default
+    search (Arch x86_64).
+30. **`0030-rust-debuginfo0-codegen16.patch`** — host RAM:
+    `rust_compile_flags` emits `debuginfo=0` (was 2) and
+    `MOZ_RUSTFLAGS_CODEGEN` is `-C codegen-units=16` (was 1).
+    Upstream defaults made single crates (`firefox-on-glean`)
+    peak past the 11 GiB RAM of the Termux build host (rustc
+    SIGKILLed). Build command on this host:
+    `CARGO_BUILD_JOBS=1 sdk/gecko/build.sh -j2`. (Adding swap is
+    impossible: `swapon` is unimplemented under proot.)
+31. **`0031-pcontent-fontlist-entry-aegis64.patch`** — IPDL:
+    `SystemFontListEntry`'s 8-field Android variant now also
+    selected by `MOZ_WIDGET_AEGIS64`. `gfxFT2FontList` (enabled
+    by 0022–0026) constructs/reads faceName/filepath/index/range
+    fields that the 2-field Linux pattern variant lacks
+    (`no member named 'faceName'` ×20 at first compile). IPDL
+    `#if` guards survive into generated C++, where
+    `MOZ_WIDGET_AEGIS64` is defined via `mozilla-config.h`.
+    Single-process build, so the entry never crosses processes.
+    *Applied; FT2 recompile not yet verified (build frozen
+    2026-12-13 by user request before the checkpoint).*
+
+Non-patch port fixes (2026-12-12/13 Termux sessions, in-tree):
+toolchain wrappers (`sdk/gecko/toolchain/aegis64-clang{,++}`) now
+treat `x86_64-*-linux-musl/gnu` `--target` values (as emitted by
+cc-rs for our linux/musl spec) as aegis64 targets instead of
+foreign pass-through — previously swgl's cc-rs compile lost the
+sysroot and pulled host glibc headers. `build.sh`/
+`probe-configure.sh` append `HOST_CC=cc`/`HOST_CXX=c++`/
+`LIBCLANG_PATH=/usr/lib` + `--with-libclang-path=/usr/lib` to the
+generated mozconfig when `cc -dumpmachine` is
+`*aarch64*linux-gnu*` (see 0027/0029 notes).
 
 Overlay fixes (not patches, in `sdk/gecko/widget-aegis64/`): `moz.build`
 gained `XPCOM_MANIFESTS += ["components.conf"]` (without it GfxInfo/
