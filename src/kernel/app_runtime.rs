@@ -141,26 +141,35 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
         return Err("Application ID exceeds the catalog limit");
     }
     let id = bundle.id;
-    let (key, mask, priority) =
-        signer(id, bundle.key_id).ok_or("Publisher is not authorized by APTRUST1")?;
-    let policy = [AppSigner {
-        public_key: &key,
-        app_id: id,
-        scope: apapplication::Scope::System,
-        capability_ceiling: mask,
-        priority_ceiling: priority,
-    }];
-    let verified = aegis_detect::verify_application(
-        &bytes,
-        id,
-        apapplication::Scope::System,
-        &policy,
-        (ALLOWED_CAPABILITIES, MAX_PRIORITY),
-        BUNDLE_LIMIT,
-        limits,
-    )
-    .map_err(|_| "AegisDetect rejected the application bundle")?;
-    if verified.bundle.capabilities & apapplication::GUI == 0 {
+    // Same scoped exception as launch: an unsigned VLC may be (re)installed
+    // into the user folder, within the normal capability/priority ceilings.
+    if id == PREINSTALLED_USER_APP
+        && (bundle.capabilities & !ALLOWED_CAPABILITIES != 0 || bundle.priority > MAX_PRIORITY)
+    {
+        return Err("AegisDetect rejected the application bundle");
+    }
+    if id != PREINSTALLED_USER_APP {
+        let (key, mask, priority) =
+            signer(id, bundle.key_id).ok_or("Publisher is not authorized by APTRUST1")?;
+        let policy = [AppSigner {
+            public_key: &key,
+            app_id: id,
+            scope: apapplication::Scope::System,
+            capability_ceiling: mask,
+            priority_ceiling: priority,
+        }];
+        aegis_detect::verify_application(
+            &bytes,
+            id,
+            apapplication::Scope::System,
+            &policy,
+            (ALLOWED_CAPABILITIES, MAX_PRIORITY),
+            BUNDLE_LIMIT,
+            limits,
+        )
+        .map_err(|_| "AegisDetect rejected the application bundle")?;
+    }
+    if bundle.capabilities & apapplication::GUI == 0 {
         return Err("Only GUI application bundles can be installed here");
     }
     let mut entries = *USER_APPLICATIONS.lock();
@@ -399,12 +408,54 @@ fn policy_entry(line: &str) -> Option<(&str, [u8; 32], u32, u32)> {
     Some((id, public_key, capabilities, priority))
 }
 
-/// Load a boot-scoped trust snapshot. Missing or invalid policy disables launch.
+/// VLC is preinstalled in the current user's app folder (`<home>/A`), not a
+/// core system app, and may launch unsigned. It is the only exception: every
+/// other app still requires the signed system trust policy below.
+const PREINSTALLED_USER_APP: &str = "vlc";
+
+fn add_preinstalled_vlc(catalog: &mut [Option<AppId>; MAX_LAUNCHERS], count: &mut usize) {
+    if *count >= catalog.len()
+        || catalog[..*count].iter().flatten().any(|entry| entry.as_str() == PREINSTALLED_USER_APP)
+    {
+        return;
+    }
+    let Some(slot) = USER_APPLICATIONS
+        .lock()
+        .iter()
+        .find(|entry| entry.matches(PREINSTALLED_USER_APP))
+        .map(|entry| entry.slot)
+    else {
+        return;
+    };
+    let Ok(path) = user_application_path(slot) else {
+        return;
+    };
+    if crate::fs::vfs::file_size(&path).is_err() {
+        return;
+    }
+    let mut entry = AppId { bytes: [0; MAX_ID], len: PREINSTALLED_USER_APP.len() };
+    entry.bytes[..PREINSTALLED_USER_APP.len()].copy_from_slice(PREINSTALLED_USER_APP.as_bytes());
+    catalog[*count] = Some(entry);
+    *count += 1;
+}
+
+fn vlc_only_catalog() {
+    let mut catalog = [None; MAX_LAUNCHERS];
+    let mut count = 0;
+    add_preinstalled_vlc(&mut catalog, &mut count);
+    *LAUNCHERS.lock() = catalog;
+}
+
+/// Load a boot-scoped trust snapshot. Missing or invalid policy disables
+/// launch, except for the unsigned preinstalled user copy of VLC.
 pub fn init() {
+    load_user_applications();
     let Ok(bytes) = snapshot(POLICY_PATH, POLICY_LIMIT) else {
+        vlc_only_catalog();
         return;
     };
     let Ok(text) = core::str::from_utf8(&bytes) else {
+        vlc_only_catalog();
         return;
     };
     let mut lines = text.lines();
@@ -413,9 +464,9 @@ pub fn init() {
         || !aegis_detect::verify_control_file(POLICY_PATH, POLICY_TAG, &bytes)
     {
         crate::drivers::serial::println("AegisDetect: GUI application trust policy rejected");
+        vlc_only_catalog();
         return;
     }
-    load_user_applications();
     let mut catalog = [None; MAX_LAUNCHERS];
     let mut count = 0;
     for (id, _, mask, _) in text.lines().skip(1).filter_map(policy_entry) {
@@ -444,6 +495,7 @@ pub fn init() {
         catalog[count] = Some(entry);
         count += 1;
     }
+    add_preinstalled_vlc(&mut catalog, &mut count);
     catalog[..count].sort_unstable_by_key(|entry| match entry.as_ref().map(AppId::as_str) {
         Some("terminal") => 0,
         Some("purple.files") => 1,
@@ -728,35 +780,55 @@ pub fn launch_with_parent(
     };
     let bundle = apapplication::Bundle::parse(&bytes, BUNDLE_LIMIT, limits)
         .map_err(|_| "Malformed application bundle")?;
-    let (key, mask, priority) =
-        signer(id, bundle.key_id).ok_or("Application signer is not trusted")?;
-    let policy = [AppSigner {
-        public_key: &key,
-        app_id: id,
-        scope: apapplication::Scope::System,
-        capability_ceiling: mask,
-        priority_ceiling: priority,
-    }];
-    let app = aegis_detect::verify_application(
-        &bytes,
-        id,
-        apapplication::Scope::System,
-        &policy,
-        (ALLOWED_CAPABILITIES, MAX_PRIORITY),
-        BUNDLE_LIMIT,
-        limits,
-    )
-    .map_err(|_| "AegisDetect rejected the application")?;
-    if app.bundle.capabilities & apapplication::GUI == 0 {
+    // Unsigned exception, scoped to the preinstalled user copy of VLC only:
+    // it must resolve from `<home>/A/…`, claim the `vlc` id, and stay within
+    // the normal GUI capability/priority ceilings. System apps are unaffected.
+    let unsigned_user_vlc = id == PREINSTALLED_USER_APP
+        && bundle.id == PREINSTALLED_USER_APP
+        && USER_APPLICATIONS.lock().iter().any(|entry| {
+            entry.matches(PREINSTALLED_USER_APP)
+                && user_application_path(entry.slot).map(|p| p == path).unwrap_or(false)
+        });
+    let (bundle, image) = if unsigned_user_vlc {
+        if bundle.capabilities & !ALLOWED_CAPABILITIES != 0 || bundle.priority > MAX_PRIORITY {
+            return Err("AegisDetect rejected the application");
+        }
+        crate::drivers::serial::println("AegisDetect: launching unsigned preinstalled VLC from user apps");
+        let image = apexec::Image::parse(bundle.executable)
+            .map_err(|_| "Malformed application executable")?;
+        (bundle, image)
+    } else {
+        let (key, mask, priority) =
+            signer(id, bundle.key_id).ok_or("Application signer is not trusted")?;
+        let policy = [AppSigner {
+            public_key: &key,
+            app_id: id,
+            scope: apapplication::Scope::System,
+            capability_ceiling: mask,
+            priority_ceiling: priority,
+        }];
+        let app = aegis_detect::verify_application(
+            &bytes,
+            id,
+            apapplication::Scope::System,
+            &policy,
+            (ALLOWED_CAPABILITIES, MAX_PRIORITY),
+            BUNDLE_LIMIT,
+            limits,
+        )
+        .map_err(|_| "AegisDetect rejected the application")?;
+        (app.bundle, app.image)
+    };
+    if bundle.capabilities & apapplication::GUI == 0 {
         return Err("A GUI capability is required");
     }
 
-    let space = apexec::AddressSpace::new(&app.image).ok_or("Unable to map executable")?;
-    let stack_base = apexec::STACK_TOP - app.image.stack_size;
+    let space = apexec::AddressSpace::new(&image).ok_or("Unable to map executable")?;
+    let stack_base = apexec::STACK_TOP - image.stack_size;
     space
         .map_data(
             stack_base,
-            app.image.stack_size,
+            image.stack_size,
             &[],
             PAGE_WRITABLE | PAGE_NO_EXECUTE,
         )
@@ -779,26 +851,26 @@ pub fn launch_with_parent(
             .ok_or("Unable to map application section")?;
         Ok((address, size))
     };
-    let (resources, resources_len) = map_section(app.bundle.resources)?;
-    let (metadata, metadata_len) = map_section(app.bundle.metadata)?;
+    let (resources, resources_len) = map_section(bundle.resources)?;
+    let (metadata, metadata_len) = map_section(bundle.metadata)?;
 
     let is_csd = matches!(
-        app.bundle.id,
+        bundle.id,
         "purple.files" | "purple.settings" | "purple.monitor"
     );
     let mut compositor = COMPOSITOR.lock();
     let window = compositor
         .create_client_window(
             None,
-            app.bundle.id,
-            app.bundle.name,
-            app.bundle.width as usize,
-            app.bundle.height as usize,
+            bundle.id,
+            bundle.name,
+            bundle.width as usize,
+            bundle.height as usize,
             is_csd,
         )
         .ok_or("Unable to allocate initial window")?;
-    let rsp = if app.image.abi == 2 {
-        linux_initial_stack(&space, &app.image, id).ok_or("Unable to build guest initial stack")?
+    let rsp = if image.abi == 2 {
+        linux_initial_stack(&space, &image, id).ok_or("Unable to build guest initial stack")?
     } else {
         apexec::STACK_TOP - 16
     };
@@ -806,8 +878,8 @@ pub fn launch_with_parent(
         let fields = [
             ABI_VERSION,
             window as u64,
-            u64::from(app.bundle.width),
-            u64::from(app.bundle.height),
+            u64::from(bundle.width),
+            u64::from(bundle.height),
             resources,
             resources_len,
             metadata,
@@ -819,11 +891,11 @@ pub fn launch_with_parent(
         }
         space.map_data(STARTUP_ADDRESS, PAGE, &record, PAGE_NO_EXECUTE)?;
         space.install_with_parent(
-            app.bundle.name,
-            task::TaskPriority::from_u32(app.bundle.priority),
-            (app.image.entry, rsp),
+            bundle.name,
+            task::TaskPriority::from_u32(bundle.priority),
+            (image.entry, rsp),
             task::NativeContext {
-                capabilities: app.bundle.capabilities,
+                capabilities: bundle.capabilities,
                 app_id,
             },
             parent_pid,

@@ -74,6 +74,8 @@ def main():
                         default=default_publisher_key,
                         help="Ed25519 publisher key used to rebuild Purple Settings")
     parser.add_argument("--applications-dir", type=Path, default=Path("build/applications"))
+    parser.add_argument("--user-applications-dir", type=Path, default=Path("build/user_applications"),
+                        help="preinstalled user apps (VLC; seeded into each account's /A/ folder)")
     parser.add_argument("--system-image", type=Path, default=Path("target/purpleos-aegis64-system.img"))
     parser.add_argument("--uefi-image", type=Path, default=Path("target/purpleos-aegis64-uefi.img"))
     parser.add_argument("--esp-image", type=Path, default=Path("target/purpleos-aegis64-esp.img"))
@@ -88,6 +90,8 @@ def main():
     key = rooted(args.key).resolve()
     publisher_key = rooted(args.publisher_key).resolve()
     applications = rooted(args.applications_dir).resolve()
+    user_applications = rooted(args.user_applications_dir).resolve()
+    user_applications.mkdir(parents=True, exist_ok=True)
     system_image = rooted(args.system_image).resolve()
     uefi_image = rooted(args.uefi_image).resolve()
     esp_image = rooted(args.esp_image).resolve()
@@ -173,7 +177,9 @@ def main():
             if built_bundle.is_file():
                 if app_id == "purple.settings":
                     shutil.copy2(built_bundle, app_source / "build" / bundle_name)
-                shutil.copy2(built_bundle, applications / bundle_name)
+                # VLC is not core: stage it as a preinstalled user app.
+                destination = user_applications if app_id == "vlc" else applications
+                shutil.copy2(built_bundle, destination / bundle_name)
                 policy_lines.append(f"{app_id} {pub_hex(pub_key)} {caps}")
 
         trust_policy.write_text("\n".join(policy_lines) + "\n", encoding="ascii")
@@ -195,6 +201,7 @@ def main():
         run_step("Package verified kernel and applications", [
             python, ROOT / "build/mkpfs2_disk", system_image,
             "--applications-dir", applications,
+            "--user-applications-dir", user_applications,
             "--kernel", KERNEL,
             "--kernel-signature", ROOT / "target/kernel.sig",
         ], env)

@@ -65,8 +65,10 @@ cp "Apps Sources/purple-settings/build/purple.settings.apapplication" "build/app
 if [[ -f "Apps Sources/purple-monitor/build/purple.monitor.apapplication" ]]; then
     cp "Apps Sources/purple-monitor/build/purple.monitor.apapplication" "build/applications/purple.monitor.apapplication"
 fi
+mkdir -p build/user_applications
 if [[ -f "Apps Sources/VLC/build/vlc.apapplication" ]]; then
-    cp "Apps Sources/VLC/build/vlc.apapplication" "build/applications/vlc.apapplication"
+    # VLC is not core: preinstall it into each account's user apps folder.
+    cp "Apps Sources/VLC/build/vlc.apapplication" "build/user_applications/vlc.apapplication"
 fi
 
 cat > build/applications/trust.policy <<EOF
@@ -90,6 +92,7 @@ python3 scripts/build_aegis_efi.py --development --build-kernel --signing-key "$
 
 echo "Rebuilding build/disk.img with the signed /System/Kernel files..."
 python3 build/mkpfs2_disk build/disk.img --applications-dir build/applications \
+    --user-applications-dir build/user_applications \
     --kernel "$KERNEL" --kernel-signature target/kernel.sig
 
 echo "Rebuilding build/aegis64-uefi.img..."
