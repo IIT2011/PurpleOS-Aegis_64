@@ -336,4 +336,7 @@ impl BlockDevice for AtaDevice {
         }
         BLOCK_DEV_ERR_IO
     }
+    fn flush_is_durable(&self) -> bool {
+        true // ATA CACHE FLUSH (0xE7) above is a real device barrier.
+    }
 }

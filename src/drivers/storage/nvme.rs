@@ -342,4 +342,7 @@ impl BlockDevice for NvmeController {
     fn flush(&mut self) -> i32 {
         self.submit(IO_FLUSH, 0, 0)
     }
+    fn flush_is_durable(&self) -> bool {
+        true // NVMe IO Flush above is a real device barrier.
+    }
 }

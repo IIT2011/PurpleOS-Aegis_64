@@ -22,6 +22,12 @@ pub trait BlockDevice: Send + Sync {
     fn flush(&mut self) -> i32 {
         BLOCK_DEV_OK
     }
+    /// True only if `flush()` is a real whole-device durability barrier.
+    /// Defaults to false (fail-closed): devices that inherit the no-op
+    /// flush above must not be trusted with durable commits.
+    fn flush_is_durable(&self) -> bool {
+        false
+    }
     fn category(&self) -> StorageCategory {
         StorageCategory::Hdd
     }
@@ -363,6 +369,9 @@ impl<'a> BlockDevice for CachedBlockDevice<'a> {
     }
     fn flush(&mut self) -> i32 {
         self.inner.flush()
+    }
+    fn flush_is_durable(&self) -> bool {
+        self.inner.flush_is_durable()
     }
 }
 

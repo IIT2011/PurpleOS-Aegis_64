@@ -201,7 +201,10 @@ boot_pd_3:
 boot_stack_guard:
     .skip 4096
 boot_stack_bottom:
-    .skip 131072
+    # 256 KiB: PurpleFS v3 call chains (truncate -> compressed store ->
+    # transactional write -> journal commit) plus the native-test frame
+    # consumed >128 KiB in debug builds and overflowed into BSS below.
+    .skip 262144
 boot_stack_top:
 
 boot_mb_magic:
