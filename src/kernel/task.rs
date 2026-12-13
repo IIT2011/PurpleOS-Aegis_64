@@ -6,7 +6,12 @@ pub const MAX_TASKS: usize = 32;
 pub const MAX_CPUS: usize = 8;
 // Native GUI tasks can enter the filesystem and shell from a syscall on
 // their kernel stack, including while other application stacks are live.
-pub(crate) const TASK_STACK_PAGES: usize = 16;
+// 64 pages (256 KiB): filesystem call chains (e.g. compressed write:
+// test/shell -> splice -> store -> truncate-physical -> transactional
+// write -> journal commit) legitimately nest many multi-KiB frames in
+// debug builds; 16/32 pages overflowed in PurpleFS fault tests (measured
+// RSP crossing boot_stack_bottom). Matches the 256 KiB boot stack.
+pub(crate) const TASK_STACK_PAGES: usize = 64;
 const TASK_STACK_SIZE: usize = TASK_STACK_PAGES * PAGE_SIZE;
 
 #[derive(Copy, Clone, PartialEq, Eq)]

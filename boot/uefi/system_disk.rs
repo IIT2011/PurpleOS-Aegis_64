@@ -53,6 +53,8 @@ pub(super) struct SystemDisk {
     disk_size: u64,
     start: u64,
     data_end: u32,
+    inode_start: u32,
+    root_block: u32,
 }
 
 pub(super) struct File {
@@ -121,6 +123,8 @@ impl SystemDisk {
             disk_size: media.last_block.checked_add(1)?.checked_mul(SECTOR)?,
             start: 0,
             data_end: 0,
+            inode_start: 2,
+            root_block: 10,
         };
         let mut header = [0; SECTOR as usize];
         disk.read(SECTOR, &mut header)?;
@@ -159,16 +163,79 @@ impl SystemDisk {
         disk.read(disk.start, &mut sb)?;
         let total = u32_at(&sb, 24);
         let journal = u32_at(&sb, 60);
-        if &sb[..16] != b"PURPLEFS\0PFS2\0\0\0" || u32_at(&sb, 16) != 2
+        let version = u32_at(&sb, 16);
+        let sig_ok = (&sb[..16] == b"PURPLEFS\0PFS2\0\0\0" && version == 2)
+            || (&sb[..16] == b"PURPLEFS\0PFS3\0\0\0" && version == 3)
+            || (&sb[..16] == b"PURPLEFS\0PFS4\0\0\0" && version == 4);
+        if !sig_ok
             || u32_at(&sb, 20) != BLOCK as u32 || crc32(&sb[..0x80]) != u32_at(&sb, 0x80)
-            || u32_at(&sb, 32) != 256 || u32_at(&sb, 48) != 2 || u32_at(&sb, 52) != 8
+            || u32_at(&sb, 32) != 256
+        {
+            return None;
+        }
+        disk.inode_start = 2;
+        disk.root_block = 10;
+        if version == 4 {
+            // v4 extension at 0xC8 (u64 geometry): validate magic/CRC and
+            // ranges, follow ext4 inode/root. The loader uses u32 block
+            // addressing, so boot metadata must fit u32 (true for builder
+            // images); larger boot volumes are rejected here while the
+            // kernel mount accepts the full 64 TiB range.
+            let ext = &sb[0xC8..0xC8 + 128];
+            if u32_at(ext, 0) != 0x3453_4650 || crc32(&ext[..120]) != u32_at(ext, 120) {
+                return None;
+            }
+            let total64 = u64_at(ext, 8);
+            let journal64 = u64_at(ext, 24);
+            let journal_blocks = u64_at(ext, 32);
+            let inode64 = u64_at(ext, 48);
+            let root64 = u64_at(ext, 64);
+            if total64 > (1u64 << 34)
+                || journal_blocks < 2
+                || journal_blocks > 64
+                || journal64 < 11
+                || journal64
+                    .checked_add(journal_blocks)
+                    .map_or(true, |end| end > total64)
+                || total64.checked_mul(8).map_or(true, |secs| secs > last - first + 1)
+                || inode64 > u32::MAX as u64
+                || root64 > u32::MAX as u64
+                || journal64 > u32::MAX as u64
+            {
+                return None;
+            }
+            disk.data_end = journal64 as u32;
+            disk.inode_start = inode64 as u32;
+            disk.root_block = root64 as u32;
+            return Some(disk);
+        }
+        if u32_at(&sb, 48) != 2 || u32_at(&sb, 52) != 8
             || u32_at(&sb, 56) != 10 || !(11..=total).contains(&journal)
-            || journal.checked_add(u32_at(&sb, 64))? != total
+            || journal.checked_add(u32_at(&sb, 64))?.gt(&total)
             || u64::from(total) * 8 > last - first + 1
         {
             return None;
         }
         disk.data_end = journal;
+        if version == 3 {
+            // v3 extension at 0x90: validate magic/CRC, follow the active
+            // metadata set (alternate locations after a snapshot restore).
+            let ext = &sb[0x90..0x90 + 56];
+            if u32_at(ext, 0) != 0x5853_4650 || crc32(&ext[..52]) != u32_at(ext, 52) {
+                return None;
+            }
+            if u32_at(ext, 16) == 1 {
+                let alt_inode = u32_at(ext, 28);
+                let alt_root = u32_at(ext, 32);
+                if alt_inode < 11 || alt_root < 11 || alt_inode + 8 > journal || alt_root >= journal {
+                    return None;
+                }
+                disk.inode_start = alt_inode;
+                disk.root_block = alt_root;
+            } else if u32_at(ext, 16) != 0 {
+                return None;
+            }
+        }
         Some(disk)
     }
 
@@ -189,8 +256,17 @@ impl SystemDisk {
             return None;
         }
         let mut inode = [0; 128];
-        self.read(self.start + (2 * BLOCK) as u64 + u64::from(number) * 128, &mut inode)?;
+        self.read(
+            self.start + u64::from(self.inode_start) * BLOCK as u64 + u64::from(number) * 128,
+            &mut inode,
+        )?;
         if u16_at(&inode, 0) & 0xf000 != 0x8000 || crc32(&inode[..0x7c]) != u32_at(&inode, 0x7c) {
+            return None;
+        }
+        // Boot files must be plain: legacy direct/indirect (flag 0) or
+        // v4 tree-mapped (flag 2). Compressed (1/3) or unknown flags
+        // are rejected rather than misread.
+        if !matches!(inode[0x64], 0 | 2) {
             return None;
         }
         Some(File { size: usize::try_from(u64_at(&inode, 8)).ok()?, inode })
@@ -198,7 +274,7 @@ impl SystemDisk {
 
     pub(super) fn kernel_files(&self) -> Option<(File, File)> {
         let mut root = [0; BLOCK];
-        self.read(self.block_offset(10)?, &mut root)?;
+        self.read(self.block_offset(self.root_block)?, &mut root)?;
         let (mut kernel, mut signature) = (None, None);
         let mut pos = 0;
         while pos + 8 <= root.len() {
@@ -239,6 +315,46 @@ impl SystemDisk {
     }
 
     fn read_file_blocks(&self, file: &File, bytes: &mut [u8]) -> Option<()> {
+        if file.inode[0x64] == 2 {
+            // v4 tree-mapped file: 4-level u64 pointer tree (root at
+            // inode +0x70), 512 entries/block/level. Any pointer
+            // outside [11, data_end) fails the boot read.
+            let root = u64_at(&file.inode, 0x70);
+            let mut page = [0; BLOCK];
+            let mut child = [0; BLOCK];
+            for index in 0..bytes.len().div_ceil(BLOCK) {
+                let logical = index as u64;
+                let mut blk = root;
+                let mut level = 4u32;
+                let phys = loop {
+                    if blk < 11 || blk >= u64::from(self.data_end) {
+                        return None;
+                    }
+                    self.read(self.start + blk * BLOCK as u64, &mut page)?;
+                    let idx = ((logical >> (9 * (level - 1))) & 511) as usize;
+                    let entry = u64_at(&page, idx * 4 * 2);
+                    if level == 1 {
+                        break entry;
+                    }
+                    if entry == 0 {
+                        return None; // hole in a boot file: corrupt
+                    }
+                    blk = entry;
+                    level -= 1;
+                };
+                if phys < 11 || phys >= u64::from(self.data_end) {
+                    return None;
+                }
+                let off = index * BLOCK;
+                let take = BLOCK.min(bytes.len() - off);
+                self.read(
+                    self.start + phys * BLOCK as u64,
+                    &mut child[..take],
+                )?;
+                bytes[off..off + take].copy_from_slice(&child[..take]);
+            }
+            return Some(());
+        }
         let mut indirect = [0; BLOCK];
         let mut double_indirect = [0; BLOCK];
         let mut run_start = 0;

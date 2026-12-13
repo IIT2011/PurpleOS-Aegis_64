@@ -294,4 +294,7 @@ impl BlockDevice for AhciPort {
             BLOCK_DEV_ERR_IO
         }
     }
+    fn flush_is_durable(&self) -> bool {
+        true // FLUSH_CACHE_EXT (0xEA) above is a real device barrier.
+    }
 }

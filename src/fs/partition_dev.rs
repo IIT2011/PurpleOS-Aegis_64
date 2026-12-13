@@ -76,4 +76,7 @@ impl<'a> BlockDevice for PartitionDevice<'a> {
     fn flush(&mut self) -> i32 {
         self.parent.flush()
     }
+    fn flush_is_durable(&self) -> bool {
+        self.parent.flush_is_durable()
+    }
 }

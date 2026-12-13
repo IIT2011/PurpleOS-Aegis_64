@@ -2186,6 +2186,13 @@ pub fn dispatch_native_syscall(
                 return -EPERM;
             }
             let dev_idx = a1 as usize;
+            // F4: a no-op inherited flush must not report success as a
+            // durability barrier. Devices without a real flush are rejected.
+            match block_dev::with_dev(dev_idx, |dev| dev.flush_is_durable()) {
+                None => return -ENODEV,
+                Some(false) => return -EOPNOTSUPP,
+                Some(true) => {}
+            }
             let res = block_dev::with_dev(dev_idx, |dev| dev.flush());
             match res {
                 Some(block_dev::BLOCK_DEV_OK) => 0,
