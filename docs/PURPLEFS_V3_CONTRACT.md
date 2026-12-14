@@ -330,16 +330,22 @@ preserves the survivor, checker clean throughout.
 Case 39: prune COW — truncating a snapshotted tree to a partial
 boundary does not mutate shared pointer pages; restore recovers
 all original blocks.
+Case 40: legacy table COW — overwriting blocks reached through
+the single/double-indirect tables of a snapshotted legacy (v3)
+file does not mutate the shared table blocks; restore recovers
+the original contents at direct, indirect and double-indirect
+positions alike.
 Snapshot COW (path-local): `write_tree_file_at` and `tree_prune`
 clone any pointer page still referenced by a snapshot's frozen
 inode tree (detected via `snapshot_tree_ptrs`) before modifying
 it; clones are allocated and published in the same journal
 transaction as the parent/inode swing. Freed subtrees only clear
 live bitmap bits (frozen copies untouched; allocator masks pinned
-blocks). Known pre-existing limitation outside this change: legacy
-(v2/v3-mapped) indirect tables share the same in-place pattern on
-v3 volumes — publish/truncate paths are safe, plain legacy writes
-after a v3 snapshot are not COW-protected.
+blocks). Legacy-mapped files get the same protection on the plain
+write path: any single/double-indirect table block still
+referenced by a snapshot's frozen inode (detected via
+`snapshot_legacy_tables`) is cloned before mutation and published
+in the same transaction as the pointer swing.
 Write-path cases additionally assert complete bitmap equality after
 successful/failed overwrites and checker-clean state after write phases.
 All results are RAM-disk/QEMU-simulated; the full native suite passes
