@@ -23,6 +23,8 @@ struct TmpEntry {
     data: [u8; MAX_TMPFS_SIZE],
     len: usize,
     in_use: bool,
+    owner_uid: u16,
+    mode: u16,
 }
 
 impl TmpEntry {
@@ -31,6 +33,8 @@ impl TmpEntry {
         data: [0; MAX_TMPFS_SIZE],
         len: 0,
         in_use: false,
+        owner_uid: 0,
+        mode: 0,
     };
 }
 
@@ -348,14 +352,44 @@ pub fn purplefs_metadata(path: &str) -> Option<crate::fs::purplefs_v4::PurpleFsM
 }
 
 fn user_path_belongs_to_current(clean: &str) -> bool {
-    let Some(rest) = clean.strip_prefix("Users/") else { return true; };
-    let Some((name, _)) = rest.split_once('/') else {
-        return rest == crate::kernel::accounts::local().name();
+    if !clean.starts_with("Users/") {
+        return true;
+    }
+    // Identity comes from the calling task (its recorded home), NOT from
+    // the globally active profile: a task spawned under profile A must not
+    // gain access to profile B's home when the active profile switches.
+    let (home_buf, home_len) = crate::kernel::task::current_home();
+    let Ok(home) = core::str::from_utf8(&home_buf[..home_len]) else {
+        return false;
     };
-    name == crate::kernel::accounts::local().name()
+    let home = home.trim_start_matches('/');
+    if home.is_empty() {
+        return false;
+    }
+    clean == home
+        || clean
+            .strip_prefix(home)
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn check_path_access(path: &str, needed: u16) -> Result<(), &'static str> {
+    let result = check_path_access_inner(path, needed);
+    if result.is_err() {
+        // Audit every non-root access denial (user/user separation trail).
+        let uid = crate::kernel::posix::posix_geteuid();
+        if uid != 0 {
+            crate::crypto::audit::record(
+                crate::crypto::audit::AuditKind::UserSepDenied,
+                crate::kernel::posix::posix_getpid() as u32,
+                needed as u64,
+                path,
+            );
+        }
+    }
+    result
+}
+
+fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> {
     let clean = path.trim_start_matches('/').trim_end_matches('/');
     if clean.split('/').any(|part| matches!(part, "." | "..")) {
         return Err("Path traversal is not permitted");
@@ -372,17 +406,41 @@ fn check_path_access(path: &str, needed: u16) -> Result<(), &'static str> {
 
     // A profile home is private as a namespace even when legacy inode modes
     // were world-readable. This also protects files before mode migration.
-    if clean.starts_with("Users/") {
-        let mut home_buffer = [0; 28];
-        let home = crate::kernel::accounts::local().home(&mut home_buffer);
-        let is_home_tree = clean == home.trim_start_matches('/')
-            || clean.strip_prefix(home.trim_start_matches('/'))
-                .is_some_and(|tail| tail.starts_with('/'));
-        if !is_home_tree { return Err("Access to another profile is denied"); }
-    }
+    // (Enforced by the user_path_belongs_to_current check above, which is
+    // based on the calling task's own home.)
 
     if clean == "tmp" || clean.starts_with("tmp/") {
-        return if 0o777 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
+        if needed == 0 {
+            return Ok(());
+        }
+        let sub = clean.strip_prefix("tmp/").unwrap_or("");
+        if sub.is_empty() {
+            return Ok(());
+        }
+        let found = {
+            let tmp = TMPFS.lock();
+            tmp.entries
+                .iter()
+                .filter(|e| e.in_use)
+                .find(|e| {
+                    let name_len =
+                        e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len());
+                    core::str::from_utf8(&e.name[..name_len]).unwrap_or("") == sub
+                })
+                .map(|e| (e.mode, e.owner_uid))
+        };
+        return match found {
+            Some((mode, owner)) => {
+                let bits = if uid == owner { (mode >> 6) & 7 } else { mode & 7 };
+                if bits & needed != needed {
+                    Err("Filesystem permission denied")
+                } else {
+                    Ok(())
+                }
+            }
+            // Nonexistent: let the caller produce ENOENT downstream.
+            None => Ok(()),
+        };
     }
     if matches!(clean, "dev/null" | "dev/zero" | "dev/console") {
         return if 0o666 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
@@ -407,6 +465,39 @@ fn check_path_access(path: &str, needed: u16) -> Result<(), &'static str> {
     };
     if ((mode >> 6) & 7) & needed != needed { return Err("Filesystem permission denied"); }
     Ok(())
+}
+
+/// Sets file mode bits (owner-only at the POSIX layer; see posix_chmod).
+pub fn set_mode(path: &str, mode: u16) -> Result<(), &'static str> {
+    let (mount, sub) = classify_path(path);
+    match mount {
+        VfsMountType::RootPurpleFs => crate::kernel::storage::with_fs(|fs| {
+            fs.set_mode(sub, mode & 0o7777)
+        })
+        .ok_or("No persistent filesystem mounted")?,
+        VfsMountType::TmpFs => {
+            let mut tmp = TMPFS.lock();
+            for entry in tmp.entries.iter_mut() {
+                if entry.in_use {
+                    let name_len =
+                        entry.name.iter().position(|&c| c == 0).unwrap_or(entry.name.len());
+                    if core::str::from_utf8(&entry.name[..name_len]).unwrap_or("") == sub {
+                        entry.mode = mode & 0o7777;
+                        return Ok(());
+                    }
+                }
+            }
+            Err("File not found in /tmp")
+        }
+        _ => Err("Cannot set mode on this virtual filesystem"),
+    }
+}
+
+/// Public access check for POSIX-layer callers (stat/access/open).
+/// `needed` is an rwx bitmask (4 = read, 2 = write, 1 = search); 0 enforces
+/// namespace isolation only (cross-user homes and traversal).
+pub fn check_access(path: &str, needed: u16) -> Result<(), &'static str> {
+    check_path_access(path, needed)
 }
 
 pub fn file_size(path: &str) -> Result<usize, &'static str> {
@@ -605,6 +696,8 @@ pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'st
 
 pub fn delete(path: &str) -> Result<(), &'static str> {
     check_path_access(path, 2)?;
+    let caller_uid =
+        crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::TmpFs => {
@@ -618,6 +711,11 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
                         .unwrap_or(entry.name.len());
                     if let Ok(n) = core::str::from_utf8(&entry.name[..name_len]) {
                         if n == sub {
+                            // /tmp sticky semantics: only the owner (or root)
+                            // may delete another user's file.
+                            if caller_uid != 0 && entry.owner_uid != caller_uid {
+                                return Err("Permission denied");
+                            }
                             entry.in_use = false;
                             entry.name.fill(0);
                             entry.data.fill(0);
@@ -711,6 +809,8 @@ pub fn truncate(path: &str, new_len: usize) -> Result<(), &'static str> {
 pub fn rename_node(src: &str, dst: &str) -> Result<(), &'static str> {
     check_path_access(src, 6)?;
     check_path_access(dst, 2)?;
+    let caller_uid =
+        crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     let (src_mount, src_name) = classify_path(src);
     let (dst_mount, dst_name) = classify_path(dst);
     match (src_mount, dst_mount) {
@@ -742,7 +842,15 @@ pub fn rename_node(src: &str, dst: &str) -> Result<(), &'static str> {
                 }
             }
             let s_idx = src_idx.ok_or("Source not found in /tmp")?;
+            // /tmp sticky semantics: renaming away or over another user's
+            // file requires ownership (or root).
+            if caller_uid != 0 && tmp.entries[s_idx].owner_uid != caller_uid {
+                return Err("Permission denied");
+            }
             if let Some(d_idx) = dst_idx {
+                if caller_uid != 0 && tmp.entries[d_idx].owner_uid != caller_uid {
+                    return Err("Permission denied");
+                }
                 tmp.entries[d_idx].in_use = false;
                 tmp.entries[d_idx].name.fill(0);
                 tmp.entries[d_idx].data.fill(0);
@@ -1176,9 +1284,16 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
         "tasks" => {
             write_str("PID   NAME             STATUS      CPU  CR3\n");
             write_str("----------------------------------------------------\n");
+            let caller_uid =
+                crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
             let s = crate::kernel::task::SCHED.lock();
             for i in 0..crate::kernel::task::MAX_TASKS {
                 let t = &s.tasks[i];
+                // Per-user visibility: non-root callers only see their own
+                // users' tasks in /proc/tasks.
+                if caller_uid != 0 && t.uid != caller_uid {
+                    continue;
+                }
                 if t.state != crate::kernel::task::TaskState::Unused {
                     let mut num_buf = [0u8; 16];
                     let nlen = format_u64(t.id as u64, &mut num_buf);
@@ -1275,6 +1390,9 @@ fn write_tmpfs(
     if !redirect && offset.is_some_and(|offset| offset >= MAX_TMPFS_SIZE) {
         return Err("Write offset exceeds maximum TmpFS file size");
     }
+    // Capture caller identity before taking the TMPFS lock (lock order).
+    let owner_uid =
+        crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     let mut tmp = TMPFS.lock();
     let mut slot = None;
 
@@ -1317,6 +1435,8 @@ fn write_tmpfs(
         entry.data.fill(0);
         entry.len = 0;
         entry.in_use = true;
+        entry.owner_uid = owner_uid;
+        entry.mode = 0o644;
     }
 
     let write_len = content.len().min(MAX_TMPFS_SIZE - start);
