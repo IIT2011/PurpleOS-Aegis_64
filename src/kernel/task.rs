@@ -114,6 +114,10 @@ pub struct Task {
     pub vmas: [crate::kernel::posix::Vma; crate::kernel::posix::MAX_VMAS_PER_TASK],
     pub cwd: [u8; 64],
     pub cwd_len: usize,
+    /// Home directory of the task's user identity (set at spawn / account
+    /// assignment; independent of cwd so chdir cannot change identity).
+    pub home: [u8; 64],
+    pub home_len: usize,
     pub umask: u32,
     pub brk_start: u64,
     pub brk_current: u64,
@@ -124,6 +128,15 @@ pub struct Task {
     pub cgroup_id: u16,
     pub cpu_ticks: u64,
     pub syscall_count: u64,
+    /// Deferred kill: set by kill_native/kill for native tasks. The task
+    /// exits via exit_with_code at the next syscall boundary instead of
+    /// being terminated in place (which could strand kernel locks held
+    /// mid-syscall, e.g. the compositor lock during present()).
+    pub force_exit: bool,
+    /// True while this task is inside syscall_dispatch (set/cleared by
+    /// the dispatch wrapper). schedule() must not switch away from a
+    /// force_exit task in this state until it reaches the boundary.
+    pub in_syscall: bool,
     pub native: Option<NativeContext>,
     pub(crate) native_heap: alloc::vec::Vec<(u64, u64)>,
     simd: SimdState,
@@ -169,6 +182,8 @@ impl Task {
                 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
             cwd_len: 1,
+            home: [0; 64],
+            home_len: 0,
             umask: 0o022,
             brk_start: 0x0000_0000_1000_0000,
             brk_current: 0x0000_0000_1000_0000,
@@ -179,6 +194,8 @@ impl Task {
             cgroup_id: 0,
             cpu_ticks: 0,
             syscall_count: 0,
+            force_exit: false,
+            in_syscall: false,
             native: None,
             native_heap: alloc::vec::Vec::new(),
             simd: SimdState::initial(),
@@ -711,6 +728,9 @@ pub(crate) fn install_user_task_with_parent(
     let home = account.home(&mut home).as_bytes();
     t.cwd[..home.len()].copy_from_slice(home);
     t.cwd_len = home.len();
+    t.home = [0; 64];
+    t.home[..home.len()].copy_from_slice(home);
+    t.home_len = home.len();
     t.cap_mask = crate::kernel::purple_abi::PURPLE_CAP_DIRECT_AUDIO
         | crate::kernel::purple_abi::PURPLE_CAP_DIRECT_GPU
         | crate::kernel::purple_abi::PURPLE_CAP_MULTI_CORE;
@@ -801,6 +821,29 @@ pub fn set_current_account(uid: u16, gid: u16, home: &str) {
     let length = home.len().min(task.cwd.len() - 1);
     task.cwd[..length].copy_from_slice(&home.as_bytes()[..length]);
     task.cwd_len = length;
+    task.home.fill(0);
+    task.home[..length].copy_from_slice(&home.as_bytes()[..length]);
+    task.home_len = length;
+}
+
+/// Returns the current task's identity home (`(bytes, len)`), the basis
+/// for per-user filesystem isolation checks.
+pub fn current_home() -> ([u8; 64], usize) {
+    let cpu = get_current_cpu();
+    let s = SCHED.lock();
+    match s.current[cpu] {
+        Some(i) => (s.tasks[i].home, s.tasks[i].home_len),
+        None => ([0; 64], 0),
+    }
+}
+
+/// Returns the UID of the live task with `id`, if any.
+pub fn task_uid_by_id(id: u32) -> Option<u16> {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .find(|t| t.id == id && t.state != TaskState::Unused)
+        .map(|t| t.uid)
 }
 
 pub fn native_alive(id: u32) -> bool {
@@ -930,6 +973,8 @@ pub fn spawn_user_thread(
         let parent_gid = s.tasks[cur_idx].gid;
         let parent_cwd = s.tasks[cur_idx].cwd;
         let parent_cwd_len = s.tasks[cur_idx].cwd_len;
+        let parent_home = s.tasks[cur_idx].home;
+        let parent_home_len = s.tasks[cur_idx].home_len;
         let parent_umask = s.tasks[cur_idx].umask;
         let parent_brk_start = s.tasks[cur_idx].brk_start;
         let parent_brk_current = s.tasks[cur_idx].brk_current;
@@ -993,6 +1038,8 @@ pub fn spawn_user_thread(
         t.gid = parent_gid;
         t.cwd = parent_cwd;
         t.cwd_len = parent_cwd_len;
+        t.home = parent_home;
+        t.home_len = parent_home_len;
         t.umask = parent_umask;
         t.brk_start = parent_brk_start;
         t.brk_current = parent_brk_current;
@@ -1106,6 +1153,8 @@ pub fn spawn_fork_child(
         let parent_gid = parent.gid;
         let parent_cwd = parent.cwd;
         let parent_cwd_len = parent.cwd_len;
+        let parent_home = parent.home;
+        let parent_home_len = parent.home_len;
         let parent_umask = parent.umask;
         let parent_brk_start = parent.brk_start;
         let parent_brk_current = parent.brk_current;
@@ -1168,6 +1217,8 @@ pub fn spawn_fork_child(
         t.gid = parent_gid;
         t.cwd = parent_cwd;
         t.cwd_len = parent_cwd_len;
+        t.home = parent_home;
+        t.home_len = parent_home_len;
         t.umask = parent_umask;
         t.brk_start = parent_brk_start;
         t.brk_current = parent_brk_current;
@@ -1287,7 +1338,17 @@ pub fn kill(task_id: u32) -> Result<(), &'static str> {
             && s.tasks[i].state != TaskState::Terminated
             && s.tasks[i].state != TaskState::Unused
         {
-            s.tasks[i].state = TaskState::Terminated;
+            if s.tasks[i].native.is_some() {
+                // Native apps die at their next syscall boundary (see
+                // kill_native), not in place mid-syscall.
+                s.tasks[i].force_exit = true;
+                if s.tasks[i].state == TaskState::Sleeping {
+                    s.tasks[i].state = TaskState::Ready;
+                    s.tasks[i].sleep_until_ticks = 0;
+                }
+            } else {
+                s.tasks[i].state = TaskState::Terminated;
+            }
             drop(s);
             crate::kernel::smp::broadcast_resched();
             return Ok(());
@@ -1346,6 +1407,10 @@ pub fn kill_native(task_id: u32) -> Result<(), &'static str> {
     if task_id == 0 {
         return Err("Invalid application task");
     }
+    // Deferred kill: flag the task and wake it; it terminates itself at
+    // the next syscall boundary (see syscall_dispatch epilogue), so any
+    // kernel locks it holds mid-syscall are released by unwinding its
+    // own handler rather than leaked by an in-place termination.
     let mut scheduler = SCHED.lock();
     let Some(task) = scheduler.tasks.iter_mut().find(|task| {
         task.id == task_id
@@ -1354,10 +1419,42 @@ pub fn kill_native(task_id: u32) -> Result<(), &'static str> {
     }) else {
         return Err("Application task not found");
     };
-    task.state = TaskState::Terminated;
+    task.force_exit = true;
+    if task.state == TaskState::Sleeping {
+        task.state = TaskState::Ready;
+        task.sleep_until_ticks = 0;
+    }
     drop(scheduler);
     crate::kernel::smp::broadcast_resched();
     Ok(())
+}
+
+/// Mark the calling task as inside a syscall (dispatch wrapper entry).
+pub fn syscall_enter() {
+    let cpu_id = get_current_cpu();
+    let mut s = SCHED.lock();
+    if let Some(cur) = s.current[cpu_id] {
+        s.tasks[cur].in_syscall = true;
+    }
+}
+
+/// Dispatch epilogue: clear in_syscall, then honor a pending deferred
+/// kill by exiting through the normal, lock-unwinding exit path.
+pub fn syscall_exit_check() {
+    let cpu_id = get_current_cpu();
+    let force = {
+        let mut s = SCHED.lock();
+        match s.current[cpu_id] {
+            Some(cur) => {
+                s.tasks[cur].in_syscall = false;
+                s.tasks[cur].force_exit
+            }
+            None => false,
+        }
+    };
+    if force {
+        exit_with_code(137);
+    }
 }
 
 pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
@@ -1435,6 +1532,17 @@ pub fn schedule() {
     let mut s = SCHED.lock();
 
     let cur_idx_opt = s.current[cpu_id];
+    // A force-exit task caught inside a syscall keeps running until its
+    // handler returns to the dispatch epilogue, so the locks it holds
+    // unwind normally instead of being stranded by a context switch.
+    // Sleeping tasks are exempt (their handlers dropped locks before
+    // sleeping and resume at the boundary when woken).
+    if let Some(cur) = cur_idx_opt {
+        let t = &s.tasks[cur];
+        if t.force_exit && t.in_syscall && t.state != TaskState::Sleeping {
+            return;
+        }
+    }
     let next_idx_opt = pick_next(&mut s, cpu_id);
 
     let next_idx = match next_idx_opt {
