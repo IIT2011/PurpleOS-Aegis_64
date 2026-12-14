@@ -41,6 +41,21 @@ pub const APDRV_FLAG_AUTO_PROBE: u32 = 0x0002;
 pub const APDRV_ENTRY_ABSENT: u32 = u32::MAX;
 pub const APDRV_CHECKSUM_OFFSET: usize = 232;
 
+/* Driver ABI versioning (header.reserved: low 16 bits = major version,
+ * high 16 bits = capability mask). Major 0 is the legacy fixture ABI
+ * (init/probe/ioctl + ksym imports only). Major 2 adds capability
+ * negotiation and named exports (net_send/net_recv/net_mac/net_ready).
+ * The kernel rejects unknown majors and unsupported capability bits. */
+pub const APDRV_ABI_MAJOR: u32 = 2;
+pub const APDRV_CAP_DMA_COHERENT: u32 = 1 << 0;
+pub const APDRV_CAP_PCI: u32 = 1 << 1;
+pub const APDRV_CAP_MMIO: u32 = 1 << 2;
+pub const APDRV_CAP_NET_EXPORTS: u32 = 1 << 3;
+pub const APDRV_CAPS_SUPPORTED: u32 = APDRV_CAP_DMA_COHERENT
+    | APDRV_CAP_PCI
+    | APDRV_CAP_MMIO
+    | APDRV_CAP_NET_EXPORTS;
+
 fn apdrv_crc32(image: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for (index, &byte) in image.iter().enumerate() {
@@ -135,6 +150,12 @@ pub struct LoadedModule {
     pub fn_fini: Option<extern "C" fn() -> i32>,
     pub fn_probe: Option<extern "C" fn(u32, u32) -> i32>,
     pub fn_ioctl: Option<extern "C" fn(u32, *mut u8) -> i32>,
+    // Optional network-device exports (ABI v2), resolved from the
+    // module export table at load time.
+    pub net_send: Option<extern "C" fn(*const u8, usize) -> i32>,
+    pub net_recv: Option<extern "C" fn(*mut u8, usize) -> i32>,
+    pub net_mac: Option<extern "C" fn(*mut u8) -> i32>,
+    pub net_ready: Option<extern "C" fn() -> i32>,
     pub target_vendor: u16,
     pub target_device: u16,
     pub bound_devices: u32,
@@ -156,6 +177,10 @@ impl LoadedModule {
             fn_fini: None,
             fn_probe: None,
             fn_ioctl: None,
+            net_send: None,
+            net_recv: None,
+            net_mac: None,
+            net_ready: None,
             target_vendor: 0,
             target_device: 0,
             bound_devices: 0,
@@ -274,6 +299,18 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
         filename: "usb.apdrv",
         condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Bus),
         description: "Unified USB 3.0 / 2.0 Host Controller Subsystem",
+    },
+    ApdrvBundleDriver {
+        // Genuine independently built hardware driver (ABI v2): the
+        // 8254x implementation lives in drivers-modules/e1000 and is
+        // staged as /System/Drivers/e1000.apdrv; the kernel contains
+        // no e1000 code. Probe filters the supported device IDs.
+        name: "e1000",
+        filename: "e1000.apdrv",
+        condition: DriverCondition::Category(
+            crate::drivers::purple_detect::DeviceCategory::Network,
+        ),
+        description: "Intel 8254x Gigabit Ethernet (dynamic APDRV module)",
     },
 ];
 
@@ -445,6 +482,18 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
 
     if hdr.header_size as usize != core::mem::size_of::<ApdrvHeader>() {
         return Err("Invalid APDRV header size");
+    }
+
+    // Driver ABI compatibility (header.reserved: low 16 = major version,
+    // high 16 = required capability mask). Major 0 is the legacy fixture
+    // ABI and remains accepted; anything else must match exactly.
+    let abi_major = hdr.reserved & 0xFFFF;
+    if abi_major != 0 && abi_major != APDRV_ABI_MAJOR {
+        return Err("Incompatible driver ABI version");
+    }
+    let abi_caps = hdr.reserved >> 16;
+    if abi_caps & !APDRV_CAPS_SUPPORTED != 0 {
+        return Err("Unsupported driver capabilities");
     }
 
     let mod_name = core::str::from_utf8(&hdr.name)
@@ -769,6 +818,46 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
             None
         };
 
+    // Resolve optional network exports (ABI v2): addresses in the
+    // export table are offsets within the text section.
+    let (mut net_send, mut net_recv, mut net_mac, mut net_ready) = (None, None, None, None);
+    if hdr.export_count > 0 && hdr.text_size > 0 {
+        let exp_ptr =
+            unsafe { image.as_ptr().add(hdr.export_offset as usize) } as *const ApdrvSymbol;
+        for i in 0..hdr.export_count as usize {
+            let sym = unsafe { core::ptr::read_unaligned(exp_ptr.add(i)) };
+            if sym.address as usize >= hdr.text_size as usize {
+                continue;
+            }
+            let nlen = sym.name.iter().position(|&c| c == 0).unwrap_or(sym.name.len());
+            let name = core::str::from_utf8(&sym.name[..nlen]).unwrap_or("");
+            let addr = text_addr + sym.address as usize;
+            match name {
+                "net_send" => {
+                    net_send = Some(unsafe {
+                        core::mem::transmute::<usize, extern "C" fn(*const u8, usize) -> i32>(addr)
+                    })
+                }
+                "net_recv" => {
+                    net_recv = Some(unsafe {
+                        core::mem::transmute::<usize, extern "C" fn(*mut u8, usize) -> i32>(addr)
+                    })
+                }
+                "net_mac" => {
+                    net_mac = Some(unsafe {
+                        core::mem::transmute::<usize, extern "C" fn(*mut u8) -> i32>(addr)
+                    })
+                }
+                "net_ready" => {
+                    net_ready = Some(unsafe {
+                        core::mem::transmute::<usize, extern "C" fn() -> i32>(addr)
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Register in slot
     let mut chosen_idx = None;
     {
@@ -787,6 +876,10 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                 slot.fn_fini = fn_fini;
                 slot.fn_probe = fn_probe;
                 slot.fn_ioctl = fn_ioctl;
+                slot.net_send = net_send;
+                slot.net_recv = net_recv;
+                slot.net_mac = net_mac;
+                slot.net_ready = net_ready;
                 slot.target_vendor = hdr.target_vendor;
                 slot.target_device = hdr.target_device;
                 slot.bound_devices = 0;
@@ -832,6 +925,69 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
         let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
         Err("Module initialization failed")
     }
+}
+
+/// Network-device operations exported by a bound APDRV module
+/// (ABI v2 net_* exports). The kernel network stack prefers these
+/// over compiled-in NIC drivers when present.
+#[derive(Copy, Clone)]
+pub struct NetOps {
+    pub send: extern "C" fn(*const u8, usize) -> i32,
+    pub recv: extern "C" fn(*mut u8, usize) -> i32,
+    pub mac: extern "C" fn(*mut u8) -> i32,
+    pub ready: extern "C" fn() -> i32,
+}
+
+impl NetOps {
+    pub fn is_ready(&self) -> bool {
+        (self.ready)() != 0
+    }
+
+    pub fn get_mac(&self) -> [u8; 6] {
+        let mut mac = [0u8; 6];
+        if (self.mac)(mac.as_mut_ptr()) != 0 {
+            return [0; 6];
+        }
+        mac
+    }
+
+    pub fn send(&self, packet: &[u8]) -> Result<(), &'static str> {
+        if (self.send)(packet.as_ptr(), packet.len()) == 0 {
+            Ok(())
+        } else {
+            Err("module net_send failed")
+        }
+    }
+
+    pub fn recv(&self, buf: &mut [u8]) -> usize {
+        let n = (self.recv)(buf.as_mut_ptr(), buf.len());
+        if n > 0 {
+            n as usize
+        } else {
+            0
+        }
+    }
+}
+
+/// Return the network operations of the first running, device-bound
+/// module that exported the full net_* surface, if any.
+pub fn net_ops() -> Option<NetOps> {
+    let mods = MODULE_REGISTRY.lock();
+    for slot in mods.iter() {
+        if slot.state == ModuleState::Running && slot.bound_devices > 0 {
+            if let (Some(send), Some(recv), Some(mac), Some(ready)) =
+                (slot.net_send, slot.net_recv, slot.net_mac, slot.net_ready)
+            {
+                return Some(NetOps {
+                    send,
+                    recv,
+                    mac,
+                    ready,
+                });
+            }
+        }
+    }
+    None
 }
 
 pub fn probe_pci_device(vendor: u16, device: u16) -> bool {

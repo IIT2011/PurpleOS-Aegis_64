@@ -164,7 +164,6 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     net::init();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::NetworkInit);
     drivers::usb::init();
-    drivers::e1000::init();
     drivers::rtl8139::init();
     drivers::audio::init();
     drivers::battery::init();

@@ -217,10 +217,28 @@ pub fn configure(
     Ok(())
 }
 
+/// Network operations provided by a bound APDRV network module
+/// (ABI v2 net_* exports), when one is loaded and ready.
+fn module_net() -> Option<crate::kernel::apdrv::NetOps> {
+    crate::kernel::apdrv::net_ops().filter(|ops| ops.is_ready())
+}
+
+pub fn nic_is_module() -> bool {
+    module_net().is_some()
+}
+
+pub fn nic_ready() -> bool {
+    module_net().is_some() || crate::drivers::rtl8139::is_ready()
+}
+
 pub fn get_my_mac() -> Option<[u8; 6]> {
-    if crate::drivers::e1000::is_ready() {
-        Some(crate::drivers::e1000::get_mac())
-    } else if crate::drivers::rtl8139::is_ready() {
+    if let Some(ops) = module_net() {
+        let mac = ops.get_mac();
+        if mac != [0; 6] {
+            return Some(mac);
+        }
+    }
+    if crate::drivers::rtl8139::is_ready() {
         Some(crate::drivers::rtl8139::get_mac())
     } else {
         None
@@ -229,15 +247,16 @@ pub fn get_my_mac() -> Option<[u8; 6]> {
 
 pub fn poll() {
     let mut rx_buf = [0u8; 2048];
-    let receive = if crate::drivers::e1000::is_ready() {
-        crate::drivers::e1000::recv
-    } else if crate::drivers::rtl8139::is_ready() {
-        crate::drivers::rtl8139::recv
-    } else {
+    let module = module_net();
+    if module.is_none() && !crate::drivers::rtl8139::is_ready() {
         return;
-    };
+    }
     for _ in 0..RX_POLL_BUDGET {
-        let len = receive(&mut rx_buf);
+        let len = if let Some(ops) = module {
+            ops.recv(&mut rx_buf)
+        } else {
+            crate::drivers::rtl8139::recv(&mut rx_buf)
+        };
         if len == 0 {
             break;
         }
@@ -617,8 +636,8 @@ pub fn ping(target_ip: [u8; 4]) -> Result<u64, &'static str> {
 }
 
 pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {
-    let res = if crate::drivers::e1000::is_ready() {
-        crate::drivers::e1000::send(packet)
+    let res = if let Some(ops) = module_net() {
+        ops.send(packet)
     } else if crate::drivers::rtl8139::is_ready() {
         crate::drivers::rtl8139::send(packet)
     } else {
