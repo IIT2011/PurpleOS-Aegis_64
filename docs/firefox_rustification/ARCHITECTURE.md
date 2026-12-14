@@ -1,5 +1,7 @@
 # Firefox Rustification Architecture (`x86_64-aegis64`)
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 ## 1. Kernel / Userspace Boundary (`Aegis_64`)
 - **Process & Thread Model (`src/kernel/task.rs`, `src/kernel/switch.s`):**
   - Processes own their PML4 (`owns_cr3 = true`) and are loaded from signed `.apapplication` bundles (`apexec` + `AegisDetect`).

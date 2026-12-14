@@ -83,7 +83,7 @@ context menu and removal from the per-user app folder. Install/update verifies
 the signed bundle against the system's approved app ID and publisher key,
 writes into the active profile, then updates the launcher catalog. Removal
 refuses running apps and restores a system version when present. PurpleFS
-allows signed bundles up to the PurpleFS volume capacity (128 MiB).
+allows signed bundles up to the PurpleFS volume capacity (format-dependent; v4 supports far larger volumes than the historical 128 MiB v2 limit).
 
 Notifications and clipboard history are visible from desktop panels. Apps can
 submit bounded notifications and clipboard text through the GUI ABI; private

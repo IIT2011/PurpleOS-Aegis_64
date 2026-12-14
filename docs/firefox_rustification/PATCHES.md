@@ -1,5 +1,7 @@
 # Patches & Divergences
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 ## Official Firefox 162.0 Gecko Tree (`gecko-src/firefox/`)
 Applied by `sdk/gecko/apply-patches.sh`; patch sources live in
 `sdk/gecko/patches/`.

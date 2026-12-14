@@ -1,5 +1,7 @@
 # PurpleFS v2 On-Disk Specification & Architecture
 
+> **Historical (v2) specification.** This describes the original PurpleFS v2 format. The current driver (`src/fs/purplefs_v4.rs`) additionally implements v3 (snapshots/compression, in-place upgrade) and v4 (64-bit addressing) — see [PurpleFS contract](PURPLEFS_V3_CONTRACT.md) for the current format, limits, and semantics. Where this document and the contract disagree, the contract wins.
+
 The GUI app and GPU driver changes continue to use this PurpleFS v2 system volume. They do not introduce a new on-disk format.
 
 **Document Version:** 2.0.0  

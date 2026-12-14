@@ -39,7 +39,7 @@ the signing and packaging workflow.
 ## 3. Virtual File System (VFS) & Storage Architecture
 
 Aegis64 implements a hierarchical Virtual File System (`src/fs/vfs.rs`) multiplexing multiple storage drivers:
-- `/` -> PurpleFS v2 journaled persistent storage on GPT block devices (ATA, AHCI SATA, NVMe PCIe).
+- `/` -> PurpleFS (unified v2/v3/v4) journaled persistent storage on GPT block devices (ATA, AHCI SATA, NVMe PCIe).
 - `/dev` -> DevFS providing character/block device interfaces (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/compositor`).
 - `/proc` -> ProcFS exposing dynamic kernel state (`/proc/version`, `/proc/meminfo`, `/proc/uptime`, `/proc/cpuinfo`, `/proc/tasks`).
 - `/tmp` -> Volatile TmpFS with eight file slots and a 4 KiB limit per file. Copying a larger file to this mount returns an error before changing the destination.

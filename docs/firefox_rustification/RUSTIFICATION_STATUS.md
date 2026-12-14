@@ -1,5 +1,7 @@
 # Rustification Status & Acceptance Gates
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 | Gate | Status | Verified Facts |
 | :--- | :--- | :--- |
 | **Gate A — Source Integrity** | **COMPLETE** | Official `firefox-162.0.source.tar.xz` (`822,339,352` B, SHA-512 `e4bc89859a07531fedfd84ce627656fc37fd3ad919d4344fd6770afcfb0303e9533a6ae986f4b8b8bc6954a0ce7a326a8638bee6fb2f8e026559ac967cea4e1d`, SHA-256 `a153aa09209517df35a7adf2c74a2b91d10f0a7f39603387e6cd926c3074d635`) extracted to the git-ignored `gecko-src/firefox/` tree, with `To be Ported Natively/firefox` symlinked to it for path compatibility. Version files read `162.0`. |

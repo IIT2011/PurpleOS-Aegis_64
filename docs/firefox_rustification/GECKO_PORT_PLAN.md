@@ -1,5 +1,7 @@
 # Official Firefox 162.0 / Gecko Port Plan
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 Status: **Stage 0 complete, Stage 1 complete, Stage 2 in progress.**
 
 The goal is to build Mozilla's official Firefox 162.0 `browser` application for

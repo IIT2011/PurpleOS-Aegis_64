@@ -75,7 +75,7 @@ Purple Files uses `0x1113` after the user chooses Install App from an
 user's home. The kernel accepts only app IDs and Ed25519 publisher keys
 authorized by the Creator-signed system trust policy, verifies the signed
 bundle before copying it, and places it in a per-user catalog. Signed user bundles
-can use up to the PurpleFS volume capacity (128 MiB). User-installed overrides and removals
+can use up to the PurpleFS volume capacity (format-dependent; see PurpleFS contract). User-installed overrides and removals
 never modify the signed system application files. The preinstalled user copy
 of VLC is the sole unsigned exception (see above), for both install and launch.
 `0x1114` removes a per-user application selected from the account's `/A`

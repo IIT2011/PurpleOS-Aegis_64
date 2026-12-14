@@ -10,7 +10,9 @@
 
 **Purple OS** is an independent, native-first 64-bit operating system engineered from scratch in **pure bare-metal Rust** (`#![no_std]`, `#![no_main]`, `target = "x86_64-unknown-none"`, with a freestanding Rust runtime and selected no-std dependencies).
 
-Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS v2**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
+Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS (unified v2/v3/v4 driver, current format v4)**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
+
+**Current status (2026-12-14):** PurpleFS v3/v4 is implemented and frozen (see contract above; QEMU native suite 24/25, PurpleFS fault-injection cases #1–#31 pass on v3 and v4 boot images — only the pre-existing network telemetry test fails). Application sources now live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall (patch 0031 applied, unverified) — it does not build end-to-end yet.
 
 ---
 
@@ -20,7 +22,7 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 +--------------------------------------------------------------------------+
 |                       AegisShell 2.0 (User Console)                      |
 +--------------------------------------------------------------------------+
-|          PurpleFS v2 (Filesystem)  |  APAPP Subsystem (Applications)     |
+|          PurpleFS v4 (Filesystem)  |  APAPP Subsystem (Applications)     |
 +--------------------------------------------------------------------------+
 |   APDRV v3 Dynamic Kernel Modules (W^X Enforced, Hardware PCI Matching)   |
 |  [e1000] [r8139] [xhci] [hdaudio] [bochs_gpu] [gpu-intel/amd/nvidia]     |
@@ -47,7 +49,7 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 - **Advanced Kernel Subsystems:** Lockless Read-Copy-Update (`src/sync/rcu.rs`), `io_uring`-style async SQ/CQ ring & registered DMA buffers (`src/kernel/io_ring.rs`), verified sandboxed in-kernel eBPF bytecode VM (`src/kernel/ebpf.rs`), VMX/SVM hypervisor & ACPI `DMAR` VT-d IOMMU isolation (`src/kernel/hypervisor.rs`, `src/drivers/iommu.rs`), cgroup/namespace container limits (`src/kernel/containers.rs`), and live kernel patching + watchdog + `kdump` panic snapshots (`src/kernel/livepatch.rs`).
 - **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. After boot verification passes, `src/main.rs` promotes PurpleFS to writable mode for persistent PIN enrollment and user preferences.
 - **UEFI Loader (`boot/uefi/main.rs`):** Verifies the signed kernel on PurpleFS and loads ELF segments at `0x101000`, with automatic high-memory staging and post-`ExitBootServices` relocation if Boot Services occupy `0x800000+`.
-- **Native Filesystem (PurpleFS v2):** GPT-backed volumes with 4096-byte blocks, directory entries, journaled durability, direct-block writes, and reads through singly indirect blocks. PurpleFS v3 is a design in progress and has no mount support.
+- **Native Filesystem (PurpleFS, unified driver `src/fs/purplefs_v4.rs`):** GPT-backed volumes with 4096-byte blocks, journaled durability, snapshots and LZSS compression (v3), and 64-bit block addressing supporting 64 TiB volumes / 8 TiB files (v4, builder `--format v4`). The boot loader reads v2/v3/v4. See [PurpleFS contract](docs/PURPLEFS_V3_CONTRACT.md).
 - **Fast Hardware Syscalls:** MSR-based `SYSCALL`/`SYSRET` handler (`EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`) with user pointer validation.
 
 ---
@@ -73,7 +75,7 @@ See [Testing](TESTING.md) for the matching test.
 
 ### Graphics status
 
-- **Desktop:** The software compositor supports damage-based redraws, cursor and window movement, and Bochs VBE mode changes. Terminal, Purple Files, and Purple Settings opened together in QEMU with hardware 3D unavailable.
+- **Desktop:** The software compositor supports damage-based redraws, cursor and window movement, and Bochs VBE mode changes. Terminal, Purple Files, and Purple Settings (sources in the applications repository, see Repository layout below) opened together in QEMU with hardware 3D unavailable.
 - **Intel Iris Xe (`8086:46a6`):** PCI passthrough, render forcewake, and a reversible GGTT entry readback were verified on a physical Alder Lake-P iGPU. The graphics-aperture memory test is implemented and awaiting a hardware result. Render-context submission, GPU completion, and hardware drawing are pending.
 - **AMD Radeon:** PCI detection and initial PM4 packet and ring staging code exist. Generation-specific initialization and verified hardware submission are pending.
 - **NVIDIA:** Experimental submission code exists. Hardware rendering has not been verified.
@@ -128,6 +130,16 @@ available over serial. The system disk builder stages the bundled fonts on
 PurpleFS. The desktop uses compiled Inter Regular and Bold glyph coverage.
 Regenerate the coverage with `python scripts/generate_inter_font.py`.
 
+
+### Repository layout (OS vs. Applications)
+
+| Repository | Contents |
+|---|---|
+| **This repo** (`PurpleOS-Aegis_64`, branch `Aegis_Purple`) | Kernel, bootloader, drivers, filesystems, security/trust, GUI ABI/SDK interfaces, build/packaging infrastructure, packaged `.apapplication` artifacts |
+| **Aegis_Purple-Applications** (sibling checkout, branch `main`) | Canonical source for every non-essential application: Purple Files, Terminal, Purple Settings, System Monitor, VLC, Firefox/Gecko port |
+
+Supported layout is two sibling checkouts. Build/sign/stage scripts resolve application sources from `$PURPLE_APPS_DIR` (default `../Aegis_Purple-Applications/applications`). Full policy, classification, and contributor workflow: [APP_REPOSITORY_SEPARATION.md](docs/APP_REPOSITORY_SEPARATION.md). Never reintroduce application source trees into this repository.
+
 ### Desktop capabilities and current limits
 
 The native desktop includes four named workspaces, a searchable app menu, a
@@ -174,9 +186,9 @@ Storage devices in Aegis64 are decoupled from generic `/dev` character devices a
 | `/dev` | Non-Storage Devices | Character & pseudo devices (`null`, `zero`, `console`) |
 | `/proc` | Introspection | Virtual procfs (`version`, `meminfo`, `uptime`, `cpuinfo`, `tasks`) |
 | `/tmp` | Volatile Storage | In-memory TmpFS with a 4 KiB per-file limit |
-| `/` | Root Storage | Mounted PurpleFS v2 volume from GPT partition |
+| `/` | Root Storage | Mounted PurpleFS volume (v2/v3/v4) from GPT partition |
 
-AHCI and NVMe support logical blocks of 512 to 4096 bytes. GPT and PurpleFS v2 currently require 512-byte logical blocks. Storage paths expose read-only sector-zero inspection. Writes to raw device paths are rejected to protect partition metadata; persistent file writes are available only through the mounted filesystem.
+AHCI and NVMe support logical blocks of 512 to 4096 bytes. GPT and the PurpleFS boot path currently require 512-byte logical blocks. Storage paths expose read-only sector-zero inspection. Writes to raw device paths are rejected to protect partition metadata; persistent file writes are available only through the mounted filesystem.
 
 ---
 

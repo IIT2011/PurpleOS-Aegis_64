@@ -1,5 +1,7 @@
 # Rust `std` Capability Matrix (`x86_64-aegis64`)
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 | Capability | Status | Backing Interface / Evidence |
 | :--- | :--- | :--- |
 | `alloc` / `collections` | **Executed & Verified** | `sys/alloc/aegis64.rs` 64 KiB chunked allocator over `SYS_ALLOC (0x1108)` / `SYS_FREE (0x1109)` |

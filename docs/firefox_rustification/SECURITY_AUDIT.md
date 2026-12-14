@@ -1,5 +1,7 @@
 # Security Audit (`Firefox Rustification — Phase IV`)
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 ## 1. Verified Security Controls
 - **Thread & `FSBASE` Isolation (`src/kernel/task.rs`, `src/kernel/syscall.rs`):**
   - `SYS_CLONE (56)` validates `entry_rip`, `child_rsp`, `fs_base`, and `clear_child_tid` against `USER_SPACE_MIN..USER_SPACE_MAX` via `uaccess::validate_user_range()` before creating any task.

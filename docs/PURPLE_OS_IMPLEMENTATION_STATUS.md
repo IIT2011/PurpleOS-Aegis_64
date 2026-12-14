@@ -21,7 +21,7 @@ See [current verification status](../STATUS.md#december-11-2026-update) for the 
 - **NIC Hardware DMA Integration:** Connected to Intel 82540EM (`src/drivers/e1000.rs`) with coherent DMA descriptor rings.
 
 ### B. Dedicated Storage Hierarchy & Virtual File System (VFS) (`src/fs/vfs.rs` & `src/drivers/block_dev.rs`)
-- **Root Filesystem (`/`):** Backed by PurpleFS v2 persistent journaled storage.
+- **Root Filesystem (`/`):** Backed by PurpleFS (unified v2/v3/v4 driver) persistent journaled storage.
 - **ATA PIO, AHCI SATA, and NVMe:** Detected ATA PIO devices (`ata_pio.rs`), polled AHCI SATA ports (`ahci.rs`), and polled NVMe controllers (`nvme.rs`) are registered under `/hdd/hddN` and `/ssd/ssdN`.
 - **USB MSC and SD:** Not implemented; their block I/O remains unavailable.
 - **Raw storage paths:** Sector-zero reads are available for inspection; writes are rejected to protect disk metadata.

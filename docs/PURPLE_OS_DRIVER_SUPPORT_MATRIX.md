@@ -15,7 +15,7 @@ Current as of December 9, 2026. Hardware support and test coverage are listed se
 | Network | E1000 and RTL8139 drivers with a native IPv4 stack | `src/drivers/e1000.rs`, `src/drivers/rtl8139.rs`, `src/net/` |
 | Audio | Intel HDA path and PC-speaker fallback | `src/drivers/audio.rs` |
 | Storage | ATA PIO, AHCI and first-active NVMe namespace paths. USB mass storage and SD block I/O remain unavailable | `src/drivers/storage/` |
-| Filesystems | PurpleFS v2 is the system filesystem. PurpleFS v3 remains a design | `src/fs/`, [PurpleFS v2](PURPLEFS_DESIGN.md) |
+| Filesystems | PurpleFS (unified v2/v3/v4 driver; current format v4) is the system filesystem | `src/fs/`, [PurpleFS contract](PURPLEFS_V3_CONTRACT.md), [v2 design](PURPLEFS_DESIGN.md) |
 | Driver authentication | AegisDetect verifies APDRV signatures. The module loader applies W^X to mapped sections | `src/security/aegis_detect.rs`, `src/kernel/apdrv.rs` |
 
 See [Testing](../TESTING.md) for commands and [Status](../STATUS.md) for the verification record.

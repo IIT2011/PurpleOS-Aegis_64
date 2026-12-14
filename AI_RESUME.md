@@ -1,5 +1,7 @@
 # AI Resume — Firefox 162.0 (Gecko) port to PurpleOS/Aegis64
 
+> **Update 2026-12-14:** repository separation finalized and pushed in both repos — main `d067ac36` (app sources removed, scripts rewired to `$PURPLE_APPS_DIR`), applications `7751480` (VLC + Gecko SDK components consolidated). PurpleFS v4 frozen. Gecko build remains stopped at the FT2 wall; resume only when asked.
+
 Last updated: 2026-12-12 (evening session, Arch host). **Build stopped by
 user request; will resume in OpenCode desktop.** Objdir retained (11 GiB).
 
