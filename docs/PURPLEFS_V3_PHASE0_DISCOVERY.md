@@ -7,7 +7,7 @@ against the actual code and records the forced design decisions. Completion
 claims for v3: **none** — see §9.
 
 > **Superseded by implementation:** PurpleFS v3 and v4 were subsequently
-> implemented and frozen in the unified driver `src/fs/purplefs_v4.rs`
+> implemented in the unified driver (PurpleFS v4 — Locked In) `src/fs/purplefs_v4.rs`
 > (née `purplefs_v2.rs`; the `purplefs_v3.rs` stub noted in §2 was deleted).
 > Current contract and test evidence: `docs/PURPLEFS_V3_CONTRACT.md`.
 > File/line references below are as-found at discovery time.
