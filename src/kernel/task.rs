@@ -1265,6 +1265,13 @@ pub fn exit_with_code(code: i32) -> ! {
     }
     crate::kernel::posix::release_fd_indices(&fd_indices);
     schedule();
+    // SYSCALL entry clears IF (SFMASK) and this path never returns via
+    // SYSRET to restore it. If schedule() found no ready task, the CPU
+    // would park here with interrupts off: PIT ticks and device IRQs
+    // (the BSP's only wake sources) could never fire, freezing the
+    // whole system. Re-enable interrupts so the timer/input IRQs wake
+    // the CPU and the scheduler can move on.
+    crate::arch::x86_64::cpu::sti();
     loop {
         hlt();
     }
