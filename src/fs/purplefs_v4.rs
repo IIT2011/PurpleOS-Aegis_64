@@ -2037,6 +2037,62 @@ impl<'a> PurpleFsV4<'a> {
         Ok(block)
     }
 
+    /// Collect every legacy pointer-table block (single-indirect,
+    /// double-indirect root and leaves) referenced by `ino` as frozen
+    /// in any live snapshot. The legacy write path clones any of these
+    /// before mutating it in place, so snapshot contents stay intact
+    /// (mirrors the v4 tree pointer-page COW). Fails closed on a
+    /// corrupt frozen pointer.
+    fn snapshot_legacy_tables(
+        &mut self,
+        ino: u32,
+    ) -> Result<alloc::collections::BTreeSet<u64>, &'static str> {
+        let mut out = alloc::collections::BTreeSet::new();
+        let blk_off = (ino / 32) as u64;
+        let ino_off = ((ino % 32) * 128) as usize;
+        let mut page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut roots_page =
+            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        for desc in self.snap_descs.clone() {
+            let ib: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
+            self.read_fs_block(desc.inode_start + blk_off, ib)?;
+            let mode = u16::from_le_bytes(ib[ino_off..ino_off + 2].try_into().unwrap());
+            if (mode & 0xF000) != 0x8000 {
+                continue;
+            }
+            let rd32 = |off: usize| u32::from_le_bytes(ib[off..off + 4].try_into().unwrap()) as u64;
+            let single = rd32(ino_off + 0x5C);
+            if single != 0 {
+                if !self.valid_data_block(single) {
+                    return Err("Corrupt snapshot inode");
+                }
+                out.insert(single);
+            }
+            let dbl = rd32(ino_off + 0x60);
+            if dbl != 0 {
+                if !self.valid_data_block(dbl) {
+                    return Err("Corrupt snapshot inode");
+                }
+                out.insert(dbl);
+                let roots: &mut [u8; PFS2_BLOCK_SIZE] =
+                    (&mut *roots_page).try_into().unwrap();
+                self.read_fs_block(dbl, roots)?;
+                for group in 0..PFS2_INDIRECT_POINTERS {
+                    let leaf =
+                        u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap())
+                            as u64;
+                    if leaf != 0 {
+                        if !self.valid_data_block(leaf) {
+                            return Err("Corrupt snapshot inode");
+                        }
+                        out.insert(leaf);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn write_file_at(
         &mut self,
         filename: &str,
@@ -2143,6 +2199,14 @@ impl<'a> PurpleFsV4<'a> {
         if !self.dev.flush_is_durable() {
             return Err("Block device flush is not durable");
         }
+        // Snapshot-shared legacy pointer tables (single/double-indirect
+        // blocks referenced by a frozen inode) must be cloned before
+        // in-place mutation, or the snapshot would observe live writes.
+        let snap_tables: alloc::collections::BTreeSet<u64> = if self.snap_descs.is_empty() {
+            alloc::collections::BTreeSet::new()
+        } else {
+            self.snapshot_legacy_tables(ino)?
+        };
         let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         // Data/table staging buffers live in PMM pages, not on the kernel
@@ -2190,6 +2254,17 @@ impl<'a> PurpleFsV4<'a> {
                 single_blk = table;
                 if !single_modified {
                     self.read_fs_block(table, single_buf)?;
+                    if snap_tables.contains(&table) {
+                        // Shared with a snapshot: clone the table and
+                        // swing the inode pointer at the clone. The
+                        // buffer already holds the copied contents and
+                        // publishes to the clone in this tx below.
+                        let clone = self.allocate_file_block(&mut bitmap)?;
+                        inode_block[pointer_offset..pointer_offset + 4]
+                            .copy_from_slice(&(clone as u32).to_le_bytes());
+                        single_blk = clone;
+                        single_modified = true;
+                    }
                 }
                 let index = logical - PFS2_DIRECT_BLOCKS;
                 single_entry_off = index * size_of::<u32>();
@@ -2214,6 +2289,13 @@ impl<'a> PurpleFsV4<'a> {
                 root_blk = root;
                 if !roots_modified {
                     self.read_fs_block(root, roots_buf)?;
+                    if snap_tables.contains(&root) {
+                        let clone = self.allocate_file_block(&mut bitmap)?;
+                        inode_block[root_offset..root_offset + 4]
+                            .copy_from_slice(&(clone as u32).to_le_bytes());
+                        root_blk = clone;
+                        roots_modified = true;
+                    }
                 }
                 let index = logical - PFS2_SINGLE_END;
                 let group = index / PFS2_INDIRECT_POINTERS;
@@ -2234,6 +2316,14 @@ impl<'a> PurpleFsV4<'a> {
                 leaf_blk = leaf;
                 if !leaf_modified {
                     self.read_fs_block(leaf, leaf_buf)?;
+                    if snap_tables.contains(&leaf) {
+                        let clone = self.allocate_file_block(&mut bitmap)?;
+                        roots_buf[root_pointer..root_pointer + 4]
+                            .copy_from_slice(&(clone as u32).to_le_bytes());
+                        leaf_blk = clone;
+                        leaf_modified = true;
+                        roots_modified = true;
+                    }
                 }
                 leaf_entry_off = (index % PFS2_INDIRECT_POINTERS) * size_of::<u32>();
                 let block = (u32::from_le_bytes(leaf_buf[leaf_entry_off..leaf_entry_off + 4].try_into().unwrap()) as u64);
@@ -5873,6 +5963,25 @@ impl<'a> PurpleFsV4<'a> {
             meta.push(fresh_inode_blk + i);
         }
         meta.push(fresh_root_blk);
+        // The cloned bitmap is the restored snapshot's frozen bitmap,
+        // which predates metadata allocated for snapshots created after
+        // it (their frozen bitmap directories, inode/root blocks and
+        // segment copies). Those blocks are still live-retained
+        // metadata (the integrity checker expects their bits set), so
+        // mark them in the clone as well; otherwise restoring an older
+        // snapshot leaves a newer snapshot's blocks unallocated.
+        if self.snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
+            meta.push(self.snap_table_block);
+        }
+        for sdesc in self.snap_descs.clone() {
+            let mut snap_meta = alloc::collections::BTreeSet::new();
+            self.collect_dir_blocks(sdesc.bitmap_blk, &mut snap_meta)?;
+            meta.extend(snap_meta.iter().copied());
+            for i in 0..8u64 {
+                meta.push(sdesc.inode_start + i);
+            }
+            meta.push(sdesc.root_blk);
+        }
         self.ensure_bits_in_clone(&mut txn, &mut staged, desc.bitmap_blk, &meta)?;
         let mut scratch_page =
             crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
@@ -12649,5 +12758,103 @@ pub fn run_journal_fault_tests() -> bool {
         }
     }
     crate::drivers::serial::println("PHASE1C39 ok");
+
+    // 40. Legacy table COW (v3): overwriting blocks reached through the
+    // single/double-indirect tables of a snapshotted legacy file must
+    // not mutate the shared table blocks; restoring the snapshot
+    // recovers the original contents at direct, indirect and
+    // double-indirect positions alike.
+    crate::drivers::serial::println("PHASE1C40 start");
+    {
+        let total40_blocks = 8192usize;
+        let total40_bytes = total40_blocks * PFS2_BLOCK_SIZE;
+        let mut backing40 = match crate::mm::pmm::PageBuffer::new(total40_bytes) {
+            Some(b) => b,
+            None => return false,
+        };
+        format_test_volume(&mut backing40);
+        let journal40 = (total40_blocks - 8) as u32;
+        backing40[24..28].copy_from_slice(&(total40_blocks as u32).to_le_bytes());
+        backing40[28..32].copy_from_slice(&(journal40 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing40[60..64].copy_from_slice(&journal40.to_le_bytes());
+        backing40[64..68].copy_from_slice(&8u32.to_le_bytes());
+        let crc = crc32(&backing40[..PFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing40[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        let bm40 = PFS2_BLOCK_SIZE;
+        for b in 24..32u32 {
+            backing40[bm40 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
+        }
+        for b in journal40..(total40_blocks as u32) {
+            backing40[bm40 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
+        }
+        let mut dev = FaultRamDisk::new(&mut backing40);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total40_bytes / PFS2_SECTOR_SIZE) as u64) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        if fs.version != 2 || fs.upgrade_to_v3().is_err() || fs.version != 3 {
+            return false;
+        }
+        let (pdir, pind, pdbl) = (
+            [0xD0u8; PFS2_BLOCK_SIZE],
+            [0xD1u8; PFS2_BLOCK_SIZE],
+            [0xD2u8; PFS2_BLOCK_SIZE],
+        );
+        let (ndir, nind, ndbl) = (
+            [0xE0u8; PFS2_BLOCK_SIZE],
+            [0xE1u8; PFS2_BLOCK_SIZE],
+            [0xE2u8; PFS2_BLOCK_SIZE],
+        );
+        let single_logical = PFS2_DIRECT_BLOCKS;
+        let double_logical = PFS2_SINGLE_END;
+        if fs.write_file_at_owned("big.bin", 0, &pdir, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", single_logical * PFS2_BLOCK_SIZE, &pind, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", double_logical * PFS2_BLOCK_SIZE, &pdbl, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let snap40 = match fs.create_snapshot("base40") {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        let ino40 = match fs.lookup("big.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let rd40 = |fs: &mut PurpleFsV4, ino: u32, logical: usize, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
+            let mut b = [0u8; PFS2_BLOCK_SIZE];
+            fs.read_file_at(ino, logical * PFS2_BLOCK_SIZE, &mut b) == PFS2_BLOCK_SIZE
+                && &b[..] == &expect[..]
+        };
+        // Live overwrites at direct, indirect and double-indirect positions.
+        if fs.write_file_at_owned("big.bin", 0, &ndir, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", single_logical * PFS2_BLOCK_SIZE, &nind, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", double_logical * PFS2_BLOCK_SIZE, &ndbl, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || !rd40(&mut fs, ino40, 0, &ndir)
+            || !rd40(&mut fs, ino40, single_logical, &nind)
+            || !rd40(&mut fs, ino40, double_logical, &ndbl)
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C40 live-ok");
+        // Restore: original contents at all three positions.
+        if fs.restore_snapshot(snap40).is_err()
+            || !rd40(&mut fs, ino40, 0, &pdir)
+            || !rd40(&mut fs, ino40, single_logical, &pind)
+            || !rd40(&mut fs, ino40, double_logical, &pdbl)
+            || !fs.check_integrity().ok
+        {
+            crate::drivers::serial::println("PHASE1C40 restore-bad");
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C40 restored-ok");
+    }
+    crate::drivers::serial::println("PHASE1C40 ok");
     true
 }

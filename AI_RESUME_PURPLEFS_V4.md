@@ -39,29 +39,31 @@ this repo holds OS + interfaces + packaged artifacts only.
    `tree_prune` clone any pointer page still referenced by a
    snapshot's frozen inode tree (`snapshot_tree_ptrs`) instead of
    modifying it in place; clones publish in the same journal tx.
+8. **Legacy table COW (v3)**: plain legacy writes clone any
+   single/double-indirect table block still referenced by a
+   snapshot's frozen inode (`snapshot_legacy_tables`) before
+   modifying it, in the same journal tx. (Found via case #38:
+   restoring an older snapshot also failed integrity because the
+   fresh bitmap clone lacked bits for newer snapshots' frozen
+   metadata blocks — restore now marks every snapshot's metadata
+   blocks in the clone.)
 
-## Known remaining defect (documented, not yet fixed)
+## Known remaining defects
 
-Legacy-mapped (v2/v3 layout) files on **v3** volumes share the
-in-place pattern for indirect/double-indirect table blocks:
-snapshots freeze bitmap/inode/root only, so plain legacy writes
-after a v3 snapshot can mutate shared indirect tables. Publish and
-truncate paths are safe. Fixing this needs snapshot-aware COW for
-legacy tables — separate authorization, do not improvise.
+None known. The former legacy-mapped v3 indirect-table defect is
+fixed (item 8 above, case #40). Publish, truncate and compressed
+splice paths were already safe (whole-file publish / inode-only
+mutation with frozen inode copies).
 
 ## Tests
 
 In-kernel fault suite `run_journal_fault_tests()` (boot QEMU,
-shell `native test`, test 21/22): cases #1–#39.
+shell `native test`, test 21/22): cases #1–#40.
 
-- Verified passing in QEMU (v3 and v4 boot images, RAM-disk
-  simulated): #1–#37, suite 24/25 (only pre-existing network
-  telemetry test 6/10 fails).
-- **Pending at handoff:** cases #38/#39 and the final COW build
-  compiled (`cargo check` exit 0) but the confirming QEMU rerun
-  was stopped by user request before completion — rerun before
-  claiming full-suite verification. First #38 run failed only on
-  a test-expectation bug (read at EOF), since fixed.
+- Verified passing in QEMU (RAM-disk simulated volumes): #1–#40,
+  suite 24/25 (only pre-existing network telemetry test 6/10
+  fails). #38/#39 confirmed 2026-12-14 after the restore-bitmap
+  fix (item 8); #40 added and verified RED→GREEN same day.
 
 ## How to build / test
 
@@ -102,7 +104,7 @@ Kernel builds require `assets/branding/purple-os-logo.rgba`
 
 | File | Role |
 |---|---|
-| `src/fs/purplefs_v4.rs` | Unified v2/v3/v4 driver + tests #1–#39 |
+| `src/fs/purplefs_v4.rs` | Unified v2/v3/v4 driver + tests #1–#40 |
 | `boot/uefi/system_disk.rs` | Loader parser (v2/v3/v4, tree boot files) |
 | `build/mkpfs2_disk` | Image builder (`--format v2\|v3\|v4`, sparse v4) |
 | `docs/PURPLEFS_V3_CONTRACT.md` | Format/compatibility contract (authoritative) |
