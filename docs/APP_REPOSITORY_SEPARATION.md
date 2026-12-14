@@ -62,10 +62,17 @@ Removing any one does not affect kernel boot (verified: kernel
   the untracked input tree was **not deleted** (untracked-file rule):
   delete only on explicit authorization, or relocate with the Gecko
   build working copy.
-- `gecko-src/` — gitignored upstream Firefox checkout (build input,
-  not canonical port source; the port's canonical form is the patch
-  series + backend sources, which live in the applications repo).
-  Retained as a local build checkout; never committed here.
+- `gecko-src/` — gitignored upstream Firefox checkout (build input).
+  Since the 2026-12-14 consolidation, the **complete modified source
+  tree is canonical Git-owned source in the applications repository**
+  (`applications/firefox/gecko-src/`, upstream 162.0 + patches
+  applied). This local checkout is retained only as a build working
+  copy so the frozen objdir (`gecko-src/firefox/obj-*/`, 12 GB tree
+  total) stays resumable in place; never commit it here, and delete
+  the source files here only together with deciding the objdir's fate.
+  The tracked Firefox port docs that formerly lived here
+  (`docs/firefox_rustification/`, `AI_RESUME.md`) were removed in the
+  same consolidation; canonical copies are in the applications repo.
 
 ## Build integration
 
