@@ -1,6 +1,6 @@
 # AI Resume — Firefox 162.0 (Gecko) port to PurpleOS/Aegis64
 
-> **Update 2026-12-14:** repository separation finalized and pushed in both repos — main `d067ac36` (app sources removed, scripts rewired to `$PURPLE_APPS_DIR`), applications `7751480` (VLC + Gecko SDK components consolidated). PurpleFS v4 frozen. Gecko build remains stopped at the FT2 wall; resume only when asked.
+> **Update 2026-12-14:** repository separation finalized and pushed in both repos — main `d067ac36` (app sources removed, scripts rewired to `$PURPLE_APPS_DIR`), applications `7751480` (VLC + Gecko SDK components consolidated). PurpleFS v4 — Locked In. Gecko build remains stopped at the FT2 wall; resume only when asked.
 
 Last updated: 2026-12-12 (evening session, Arch host). **Build stopped by
 user request; will resume in OpenCode desktop.** Objdir retained (11 GiB).
@@ -121,12 +121,12 @@ Configure-only: `sdk/gecko/probe-configure.sh` (after mozconfig edits,
 6. **Native Purple widget** (later): replace HeadlessWidget top-levels
    with Purple surface widget + input into `nsAppShell` poll set.
 
-## Post-freeze commit — 2026-12-13 (user request)
+## Post-lock-in commit — 2026-12-13 (user request)
 
-All working-tree changes through the PurpleFS v4 freeze were
+All working-tree changes through the PurpleFS v4 lock-in were
 committed and pushed at user request (limits lifted): PurpleFS
 v2-hardening/v3/v4 (contract: `docs/PURPLEFS_V3_CONTRACT.md`,
-freeze verdict FROZEN — APPROVED, QEMU 24/25 on v3+v4 images,
+lock-in verdict APPROVED (recorded at the time as "FROZEN — APPROVED"; terminology updated 2026-12-14), QEMU 24/25 on v3+v4 images,
 cases #1–#31), VLC user-apps move, Gecko patches 0027–0031 +
 pure-Rust fallback purge, storage flush-durability gating, and
 256 KiB boot/task stacks. Gecko build remains stopped at the

@@ -1,4 +1,4 @@
-# PurpleFS v3 — Implemented Contract
+# PurpleFS v4 — Implemented Contract (locked in)
 
 Describes only behavior implemented and tested in the current tree
 (`src/fs/purplefs_v4.rs`, UEFI loader in `boot/uefi/system_disk.rs`, builder
@@ -6,6 +6,12 @@ Describes only behavior implemented and tested in the current tree
 evidence is RAM-disk fault injection + QEMU emulator flush semantics.
 This document supersedes the Phase 1a/1b v2 contract; all v2 guarantees
 below remain in force unless a v3 section says otherwise.
+
+**Terminology:** “PurpleFS v4 — Locked In” means the v4 architecture and
+implementation are finalized for now following adversarial review and
+QEMU validation. It does not mean immutable, formally proven bug-free,
+or permanently unchangeable; documented limitations and
+hardware-validation caveats below remain in force.
 
 ## On-disk format and compatibility
 
@@ -327,8 +333,9 @@ All results are RAM-disk/QEMU-simulated; the full native suite passes
   u32 addressing (kernel mount accepts the full u64 range).
   `scripts/build_uefi_disk.py` materializes the system partition in
   RAM, so multi-TiB boot images are impractical through that path.
-- Freeze remediation: txn segment resolution tracks read-vs-write
-  (COW cannot be skipped by an earlier read in the same txn);
+- Lock-in remediation (post-verdict adversarial fixes): txn segment
+  resolution tracks read-vs-write (COW cannot be skipped by an earlier
+  read in the same txn);
   tree-pointer writes validate the existing tree first; truncate
   and reclaim are journal-batched/chunked so multi-segment spans
   fit the 63-entry journal; the v4 checker uses separate live and

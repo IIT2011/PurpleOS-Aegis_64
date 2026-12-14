@@ -12,7 +12,7 @@
 
 Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS (unified v2/v3/v4 driver, current format v4)**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
 
-**Current status (2026-12-14):** PurpleFS v3/v4 is implemented and frozen (see contract above; QEMU native suite 24/25, PurpleFS fault-injection cases #1–#31 pass on v3 and v4 boot images — only the pre-existing network telemetry test fails). Application sources now live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall (patch 0031 applied, unverified) — it does not build end-to-end yet.
+**Current status (2026-12-14):** PurpleFS v4 — Locked In (v3/v4 implemented; see contract above; QEMU native suite 24/25, PurpleFS fault-injection cases #1–#31 pass on v3 and v4 boot images — only the pre-existing network telemetry test fails). Application sources now live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall (patch 0031 applied, unverified) — it does not build end-to-end yet.
 
 ---
 
