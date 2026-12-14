@@ -614,6 +614,15 @@ impl<'a> PurpleFsV4<'a> {
             || inode_end > journal_start
             || root_block < 10
             || root_block >= journal_start
+            // Geometry overlap (crafted-SB defense): core metadata
+            // blocks/ranges must be mutually disjoint.
+            || (inode_start..inode_end).contains(&bitmap_dir_root)
+            || (inode_start..inode_end).contains(&root_block)
+            || (snap_table_block != PFS4_NO_SNAPSHOT_TABLE
+                && ((inode_start..inode_end).contains(&snap_table_block)
+                    || snap_table_block == bitmap_dir_root
+                    || snap_table_block == root_block))
+            || bitmap_dir_root == root_block
             || (snap_table_block != PFS4_NO_SNAPSHOT_TABLE
                 && (snap_table_block < PFS2_FIRST_DATA_BLOCK as u64
                     || snap_table_block >= journal_start))
@@ -782,15 +791,35 @@ impl<'a> PurpleFsV4<'a> {
                 name: table[base + 48..base + 72].try_into().unwrap(),
                 name_len: table[base + 17],
             };
-            if desc.name_len > 24
+            let inode_end_ok = desc
+                .inode_start
+                .checked_add(8)
+                .map_or(false, |e| e <= self.journal_start);
+            let name_ok = desc.name_len >= 1
+                && (desc.name_len as usize) <= 24
+                && desc.name[..desc.name_len as usize]
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if desc.id == 0
+                || !name_ok
                 || desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
                 || desc.bitmap_blk >= self.journal_start
                 || desc.inode_start < PFS2_FIRST_DATA_BLOCK as u64
-                || desc.inode_start + 8 > self.journal_start
+                || !inode_end_ok
                 || desc.root_blk < PFS2_FIRST_DATA_BLOCK as u64
                 || desc.root_blk >= self.journal_start
             {
                 return Err("Invalid snapshot descriptor location");
+            }
+            // PF-03: IDs and names are lookup keys and must be unique.
+            if descs.iter().any(|d| d.id == desc.id) {
+                return Err("Duplicate snapshot ID in snapshot table");
+            }
+            if descs.iter().any(|d| {
+                d.name_len == desc.name_len
+                    && d.name[..d.name_len as usize] == desc.name[..desc.name_len as usize]
+            }) {
+                return Err("Duplicate snapshot name in snapshot table");
             }
             descs.push(desc);
         }
@@ -1054,7 +1083,27 @@ impl<'a> PurpleFsV4<'a> {
             &hdr[0..8] == &PFS2_JOURNAL_MAGIC
         };
         if !magic_ok {
-            return Ok(());
+            // PF-02: a wholly zero header is a never-written journal
+            // (legacy/uninitialized) and is clean; any other magic
+            // mismatch is corruption and must fail recovery safely
+            // instead of silently presenting the volume as clean.
+            if hdr.iter().all(|&b| b == 0) {
+                return Ok(());
+            }
+            // Compatibility: the disk builder's v2/v3 formatter writes
+            // a legacy idle header (u32 magic 0x5046534A @0, zero @4,
+            // seq @8, state @16, CRC over 68 bytes stored @68) instead
+            // of the kernel magic. Accept that exact pattern only
+            // when fully CRC/state consistent; kernel commits rewrite
+            // the header in kernel format on first transaction.
+            let legacy_builder = hdr[0..8] == [0x4A, 0x53, 0x46, 0x50, 0, 0, 0, 0]
+                && u32::from_le_bytes(hdr[16..20].try_into().unwrap()) == PFS2_JRNL_IDLE
+                && crc32(&hdr[..68])
+                    == u32::from_le_bytes(hdr[68..72].try_into().unwrap());
+            if legacy_builder {
+                return Ok(());
+            }
+            return Err("Invalid PurpleFS journal magic");
         }
         let (hcrc_off, hcrc_cov, pcrc_off) = if v4 {
             (532usize, 532usize, 528usize)
@@ -1072,7 +1121,14 @@ impl<'a> PurpleFsV4<'a> {
             self.journal_seq = seq.saturating_add(1);
         }
         match state {
-            PFS2_JRNL_IDLE => Ok(()),
+            PFS2_JRNL_IDLE => {
+                // PF-02: an idle header carrying entries is
+                // inconsistent/ambiguous state, not a clean journal.
+                if count != 0 {
+                    return Err("Invalid PurpleFS idle journal entry count");
+                }
+                Ok(())
+            }
             PFS2_JRNL_ACTIVE => {
                 // Uncommitted transaction interrupted before commit barrier: discard safely.
                 let idle = self.encode_journal_header_any(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
@@ -1382,12 +1438,34 @@ impl<'a> PurpleFsV4<'a> {
                     Some(pg) => pg,
                     None => return false,
                 };
+            // PF-01: compressed stream blocks get the same leaf
+            // validation as plain tree reads (range + metadata alias
+            // + live allocation).
+            let meta = match self.v4_meta_set() {
+                Ok(m) => m,
+                Err(_) => return false,
+            };
+            // Cross-inode ownership (same rule as plain tree reads).
+            let others = match self.referenced_by_others_v4(ino) {
+                Ok(o) => o,
+                Err(_) => return false,
+            };
+            let mut seg_cache: Option<(u64, crate::mm::pmm::PageBuffer)> = None;
             for phys in 0..phys_blocks {
-                let ptr = match self.tree_resolve(root, phys as u64) {
+                let ptr = match self.tree_resolve(root, phys as u64, &meta) {
                     Ok(p) => p,
                     Err(_) => return false,
                 };
-                if ptr == 0 || !self.valid_data_block(ptr) {
+                let idx_o = others.partition_point(|&(s, l)| s + l <= ptr);
+                let owned_by_other = idx_o < others.len() && others[idx_o].0 <= ptr;
+                if ptr == 0
+                    || !self.valid_data_block(ptr)
+                    || meta.contains(&ptr)
+                    || owned_by_other
+                    || !self
+                        .v4_live_block_allocated(ptr, &mut seg_cache)
+                        .unwrap_or(false)
+                {
                     return false;
                 }
                 let block: &mut [u8; PFS2_BLOCK_SIZE] =
@@ -1529,7 +1607,7 @@ impl<'a> PurpleFsV4<'a> {
 
         if inode_block[ino_off + 0x64] == 2 {
             let root = Self::tree_root_of(&inode_block, ino_off);
-            return self.tree_read_range(root, size_bytes as u64, offset, buf);
+            return self.tree_read_range(inode, root, size_bytes as u64, offset, buf);
         }
         if inode_block[ino_off + 0x64] == PFS_COMP_FLAG || inode_block[ino_off + 0x64] == 3 {
             let Some((page, logical_len)) = self.read_compressed_logical(inode) else {
@@ -3127,14 +3205,22 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     /// Resolve one logical block through a v4 tree. 0 = hole.
-    fn tree_resolve(&mut self, root: u64, logical: u64) -> Result<u64, &'static str> {
+    fn tree_resolve(
+        &mut self,
+        root: u64,
+        logical: u64,
+        meta: &alloc::collections::BTreeSet<u64>,
+    ) -> Result<u64, &'static str> {
         if root == 0 {
             return Ok(0);
         }
         let mut blk = root;
         let mut level = 4u32;
         loop {
-            if !self.valid_data_block(blk) {
+            // PF-01 hardening: intermediate pointers (and the root)
+            // must be in-range data-region blocks and must never
+            // alias filesystem metadata before being followed.
+            if !self.valid_data_block(blk) || meta.contains(&blk) {
                 return Err("Invalid tree pointer");
             }
             let mut page =
@@ -3144,6 +3230,12 @@ impl<'a> PurpleFsV4<'a> {
             let idx = ((logical >> shift) & 511) as usize;
             let entry = u64::from_le_bytes(page[idx * 8..idx * 8 + 8].try_into().unwrap());
             if level == 1 {
+                // PF-01: never hand an unchecked leaf reference to a
+                // reader (reserved/journal/out-of-range blocks must
+                // not be exposed as file data). 0 = sparse hole.
+                if entry != 0 && !self.valid_data_block(entry) {
+                    return Err("Invalid tree data pointer");
+                }
                 return Ok(entry);
             }
             if entry == 0 {
@@ -3491,8 +3583,102 @@ impl<'a> PurpleFsV4<'a> {
         self.commit_metadata_tx(&[(blk_idx, iblock)])
     }
 
+    /// PF-01: live + snapshot-retained metadata block set. A file-data
+    /// leaf must never alias any of these blocks.
+    fn v4_meta_set(&mut self) -> Result<alloc::collections::BTreeSet<u64>, &'static str> {
+        let mut meta = alloc::collections::BTreeSet::new();
+        self.collect_dir_blocks(self.bitmap_dir_root, &mut meta)?;
+        for i in 0..8u64 {
+            meta.insert(self.inode_start + i);
+        }
+        meta.insert(self.root_block);
+        if self.snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
+            meta.insert(self.snap_table_block);
+        }
+        for desc in self.snap_descs.clone() {
+            self.collect_dir_blocks(desc.bitmap_blk, &mut meta)?;
+            for i in 0..8u64 {
+                meta.insert(desc.inode_start + i);
+            }
+            meta.insert(desc.root_blk);
+        }
+        Ok(meta)
+    }
+
+    /// PF-01: is `blk` marked allocated in the live segment bitmap?
+    /// `cache` carries (seg_idx, segment page) across sequential reads.
+    fn v4_live_block_allocated(
+        &mut self,
+        blk: u64,
+        cache: &mut Option<(u64, crate::mm::pmm::PageBuffer)>,
+    ) -> Result<bool, &'static str> {
+        let seg_idx = blk / PFS4_SEG_BLOCKS;
+        let hit = matches!(cache, Some((s, _)) if *s == seg_idx);
+        if !hit {
+            let sblk = self.dir_segment_ptr(self.bitmap_dir_root, seg_idx)?;
+            if sblk == 0 {
+                *cache = None;
+                return Ok(false);
+            }
+            let mut page =
+                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
+            *cache = Some((seg_idx, page));
+        }
+        let page = &cache.as_ref().unwrap().1;
+        let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
+        Ok(page[off] & (1u8 << ((blk % 8) as u8)) != 0)
+    }
+
+    /// Pointer-page blocks of `ino`'s tree referenced by any snapshot
+    /// (via that snapshot's frozen inode copy). Live mutations must
+    /// COW-clone these blocks instead of modifying them in place.
+    fn snapshot_tree_ptrs(
+        &mut self,
+        ino: u32,
+    ) -> Result<alloc::collections::BTreeSet<u64>, &'static str> {
+        let mut out = alloc::collections::BTreeSet::new();
+        if self.version != 4 {
+            return Ok(out);
+        }
+        for desc in self.snap_descs.clone() {
+            let blk_idx = desc.inode_start + (ino / 32) as u64;
+            let ino_off = ((ino % 32) * 128) as usize;
+            let mut page =
+                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            self.read_fs_block(blk_idx, (&mut *page).try_into().unwrap())?;
+            let arr: &[u8; PFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
+            let mode = u16::from_le_bytes(arr[ino_off..ino_off + 2].try_into().unwrap());
+            if mode == 0 || mode & 0xF000 != 0x8000 {
+                continue;
+            }
+            let flag = arr[ino_off + 0x64];
+            if flag < 2 {
+                continue;
+            }
+            let root = Self::tree_root_of(arr, ino_off);
+            if root == 0 {
+                continue;
+            }
+            let limit = if flag == 3 {
+                let stored =
+                    u32::from_le_bytes(arr[ino_off + 0x68..ino_off + 0x6C].try_into().unwrap());
+                (stored as u64).div_ceil(PFS2_BLOCK_SIZE as u64)
+            } else {
+                u64::from_le_bytes(arr[ino_off + 8..ino_off + 16].try_into().unwrap())
+                    .div_ceil(PFS2_BLOCK_SIZE as u64)
+            };
+            let mut phys: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+            let mut ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+            self.tree_collect(root, 4, 0, limit, &mut phys, &mut ptrs)?;
+            out.extend(ptrs);
+        }
+        Ok(out)
+    }
+
     fn tree_read_range(
         &mut self,
+        ino: u32,
         root: u64,
         size: u64,
         offset: usize,
@@ -3502,6 +3688,23 @@ impl<'a> PurpleFsV4<'a> {
             return 0;
         }
         let want = buf.len().min((size - offset as u64) as usize);
+        // PF-01: fail closed (returning 0 bytes read) if the metadata
+        // set cannot be established; per-leaf checks below reject
+        // metadata aliases and unallocated blocks.
+        let meta = match self.v4_meta_set() {
+            Ok(m) => m,
+            Err(_) => return 0,
+        };
+        // Cross-inode ownership: blocks referenced by any other live
+        // inode must never be exposed through this inode, even if a
+        // corrupted leaf points at them. Computed once per read call
+        // (merged intervals); only blocks actually touched by this
+        // read are checked against it.
+        let others = match self.referenced_by_others_v4(ino) {
+            Ok(o) => o,
+            Err(_) => return 0,
+        };
+        let mut seg_cache: Option<(u64, crate::mm::pmm::PageBuffer)> = None;
         let mut done = 0usize;
         let mut block_page =
             match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
@@ -3513,11 +3716,26 @@ impl<'a> PurpleFsV4<'a> {
             let logical = (pos / PFS2_BLOCK_SIZE) as u64;
             let in_blk = pos % PFS2_BLOCK_SIZE;
             let chunk = (PFS2_BLOCK_SIZE - in_blk).min(want - done);
-            match self.tree_resolve(root, logical) {
+            match self.tree_resolve(root, logical, &meta) {
                 Ok(0) => {
                     buf[done..done + chunk].fill(0);
                 }
                 Ok(phys) => {
+                    // PF-01: valid_data_block is enforced in
+                    // tree_resolve; additionally reject metadata
+                    // aliases, blocks owned by other inodes, and
+                    // blocks not allocated live.
+                    let idx_o = others.partition_point(|&(s, l)| s + l <= phys);
+                    let owned_by_other =
+                        idx_o < others.len() && others[idx_o].0 <= phys;
+                    if meta.contains(&phys)
+                        || owned_by_other
+                        || !self
+                            .v4_live_block_allocated(phys, &mut seg_cache)
+                            .unwrap_or(false)
+                    {
+                        break;
+                    }
                     if self
                         .read_fs_block(phys, (&mut *block_page).try_into().unwrap())
                         .is_err()
@@ -3535,10 +3753,17 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     /// Prune a tree subtree to `keep` logical blocks. Collects freed
-    /// physical/pointer blocks and stages modified pointer-block copies.
+    /// physical/pointer blocks and stages modified pointer-block
+    /// copies. Snapshot COW: a modified page still referenced by a
+    /// snapshot is cloned (fresh `txn_alloc` block staged instead)
+    /// and the returned block swings the parent reference; the
+    /// shared original is never written. Returns the (possibly
+    /// cloned) block identity for this subtree root.
     #[allow(clippy::too_many_arguments)]
     fn tree_prune(
         &mut self,
+        txn: &mut BitmapTxn,
+        shared_ptrs: &alloc::collections::BTreeSet<u64>,
         blk: u64,
         level: u32,
         base: u64,
@@ -3573,13 +3798,34 @@ impl<'a> PurpleFsV4<'a> {
                 page[idx * 8..idx * 8 + 8].copy_from_slice(&0u64.to_le_bytes());
                 changed = true;
             } else if level > 1 && sub_base + child_span > keep {
-                self.tree_prune(entry, level - 1, sub_base, keep, staged, freed_phys, freed_ptrs)?;
+                let child_new = self.tree_prune(
+                    txn,
+                    shared_ptrs,
+                    entry,
+                    level - 1,
+                    sub_base,
+                    keep,
+                    staged,
+                    freed_phys,
+                    freed_ptrs,
+                )?;
+                if child_new != entry {
+                    page[idx * 8..idx * 8 + 8].copy_from_slice(&child_new.to_le_bytes());
+                    changed = true;
+                }
             }
         }
-        if changed {
-            staged.push((blk, page));
+        if !changed {
+            return Ok(blk);
         }
-        Ok(blk)
+        if shared_ptrs.contains(&blk) {
+            let nb = self.txn_alloc(txn)?;
+            staged.push((nb, page));
+            Ok(nb)
+        } else {
+            staged.push((blk, page));
+            Ok(blk)
+        }
     }
 
     fn tree_collect_free(
@@ -3655,6 +3901,8 @@ impl<'a> PurpleFsV4<'a> {
         let mut freed_phys: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
         let mut freed_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut staged: alloc::vec::Vec<(u64, crate::mm::pmm::PageBuffer)> = alloc::vec::Vec::new();
+        // Snapshot COW for prune (see tree_prune).
+        let shared_ptrs = self.snapshot_tree_ptrs(ino)?;
         let new_root = if keep == 0 {
             freed_phys.extend_from_slice(&layout.phys_intervals);
             freed_ptrs.extend_from_slice(&layout.ptr_blocks);
@@ -3662,7 +3910,17 @@ impl<'a> PurpleFsV4<'a> {
         } else if layout.root == 0 {
             0
         } else {
-            self.tree_prune(layout.root, 4, 0, keep, &mut staged, &mut freed_phys, &mut freed_ptrs)?
+            self.tree_prune(
+                &mut txn,
+                &shared_ptrs,
+                layout.root,
+                4,
+                0,
+                keep,
+                &mut staged,
+                &mut freed_phys,
+                &mut freed_ptrs,
+            )?
         };
         for &(s, l) in &freed_phys {
             self.txn_clear_range(&mut txn, s, l)?;
@@ -3725,6 +3983,10 @@ impl<'a> PurpleFsV4<'a> {
         // later writes still COW shared segments (txn_resolve_segment
         // cow_done tracking).
         self.validate_tree_inode(ino, Some(&mut txn))?;
+        // Snapshot COW: pointer pages referenced by any snapshot must
+        // never be modified in place. Computed once per write call;
+        // snapshot references do not change during the call.
+        let shared_ptrs = self.snapshot_tree_ptrs(ino)?;
         let mut data_page =
             crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut bytes_written = 0usize;
@@ -3754,7 +4016,17 @@ impl<'a> PurpleFsV4<'a> {
                     let mut pg =
                         crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                     self.read_fs_block(cur_blk, (&mut *pg).try_into().unwrap())?;
-                    (cur_blk, pg)
+                    if shared_ptrs.contains(&cur_blk) {
+                        // COW: clone the shared pointer page; the
+                        // parent entry (written below from `blk`)
+                        // and/or the inode root swing to the clone in
+                        // the same journal transaction. The original
+                        // block stays snapshot-owned and untouched.
+                        let nb = self.txn_alloc(&mut txn)?;
+                        (nb, pg)
+                    } else {
+                        (cur_blk, pg)
+                    }
                 };
                 if stage > 0 {
                     let parent = &mut stages[(stage - 1) as usize].1;
@@ -5382,10 +5654,23 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     fn validate_snapshot_desc_v4(&mut self, desc: &SnapshotDesc) -> Result<(), &'static str> {
-        if desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
+        // PF-03: checked inode-range arithmetic (no u64 wraparound),
+        // plus the same identity/name rules enforced at load time.
+        let inode_end_ok = desc
+            .inode_start
+            .checked_add(8)
+            .map_or(false, |e| e <= self.journal_start);
+        let name_ok = desc.name_len >= 1
+            && (desc.name_len as usize) <= 24
+            && desc.name[..desc.name_len as usize]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if desc.id == 0
+            || !name_ok
+            || desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
             || desc.bitmap_blk >= self.journal_start
             || desc.inode_start < PFS2_FIRST_DATA_BLOCK as u64
-            || desc.inode_start + 8 > self.journal_start
+            || !inode_end_ok
             || desc.root_blk < PFS2_FIRST_DATA_BLOCK as u64
             || desc.root_blk >= self.journal_start
         {
@@ -5458,6 +5743,17 @@ impl<'a> PurpleFsV4<'a> {
         }
         if self.snap_descs.len() >= PFS3_MAX_SNAPSHOTS {
             return Err("Snapshot limit reached");
+        }
+        // PF-03: names are unique lookup keys (enforced at load too).
+        if self
+            .snap_descs
+            .iter()
+            .any(|d| d.name_len as usize == nb.len() && &d.name[..nb.len()] == nb)
+        {
+            return Err("Snapshot name already exists");
+        }
+        if self.generation == u64::MAX {
+            return Err("Snapshot generation exhausted");
         }
         self.ensure_journal_capacity(20)?;
         let mut txn = self.bitmap_begin();
@@ -11596,5 +11892,762 @@ pub fn run_journal_fault_tests() -> bool {
         }
     }
     crate::drivers::serial::println("PHASE1C31 ok");
+
+    // 32. PF-01: malformed tree leaf pointers must not be exposed as
+    // file data (journal/reserved, metadata alias, unallocated);
+    // legitimate sparse holes still read as zeros.
+    crate::drivers::serial::println("PHASE1C32 start");
+    {
+        let total32 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors32 = total32 * 8;
+        let mut dev = SparseRamDisk::new(sectors32);
+        format_sparse_v4(&mut dev, total32);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors32) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        let pat32 = [0xA5u8; PFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("leaf.bin", 0, &pat32, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("leaf.bin", 100 * PFS2_BLOCK_SIZE, &pat32, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let lino32 = match fs.lookup("leaf.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut blk32 = [0u8; PFS2_BLOCK_SIZE];
+        // Legitimate sparse read: hole at block 50 reads zero.
+        if fs.read_file_at(lino32, 50 * PFS2_BLOCK_SIZE, &mut blk32) != PFS2_BLOCK_SIZE
+            || blk32.iter().any(|&b| b != 0)
+            || fs.read_file_at(lino32, 0, &mut blk32) != PFS2_BLOCK_SIZE
+            || &blk32[..] != &pat32[..]
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C32 sparse-ok");
+        // Locate the leaf page/entry for logical block 0.
+        let blk_idx32 = fs.inode_start + (lino32 / 32) as u64;
+        let ino_off32 = ((lino32 % 32) * 128) as usize;
+        let mut ipage32 = [0u8; PFS2_BLOCK_SIZE];
+        if fs.read_fs_block(blk_idx32, &mut ipage32).is_err() {
+            return false;
+        }
+        let mut cur32 = PurpleFsV4::tree_root_of(&ipage32, ino_off32);
+        let mut leaf_blk32 = 0u64;
+        let mut leaf_page32 = [0u8; PFS2_BLOCK_SIZE];
+        let mut walk_ok32 = cur32 != 0;
+        for level32 in [4u32, 3, 2, 1] {
+            if !walk_ok32 || fs.read_fs_block(cur32, &mut leaf_page32).is_err() {
+                walk_ok32 = false;
+                break;
+            }
+            if level32 == 1 {
+                leaf_blk32 = cur32;
+                break;
+            }
+            let idx32 = ((0u64 >> (9 * (level32 - 1))) & 511) as usize;
+            cur32 = u64::from_le_bytes(leaf_page32[idx32 * 8..idx32 * 8 + 8].try_into().unwrap());
+            if cur32 == 0 {
+                walk_ok32 = false;
+                break;
+            }
+        }
+        if !walk_ok32 || leaf_blk32 == 0 {
+            return false;
+        }
+        let orig_leaf_entry32 = u64::from_le_bytes(leaf_page32[0..8].try_into().unwrap());
+        if orig_leaf_entry32 == 0 {
+            return false;
+        }
+        let mut tamper_read32 = |fs: &mut PurpleFsV4, bad: u64| -> usize {
+            let mut page = leaf_page32;
+            page[0..8].copy_from_slice(&bad.to_le_bytes());
+            if fs.write_raw_block(leaf_blk32, &page).is_err() {
+                return usize::MAX;
+            }
+            fs.read_file_at(lino32, 0, &mut blk32)
+        };
+        // Journal/reserved block, metadata alias (root dir), and an
+        // in-range but unallocated block must all fail closed.
+        let jstart32 = fs.journal_start;
+        let root32 = fs.root_block;
+        if tamper_read32(&mut fs, jstart32) >= PFS2_BLOCK_SIZE {
+            return false;
+        }
+        if tamper_read32(&mut fs, root32) >= PFS2_BLOCK_SIZE {
+            return false;
+        }
+        if tamper_read32(&mut fs, 400_000) >= PFS2_BLOCK_SIZE {
+            return false;
+        }
+        // Restore the leaf entry; legitimate read works again.
+        if fs.write_raw_block(leaf_blk32, &leaf_page32).is_err()
+            || fs.read_file_at(lino32, 0, &mut blk32) != PFS2_BLOCK_SIZE
+            || &blk32[..] != &pat32[..]
+        {
+            return false;
+        }
+    }
+    crate::drivers::serial::println("PHASE1C32 ok");
+
+    // 33. PF-02: journal recovery fails safely on corrupt magic and
+    // inconsistent idle state; all-zero (uninitialized) and valid
+    // idle headers still mount.
+    crate::drivers::serial::println("PHASE1C33 start");
+    {
+        let total33 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors33 = total33 * 8;
+        let mut dev = SparseRamDisk::new(sectors33);
+        format_sparse_v4(&mut dev, total33);
+        let (jstart33, jseq33) = {
+            let fs = match PurpleFsV4::mount(&mut dev, 0, sectors33) {
+                Ok(f) => f,
+                Err(_) => return false,
+            };
+            (fs.journal_start, fs.journal_seq)
+        };
+        let jlba33 = jstart33 * PFS2_SECTORS_PER_BLOCK;
+        let mut hdr33 = [0u8; PFS2_BLOCK_SIZE];
+        if dev.read_blocks(jlba33, 8, &mut hdr33) != 0 {
+            return false;
+        }
+        let orig33 = hdr33;
+        // Corrupt (nonzero) magic -> mount must refuse recovery.
+        hdr33[0..8].copy_from_slice(b"BADMAGIC");
+        if dev.write_blocks(jlba33, 8, &hdr33) != 0 {
+            return false;
+        }
+        if PurpleFsV4::mount(&mut dev, 0, sectors33).is_ok() {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C33 badmagic-rejected");
+        // Restore valid idle header -> mount ok again.
+        if dev.write_blocks(jlba33, 8, &orig33) != 0
+            || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+        {
+            return false;
+        }
+        // Idle header with a nonzero entry count -> refuse.
+        {
+            let fs = match PurpleFsV4::mount(&mut dev, 0, sectors33) {
+                Ok(f) => f,
+                Err(_) => return false,
+            };
+            let bad_idle = fs.encode_journal_header_any(
+                jseq33,
+                PFS2_JRNL_IDLE,
+                &[1, 2, 3],
+                0,
+            );
+            drop(fs);
+            if dev.write_blocks(jlba33, 8, &bad_idle) != 0 {
+                return false;
+            }
+        }
+        if PurpleFsV4::mount(&mut dev, 0, sectors33).is_ok() {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C33 badidle-rejected");
+        // All-zero header (never-written journal) -> clean mount.
+        let zeros33 = [0u8; PFS2_BLOCK_SIZE];
+        if dev.write_blocks(jlba33, 8, &zeros33) != 0
+            || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+        {
+            return false;
+        }
+        // Valid idle header again -> mount ok.
+        if dev.write_blocks(jlba33, 8, &orig33) != 0
+            || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+        {
+            return false;
+        }
+        // Legacy builder v2/v3 idle header pattern -> mount ok
+        // (compatibility: builder writes u32 magic + CRC@68).
+        {
+            let mut legacy33 = [0u8; PFS2_BLOCK_SIZE];
+            legacy33[0..4].copy_from_slice(&0x5046_534Au32.to_le_bytes());
+            legacy33[8..16].copy_from_slice(&1u64.to_le_bytes());
+            let lcrc33 = crc32(&legacy33[..68]);
+            legacy33[68..72].copy_from_slice(&lcrc33.to_le_bytes());
+            if dev.write_blocks(jlba33, 8, &legacy33) != 0
+                || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+            {
+                return false;
+            }
+        }
+        crate::drivers::serial::println("PHASE1C33 legacy-ok");
+        // Restore the valid idle header for cleanliness.
+        if dev.write_blocks(jlba33, 8, &orig33) != 0 {
+            return false;
+        }
+    }
+    crate::drivers::serial::println("PHASE1C33 ok");
+
+    // 34. PF-03: snapshot table semantic validation — duplicate IDs
+    // and names, wrapping inode ranges, and create-time duplicate
+    // names are rejected; valid tables mount normally.
+    crate::drivers::serial::println("PHASE1C34 start");
+    {
+        let total34 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors34 = total34 * 8;
+        let mut dev = SparseRamDisk::new(sectors34);
+        format_sparse_v4(&mut dev, total34);
+        let pa34 = [0xA1u8; PFS2_BLOCK_SIZE];
+        let (tid34, orig_table34, table_blk34, slot_a34, slot_b34) = {
+            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors34) {
+                Ok(f) => f,
+                Err(_) => return false,
+            };
+            fs.read_only = false;
+            if fs.write_file_at_owned("a.bin", 0, &pa34, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                return false;
+            }
+            let sa = match fs.create_snapshot("alpha") {
+                Ok(id) => id,
+                Err(_) => return false,
+            };
+            // Create-time duplicate name must be rejected.
+            if fs.create_snapshot("alpha").is_ok() {
+                return false;
+            }
+            let sb34 = match fs.create_snapshot("beta") {
+                Ok(id) => id,
+                Err(_) => return false,
+            };
+            let mut table = [0u8; PFS2_BLOCK_SIZE];
+            if fs.read_fs_block(fs.snap_table_block, &mut table).is_err() {
+                return false;
+            }
+            let (mut sla, mut slb) = (usize::MAX, usize::MAX);
+            for slot in 0..32usize {
+                let base = slot * 128;
+                if table[base + 16] == 1 {
+                    let id = u64::from_le_bytes(table[base..base + 8].try_into().unwrap());
+                    if id == sa {
+                        sla = slot;
+                    } else if id == sb34 {
+                        slb = slot;
+                    }
+                }
+            }
+            if sla == usize::MAX || slb == usize::MAX {
+                return false;
+            }
+            (fs.snap_table_block, table, fs.snap_table_block, sla, slb)
+        };
+        let _ = tid34;
+        let blk34 = table_blk34;
+        // (a) Duplicate ID: set beta's id := alpha's id -> mount refuses.
+        {
+            let mut t = orig_table34;
+            let ba = slot_a34 * 128;
+            let bb = slot_b34 * 128;
+            t[bb..bb + 8].copy_from_slice(&orig_table34[ba..ba + 8]);
+            if dev.write_blocks(blk34 * 8, 8, &t) != 0
+                || PurpleFsV4::mount(&mut dev, 0, sectors34).is_ok()
+            {
+                return false;
+            }
+        }
+        crate::drivers::serial::println("PHASE1C34 dupid-rejected");
+        // (b) Duplicate name: set beta's name := alpha's name -> refuse.
+        {
+            let mut t = orig_table34;
+            let ba = slot_a34 * 128;
+            let bb = slot_b34 * 128;
+            t[bb + 48..bb + 72].copy_from_slice(&orig_table34[ba + 48..ba + 72]);
+            t[bb + 17] = orig_table34[ba + 17];
+            t[bb..bb + 8].copy_from_slice(&orig_table34[bb..bb + 8]);
+            if dev.write_blocks(blk34 * 8, 8, &t) != 0
+                || PurpleFsV4::mount(&mut dev, 0, sectors34).is_ok()
+            {
+                return false;
+            }
+        }
+        crate::drivers::serial::println("PHASE1C34 dupname-rejected");
+        // (c) Wrapping inode range: inode_start near u64::MAX -> refuse.
+        {
+            let mut t = orig_table34;
+            let bb = slot_b34 * 128;
+            t[bb + 32..bb + 40].copy_from_slice(&(u64::MAX - 2).to_le_bytes());
+            if dev.write_blocks(blk34 * 8, 8, &t) != 0
+                || PurpleFsV4::mount(&mut dev, 0, sectors34).is_ok()
+            {
+                return false;
+            }
+        }
+        crate::drivers::serial::println("PHASE1C34 wrap-rejected");
+        // (d) Valid table restored -> mount ok, both snapshots listed.
+        if dev.write_blocks(blk34 * 8, 8, &orig_table34) != 0 {
+            return false;
+        }
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors34) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if fs.list_snapshots().len() != 2 {
+            return false;
+        }
+    }
+    crate::drivers::serial::println("PHASE1C34 ok");
+
+    // 35. Cross-inode read alias: a leaf pointing at another file's
+    // allocated data block must fail closed, never expose that
+    // file's contents. Legitimate, sparse, and snapshot/COW reads
+    // remain intact.
+    crate::drivers::serial::println("PHASE1C35 start");
+    {
+        let total35 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors35 = total35 * 8;
+        let mut dev = SparseRamDisk::new(sectors35);
+        format_sparse_v4(&mut dev, total35);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors35) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        let pa35 = [0xA0u8; PFS2_BLOCK_SIZE];
+        let pb35 = [0xB0u8; PFS2_BLOCK_SIZE];
+        let pc35 = [0xC0u8; PFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("a.bin", 0, &pa35, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("a.bin", 100 * PFS2_BLOCK_SIZE, &pa35, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("b.bin", 0, &pb35, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let aino35 = match fs.lookup("a.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let bino35 = match fs.lookup("b.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut blk35 = [0u8; PFS2_BLOCK_SIZE];
+        if fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || &blk35[..] != &pa35[..]
+            || fs.read_file_at(bino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || &blk35[..] != &pb35[..]
+            || fs.read_file_at(aino35, 50 * PFS2_BLOCK_SIZE, &mut blk35) != PFS2_BLOCK_SIZE
+            || blk35.iter().any(|&b| b != 0)
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C35 legit-ok");
+        // Walk logical block 0 to (leaf block, leaf page) for an inode.
+        let leaf_of35 = |fs: &mut PurpleFsV4, ino: u32| -> Option<(u64, [u8; PFS2_BLOCK_SIZE])> {
+            let blk_idx = fs.inode_start + (ino / 32) as u64;
+            let ino_off = ((ino % 32) * 128) as usize;
+            let mut ipage = [0u8; PFS2_BLOCK_SIZE];
+            fs.read_fs_block(blk_idx, &mut ipage).ok()?;
+            let mut cur = PurpleFsV4::tree_root_of(&ipage, ino_off);
+            if cur == 0 {
+                return None;
+            }
+            let mut page = [0u8; PFS2_BLOCK_SIZE];
+            for level in [4u32, 3, 2, 1] {
+                fs.read_fs_block(cur, &mut page).ok()?;
+                if level == 1 {
+                    return Some((cur, page));
+                }
+                cur = u64::from_le_bytes(page[0..8].try_into().unwrap());
+                if cur == 0 {
+                    return None;
+                }
+            }
+            None
+        };
+        let (leaf_a35, page_a35) = match leaf_of35(&mut fs, aino35) {
+            Some(v) => v,
+            None => return false,
+        };
+        let (_leaf_b35, page_b35) = match leaf_of35(&mut fs, bino35) {
+            Some(v) => v,
+            None => return false,
+        };
+        let b_phys35 = u64::from_le_bytes(page_b35[0..8].try_into().unwrap());
+        if b_phys35 == 0 {
+            return false;
+        }
+        // Aliased read must fail closed (short read), exposing nothing.
+        {
+            let mut page = page_a35;
+            page[0..8].copy_from_slice(&b_phys35.to_le_bytes());
+            if fs.write_raw_block(leaf_a35, &page).is_err() {
+                return false;
+            }
+        }
+        if fs.read_file_at(aino35, 0, &mut blk35) >= PFS2_BLOCK_SIZE {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C35 alias-rejected");
+        // Restore; legitimate reads and snapshot/COW still work.
+        if fs.write_raw_block(leaf_a35, &page_a35).is_err()
+            || fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || &blk35[..] != &pa35[..]
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C35 restored-ok");
+        let snap35 = match fs.create_snapshot("s35") {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        // Mutate in place (plain tree overwrite): pointer pages shared
+        // with the snapshot must be COW-cloned, not modified.
+        if fs.write_file_at_owned("a.bin", 0, &pc35, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || &blk35[..] != &pc35[..]
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C35 writeC-ok");
+        if fs.restore_snapshot(snap35).is_err()
+            || fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || &blk35[..] != &pa35[..]
+            || fs.read_file_at(aino35, 100 * PFS2_BLOCK_SIZE, &mut blk35) != PFS2_BLOCK_SIZE
+            || &blk35[..] != &pa35[..]
+            || !fs.check_integrity().ok
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C35 cow-ok");
+    }
+    crate::drivers::serial::println("PHASE1C35 ok");
+
+    // 36. Intermediate pointer metadata aliases: L4 and L3 entries
+    // pointing at metadata blocks must fail closed on read.
+    crate::drivers::serial::println("PHASE1C36 start");
+    {
+        let total36 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors36 = total36 * 8;
+        let mut dev = SparseRamDisk::new(sectors36);
+        format_sparse_v4(&mut dev, total36);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors36) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        let pat36 = [0xD0u8; PFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("c.bin", 0, &pat36, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            return false;
+        }
+        let cino36 = match fs.lookup("c.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let blk_idx36 = fs.inode_start + (cino36 / 32) as u64;
+        let ino_off36 = ((cino36 % 32) * 128) as usize;
+        let mut ipage36 = [0u8; PFS2_BLOCK_SIZE];
+        if fs.read_fs_block(blk_idx36, &mut ipage36).is_err() {
+            return false;
+        }
+        let root36 = PurpleFsV4::tree_root_of(&ipage36, ino_off36);
+        let mut root_page36 = [0u8; PFS2_BLOCK_SIZE];
+        if root36 == 0 || fs.read_fs_block(root36, &mut root_page36).is_err() {
+            return false;
+        }
+        let l3_blk36 = u64::from_le_bytes(root_page36[0..8].try_into().unwrap());
+        let mut l3_page36 = [0u8; PFS2_BLOCK_SIZE];
+        if l3_blk36 == 0 || fs.read_fs_block(l3_blk36, &mut l3_page36).is_err() {
+            return false;
+        }
+        let mut blk36 = [0u8; PFS2_BLOCK_SIZE];
+        let root_blk36 = fs.root_block;
+        let inode_blk36 = fs.inode_start;
+        // L4 entry0 := root directory block (metadata alias).
+        {
+            let mut page = root_page36;
+            page[0..8].copy_from_slice(&root_blk36.to_le_bytes());
+            if fs.write_raw_block(root36, &page).is_err()
+                || fs.read_file_at(cino36, 0, &mut blk36) >= PFS2_BLOCK_SIZE
+            {
+                return false;
+            }
+        }
+        if fs.write_raw_block(root36, &root_page36).is_err() {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C36 l4-alias-rejected");
+        // L3 entry0 := inode table block (metadata alias).
+        {
+            let mut page = l3_page36;
+            page[0..8].copy_from_slice(&inode_blk36.to_le_bytes());
+            if fs.write_raw_block(l3_blk36, &page).is_err()
+                || fs.read_file_at(cino36, 0, &mut blk36) >= PFS2_BLOCK_SIZE
+            {
+                return false;
+            }
+        }
+        if fs.write_raw_block(l3_blk36, &l3_page36).is_err()
+            || fs.read_file_at(cino36, 0, &mut blk36) != PFS2_BLOCK_SIZE
+            || &blk36[..] != &pat36[..]
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C36 ok");
+    }
+
+    // 37. Generation exhaustion: at u64::MAX snapshot creation fails
+    // safely, leaving existing snapshots intact and restorable.
+    crate::drivers::serial::println("PHASE1C37 start");
+    {
+        let total37 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors37 = total37 * 8;
+        let mut dev = SparseRamDisk::new(sectors37);
+        format_sparse_v4(&mut dev, total37);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors37) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        let pat37 = [0xE0u8; PFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("g.bin", 0, &pat37, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            return false;
+        }
+        let keep37 = match fs.create_snapshot("keep") {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        fs.generation = u64::MAX;
+        if fs.create_snapshot("another").is_ok() {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C37 exhausted-rejected");
+        // Existing snapshot intact: still listed, restorable, checker ok.
+        let gino37 = match fs.lookup("g.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut blk37 = [0u8; PFS2_BLOCK_SIZE];
+        if fs.list_snapshots().len() != 1
+            || fs.restore_snapshot(keep37).is_err()
+            || fs.read_file_at(gino37, 0, &mut blk37) != PFS2_BLOCK_SIZE
+            || &blk37[..] != &pat37[..]
+            || !fs.check_integrity().ok
+        {
+            return false;
+        }
+    }
+    crate::drivers::serial::println("PHASE1C37 ok");
+
+    // 38. Snapshot COW lifecycle: two snapshots at different
+    // generations, in-place overwrites (plain tree writes), append,
+    // deep sparse write, truncate; every generation restores its
+    // exact contents independently and repeatedly.
+    crate::drivers::serial::println("PHASE1C38 start");
+    {
+        let total38 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors38 = total38 * 8;
+        let mut dev = SparseRamDisk::new(sectors38);
+        format_sparse_v4(&mut dev, total38);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors38) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        let (pa38, pb38, pc38, pd38) = (
+            [0xA1u8; PFS2_BLOCK_SIZE],
+            [0xB2u8; PFS2_BLOCK_SIZE],
+            [0xC3u8; PFS2_BLOCK_SIZE],
+            [0xD4u8; PFS2_BLOCK_SIZE],
+        );
+        let (pa2_38, pb2_38, pa3_38, pa9_38) = (
+            [0xA2u8; PFS2_BLOCK_SIZE],
+            [0xB3u8; PFS2_BLOCK_SIZE],
+            [0xA3u8; PFS2_BLOCK_SIZE],
+            [0xA9u8; PFS2_BLOCK_SIZE],
+        );
+        let ps38 = [0x51u8; PFS2_BLOCK_SIZE];
+        let ph38 = [0x48u8; PFS2_BLOCK_SIZE];
+        let huge38 = 200_000_000usize;
+        if fs.write_file_at_owned("m.bin", 0, &pa38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", PFS2_BLOCK_SIZE, &pb38, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", 2 * PFS2_BLOCK_SIZE, &pc38, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let snap38a = match fs.create_snapshot("gena") {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        // In-place overwrites + append + sparse writes (shallow + deep).
+        if fs.write_file_at_owned("m.bin", 0, &pa2_38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", PFS2_BLOCK_SIZE, &pb2_38, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", 3 * PFS2_BLOCK_SIZE, &pd38, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", 100 * PFS2_BLOCK_SIZE, &ps38, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", huge38 * PFS2_BLOCK_SIZE, &ph38, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let snap38b = match fs.create_snapshot("genb") {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        crate::drivers::serial::println("PHASE1C38 snaps-ok");
+        // Live mutations after genb: in-place overwrite + truncate.
+        if fs.write_file_at_owned("m.bin", 0, &pa3_38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.truncate_file("m.bin", 2 * PFS2_BLOCK_SIZE).is_err()
+        {
+            return false;
+        }
+        let mino38 = match fs.lookup("m.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut blk38 = [0u8; PFS2_BLOCK_SIZE];
+        let rd38 = |fs: &mut PurpleFsV4, ino: u32, logical: usize, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
+            let mut b = [0u8; PFS2_BLOCK_SIZE];
+            fs.read_file_at(ino, logical * PFS2_BLOCK_SIZE, &mut b) == PFS2_BLOCK_SIZE
+                && &b[..] == &expect[..]
+        };
+        if !rd38(&mut fs, mino38, 0, &pa3_38) || !rd38(&mut fs, mino38, 1, &pb2_38) {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C38 live-ok");
+        // Restore genb: its exact contents, incl. deep sparse block.
+        if fs.restore_snapshot(snap38b).is_err()
+            || !rd38(&mut fs, mino38, 0, &pa2_38)
+            || !rd38(&mut fs, mino38, 1, &pb2_38)
+            || !rd38(&mut fs, mino38, 2, &pc38)
+            || !rd38(&mut fs, mino38, 3, &pd38)
+            || !rd38(&mut fs, mino38, 100, &ps38)
+            || !rd38(&mut fs, mino38, huge38, &ph38)
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C38 genb-ok");
+        // Restore gena independently; block 3 is a hole there.
+        if fs.restore_snapshot(snap38a).is_err()
+            || !rd38(&mut fs, mino38, 0, &pa38)
+            || !rd38(&mut fs, mino38, 1, &pb38)
+            || !rd38(&mut fs, mino38, 2, &pc38)
+            || fs.get_file_size(mino38) != Some(3 * PFS2_BLOCK_SIZE)
+            || fs.read_file_at(mino38, 3 * PFS2_BLOCK_SIZE, &mut blk38) != 0
+            || !fs.check_integrity().ok
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C38 gena-ok");
+        // Mutate again in place; gena still restores identically.
+        if fs.write_file_at_owned("m.bin", 0, &pa9_38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            || fs.restore_snapshot(snap38a).is_err()
+            || !rd38(&mut fs, mino38, 0, &pa38)
+            || fs.delete_snapshot(snap38b).is_err()
+            || fs.reclaim_orphan_blocks().is_err()
+            || fs.restore_snapshot(snap38a).is_err()
+            || !rd38(&mut fs, mino38, 0, &pa38)
+            || !rd38(&mut fs, mino38, 1, &pb38)
+            || !fs.check_integrity().ok
+        {
+            return false;
+        }
+        // Delete the last snapshot; live contents survive reclaim.
+        if fs.delete_snapshot(snap38a).is_err()
+            || fs.reclaim_orphan_blocks().is_err()
+            || !rd38(&mut fs, mino38, 0, &pa38)
+            || !fs.check_integrity().ok
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C38 lifecycle-ok");
+    }
+    crate::drivers::serial::println("PHASE1C38 ok");
+
+    // 39. Prune COW: truncating a snapshotted tree file to a partial
+    // boundary must not mutate shared pointer pages; restoring the
+    // snapshot recovers the full original contents.
+    crate::drivers::serial::println("PHASE1C39 start");
+    {
+        let total39 = PFS4_MAX_VOLUME_BLOCKS;
+        let sectors39 = total39 * 8;
+        let mut dev = SparseRamDisk::new(sectors39);
+        format_sparse_v4(&mut dev, total39);
+        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors39) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        fs.read_only = false;
+        let pats39: [[u8; PFS2_BLOCK_SIZE]; 6] = [
+            [0x10u8; PFS2_BLOCK_SIZE],
+            [0x11u8; PFS2_BLOCK_SIZE],
+            [0x12u8; PFS2_BLOCK_SIZE],
+            [0x13u8; PFS2_BLOCK_SIZE],
+            [0x14u8; PFS2_BLOCK_SIZE],
+            [0x15u8; PFS2_BLOCK_SIZE],
+        ];
+        for (i, p) in pats39.iter().enumerate() {
+            if fs.write_file_at_owned("p.bin", i * PFS2_BLOCK_SIZE, p, 0, 0)
+                != Ok(PFS2_BLOCK_SIZE)
+            {
+                return false;
+            }
+        }
+        let snap39 = match fs.create_snapshot("keep39") {
+            Ok(id) => id,
+            Err(_) => return false,
+        };
+        let pino39 = match fs.lookup("p.bin") {
+            Some(i) => i,
+            None => return false,
+        };
+        // Truncate into the middle of block 2 (partial-boundary prune).
+        let new_size39 = 2 * PFS2_BLOCK_SIZE + 10;
+        if fs.truncate_file("p.bin", new_size39).is_err()
+            || fs.get_file_size(pino39) != Some(new_size39)
+        {
+            return false;
+        }
+        let mut blk39 = [0u8; PFS2_BLOCK_SIZE];
+        if fs.read_file_at(pino39, 0, &mut blk39) != PFS2_BLOCK_SIZE
+            || &blk39[..] != &pats39[0][..]
+            || fs.read_file_at(pino39, PFS2_BLOCK_SIZE, &mut blk39) != PFS2_BLOCK_SIZE
+            || &blk39[..] != &pats39[1][..]
+            || fs.read_file_at(pino39, 2 * PFS2_BLOCK_SIZE, &mut blk39[..10]) != 10
+            || &blk39[..10] != &pats39[2][..10]
+            || fs.read_file_at(pino39, new_size39, &mut blk39[..1]) != 0
+        {
+            return false;
+        }
+        crate::drivers::serial::println("PHASE1C39 truncated-ok");
+        // Restore: full original contents recovered despite prune.
+        if fs.restore_snapshot(snap39).is_err()
+            || fs.get_file_size(pino39) != Some(6 * PFS2_BLOCK_SIZE)
+        {
+            return false;
+        }
+        for (i, p) in pats39.iter().enumerate() {
+            if fs.read_file_at(pino39, i * PFS2_BLOCK_SIZE, &mut blk39) != PFS2_BLOCK_SIZE
+                || &blk39[..] != &p[..]
+            {
+                return false;
+            }
+        }
+        if !fs.check_integrity().ok
+            || fs.delete_snapshot(snap39).is_err()
+            || fs.reclaim_orphan_blocks().is_err()
+            || !fs.check_integrity().ok
+        {
+            return false;
+        }
+        for (i, p) in pats39.iter().enumerate() {
+            if fs.read_file_at(pino39, i * PFS2_BLOCK_SIZE, &mut blk39) != PFS2_BLOCK_SIZE
+                || &blk39[..] != &p[..]
+            {
+                return false;
+            }
+        }
+    }
+    crate::drivers::serial::println("PHASE1C39 ok");
     true
 }

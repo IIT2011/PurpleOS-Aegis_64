@@ -1,6 +1,6 @@
 # Purple OS / Aegis64: Implementation Status
 
-> **Current status (2026-12-14):** PurpleFS v4 — Locked In (v3/v4 implemented; QEMU native suite 24/25; PurpleFS cases #1–#31 pass on v3 and v4 images). Application sources separated to the sibling **Aegis_Purple-Applications** repo (this repo: OS + interfaces + packaged artifacts; see `docs/APP_REPOSITORY_SEPARATION.md`). Firefox/Gecko port canonical in the applications repo, frozen at the FreeType wall (patch 0031 applied, unverified). ZYRIX package manager: Phase 0 discovery + implementation plan complete, no code implemented yet (see `docs/ZYRIX_IMPLEMENTATION_PLAN.md`). Entries below are dated history.
+> **Current status (2026-12-14):** PurpleFS v4 — Locked In (v3/v4 implemented incl. snapshot COW hardening; QEMU native suite 24/25 with PurpleFS cases #1–#37 verified on v3+v4 images; cases #38–#39 compiled, QEMU rerun pending after user stop — see `AI_RESUME_PURPLEFS_V4.md`). Application sources separated to the sibling **Aegis_Purple-Applications** repo (this repo: OS + interfaces + packaged artifacts; see `docs/APP_REPOSITORY_SEPARATION.md`). Firefox/Gecko port canonical in the applications repo, frozen at the FreeType wall (patch 0031 applied, unverified). ZYRIX package manager: Phase 0 discovery + implementation plan complete, no code implemented yet (see `docs/ZYRIX_IMPLEMENTATION_PLAN.md`). Entries below are dated history.
 
 ## December 12, 2026 syscall update
 
