@@ -2,7 +2,7 @@
 
 System packages use lowercase identifiers such as `terminal`, `purple.files`, `purple.settings`, and `vlc`. The GPU category container lives at `/System/Drivers/gpu.apdrv`.
 
-The current bootable image uses PurpleFS v2. The guest system volume holds
+The current bootable image uses PurpleFS (builder default v3; v4 available via `--format v4`). The guest system volume holds
 `/System/Kernel/kernel.elf` and `/System/Kernel/kernel.sig`. The separate FAT EFI
 System Partition holds AegisX64. The tree below records the PurpleFS v3
 directory design. See [boot trust](AEGISDETECT_BOOT_TRUST.md) for the current build.

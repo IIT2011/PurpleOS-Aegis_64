@@ -1,5 +1,7 @@
 # Purple OS / Aegis64: Implementation Status
 
+> **Current status (2026-12-14):** PurpleFS v3/v4 implemented and frozen (QEMU native suite 24/25; PurpleFS cases #1–#31 pass on v3 and v4 images). Application sources separated to the sibling **Aegis_Purple-Applications** repo (this repo: OS + interfaces + packaged artifacts; see `docs/APP_REPOSITORY_SEPARATION.md`). Firefox/Gecko port canonical in the applications repo, frozen at the FreeType wall (patch 0031 applied, unverified). Entries below are dated history.
+
 ## December 12, 2026 syscall update
 
 - **Syscall surface completed (203 defined / 202 dispatched / 201 functional):** Wired the previously stubbed Purple native calls — `SYS_PURPLE_SHM_CREATE/MAP/UNMAP` (`0x1035..0x1037`, over the `ipc.rs` shared-memory backend with unmap + free-range allocation) and `SYS_PURPLE_TIMER_CREATE/CANCEL` (`0x1054/0x1055`, PIT-tick deadlines firing `SIGALRM` pending, swept from the scheduler tick).

@@ -1,5 +1,7 @@
 # Build Status
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 ## Verified Builds (`exit 0`)
 - `sdk/purple_std_probe` (`-Zbuild-std=std,panic_abort --target x86_64-aegis64.json`) — compiled & linked against `../rust-std-aegis64/library/std` (`alloc`, `random`, `sync`, `thread`, `thread_local`, `time`, `fs`, `stdio`, `pipe`, `process`, `net`) and upstream Firefox crates from `To be Ported Natively/firefox/` (`app_units v0.7.3`, `cssparser v0.34.0`, `encoding_rs v0.8.35`, `euclid v0.22.10`, `unicode-bidi v0.3.15`, `url v2.5.4`, `selectors v0.26.0`, `webrender_api v0.62.0`, `etagere v0.2.13`, `plane-split v0.18.0`, `sha2 v0.10.8`, `flate2 v1.0.30`, `bincode v1.3.3`, `regex v1.9.4`), packaged as `build/applications/purple.stdprobe.apapplication`.
 - `Apps Sources/firefox` (package `firefox` `v0.2.0`, `-Zbuild-std=std,panic_abort --target x86_64-aegis64.json`) — compiled and linked into a **2.2 MiB statically linked, stripped `build/firefox.elf`** using only crates.io dependencies and the local `src/wr.rs` stub. New real engine dependencies: `html5ever 0.40.1`, `markup5ever_rcdom 0.40.1`, `taffy 0.16.1`, `tiny-skia 0.12.0`, `ab_glyph 0.2.33`. Packaging as `purple.gecko.apapplication` is skipped when `gecko_publisher.pem` is absent.

@@ -8,7 +8,7 @@ Status: complete for repository forensics; pending strict v3 doc gate
 Completed:
 - Confirmed repo exists and branch is `Aegis_Purple`
 - Confirmed core source layout and build system
-- Confirmed PurpleFS v2 implementation and APDRV support exist
+- Confirmed PurpleFS implementation (unified v2/v3/v4, current format v4) and APDRV support exist
 - Confirmed AegisDetect and scheduler foundations exist
 - Confirmed host test and QEMU automation scripts exist
 

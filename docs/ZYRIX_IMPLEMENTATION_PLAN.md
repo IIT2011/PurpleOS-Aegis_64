@@ -57,7 +57,7 @@ diagnostics read-only elsewhere).
 4. Host staging: seed `System/Zyrix/*` via `mkpfs2_disk` (manifest-excluded),
    reconcile the single canonical trust-policy flow (G-11) and Purple Files
    `/A` mismatch (G-12) as prerequisites, not afterthoughts.
-5. Package Center GUI app (`Apps Sources/ZYRIX/`), signed and staged like
+5. Package Center GUI app (future app in the applications repository, `applications/zyrix/` — application sources never belong in this repo; see `docs/APP_REPOSITORY_SEPARATION.md`), signed and staged like
    other system apps; launcher appearance entry.
 
 Explicitly **not** in the first slice: network transfer engine (G-8),

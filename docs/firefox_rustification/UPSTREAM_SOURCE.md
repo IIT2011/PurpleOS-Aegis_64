@@ -1,5 +1,7 @@
 # Upstream Source Provenance
 
+> Canonical port tree: applications repository (`applications/firefox/`, docs mirror there). Gecko build frozen at the FreeType wall (patch 0031 applied, unverified); see `AI_RESUME.md`. Paths below predate the repository separation.
+
 - **Product Version:** Firefox `162.0` (`browser/config/version.txt`, `browser/config/version_display.txt`)
 - **Official Source Archive:** `https://archive.mozilla.org/pub/firefox/releases/162.0/source/firefox-162.0.source.tar.xz`
 - **Archive Size:** `822,339,352` bytes
