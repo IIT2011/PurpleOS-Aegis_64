@@ -487,6 +487,21 @@ pub extern "C" fn syscall_dispatch(
     a5: u64,
     a6: u64,
 ) -> i64 {
+    crate::kernel::task::syscall_enter();
+    let result = syscall_dispatch_inner(sys_no, a1, a2, a3, a4, a5, a6);
+    crate::kernel::task::syscall_exit_check();
+    result
+}
+
+fn syscall_dispatch_inner(
+    sys_no: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> i64 {
     if let Some((id, native)) = crate::kernel::task::current_native() {
         if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION
             && sys_no <= crate::kernel::app_runtime::SYS_HTTPS_ROOTS
