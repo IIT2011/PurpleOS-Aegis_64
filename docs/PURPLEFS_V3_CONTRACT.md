@@ -303,6 +303,43 @@ clean before and after restore.
 Case 31: absent-seg0 segment-container self-marking (container
 allocated from its own home segment); checker rejects a snapshot
 directory aliasing the live root block.
+Case 32 (PF-01): malformed tree leaf pointers (journal block,
+metadata alias, unallocated in-range block) fail closed on read;
+legitimate sparse holes still read as zeros. Plain and compressed
+tree readers validate every nonzero leaf (range, not a metadata
+block, allocated live) before use.
+Case 33 (PF-02): corrupt journal magic and idle-with-entries headers
+refuse mount/recovery; all-zero (uninitialized), valid idle, and the
+legacy builder idle-header pattern still mount.
+Case 34 (PF-03): duplicate snapshot IDs/names and wrapping inode
+ranges in the snapshot table refuse mount; create-time duplicate
+names are rejected; valid tables mount and list normally. V4 mount
+also rejects overlapping core geometry (dir/inode/root/snap-table).
+Case 35: cross-inode leaf alias (another file's allocated block)
+fails closed on plain reads; legitimate, sparse, and snapshot/COW
+reads unaffected. Case 36: intermediate tree pointers aliasing
+metadata blocks (root/inode table) fail closed. Case 37: snapshot
+generation at `u64::MAX` rejects creation without disturbing
+existing snapshots. Read-path ownership uses merged other-inode
+reference intervals computed once per read call; only blocks
+touched by the read are checked.
+Case 38: snapshot COW lifecycle — two generations with in-place
+overwrites, append, shallow+deep sparse writes, truncate; each
+snapshot restores its exact contents repeatedly, deletion+reclaim
+preserves the survivor, checker clean throughout.
+Case 39: prune COW — truncating a snapshotted tree to a partial
+boundary does not mutate shared pointer pages; restore recovers
+all original blocks.
+Snapshot COW (path-local): `write_tree_file_at` and `tree_prune`
+clone any pointer page still referenced by a snapshot's frozen
+inode tree (detected via `snapshot_tree_ptrs`) before modifying
+it; clones are allocated and published in the same journal
+transaction as the parent/inode swing. Freed subtrees only clear
+live bitmap bits (frozen copies untouched; allocator masks pinned
+blocks). Known pre-existing limitation outside this change: legacy
+(v2/v3-mapped) indirect tables share the same in-place pattern on
+v3 volumes — publish/truncate paths are safe, plain legacy writes
+after a v3 snapshot are not COW-protected.
 Write-path cases additionally assert complete bitmap equality after
 successful/failed overwrites and checker-clean state after write phases.
 All results are RAM-disk/QEMU-simulated; the full native suite passes
