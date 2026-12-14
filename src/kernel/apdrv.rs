@@ -199,24 +199,6 @@ static MODULE_REGISTRY: Spinlock<[LoadedModule; APDRV_MAX_MODULES]> = Spinlock::
     LoadedModule::empty(),
 ]);
 
-#[cfg(not(feature = "signed-components"))]
-static CPU_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/cpu.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static RAM_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/ram.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static GPU_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/gpu.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static STORAGE_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/storage.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static NETWORK_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/network.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static AUDIO_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/audio.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static USB_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/usb.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static INPUT_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/input.apdrv");
-#[cfg(not(feature = "signed-components"))]
-static FILESYSTEMS_APDRV: &[u8] = include_bytes!("../../build/drivers_apdrv/filesystems.apdrv");
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum DriverCondition {
@@ -228,8 +210,6 @@ pub enum DriverCondition {
 pub struct ApdrvBundleDriver {
     pub name: &'static str,
     pub filename: &'static str,
-    #[cfg(not(feature = "signed-components"))]
-    pub binary: &'static [u8],
     pub condition: DriverCondition,
     pub description: &'static str,
 }
@@ -238,32 +218,24 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
     ApdrvBundleDriver {
         name: "cpu",
         filename: "cpu.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: CPU_APDRV,
         condition: DriverCondition::Core,
         description: "Unified CPU, SMP Multi-Core & APIC Subsystem",
     },
     ApdrvBundleDriver {
         name: "ram",
         filename: "ram.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: RAM_APDRV,
         condition: DriverCondition::Core,
         description: "Unified Memory Management (PMM, VMM, Dynamic Heap)",
     },
     ApdrvBundleDriver {
         name: "filesystems",
         filename: "filesystems.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: FILESYSTEMS_APDRV,
         condition: DriverCondition::Core,
         description: "Unified Filesystem Subsystem (PurpleFS, FAT, Ext4, ISO9660, RAMFS)",
     },
     ApdrvBundleDriver {
         name: "storage",
         filename: "storage.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: STORAGE_APDRV,
         condition: DriverCondition::Category(
             crate::drivers::purple_detect::DeviceCategory::Storage,
         ),
@@ -272,16 +244,12 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
     ApdrvBundleDriver {
         name: "input",
         filename: "input.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: INPUT_APDRV,
         condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Input),
         description: "Unified Human Interface Device Driver (PS/2 & USB HID)",
     },
     ApdrvBundleDriver {
         name: "gpu",
         filename: "gpu.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: GPU_APDRV,
         condition: DriverCondition::Category(
             crate::drivers::purple_detect::DeviceCategory::Display,
         ),
@@ -290,8 +258,6 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
     ApdrvBundleDriver {
         name: "network",
         filename: "network.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: NETWORK_APDRV,
         condition: DriverCondition::Category(
             crate::drivers::purple_detect::DeviceCategory::Network,
         ),
@@ -300,16 +266,12 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
     ApdrvBundleDriver {
         name: "audio",
         filename: "audio.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: AUDIO_APDRV,
         condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Audio),
         description: "Unified HD Audio Driver and PCM Streaming Pipeline",
     },
     ApdrvBundleDriver {
         name: "usb",
         filename: "usb.apdrv",
-        #[cfg(not(feature = "signed-components"))]
-        binary: USB_APDRV,
         condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Bus),
         description: "Unified USB 3.0 / 2.0 Host Controller Subsystem",
     },
@@ -317,11 +279,9 @@ pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
 
 impl ApdrvBundleDriver {
     fn source(&self) -> alloc::string::String {
-        #[cfg(not(feature = "signed-components"))]
-        return alloc::format!("kernel-embedded:build/drivers_apdrv/{}", self.filename);
-
-        #[cfg(feature = "signed-components")]
-        return alloc::format!("/System/Drivers/{}", self.filename);
+        // Driver bundles are no longer compiled into the kernel; they
+        // are staged on the system volume and loaded dynamically at boot.
+        alloc::format!("/System/Drivers/{}", self.filename)
     }
 
     fn load_image(&self, image: &[u8], source: &str) -> Result<bool, &'static str> {
@@ -332,22 +292,16 @@ impl ApdrvBundleDriver {
     }
 
     fn load(&self, source: &str) -> Result<bool, &'static str> {
-        #[cfg(not(feature = "signed-components"))]
-        return self.load_image(self.binary, source);
-
-        #[cfg(feature = "signed-components")]
-        {
-            let max_size = if self.name == "gpu" { 256 * 1024 } else { 8192 };
-            let size = crate::fs::vfs::file_size(source)?;
-            if size == 0 || size > max_size {
-                return Err("Invalid boot module size");
-            }
-            let mut image = alloc::vec![0u8; size];
-            if crate::fs::vfs::read(source, &mut image)? != size {
-                return Err("Could not read the complete boot module");
-            }
-            self.load_image(&image, source)
+        let max_size = if self.name == "gpu" { 256 * 1024 } else { 8192 };
+        let size = crate::fs::vfs::file_size(source)?;
+        if size == 0 || size > max_size {
+            return Err("Invalid boot module size");
         }
+        let mut image = alloc::vec![0u8; size];
+        if crate::fs::vfs::read(source, &mut image)? != size {
+            return Err("Could not read the complete boot module");
+        }
+        self.load_image(&image, source)
     }
 }
 
