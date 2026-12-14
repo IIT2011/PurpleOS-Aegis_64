@@ -7,17 +7,19 @@ security weakening for speed/features, AegisDetect remains sole trust
 authority, every feature ships with tests + documented limitations or is
 reported blocked with the exact missing OS capability.
 
-**Execution constraint (current):** no builds while the Firefox port runs.
-Phase 1+ code below is therefore *planned, not started*, until that freeze
-lifts. Writing code that cannot be compiled/tested would violate the
-truthfulness rules; the first buildable slice is called out explicitly.
+**Execution constraint (updated 2026-12-14):** the Gecko port build that
+originally gated this plan is stopped by user decision (frozen at the FT2
+wall since 2026-12-13, canonical tree in the applications repo), so the
+blanket no-builds constraint no longer applies. Phase 1+ code below is
+still *planned, not started* — it begins when the owner prioritizes it,
+slice by slice, each with its tests compile-checked as it lands.
 
 ## Phase map (master prompt phases → attainable slices)
 
 | Phase | Scope | Entry gate | Exit evidence |
 |---|---|---|---|
 | 0 Discovery | Repo/subsystem/API inventory, threat model, authority diagram, gaps | — | `ZYRIX_PHASE0_DISCOVERY.md` (done) |
-| 1 Core model | Pure `zyrix-core` crate: PackageId, Version (semver-ish, total order), metadata schema (bundle metadata section), constraint types, canonical encoding + CRC/hash binding, JSON-less bounded binary/text parsers with resource caps | Build freeze lifted | Host unit tests (VLC-style `cfg_attr` std/no_std split) for identity/version/parser invariants; fuzz targets compile |
+| 1 Core model | Pure `zyrix-core` crate: PackageId, Version (semver-ish, total order), metadata schema (bundle metadata section), constraint types, canonical encoding + CRC/hash binding, JSON-less bounded binary/text parsers with resource caps | Owner go-ahead | Host unit tests (VLC-style `cfg_attr` std/no_std split) for identity/version/parser invariants; fuzz targets compile |
 | 2 Trust foundation | `pub(crate)` policy accessor in `app_runtime`/`aegis_detect` (signer ceilings, typed `TrustResult`), digest-bound verify request/response in-kernel, revocation-as-policy-absence model, evidence records | Phase 1 | Kernel `cargo check`; security unit tests (wrong publisher, digest mismatch, duplicate policy line) host-side where pure |
 | 3 Resolver | Deterministic constraint solver over installed+repo snapshots: install/remove/upgrade/downgrade(reject unless policy)/replace/repair/orphan-prune planning, conflict explanations with chains, compatibility predicates (arch/ABI/caps/priority/kernel iface versions) | Phase 1–2 types |pure-core tests: satisfiable/unsatisfiable graphs, cycles, diamonds, pinning, deterministic tie-break fixtures |
 | 4 Artifact store | `System/Zyrix/bNNNNNNN` content-addressed blobs (SHA-256), reference tracking vs retained DB generations, dedup, GC with preflight inode/dirent/block accounting | Phase 2 | In-kernel store ops behind dispatch arm; corruption-detection tests (flip byte → hash mismatch → generation fallback) |
@@ -41,7 +43,7 @@ self-approved, never in-place overwrite; operational modes
 gate dispatch arms (mutating verbs unavailable outside Operational;
 diagnostics read-only elsewhere).
 
-## First buildable slice (when freeze lifts) — exact order
+## First buildable slice (start order, when prioritized)
 
 1. `sdk/zyrix-core/` standalone crate (no_std-compatible, host-testable):
    `PackageId`/`Version`/`Metadata` (bundle-metadata schema v1: deps,
@@ -80,8 +82,7 @@ engine + recovery are proven), aarch64 (stub today).
 
 ## Acceptance gates (never waive silently)
 
-Per phase: pure-core host tests green; kernel `cargo check` (and build when
-freeze lifts); security tests for every rejection path introduced; failure
+Per phase: pure-core host tests green; kernel `cargo check` (and build); security tests for every rejection path introduced; failure
 injection at new transaction boundaries; final `git diff` review showing no
 Firefox/Gecko or unrelated changes. Anything untestable in this environment
 (Creator-key signing, UEFI boot) is reported as such — never simulated.
