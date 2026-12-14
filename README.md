@@ -12,9 +12,14 @@
 
 Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS (unified v2/v3/v4 driver, current format v4)**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
 
-**Current status (2026-12-14):** PurpleFS v4 — Locked In (v3/v4 implemented; see contract above; QEMU native suite 24/25, PurpleFS fault-injection cases #1–#31 pass on v3 and v4 boot images — only the pre-existing network telemetry test fails). Application sources now live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall (patch 0031 applied, unverified) — it does not build end-to-end yet.
+**Current status (2026-12-14):** PurpleFS v4 — Locked In (v3/v4 implemented; see contract above; QEMU native suite 24/25, PurpleFS fault-injection cases #1–#31 pass on v3 and v4 boot images — only the pre-existing network telemetry test fails). Application sources now live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall (patch 0031 applied, unverified) — it does not build end-to-end yet. **ZYRIX** (the planned package manager) has completed Phase 0 discovery and a phased implementation plan (see below); no ZYRIX code is implemented yet.
 
 ---
+
+
+### ZYRIX package manager (planned — discovery complete, no code yet)
+
+[ZYRIX](docs/ZYRIX_IMPLEMENTATION_PLAN.md) is the planned PurpleOS package manager (package identity/versioning, metadata, dependency constraints, install/remove transactions on top of PurpleFS + AegisDetect). As of 2026-12-14: Phase 0 architecture discovery is complete ([gap analysis](docs/ZYRIX_PHASE0_DISCOVERY.md), gaps G-1…G-14) and the phased, evidence-gated implementation plan is written — **no ZYRIX code has been implemented yet**. The first buildable slice is a standalone host-testable `zyrix-core` crate (identity/version/metadata encoding with resource caps); kernel integration, signing flows, and any GUI follow only after that core is tested. AegisDetect remains the sole trust authority — ZYRIX adds no parallel trust root — and capabilities PurpleFS does not prove (e.g. atomic rename) are planned as honestly-labelled fallbacks, never simulated as atomic. Application sources for any future ZYRIX GUI will live in the applications repository like every other non-essential app.
 
 ## 1. Architectural Overview
 
