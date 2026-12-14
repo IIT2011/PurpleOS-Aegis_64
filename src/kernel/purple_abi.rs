@@ -443,6 +443,8 @@ struct PurpleChannel {
     writers_count: u32,
     total_sent: u64,
     total_recv: u64,
+    owner_pid: u32,
+    owner_uid: u16,
 }
 
 impl PurpleChannel {
@@ -455,6 +457,8 @@ impl PurpleChannel {
             count: 0,
             readers_count: 0,
             writers_count: 0,
+            owner_pid: 0,
+            owner_uid: 0,
             total_sent: 0,
             total_recv: 0,
         }
@@ -578,6 +582,55 @@ fn current_task_has_cap_quiet(cap: u64) -> (bool, u32) {
     };
     let current = &s.tasks[idx];
     ((current.cap_mask & cap) == cap, current.id)
+}
+
+fn current_task_uid() -> u16 {
+    let cpu_id = task::get_current_cpu();
+    let s = SCHED.lock();
+    s.current[cpu_id].map(|idx| s.tasks[idx].uid).unwrap_or(0)
+}
+
+/// Channel access: only the creating task under its creating identity
+/// (pid **and** uid must match — a task whose identity was switched via
+/// `set_current_account` does not retain its previous channels), root,
+/// or a SYS_ADMIN holder.
+fn chan_owner_ok(ch: &PurpleChannel) -> bool {
+    if (ch.owner_pid == current_task_id() && ch.owner_uid == current_task_uid())
+        || current_task_uid() == 0
+        || current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN).0
+    {
+        return true;
+    }
+    crate::crypto::audit::record(
+        crate::crypto::audit::AuditKind::UserSepDenied,
+        current_task_id(),
+        ch.owner_pid as u64,
+        "channel access denied",
+    );
+    false
+}
+
+/// SHM access: only regions owned by the caller's user (or root/SYS_ADMIN).
+fn shm_owner_ok(slot: usize) -> bool {
+    match crate::kernel::ipc::shm_owner(slot) {
+        Some((_, owner_uid)) => {
+            let caller = current_task_uid();
+            if caller == 0
+                || caller == owner_uid
+                || current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN).0
+            {
+                return true;
+            }
+            crate::crypto::audit::record(
+                crate::crypto::audit::AuditKind::UserSepDenied,
+                current_task_id(),
+                slot as u64,
+                "shm access denied",
+            );
+            false
+        }
+        None => false,
+    }
 }
 
 fn current_task_has_cap(cap: u64) -> bool {
@@ -1280,6 +1333,8 @@ pub fn dispatch_native_syscall(
                     ch.writers_count = 1;
                     ch.total_sent = 0;
                     ch.total_recv = 0;
+                    ch.owner_pid = current_task_id();
+                    ch.owner_uid = current_task_uid();
                     return (i as i64) + 1; // 1-based channel descriptor
                 }
             }
@@ -1304,6 +1359,9 @@ pub fn dispatch_native_syscall(
             let ch = &mut channels[chan_id - 1];
             if !ch.active {
                 return -EBADF;
+            }
+            if !chan_owner_ok(ch) {
+                return -EPERM;
             }
             if ch.count >= PURPLE_CHAN_QUEUE_CAP {
                 return -EAGAIN;
@@ -1333,6 +1391,9 @@ pub fn dispatch_native_syscall(
             let ch = &mut channels[chan_id - 1];
             if !ch.active {
                 return -EBADF;
+            }
+            if !chan_owner_ok(ch) {
+                return -EPERM;
             }
             if ch.count == 0 {
                 return -EAGAIN;
@@ -1369,6 +1430,9 @@ pub fn dispatch_native_syscall(
             if !ch.active {
                 return -EBADF;
             }
+            if !chan_owner_ok(ch) {
+                return -EPERM;
+            }
             ch.active = false;
             ch.count = 0;
             0
@@ -1383,6 +1447,9 @@ pub fn dispatch_native_syscall(
             let ch = &channels[chan_id - 1];
             if !ch.active {
                 return -EBADF;
+            }
+            if !chan_owner_ok(ch) {
+                return -EPERM;
             }
             let stat = PurpleChanStat {
                 id: chan_id as u32,
@@ -1420,7 +1487,7 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let owner = current_task_id();
-            match crate::kernel::ipc::shm_create(key, pages, owner) {
+            match crate::kernel::ipc::shm_create(key, pages, owner, current_task_uid()) {
                 Ok(slot) => (slot + 1) as i64,
                 Err("Invalid shared memory page count") => -EINVAL,
                 Err(_) => -ENOMEM,
@@ -1435,6 +1502,9 @@ pub fn dispatch_native_syscall(
             let slot = ext_id - 1;
             let (cr3, is_user) = current_task_pml4();
             if !is_user || cr3 == 0 {
+                return -EPERM;
+            }
+            if !shm_owner_ok(slot) {
                 return -EPERM;
             }
             let pml4 = cr3 as *mut crate::mm::vmm::PageTable;
@@ -1470,6 +1540,9 @@ pub fn dispatch_native_syscall(
             let slot = ext_id - 1;
             let (cr3, is_user) = current_task_pml4();
             if !is_user || cr3 == 0 {
+                return -EPERM;
+            }
+            if !shm_owner_ok(slot) {
                 return -EPERM;
             }
             if a2 & 0xFFF != 0 {

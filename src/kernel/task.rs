@@ -518,6 +518,32 @@ pub fn aslr_page_offset(max_pages: u64) -> u64 {
 /// dedicated user code segment at canonical `USER_CODE_BASE`, and ASLR-randomized
 /// user stack.
 pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Option<u32> {
+    spawn_user_program_impl(name_str, code, prio, None)
+}
+
+/// Spawns a user program under an explicit identity (uid/gid/home),
+/// independent of the globally active profile. Used by the user/user
+/// separation guest tests to create genuinely distinct users.
+pub fn spawn_user_program_as(
+    name_str: &str,
+    code: &[u8],
+    prio: TaskPriority,
+    uid: u16,
+    gid: u16,
+    home: &str,
+) -> Option<u32> {
+    let mut home_buf = [0u8; 64];
+    let home_len = home.len().min(63);
+    home_buf[..home_len].copy_from_slice(&home.as_bytes()[..home_len]);
+    spawn_user_program_impl(name_str, code, prio, Some((uid, gid, home_buf, home_len)))
+}
+
+fn spawn_user_program_impl(
+    name_str: &str,
+    code: &[u8],
+    prio: TaskPriority,
+    account_override: Option<(u16, u16, [u8; 64], usize)>,
+) -> Option<u32> {
     if code.is_empty() {
         return None;
     }
@@ -596,13 +622,16 @@ pub fn spawn_user_program(name_str: &str, code: &[u8], prio: TaskPriority) -> Op
         }
     }
 
-    install_user_task(
+    install_user_task_with_parent(
         name_str,
         prio,
         pml4,
         kernel_stack_phys,
         (USER_CODE_BASE, stack_top - 16),
         None,
+        0,
+        None,
+        account_override,
     )
 }
 
@@ -614,7 +643,7 @@ pub(crate) fn install_user_task(
     point: (u64, u64),
     native: Option<NativeContext>,
 ) -> Option<u32> {
-    install_user_task_with_parent(name_str, prio, pml4, kernel_stack_phys, point, native, 0, None)
+    install_user_task_with_parent(name_str, prio, pml4, kernel_stack_phys, point, native, 0, None, None)
 }
 
 pub(crate) fn install_user_task_with_parent(
@@ -626,6 +655,7 @@ pub(crate) fn install_user_task_with_parent(
     native: Option<NativeContext>,
     parent_pid: u32,
     stdio: Option<[i32; 3]>,
+    account_override: Option<(u16, u16, [u8; 64], usize)>,
 ) -> Option<u32> {
     let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
     let mut s = SCHED.lock();
@@ -721,16 +751,23 @@ pub(crate) fn install_user_task_with_parent(
     let brk_aslr = 0x0000_0000_1000_0000u64 + aslr_page_offset(4096);
     t.brk_start = brk_aslr;
     t.brk_current = brk_aslr;
-    let account = crate::kernel::accounts::local();
-    t.uid = account.uid;
-    t.gid = account.gid;
-    let mut home = [0; 28];
-    let home = account.home(&mut home).as_bytes();
-    t.cwd[..home.len()].copy_from_slice(home);
-    t.cwd_len = home.len();
-    t.home = [0; 64];
-    t.home[..home.len()].copy_from_slice(home);
-    t.home_len = home.len();
+    let (t_uid, t_gid, home_buf, home_len) = match account_override {
+        Some((uid, gid, buf, len)) => (uid, gid, buf, len),
+        None => {
+            let account = crate::kernel::accounts::local();
+            let mut tmp = [0u8; 28];
+            let h = account.home(&mut tmp);
+            let mut buf = [0u8; 64];
+            buf[..h.len()].copy_from_slice(h.as_bytes());
+            (account.uid, account.gid, buf, h.len())
+        }
+    };
+    t.uid = t_uid;
+    t.gid = t_gid;
+    t.cwd[..home_len].copy_from_slice(&home_buf[..home_len]);
+    t.cwd_len = home_len;
+    t.home = home_buf;
+    t.home_len = home_len;
     t.cap_mask = crate::kernel::purple_abi::PURPLE_CAP_DIRECT_AUDIO
         | crate::kernel::purple_abi::PURPLE_CAP_DIRECT_GPU
         | crate::kernel::purple_abi::PURPLE_CAP_MULTI_CORE;

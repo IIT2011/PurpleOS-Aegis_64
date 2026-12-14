@@ -61,6 +61,15 @@ pub(crate) fn local() -> Account {
     set.entries[set.active]
 }
 
+/// Looks up a registered profile by UID (registry bounded to MAX_ACCOUNTS).
+pub(crate) fn account_by_uid(uid: u16) -> Option<Account> {
+    let set = LOCAL.lock();
+    set.entries[..set.len]
+        .iter()
+        .copied()
+        .find(|entry| entry.uid == uid)
+}
+
 pub(crate) fn profile_count() -> usize {
     LOCAL.lock().len
 }

@@ -2,6 +2,10 @@
 
 > **Current status (2026-12-14):** PurpleFS v4 — Locked In (v3/v4 implemented incl. snapshot COW hardening for tree and legacy tables; QEMU native suite 24/25 with PurpleFS cases #1–#40 verified — see `AI_RESUME_PURPLEFS_V4.md`). Application sources separated to the sibling **Aegis_Purple-Applications** repo (this repo: OS + interfaces + packaged artifacts; see `docs/APP_REPOSITORY_SEPARATION.md`). Firefox/Gecko port canonical in the applications repo, frozen at the FreeType wall (patch 0031 applied, unverified). ZYRIX package manager: Phase 0 discovery + implementation plan complete, no code implemented yet (see `docs/ZYRIX_IMPLEMENTATION_PLAN.md`). Entries below are dated history.
 
+## December 14, 2026 — user/user separation
+
+- **Per-task identity enforcement (`docs/USER_SEPARATION.md`):** Tasks now carry their own uid/gid/home (assigned at spawn/launch, preserved across profile switches); VFS home-namespace checks, POSIX writable-path checks, and mode-bit evaluation all derive identity from the calling task instead of the globally active profile. Cross-user home access is denied for open/stat/access alike; `/tmp` is sticky (owner-only delete/rename via `TmpEntry.owner_uid`); `stat` reports real inode uid/gid and `access` evaluates owner/group/other faithfully. Purple IPC channels and shared-memory regions gained owner checks, monitor task-control (kill/suspend/resume) is same-uid-or-root, `/proc/tasks` hides other users' tasks from non-root callers, every denial is recorded in the audit ring (`USER_DENIED`, see `secaudit`), and `chmod`/`fchmod` (90/91) were added. Verify in the shell with `usersep test` (10 checks, including guest Ring3 tasks spawned under distinct uids).
+
 ## December 12, 2026 syscall update
 
 - **Syscall surface completed (203 defined / 202 dispatched / 201 functional):** Wired the previously stubbed Purple native calls — `SYS_PURPLE_SHM_CREATE/MAP/UNMAP` (`0x1035..0x1037`, over the `ipc.rs` shared-memory backend with unmap + free-range allocation) and `SYS_PURPLE_TIMER_CREATE/CANCEL` (`0x1054/0x1055`, PIT-tick deadlines firing `SIGALRM` pending, swept from the scheduler tick).

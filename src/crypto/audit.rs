@@ -15,6 +15,7 @@ pub enum AuditKind {
     SigFail = 3,
     AuthFail = 4,
     PolicyCheck = 5,
+    UserSepDenied = 6,
 }
 
 #[repr(C)]
@@ -47,6 +48,7 @@ impl AuditEntry {
             3 => "SIG_FAIL",
             4 => "AUTH_FAIL",
             5 => "POLICY_CHK",
+            6 => "USER_DENIED",
             _ => "UNKNOWN",
         }
     }

@@ -1601,6 +1601,27 @@ fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
 
 fn task_control(owner: u32, op: u64, target: u64) -> Result<i64, i64> {
     let target_id = u32::try_from(target).map_err(|_| -posix::EINVAL)?;
+    // User separation: ops 1-3 (kill/suspend/resume) may only act on tasks
+    // owned by the caller's user (op 4 is the global scheduler policy and
+    // remains gated by the purple.monitor app identity at dispatch).
+    if op <= 3 {
+        let caller_uid = task::task_uid_by_id(owner).unwrap_or(0);
+        if caller_uid != 0 {
+            match task::task_uid_by_id(target_id) {
+                Some(tuid) if tuid == caller_uid => {}
+                Some(_) => {
+                    crate::crypto::audit::record(
+                        crate::crypto::audit::AuditKind::UserSepDenied,
+                        owner,
+                        op,
+                        "task_control cross-user denied",
+                    );
+                    return Err(-posix::EPERM);
+                }
+                None => return Err(-posix::ESRCH),
+            }
+        }
+    }
     match op {
         1 => {
             if target_id == owner {

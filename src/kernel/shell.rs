@@ -2778,6 +2778,16 @@ impl Shell {
                 let mod_name = parts.next().unwrap_or("e1000");
                 crate::kernel::apdrv::insmod(mod_name);
             }
+            "usersep" => {
+                let sub = parts.next().unwrap_or("");
+                if sub == "test" {
+                    crate::kernel::posix::run_user_separation_tests();
+                } else {
+                    serial::println(
+                        "User/user separation: per-task uid/gid/home enforced in VFS, POSIX, IPC and task control. Use 'usersep test'.",
+                    );
+                }
+            }
             "posix" | "posixtest" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "test" || cmd == "posixtest" {

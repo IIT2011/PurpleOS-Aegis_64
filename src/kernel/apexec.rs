@@ -248,6 +248,7 @@ impl AddressSpace {
             Some(context),
             parent_pid,
             stdio,
+            None,
         )
     }
 

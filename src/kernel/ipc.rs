@@ -221,6 +221,7 @@ pub struct ShmRegion {
     pub phys_base: usize,
     pub pages: usize,
     pub owner_pid: u32,
+    pub owner_uid: u16,
     pub ref_count: u32,
 }
 
@@ -231,6 +232,7 @@ impl ShmRegion {
         phys_base: 0,
         pages: 0,
         owner_pid: 0,
+        owner_uid: 0,
         ref_count: 0,
     };
 }
@@ -238,7 +240,12 @@ impl ShmRegion {
 static SHM_REGISTRY: Spinlock<[ShmRegion; MAX_SHM_REGIONS]> =
     Spinlock::new([ShmRegion::EMPTY; MAX_SHM_REGIONS]);
 
-pub fn shm_create(key: u64, pages: usize, owner_pid: u32) -> Result<usize, &'static str> {
+pub fn shm_create(
+    key: u64,
+    pages: usize,
+    owner_pid: u32,
+    owner_uid: u16,
+) -> Result<usize, &'static str> {
     if pages == 0 || pages > MAX_SHM_PAGES {
         return Err("Invalid shared memory page count");
     }
@@ -264,6 +271,7 @@ pub fn shm_create(key: u64, pages: usize, owner_pid: u32) -> Result<usize, &'sta
         phys_base,
         pages,
         owner_pid,
+        owner_uid,
         ref_count: 0,
     };
     Ok(slot)
@@ -273,6 +281,16 @@ pub fn shm_pages(id: usize) -> Option<usize> {
     let reg = SHM_REGISTRY.lock();
     if id < MAX_SHM_REGIONS && reg[id].in_use {
         Some(reg[id].pages)
+    } else {
+        None
+    }
+}
+
+/// Returns `(owner_pid, owner_uid)` for an in-use region.
+pub fn shm_owner(id: usize) -> Option<(u32, u16)> {
+    let reg = SHM_REGISTRY.lock();
+    if id < MAX_SHM_REGIONS && reg[id].in_use {
+        Some((reg[id].owner_pid, reg[id].owner_uid))
     } else {
         None
     }

@@ -638,6 +638,14 @@ pub fn posix_open(path: &str, flags: u32, _mode: u32) -> Result<usize, i64> {
     if (flags & 3) != O_RDONLY || flags & (O_CREAT | O_TRUNC) != 0 {
         require_writable_path(clean)?;
     }
+    // Per-user file access: mode bits vs inode ownership + home namespace
+    // isolation, enforced at open time (not just on later read/write).
+    let needed: u16 = match flags & 3 {
+        O_RDONLY => 4,
+        O_WRONLY => 2,
+        _ => 6,
+    };
+    crate::fs::vfs::check_access(clean, needed).map_err(|_| -EACCES)?;
 
     let mut path_arr = [0u8; 128];
     let b = clean.as_bytes();
@@ -1023,10 +1031,16 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
 pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
     let mut resolved = [0u8; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
+    // Namespace isolation: even stat must not reveal another user's files.
+    crate::fs::vfs::check_access(clean, 0).map_err(|_| -EACCES)?;
 
     *statbuf = PosixStat::default();
     statbuf.st_dev = 1;
     statbuf.st_nlink = 1;
+    if let Some(md) = crate::fs::vfs::purplefs_metadata(clean) {
+        statbuf.st_uid = md.uid as u32;
+        statbuf.st_gid = md.gid as u32;
+    }
 
     let rtc = crate::drivers::rtc::get_time();
     let epoch = rtc_to_unix_epoch(&rtc);
@@ -2300,6 +2314,12 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
         let t = &mut s.tasks[i];
         if t.id == pid as u32 && t.state != crate::kernel::task::TaskState::Unused {
             if caller_uid != 0 && caller_uid != t.uid {
+                crate::crypto::audit::record(
+                    crate::crypto::audit::AuditKind::UserSepDenied,
+                    caller_uid as u32,
+                    sig as u64,
+                    "cross-user kill denied",
+                );
                 return Err(-EPERM);
             }
             if sig == 0 {
@@ -3428,7 +3448,21 @@ pub fn posix_getegid() -> i64 {
 }
 
 pub(crate) fn normal_home_child(path: &str) -> bool {
-    path_child(path, super::accounts::local().home(&mut [0; 28]))
+    // Per-task identity: the calling task's recorded home directory, not
+    // the globally active profile (which changes independently of
+    // already-running tasks).
+    let (home_buf, home_len) = crate::kernel::task::current_home();
+    let Ok(home) = core::str::from_utf8(&home_buf[..home_len]) else {
+        return false;
+    };
+    if home.is_empty() {
+        return false;
+    }
+    path_child(path, home)
+}
+
+fn in_current_home_or_tmp(path: &str) -> bool {
+    normal_home_child(path) || path_child(path, "/tmp")
 }
 
 fn path_child(path: &str, directory: &str) -> bool {
@@ -3536,7 +3570,7 @@ pub fn posix_mkdir(path: &str, _mode: u32) -> Result<(), i64> {
     let mut resolved = [0; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
     let uid = posix_geteuid() as u16;
-    if uid != 0 && !normal_home_child(clean) {
+    if uid != 0 && !in_current_home_or_tmp(clean) {
         return Err(-EACCES);
     }
     match crate::fs::vfs::mkdir_owned(clean, uid, posix_getegid() as u16) {
@@ -3550,7 +3584,7 @@ pub fn posix_mkdir(path: &str, _mode: u32) -> Result<(), i64> {
 pub fn posix_rmdir(path: &str) -> Result<(), i64> {
     let mut resolved = [0; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
-    if posix_geteuid() != 0 && !normal_home_child(clean) {
+    if posix_geteuid() != 0 && !in_current_home_or_tmp(clean) {
         return Err(-EACCES);
     }
     match crate::fs::vfs::rmdir(clean) {
@@ -3563,7 +3597,7 @@ pub fn posix_rmdir(path: &str) -> Result<(), i64> {
 pub fn posix_unlink(path: &str) -> Result<(), i64> {
     let mut resolved = [0; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
-    if posix_geteuid() != 0 && !normal_home_child(clean) {
+    if posix_geteuid() != 0 && !in_current_home_or_tmp(clean) {
         return Err(-EACCES);
     }
     if crate::fs::vfs::is_directory(clean) {
@@ -3572,29 +3606,66 @@ pub fn posix_unlink(path: &str) -> Result<(), i64> {
     crate::fs::vfs::delete(clean).map_err(|_| -ENOENT)
 }
 
+pub fn posix_chmod(path: &str, mode: u32) -> Result<(), i64> {
+    let mut resolved = [0u8; 128];
+    let clean = resolve_task_path(path, &mut resolved)?;
+    let mut statbuf = PosixStat::default();
+    posix_stat(clean, &mut statbuf)?;
+    let euid = posix_geteuid();
+    if euid != 0 && euid as u16 != statbuf.st_uid as u16 {
+        return Err(-EPERM);
+    }
+    crate::fs::vfs::set_mode(clean, (mode & 0o7777) as u16).map_err(|_| -EIO)
+}
+
+pub fn posix_fchmod(fd: usize, mode: u32) -> Result<(), i64> {
+    if fd >= MAX_FD_PER_TASK {
+        return Err(-EBADF);
+    }
+    let desc_idx = desc_idx_for_fd(fd)?;
+    let mut path_buf = [0u8; 128];
+    let path_len = {
+        let oft = OPEN_FILE_TABLE.lock();
+        if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+            return Err(-EBADF);
+        }
+        if oft[desc_idx].fd_type != FdType::VfsFile {
+            return Err(-EINVAL);
+        }
+        let len = oft[desc_idx].path_len.min(128);
+        path_buf[..len].copy_from_slice(&oft[desc_idx].path[..len]);
+        len
+    };
+    let path = core::str::from_utf8(&path_buf[..path_len]).map_err(|_| -EINVAL)?;
+    posix_chmod(path, mode)
+}
+
 pub fn posix_access(path: &str, mode: i32) -> Result<(), i64> {
     let mut resolved = [0u8; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
     let mut statbuf = PosixStat::default();
     posix_stat(clean, &mut statbuf)?;
 
-    // Check write permission
-    if (mode & 2) != 0 {
-        if (statbuf.st_mode & 0o222) == 0 {
+    // Evaluate the requested bits against the caller's class
+    // (owner/group/other) from the inode ownership reported by stat.
+    let euid = posix_geteuid();
+    let egid = posix_getegid();
+    if euid == 0 {
+        // Root bypasses read/write checks; execute still needs an x bit.
+        if (mode & 1) != 0 && (statbuf.st_mode & 0o111) == 0 {
             return Err(-EACCES);
         }
+        return Ok(());
     }
-    // Check read permission
-    if (mode & 4) != 0 {
-        if (statbuf.st_mode & 0o444) == 0 {
-            return Err(-EACCES);
-        }
-    }
-    // Check execute permission
-    if (mode & 1) != 0 {
-        if (statbuf.st_mode & 0o111) == 0 {
-            return Err(-EACCES);
-        }
+    let bits = if euid as u16 == statbuf.st_uid as u16 {
+        (statbuf.st_mode >> 6) & 7
+    } else if egid as u16 == statbuf.st_gid as u16 {
+        (statbuf.st_mode >> 3) & 7
+    } else {
+        statbuf.st_mode & 7
+    };
+    if (bits as i32 & mode) != mode {
+        return Err(-EACCES);
     }
 
     Ok(())
@@ -4351,6 +4422,560 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
 // ============================================================================
 // 8. In-Kernel POSIX Conformance & Hardening Self-Test Verification Suite
 // ============================================================================
+
+// === generated guest test programs (gen_guests.py) ===
+static GUEST_OPEN_CODE: [u8; 1024] = {
+    let mut b = [0u8; 1024];
+    b[0] = 0xb8;
+    b[1] = 0x02;
+    b[5] = 0xbf;
+    b[7] = 0x02;
+    b[8] = 0x40;
+    b[10] = 0x31;
+    b[11] = 0xf6;
+    b[12] = 0x31;
+    b[13] = 0xd2;
+    b[14] = 0x0f;
+    b[15] = 0x05;
+    b[16] = 0x48;
+    b[17] = 0x83;
+    b[18] = 0xf8;
+    b[20] = 0x0f;
+    b[21] = 0x8c;
+    b[22] = 0x20;
+    b[26] = 0xbf;
+    b[27] = 0x01;
+    b[31] = 0x48;
+    b[32] = 0xbe;
+    b[33] = 0x20;
+    b[34] = 0x02;
+    b[35] = 0x40;
+    b[41] = 0xba;
+    b[42] = 0x11;
+    b[46] = 0xb8;
+    b[47] = 0x01;
+    b[51] = 0x0f;
+    b[52] = 0x05;
+    b[53] = 0xe9;
+    b[54] = 0x1b;
+    b[58] = 0xbf;
+    b[59] = 0x01;
+    b[63] = 0x48;
+    b[64] = 0xbe;
+    b[65] = 0x40;
+    b[66] = 0x02;
+    b[67] = 0x40;
+    b[73] = 0xba;
+    b[74] = 0x0f;
+    b[78] = 0xb8;
+    b[79] = 0x01;
+    b[83] = 0x0f;
+    b[84] = 0x05;
+    b[85] = 0x31;
+    b[86] = 0xff;
+    b[87] = 0xb8;
+    b[88] = 0x3c;
+    b[92] = 0x0f;
+    b[93] = 0x05;
+    b[94] = 0xf4;
+    b[512] = 0x2f;
+    b[513] = 0x55;
+    b[514] = 0x73;
+    b[515] = 0x65;
+    b[516] = 0x72;
+    b[517] = 0x73;
+    b[518] = 0x2f;
+    b[519] = 0x55;
+    b[520] = 0x73;
+    b[521] = 0x65;
+    b[522] = 0x72;
+    b[523] = 0x42;
+    b[524] = 0x2f;
+    b[525] = 0x73;
+    b[526] = 0x65;
+    b[527] = 0x63;
+    b[528] = 0x72;
+    b[529] = 0x65;
+    b[530] = 0x74;
+    b[531] = 0x2e;
+    b[532] = 0x74;
+    b[533] = 0x78;
+    b[534] = 0x74;
+    b[544] = 0x5b;
+    b[545] = 0x47;
+    b[546] = 0x55;
+    b[547] = 0x45;
+    b[548] = 0x53;
+    b[549] = 0x54;
+    b[550] = 0x2d;
+    b[551] = 0x41;
+    b[552] = 0x4c;
+    b[553] = 0x4c;
+    b[554] = 0x4f;
+    b[555] = 0x57;
+    b[556] = 0x45;
+    b[557] = 0x44;
+    b[558] = 0x5d;
+    b[559] = 0x0a;
+    b[576] = 0x5b;
+    b[577] = 0x47;
+    b[578] = 0x55;
+    b[579] = 0x45;
+    b[580] = 0x53;
+    b[581] = 0x54;
+    b[582] = 0x2d;
+    b[583] = 0x44;
+    b[584] = 0x45;
+    b[585] = 0x4e;
+    b[586] = 0x49;
+    b[587] = 0x45;
+    b[588] = 0x44;
+    b[589] = 0x5d;
+    b[590] = 0x0a;
+    b
+};
+static GUEST_SHM_CODE: [u8; 1024] = {
+    let mut b = [0u8; 1024];
+    b[0] = 0xb8;
+    b[1] = 0x35;
+    b[2] = 0x10;
+    b[5] = 0xbf;
+    b[6] = 0x09;
+    b[7] = 0x03;
+    b[10] = 0xbe;
+    b[11] = 0x01;
+    b[15] = 0x31;
+    b[16] = 0xd2;
+    b[17] = 0x45;
+    b[18] = 0x31;
+    b[19] = 0xd2;
+    b[20] = 0x45;
+    b[21] = 0x31;
+    b[22] = 0xc0;
+    b[23] = 0x45;
+    b[24] = 0x31;
+    b[25] = 0xc9;
+    b[26] = 0x0f;
+    b[27] = 0x05;
+    b[28] = 0x48;
+    b[29] = 0x83;
+    b[30] = 0xf8;
+    b[32] = 0x0f;
+    b[33] = 0x8c;
+    b[34] = 0x69;
+    b[38] = 0x48;
+    b[39] = 0x89;
+    b[40] = 0xc3;
+    b[41] = 0xb8;
+    b[42] = 0x36;
+    b[43] = 0x10;
+    b[46] = 0x48;
+    b[47] = 0x89;
+    b[48] = 0xdf;
+    b[49] = 0x31;
+    b[50] = 0xf6;
+    b[51] = 0xba;
+    b[52] = 0x01;
+    b[56] = 0x31;
+    b[57] = 0xd2;
+    b[58] = 0x45;
+    b[59] = 0x31;
+    b[60] = 0xd2;
+    b[61] = 0x45;
+    b[62] = 0x31;
+    b[63] = 0xc0;
+    b[64] = 0x45;
+    b[65] = 0x31;
+    b[66] = 0xc9;
+    b[67] = 0x0f;
+    b[68] = 0x05;
+    b[69] = 0x48;
+    b[70] = 0x83;
+    b[71] = 0xf8;
+    b[73] = 0x0f;
+    b[74] = 0x8c;
+    b[75] = 0x20;
+    b[79] = 0xbf;
+    b[80] = 0x01;
+    b[84] = 0x48;
+    b[85] = 0xbe;
+    b[86] = 0x20;
+    b[87] = 0x02;
+    b[88] = 0x40;
+    b[94] = 0xba;
+    b[95] = 0x09;
+    b[99] = 0xb8;
+    b[100] = 0x01;
+    b[104] = 0x0f;
+    b[105] = 0x05;
+    b[106] = 0xe9;
+    b[107] = 0x45;
+    b[111] = 0xbf;
+    b[112] = 0x01;
+    b[116] = 0x48;
+    b[117] = 0xbe;
+    b[118] = 0x40;
+    b[119] = 0x02;
+    b[120] = 0x40;
+    b[126] = 0xba;
+    b[127] = 0x0d;
+    b[131] = 0xb8;
+    b[132] = 0x01;
+    b[136] = 0x0f;
+    b[137] = 0x05;
+    b[138] = 0xe9;
+    b[139] = 0x25;
+    b[143] = 0xbf;
+    b[144] = 0x01;
+    b[148] = 0x48;
+    b[149] = 0xbe;
+    b[150] = 0x60;
+    b[151] = 0x02;
+    b[152] = 0x40;
+    b[158] = 0xba;
+    b[159] = 0x0d;
+    b[163] = 0xb8;
+    b[164] = 0x01;
+    b[168] = 0x0f;
+    b[169] = 0x05;
+    b[170] = 0xbf;
+    b[171] = 0x03;
+    b[175] = 0xe9;
+    b[176] = 0x02;
+    b[180] = 0x31;
+    b[181] = 0xff;
+    b[182] = 0xb8;
+    b[183] = 0x3c;
+    b[187] = 0x0f;
+    b[188] = 0x05;
+    b[189] = 0xf4;
+    b[544] = 0x5b;
+    b[545] = 0x53;
+    b[546] = 0x48;
+    b[547] = 0x4d;
+    b[548] = 0x2d;
+    b[549] = 0x4f;
+    b[550] = 0x4b;
+    b[551] = 0x5d;
+    b[552] = 0x0a;
+    b[576] = 0x5b;
+    b[577] = 0x53;
+    b[578] = 0x48;
+    b[579] = 0x4d;
+    b[580] = 0x2d;
+    b[581] = 0x44;
+    b[582] = 0x45;
+    b[583] = 0x4e;
+    b[584] = 0x49;
+    b[585] = 0x45;
+    b[586] = 0x44;
+    b[587] = 0x5d;
+    b[588] = 0x0a;
+    b[608] = 0x5b;
+    b[609] = 0x47;
+    b[610] = 0x55;
+    b[611] = 0x45;
+    b[612] = 0x53;
+    b[613] = 0x54;
+    b[614] = 0x2d;
+    b[615] = 0x46;
+    b[616] = 0x41;
+    b[617] = 0x49;
+    b[618] = 0x4c;
+    b[619] = 0x5d;
+    b[620] = 0x0a;
+    b
+};
+
+extern "C" fn usersep_dummy(_arg: *mut u8) {
+    loop {
+        crate::kernel::task::yield_now();
+    }
+}
+
+/// In-kernel user/user separation checks. Temporarily switches the calling
+/// (shell) task's identity between two synthetic users (1000/UserA and
+/// 1001/UserB) and restores it afterwards. Run via `usersep test`.
+pub fn run_user_separation_tests() {
+    let serial = crate::drivers::serial::println;
+    serial("\n=== Aegis64 User/User Separation Suite ===");
+    let orig_uid = posix_getuid() as u16;
+    let orig_gid = posix_getgid() as u16;
+    let (orig_home_buf, orig_home_len) = crate::kernel::task::current_home();
+    let orig_home = alloc::string::String::from(
+        core::str::from_utf8(&orig_home_buf[..orig_home_len]).unwrap_or(""),
+    );
+    let mut cwd_buf = [0u8; 64];
+    let orig_cwd_len = posix_getcwd(&mut cwd_buf).unwrap_or(0);
+    let orig_cwd = alloc::string::String::from(
+        core::str::from_utf8(&cwd_buf[..orig_cwd_len]).unwrap_or(""),
+    );
+
+    // Provision both homes (best effort; boot provisioning normally did).
+    let _ = crate::kernel::storage::with_fs(|fs| {
+        let _ = fs.mkdir_owned_mode("/Users/UserA", 1000, 1000, 0o700);
+        let _ = fs.mkdir_owned_mode("/Users/UserB", 1001, 1001, 0o700);
+        Ok::<(), &'static str>(())
+    });
+
+    let mut passed = 0usize;
+    let mut total = 0usize;
+    let mut report = |n: usize, ok: bool, label: &str| {
+        total += 1;
+        if ok {
+            passed += 1;
+        }
+        serial(&alloc::format!(
+            "[USERSEP TEST {n}/10] {label}... [{}]",
+            if ok { "PASSED" } else { "FAILED" }
+        ));
+    };
+
+    // 1. B writes its own secret file.
+    crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+    let t1 = (|| -> bool {
+        let fd = match posix_open("/Users/UserB/secret.txt", O_CREAT | O_WRONLY, 0o644) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let ok = posix_write(fd, b"secret").is_ok();
+        let _ = posix_close(fd);
+        ok
+    })();
+    report(1, t1, "Owner home write");
+
+    // 2. A is denied open/stat/access to B's file.
+    crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+    let mut st = PosixStat::default();
+    let t2 = posix_open("/Users/UserB/secret.txt", O_RDONLY, 0).is_err()
+        && posix_stat("/Users/UserB/secret.txt", &mut st).is_err()
+        && posix_access("/Users/UserB/secret.txt", 4).is_err();
+    report(2, t2, "Cross-user open/stat/access denied");
+
+    // 3. A can read/write its own home.
+    let t3 = (|| -> bool {
+        let fd = match posix_open("/Users/UserA/own.txt", O_CREAT | O_RDWR, 0o644) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if posix_write(fd, b"mine").is_err() {
+            return false;
+        }
+        let _ = posix_lseek(fd, 0, SEEK_SET);
+        let mut buf = [0u8; 4];
+        let ok = posix_read(fd, &mut buf).map(|n| n == 4 && &buf == b"mine").unwrap_or(false);
+        let _ = posix_close(fd);
+        ok
+    })();
+    report(3, t3, "Own-home read/write");
+
+    // 4. /tmp sticky: B cannot unlink A's file; A can.
+    let created = posix_open("/tmp/sticky-a", O_CREAT | O_WRONLY, 0o644)
+        .map(|fd| {
+            let _ = posix_write(fd, b"x");
+            let _ = posix_close(fd);
+        })
+        .is_ok();
+    crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+    let b_denied = posix_unlink("/tmp/sticky-a").is_err();
+    crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+    let a_allowed = posix_unlink("/tmp/sticky-a").is_ok();
+    report(4, created && b_denied && a_allowed, "/tmp sticky ownership");
+
+    // 5. Purple channel ownership: creator can use it, another user cannot.
+    let chan = crate::kernel::purple_abi::dispatch_native_syscall(
+        crate::kernel::purple_abi::SYS_PURPLE_CHAN_CREATE, 0, 0, 0, 0, 0, 0,
+    );
+    let mut stat_dst = [0u8; 64];
+    let b_stat = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        // The shell task carries PURPLE_CAP_ALL; drop SYS_ADMIN for this
+        // phase so the check models an ordinary unprivileged user task.
+        let saved_caps = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        let r = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_CHAN_STAT,
+            chan as u64,
+            stat_dst.as_mut_ptr() as u64,
+            0, 0, 0, 0,
+        );
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps;
+        }
+        r
+    };
+    crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+    let a_stat = crate::kernel::purple_abi::dispatch_native_syscall(
+        crate::kernel::purple_abi::SYS_PURPLE_CHAN_STAT,
+        chan as u64,
+        stat_dst.as_mut_ptr() as u64,
+        0, 0, 0, 0,
+    );
+    report(
+        5,
+        chan > 0 && b_stat == -EPERM && a_stat != -EPERM,
+        "IPC channel ownership",
+    );
+
+    // 6. Signal gate: a task owned by B cannot be signalled by A (and vice versa).
+    let dummy = crate::kernel::task::spawn(
+        "usersep-dummy",
+        usersep_dummy,
+        core::ptr::null_mut(),
+        crate::kernel::task::TaskPriority::Normal,
+    );
+    let t6 = match dummy {
+        Some(tid) => {
+            {
+                let mut s = crate::kernel::task::SCHED.lock();
+                for t in s.tasks.iter_mut() {
+                    if t.id == tid {
+                        t.uid = 1001;
+                        t.gid = 1001;
+                    }
+                }
+            }
+            let a_denied = posix_kill(tid as i32, 0).is_err();
+            crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+            let b_allowed = posix_kill(tid as i32, 0).is_ok();
+            crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+            let _ = crate::kernel::task::kill(tid);
+            a_denied && b_allowed
+        }
+        None => false,
+    };
+    report(6, t6, "Cross-user signal denied");
+
+    // 7. Procfs visibility: non-root callers only see their own users' tasks.
+    let t7 = match crate::kernel::task::spawn(
+        "usersep-dummy2",
+        usersep_dummy,
+        core::ptr::null_mut(),
+        crate::kernel::task::TaskPriority::Normal,
+    ) {
+        Some(tid2) => {
+            {
+                let mut s = crate::kernel::task::SCHED.lock();
+                for t in s.tasks.iter_mut() {
+                    if t.id == tid2 {
+                        t.uid = 1001;
+                        t.gid = 1001;
+                    }
+                }
+            }
+            crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+            let mut pbuf = [0u8; 2048];
+            let n1 = crate::fs::vfs::read("/proc/tasks", &mut pbuf).unwrap_or(0);
+            let hidden =
+                !core::str::from_utf8(&pbuf[..n1]).unwrap_or("").contains("usersep-dummy2");
+            crate::kernel::task::set_current_account(orig_uid, orig_gid, &orig_home);
+            let n2 = crate::fs::vfs::read("/proc/tasks", &mut pbuf).unwrap_or(0);
+            let visible =
+                core::str::from_utf8(&pbuf[..n2]).unwrap_or("").contains("usersep-dummy2");
+            let _ = crate::kernel::task::kill(tid2);
+            hidden && visible
+        }
+        None => false,
+    };
+    report(7, t7, "Procfs per-user visibility");
+    crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+
+    // 8/9. Real guest Ring3 tasks under distinct uids (serial markers are
+    // verified by the outer QEMU harness; here we require clean termination).
+    let wait_done = |tid: u32| -> bool {
+        for _ in 0..10000 {
+            let done = {
+                let s = crate::kernel::task::SCHED.lock();
+                s.tasks.iter().any(|t| {
+                    t.id == tid
+                        && matches!(
+                            t.state,
+                            crate::kernel::task::TaskState::Terminated
+                                | crate::kernel::task::TaskState::Unused
+                        )
+                })
+            };
+            if done {
+                return true;
+            }
+            crate::kernel::task::sleep(1);
+        }
+        false
+    };
+    let guest_a = crate::kernel::task::spawn_user_program_as(
+        "GuestOpenA", &GUEST_OPEN_CODE, crate::kernel::task::TaskPriority::Normal,
+        1000, 1000, "/Users/UserA",
+    );
+    let guest_b = crate::kernel::task::spawn_user_program_as(
+        "GuestOpenB", &GUEST_OPEN_CODE, crate::kernel::task::TaskPriority::Normal,
+        1001, 1001, "/Users/UserB",
+    );
+    let t8 = match (guest_a, guest_b) {
+        (Some(a), Some(b)) => wait_done(a) && wait_done(b),
+        _ => false,
+    };
+    report(8, t8, "Guest cross-user open (markers on serial)");
+
+    let shm_a = crate::kernel::task::spawn_user_program_as(
+        "GuestShmA", &GUEST_SHM_CODE, crate::kernel::task::TaskPriority::Normal,
+        1000, 1000, "/Users/UserA",
+    );
+    let shm_b = crate::kernel::task::spawn_user_program_as(
+        "GuestShmB", &GUEST_SHM_CODE, crate::kernel::task::TaskPriority::Normal,
+        1001, 1001, "/Users/UserB",
+    );
+    let t9 = match (shm_a, shm_b) {
+        (Some(a), Some(b)) => wait_done(a) && wait_done(b),
+        _ => false,
+    };
+    report(9, t9, "Guest SHM ownership (markers on serial)");
+
+    // 10. chmod + group/other mode classes.
+    let mut t10 = false;
+    if let Ok(fd) = posix_open("/Users/UserA/grp.txt", O_CREAT | O_WRONLY, 0o644) {
+        let wrote = posix_write(fd, b"data").is_ok();
+        let _ = posix_close(fd);
+        // chmod as root (restored identity) to avoid owner-fill ambiguity.
+        crate::kernel::task::set_current_account(orig_uid, orig_gid, &orig_home);
+        let chmodded = posix_chmod("/Users/UserA/grp.txt", 0o640).is_ok();
+        // Group mate (uid 1002, gid 1000) reads via group bits.
+        crate::kernel::task::set_current_account(1002, 1000, "/Users/UserA");
+        let group_read = posix_open("/Users/UserA/grp.txt", O_RDONLY, 0)
+            .map(|f2| {
+                let mut b = [0u8; 4];
+                let ok = posix_read(f2, &mut b)
+                    .map(|n| n == 4 && &b == b"data")
+                    .unwrap_or(false);
+                let _ = posix_close(f2);
+                ok
+            })
+            .unwrap_or(false);
+        // Other user (1001/1001) has no bits on a 0640 file.
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let other_denied = posix_open("/Users/UserA/grp.txt", O_RDONLY, 0).is_err();
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        t10 = wrote && chmodded && group_read && other_denied;
+    }
+    report(10, t10, "chmod + group/other mode classes");
+
+    // Restore the caller's original identity.
+    crate::kernel::task::set_current_account(orig_uid, orig_gid, &orig_home);
+    if !orig_cwd.is_empty() {
+        let _ = posix_chdir(&orig_cwd);
+    }
+    serial(&alloc::format!(
+        "USERSEP self-test sequence complete; review each result above. ({passed}/{total} passed)\n"
+    ));
+}
 
 pub fn run_posix_self_test() {
     crate::drivers::serial::println("\n=======================================================");

@@ -154,6 +154,8 @@ pub const SYS_UNAME: u64 = 63;
 pub const SYS_FCNTL: u64 = 72;
 pub const SYS_TRUNCATE: u64 = 76;
 pub const SYS_FTRUNCATE: u64 = 77;
+pub const SYS_CHMOD: u64 = 90;
+pub const SYS_FCHMOD: u64 = 91;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_RENAME: u64 = 82;
@@ -1629,6 +1631,25 @@ fn syscall_dispatch_inner(
 
         // POSIX 74/75: sys_fsync / sys_fdatasync(fd)
         SYS_FSYNC | SYS_FDATASYNC => match posix::posix_fsync(a1 as usize) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+
+        // Linux 90/91: sys_chmod / sys_fchmod
+        SYS_CHMOD => {
+            let mut path_buf = [0u8; 256];
+            match uaccess::copy_str_from_user(a1, &mut path_buf) {
+                Ok(len) => match core::str::from_utf8(&path_buf[..len]) {
+                    Ok(path) => match posix::posix_chmod(path, a2 as u32) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    },
+                    Err(_) => -posix::EINVAL,
+                },
+                Err(e) => e,
+            }
+        }
+        SYS_FCHMOD => match posix::posix_fchmod(a1 as usize, a2 as u32) {
             Ok(()) => 0,
             Err(e) => e,
         },
