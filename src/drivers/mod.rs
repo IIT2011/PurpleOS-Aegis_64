@@ -4,7 +4,6 @@ pub mod battery;
 pub mod boot_splash;
 pub mod block_dev;
 pub mod dma;
-pub mod e1000;
 pub mod font;
 pub mod font8x16;
 pub mod font_ttf;

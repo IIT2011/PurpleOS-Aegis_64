@@ -1804,7 +1804,7 @@ pub fn dispatch_native_syscall(
             dev_info.ip = crate::net::get_ip();
             dev_info.gateway = crate::net::get_gateway();
             dev_info.subnet = crate::net::get_subnet();
-            dev_info.driver_type = if crate::drivers::e1000::is_ready() {
+            dev_info.driver_type = if crate::net::nic_is_module() {
                 dev_info.mtu = crate::net::IPV4_DEFAULT_MTU as u16;
                 1
             } else if crate::drivers::rtl8139::is_ready() {
@@ -1865,8 +1865,8 @@ pub fn dispatch_native_syscall(
             }
             let max_len = a2 as usize;
             let mut frame = [0u8; ETH_MAX_FRAME_LEN];
-            let read_bytes = if crate::drivers::e1000::is_ready() {
-                crate::drivers::e1000::recv(&mut frame[..max_len])
+            let read_bytes = if let Some(ops) = crate::kernel::apdrv::net_ops().filter(|o| o.is_ready()) {
+                ops.recv(&mut frame[..max_len])
             } else if crate::drivers::rtl8139::is_ready() {
                 crate::drivers::rtl8139::recv(&mut frame[..max_len])
             } else {

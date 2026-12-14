@@ -1239,7 +1239,7 @@ const QUICK_ITEMS: [(QuickItem, &str, ShellIcon, &str, u32); 6] = [
 ];
 
 fn network_ready() -> bool {
-    crate::drivers::e1000::is_ready() || crate::drivers::rtl8139::is_ready()
+    crate::net::nic_ready()
 }
 
 fn tray_rect(bar: Rect) -> Rect {

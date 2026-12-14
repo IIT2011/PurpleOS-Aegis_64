@@ -5344,8 +5344,8 @@ impl Shell {
             serial::println("  No active network interfaces detected.");
             return;
         };
-        let adapter = if crate::drivers::e1000::is_ready() {
-            "  eth0: Intel 82540EM, MAC="
+        let adapter = if crate::net::nic_is_module() {
+            "  eth0: Intel 82540EM (APDRV module), MAC="
         } else {
             "  eth0: Realtek RTL8139, MAC="
         };
