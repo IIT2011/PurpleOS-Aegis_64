@@ -98,9 +98,21 @@ def executable(path, stack_size, abi=1):
 
 
 def field(header, offset, capacity, text, required=False):
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
+        raise ValueError("Manifest text contains control characters")
     raw = text.encode("utf-8")
-    if (required and not raw) or len(raw) >= capacity or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
-        raise ValueError("Manifest text is empty, too long, or contains control characters")
+    if len(raw) >= capacity:
+        # Fixed-size manifest fields: truncate to fit (without splitting
+        # a multi-byte character) instead of failing the whole build.
+        raw = raw[:capacity - 1]
+        while raw:
+            try:
+                raw.decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                raw = raw[:-1]
+    if required and not raw:
+        raise ValueError("Manifest text is empty")
     header[offset:offset + len(raw)] = raw
 
 
