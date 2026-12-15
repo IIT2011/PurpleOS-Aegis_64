@@ -1,0 +1,8 @@
+[package]
+name = "purple-application-api"
+version = "0.1.0"
+edition = "2021"
+description = "Typed Rust bindings for the Purple OS GUI runtime ABI (ABI v1) and native syscall surface"
+publish = false
+
+[dependencies]

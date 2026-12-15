@@ -1,0 +1,20 @@
+# Source-side application manifest for the SDK starter application.
+
+id = "hello.purple"
+name = "Hello Purple"
+version = "0.1.0"
+author = "Purple OS"
+description = "Minimal official Purple OS GUI starter application"
+
+capabilities = "0x02"
+priority = 2
+width = 640
+height = 400
+stack = 262144
+
+[zyrix]
+min_abi = 1
+min_kernel = 0
+caps_above_bundle = "0x0"
+license = "APPL-3.0"
+dependencies = []

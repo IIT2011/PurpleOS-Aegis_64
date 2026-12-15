@@ -1,0 +1,6 @@
+target/
+keys/
+out/
+build/*.img
+build/cmd.dtbase
+devapps/*.apapplication

@@ -1,0 +1,457 @@
+use super::{CompositorEngine, Window};
+use crate::kernel::{posix, task, uaccess};
+
+pub const EVENT_POINTER: u32 = 1;
+pub const EVENT_KEY: u32 = 2;
+pub const EVENT_FOCUS: u32 = 3;
+pub const EVENT_CLOSE: u32 = 4;
+pub const EVENT_RESIZE: u32 = 5;
+pub const EVENT_OVERFLOW: u32 = 6;
+const EVENTS: usize = 32;
+const WINDOWS_PER_TASK: usize = 4;
+
+pub struct ClientEvents {
+    buffer: [[u32; 4]; EVENTS],
+    start: usize,
+    len: usize,
+    close: bool,
+    dropped: bool,
+}
+
+impl ClientEvents {
+    pub const fn new() -> Self {
+        Self {
+            buffer: [[0; 4]; EVENTS],
+            start: 0,
+            len: 0,
+            close: false,
+            dropped: false,
+        }
+    }
+
+    pub fn push(&mut self, event: [u32; 4]) {
+        if event[0] == EVENT_CLOSE {
+            self.close = true;
+            return;
+        }
+        if self.len > 0 && event[0] == EVENT_POINTER && (event[3] >> 8) == 0 {
+            let previous = (self.start + self.len - 1) % EVENTS;
+            if self.buffer[previous][0] == EVENT_POINTER && self.buffer[previous][3] == event[3] {
+                self.buffer[previous] = event;
+                return;
+            }
+        }
+        if self.len == EVENTS {
+            self.start = (self.start + 1) % EVENTS;
+            self.len -= 1;
+            self.dropped = true;
+        }
+        self.buffer[(self.start + self.len) % EVENTS] = event;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<[u32; 4]> {
+        if core::mem::take(&mut self.close) {
+            return Some([EVENT_CLOSE, 0, 0, 0]);
+        }
+        if core::mem::take(&mut self.dropped) {
+            return Some([EVENT_OVERFLOW, 0, 0, 0]);
+        }
+        if self.len == 0 {
+            return None;
+        }
+        let event = self.buffer[self.start];
+        self.start = (self.start + 1) % EVENTS;
+        self.len -= 1;
+        Some(event)
+    }
+}
+
+impl Window {
+    pub(crate) fn client_event(&mut self, event: [u32; 4]) {
+        if self.owner.is_some() {
+            self.events.push(event);
+        }
+    }
+}
+
+impl CompositorEngine {
+    pub(crate) fn create_client_window(
+        &mut self,
+        owner: Option<u32>,
+        _app_id: &str,
+        title: &str,
+        width: usize,
+        height: usize,
+        is_csd: bool,
+    ) -> Option<usize> {
+        const FRAME: usize = super::window::BORDER_WIDTH * 2;
+        let titlebar = if is_csd {
+            0
+        } else {
+            super::window::TITLEBAR_HEIGHT
+        };
+        let top = super::desktop::BAR_HEIGHT + 16;
+        let bottom = super::desktop::DOCK_HEIGHT + 24;
+        let available_h = self.height.saturating_sub(top + bottom + titlebar + FRAME);
+        if !self.running
+            || width < 80
+            || height == 0
+            || width > self.width.saturating_sub(FRAME)
+            || height > available_h
+        {
+            return None;
+        }
+        if let Some(id) = owner {
+            if self
+                .windows
+                .iter()
+                .flatten()
+                .filter(|window| window.owner == Some(id))
+                .count()
+                >= WINDOWS_PER_TASK
+            {
+                return None;
+            }
+        }
+        let existing = self
+            .windows
+            .iter()
+            .flatten()
+            .filter(|w| w.is_visible && !w.is_minimized)
+            .count();
+        let offset = (existing % 8) * 24;
+        let x = ((self.width - width - FRAME) / 2 + offset).min(self.width - width - FRAME);
+        let y = (top + (available_h - height) / 2 + offset)
+            .min(self.height - height - titlebar - FRAME - 24);
+        let id = self.create_window_with_mode(title, x as i32, y as i32, width, height, is_csd)?;
+        let window = self.get_window_mut(id)?;
+        window.owner = owner;
+        window.client_event([EVENT_FOCUS, 1, 0, 0]);
+        Some(id)
+    }
+
+    pub(crate) fn reap_client_windows(&mut self) {
+        let mut gone = [0; super::MAX_WINDOWS];
+        let mut count = 0;
+        for window in self.windows.iter().flatten() {
+            if window.owner.is_some_and(|id| !task::native_alive(id)) {
+                gone[count] = window.id;
+                count += 1;
+            }
+        }
+        for &id in &gone[..count] {
+            self.close_window(id);
+        }
+    }
+
+    pub(crate) fn client_pointer(&mut self, id: usize, x: i32, y: i32, detail: u32) {
+        if let Some(window) = self.get_window_mut(id) {
+            let rect = window.client_rect();
+            window.client_event([
+                EVENT_POINTER,
+                (x - rect.x) as u32,
+                (y - rect.y) as u32,
+                detail,
+            ]);
+        }
+    }
+}
+
+fn handle_locked_key(byte: u8) -> bool {
+    // PIN derivation is deliberately outside the compositor lock.
+    crate::kernel::desktop_lock::key(byte);
+    let mut compositor = super::COMPOSITOR.lock();
+    if compositor.running {
+        compositor.mark_scene_dirty();
+        compositor.render_frame();
+    }
+    true
+}
+
+pub fn keyboard(byte: u8, modifiers: u8) -> bool {
+    use super::desktop::{Launcher, Panel};
+    if crate::kernel::desktop_lock::is_locked() {
+        return handle_locked_key(byte);
+    }
+    let mut compositor = super::COMPOSITOR.lock();
+    if !compositor.running {
+        return false;
+    }
+    if crate::kernel::desktop_lock::is_locked() {
+        drop(compositor);
+        return handle_locked_key(byte);
+    }
+    let shortcut = crate::kernel::desktop_services::resolve_shortcut(byte, modifiers);
+    match shortcut {
+        Some(crate::kernel::desktop_services::DesktopAction::LockSession) => {
+            if crate::kernel::desktop_lock::lock() {
+                compositor.panel = Panel::Closed;
+                compositor.mark_scene_dirty();
+                compositor.render_frame();
+            }
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::NextWindow)
+        | Some(crate::kernel::desktop_services::DesktopAction::PreviousWindow) => {
+            let reverse = matches!(
+                shortcut,
+                Some(crate::kernel::desktop_services::DesktopAction::PreviousWindow)
+            );
+            if compositor.panel != Panel::Closed {
+                compositor.panel = Panel::Closed;
+            }
+            compositor.cycle_window_focus(reverse);
+            compositor.alt_tab_until = crate::drivers::pit::get_ticks().saturating_add(150);
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::Launcher)
+            if !compositor.panel.is_power() =>
+        {
+            compositor.panel = if matches!(compositor.panel, Panel::Applications(_)) {
+                Panel::Closed
+            } else {
+                Panel::Applications(Launcher::NEW)
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::Overview) => {
+            compositor.panel = if compositor.panel == Panel::Overview {
+                Panel::Closed
+            } else {
+                Panel::Overview
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ShowNotifications) => {
+            compositor.panel = if compositor.panel == Panel::Notifications {
+                Panel::Closed
+            } else {
+                Panel::Notifications
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ClipboardHistory) => {
+            compositor.panel = if compositor.panel == Panel::Clipboard {
+                Panel::Closed
+            } else {
+                Panel::Clipboard
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ToggleFocusMode) => {
+            let enabled = crate::kernel::desktop_services::toggle_focus_mode();
+            let _ = crate::kernel::desktop_services::notify(
+                if enabled {
+                    "Focus mode enabled"
+                } else {
+                    "Focus mode disabled"
+                },
+                if enabled {
+                    "Notifications are muted while you work."
+                } else {
+                    "Notifications are visible again."
+                },
+                crate::kernel::desktop_services::NotificationLevel::Info,
+            );
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::Screenshot) => {
+            let mut path = [0; 96];
+            match crate::kernel::screenshot::capture(&compositor.back_buffer, &mut path) {
+                Ok(length) => {
+                    if let Ok(path) = core::str::from_utf8(&path[..length]) {
+                        let _ = crate::kernel::desktop_services::notify(
+                            "Screenshot saved",
+                            path,
+                            crate::kernel::desktop_services::NotificationLevel::Success,
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = crate::kernel::desktop_services::notify(
+                        "Screenshot failed",
+                        error,
+                        crate::kernel::desktop_services::NotificationLevel::Error,
+                    );
+                }
+            }
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        _ => {}
+    }
+    if let Panel::Applications(mut launcher) = compositor.panel {
+        match byte {
+            27 => compositor.panel = Panel::Closed,
+            b'\r' | b'\n' => {
+                if let Some(id) = launcher.selected() {
+                    compositor.pending_launch = Some(id);
+                    compositor.panel = Panel::Closed;
+                }
+            }
+            _ => {
+                launcher.input(byte);
+                compositor.panel = Panel::Applications(launcher);
+            }
+        }
+        compositor.mark_scene_dirty();
+        return true;
+    }
+    if byte == 27
+        && matches!(
+            compositor.panel,
+            Panel::DockWindows(_, _)
+                | Panel::Overview
+                | Panel::TaskManager
+                | Panel::Notifications
+                | Panel::Clipboard
+        )
+    {
+        compositor.panel = Panel::Closed;
+        compositor.mark_scene_dirty();
+        return true;
+    }
+    if matches!(compositor.panel, Panel::Notifications) && matches!(byte, 8 | 127) {
+        let mut notifications = [crate::kernel::desktop_services::Notification::EMPTY; 1];
+        if crate::kernel::desktop_services::recent(&mut notifications) != 0 {
+            crate::kernel::desktop_services::dismiss(notifications[0].id);
+            compositor.mark_scene_dirty();
+        }
+        return true;
+    }
+    if compositor.panel != Panel::Closed {
+        return false;
+    }
+    let Some(id) = compositor.focused_window_id else {
+        return false;
+    };
+    let Some(window) = compositor.get_window_mut(id) else {
+        return false;
+    };
+    if window.owner.is_none() || window.is_minimized {
+        return false;
+    }
+    window.client_event([EVENT_KEY, u32::from(byte), 0, 0]);
+    true
+}
+
+fn owned_window(
+    engine: &mut CompositorEngine,
+    owner: u32,
+    handle: u64,
+) -> Result<&mut Window, i64> {
+    let id = usize::try_from(handle).map_err(|_| -posix::EBADF)?;
+    engine
+        .get_window_mut(id)
+        .filter(|window| window.owner == Some(owner))
+        .ok_or(-posix::EBADF)
+}
+
+pub fn create(
+    owner: u32,
+    app_id: crate::kernel::app_runtime::AppId,
+    name: u64,
+    width: u64,
+    height: u64,
+) -> Result<i64, i64> {
+    let mut title = [0; 64];
+    let size = uaccess::copy_str_from_user(name, &mut title)?;
+    let title = core::str::from_utf8(&title[..size]).map_err(|_| -posix::EINVAL)?;
+    if title.is_empty() || title.chars().any(char::is_control) {
+        return Err(-posix::EINVAL);
+    }
+    let width = usize::try_from(width).map_err(|_| -posix::EINVAL)?;
+    let height = usize::try_from(height).map_err(|_| -posix::EINVAL)?;
+    let mut engine = super::COMPOSITOR.lock();
+    let id = engine
+        .create_client_window(Some(owner), app_id.as_str(), title, width, height, false)
+        .ok_or(-posix::ENOSPC)?;
+    if let Some(window) = engine.get_window_mut(id) {
+        window.app_id = Some(app_id);
+    }
+    engine.mark_scene_dirty();
+    Ok(id as i64)
+}
+
+pub fn close(owner: u32, handle: u64) -> Result<i64, i64> {
+    let mut engine = super::COMPOSITOR.lock();
+    let id = owned_window(&mut engine, owner, handle)?.id;
+    engine.close_window(id);
+    Ok(0)
+}
+
+pub fn poll(owner: u32, handle: u64, destination: u64) -> Result<i64, i64> {
+    uaccess::validate_user_range(destination, 16, true)?;
+    let bytes = {
+        let mut engine = super::COMPOSITOR.lock();
+        let window = owned_window(&mut engine, owner, handle)?;
+        let Some(event) = window.events.pop() else {
+            return Ok(0);
+        };
+        let mut bytes = [0; 16];
+        for (word, slot) in event.into_iter().zip(bytes.chunks_exact_mut(4)) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    uaccess::copy_to_user(&bytes, destination)?;
+    Ok(1)
+}
+
+pub fn present(owner: u32, handle: u64, source: u64, length: u64) -> Result<i64, i64> {
+    if !task::native_alive(owner) {
+        return Err(-posix::ESRCH);
+    }
+    let mut engine = super::COMPOSITOR.lock();
+    let window = owned_window(&mut engine, owner, handle)?;
+    let surface = &mut window.surface;
+    if !surface.is_valid() || surface.stride != surface.width {
+        return Err(-posix::EFAULT);
+    }
+    // Frames are tightly packed. Opaque windows use XRGB8888; glass windows use ARGB8888.
+    let count = surface
+        .width
+        .checked_mul(surface.height)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or(-posix::EINVAL)?;
+    if length != count as u64 {
+        return Err(-posix::EINVAL);
+    }
+    uaccess::validate_user_range(source, count, false)?;
+    let destination =
+        unsafe { core::slice::from_raw_parts_mut(surface.pixels.cast::<u8>(), count) };
+    uaccess::copy_from_user(source, destination)?;
+    let win_id = window.id;
+    engine.mark_client_dirty(win_id);
+    Ok(0)
+}
+
+pub fn size(owner: u32, handle: u64) -> Result<i64, i64> {
+    let mut engine = super::COMPOSITOR.lock();
+    let window = owned_window(&mut engine, owner, handle)?;
+    Ok(((window.surface.width as u64) << 32 | window.surface.height as u64) as i64)
+}
+
+/// Enable live acrylic composition for an owned native window. Glass clients
+/// submit ARGB8888 pixels; zero alpha reveals the blurred, tinted scene below.
+pub fn set_glass(owner: u32, handle: u64, enabled: u64) -> Result<i64, i64> {
+    if enabled > 1 {
+        return Err(-posix::EINVAL);
+    }
+    let mut engine = super::COMPOSITOR.lock();
+    let window = owned_window(&mut engine, owner, handle)?;
+    window.is_glass = enabled != 0;
+    if enabled != 0 {
+        window.surface.clear(0);
+    }
+    let win_id = window.id;
+    engine.mark_client_dirty(win_id);
+    Ok(0)
+}

@@ -1,0 +1,36 @@
+[package]
+name = "aegis64"
+version = "0.5.0"
+edition = "2021"
+authors = ["Aegis64 Developers"]
+description = "Purple OS / Aegis64 Native 64-bit Operating System Kernel (Pure Rust)"
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = true
+overflow-checks = false
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+overflow-checks = false
+
+[features]
+signed-components = []
+development-sudo = []
+# SDK DEV-OS ONLY (in SDK/devos copy; never enable in the production kernel):
+# direct QEMU boot, unsigned-app runtime confirmation prompt, embedded
+# dev apps, install-syscall lockdown, session time limit, offline zyrix.
+dev-os = []
+
+[dependencies]
+ed25519-dalek = { version = "2.2.0", default-features = false }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }
+
+# Standalone by design (SDK/devos copy): must never join the parent
+# applications workspace — different target, features, and lifecycle.
+[workspace]

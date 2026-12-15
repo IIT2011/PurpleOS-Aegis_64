@@ -1,0 +1,199 @@
+# AEGIS64 SDK COMMAND DATABASE
+# SOURCE: SDK/tools/aegis builtin registry (single source of truth)
+# ALGORITHM: SHA-256 checksum over payload records (SDK-local integrity;
+#            NOT a Creator RSA signature — on-target cmd.dtbase is separate)
+# CHECKSUM: dfc4e330a0b444424cb94b954a31b75a74c9dc3b025146e2af437dae43028bbc
+# COMMAND COUNT: 32
+
+[cmd:doctor]
+cat=Diag
+target=aegis:doctor
+desc=Diagnose toolchain and SDK environment
+usage=aegis doctor [--json]
+
+[cmd:info]
+cat=Diag
+target=aegis:info
+desc=Print SDK, target, ABI and format facts
+usage=aegis info [--json]
+
+[cmd:help]
+cat=CLI
+target=aegis:help
+desc=Show help for a command or topic
+usage=aegis help [command]
+
+[cmd:version]
+cat=CLI
+target=aegis:version
+desc=Print aegis version
+usage=aegis version
+
+[cmd:ver]
+cat=CLI
+target=aegis:version
+desc=Print aegis version (alias)
+usage=aegis ver
+
+[cmd:list]
+cat=CLI
+target=aegis:list
+desc=List all SDK commands from sdkcmds.dtbase
+usage=aegis list [--category C]
+
+[cmd:search]
+cat=CLI
+target=aegis:search
+desc=Search SDK commands by keyword
+usage=aegis search <term>
+
+[cmd:which]
+cat=CLI
+target=aegis:which
+desc=Locate a command in sdkcmds.dtbase
+usage=aegis which <command>
+
+[cmd:completions]
+cat=CLI
+target=aegis:completions
+desc=Print shell completions (bash|zsh|fish)
+usage=aegis completions <shell>
+
+[cmd:cmd]
+cat=CLI
+target=aegis:cmd
+desc=Manage sdkcmds.dtbase (generate|verify|info)
+usage=aegis cmd <generate|verify|info>
+
+[cmd:new]
+cat=AppDev
+target=aegis:new
+desc=Generate a project from an SDK template
+usage=aegis new app|driver <name>
+
+[cmd:new app]
+cat=AppDev
+target=aegis:new
+desc=Generate an application project
+usage=aegis new app <name> [--template T]
+
+[cmd:new driver]
+cat=AppDev
+target=aegis:new
+desc=Generate a driver project (fixture mode)
+usage=aegis new driver <name>
+
+[cmd:build]
+cat=AppDev
+target=aegis:build
+desc=Build a project for x86_64-unknown-none
+usage=aegis build [--app DIR] [--features F]
+
+[cmd:check]
+cat=AppDev
+target=aegis:check
+desc=Validate app.toml manifest and layout
+usage=aegis check [DIR]
+
+[cmd:inspect]
+cat=AppDev
+target=aegis:inspect
+desc=Inspect .apapplication / .apdrv bundles
+usage=aegis inspect <file> [--pubkey K]
+
+[cmd:package]
+cat=AppDev
+target=aegis:package
+desc=Sign and pack a .apapplication bundle
+usage=aegis package [--app DIR] ...
+
+[cmd:pkg]
+cat=AppDev
+target=aegis:package
+desc=Sign and pack a bundle (alias)
+usage=aegis pkg [--app DIR] ...
+
+[cmd:test]
+cat=AppDev
+target=aegis:test
+desc=Host tests plus freestanding build check
+usage=aegis test [--app DIR]
+
+[cmd:run]
+cat=AppDev
+target=aegis:run
+desc=On-target run guidance (blocked on host)
+usage=aegis run <bundle>
+
+[cmd:clean]
+cat=AppDev
+target=aegis:clean
+desc=cargo clean plus remove out/ directory
+usage=aegis clean [--app DIR]
+
+[cmd:compile]
+cat=AppDev
+target=aegis:compile
+desc=Build+embed app into dev OS, rebuild image
+usage=aegis compile [--app DIR] [--run] [--features F]
+
+[cmd:docs]
+cat=SDK
+target=aegis:docs
+desc=List SDK documentation paths
+usage=aegis docs [--open]
+
+[cmd:zyrix]
+cat=SDK
+target=aegis:zyrix
+desc=ZYRIX developer helpers (validation only)
+usage=aegis zyrix <subcommand>
+
+[cmd:zyrix validate]
+cat=SDK
+target=aegis:zyrix
+desc=Validate the application catalog rules
+usage=aegis zyrix validate
+
+[cmd:zyrix catalog]
+cat=SDK
+target=aegis:zyrix
+desc=Emit a catalog entry from a bundle
+usage=aegis zyrix catalog <bundle>
+
+[cmd:zyrix check-manifest]
+cat=SDK
+target=aegis:zyrix
+desc=Check reserved [zyrix] table syntax
+usage=aegis zyrix check-manifest <toml>
+
+[cmd:sdk]
+cat=SDK
+target=aegis:sdk
+desc=SDK self-management commands
+usage=aegis sdk <doctor|info|install|update>
+
+[cmd:sdk doctor]
+cat=SDK
+target=aegis:sdk
+desc=Diagnose SDK environment (alias)
+usage=aegis sdk doctor
+
+[cmd:sdk info]
+cat=SDK
+target=aegis:sdk
+desc=Print SDK facts (alias)
+usage=aegis sdk info
+
+[cmd:sdk install]
+cat=SDK
+target=aegis:sdk
+desc=Verify SDK layout and setup steps
+usage=aegis sdk install [--dry-run]
+
+[cmd:sdk update]
+cat=SDK
+target=aegis:sdk
+desc=Guidance only; auto-update unsupported
+usage=aegis sdk update
+

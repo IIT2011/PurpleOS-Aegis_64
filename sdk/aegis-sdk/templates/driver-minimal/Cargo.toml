@@ -1,0 +1,14 @@
+[package]
+name = "{{APP_NAME}}"
+version = "{{VERSION}}"
+edition = "2021"
+description = "{{MODULE_NAME}} — Purple OS APDRV driver (SDK template, fixture packaging)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+# Standalone template root (see app templates for rationale).
+[workspace]

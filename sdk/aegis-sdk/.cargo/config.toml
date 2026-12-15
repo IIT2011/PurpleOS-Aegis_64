@@ -1,0 +1,6 @@
+# SDK host tools (aegis CLI, Purple Studio) build for the HOST target.
+# The parent kernel repo config defaults to x86_64-unknown-none (kernel
+# builds only). Override per-machine with CARGO_BUILD_TARGET if your
+# host triple differs (e.g. x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu).
+[build]
+target = "aarch64-unknown-linux-gnu"

@@ -1,0 +1,19 @@
+[package]
+name = "{{APP_NAME}}"
+version = "{{VERSION}}"
+edition = "2021"
+description = "{{APP_TITLE}} — Purple OS application (SDK template)"
+publish = false
+
+[[bin]]
+name = "{{APP_NAME}}"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+purple-application-api = { path = "__AEGIS_SDK_API__" }
+
+# Standalone template root: keeps generated projects buildable anywhere
+# (including inside an SDK checkout) without joining a parent workspace.
+[workspace]

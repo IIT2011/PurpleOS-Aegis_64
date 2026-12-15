@@ -1,0 +1,8 @@
+[package]
+name = "apdrv"
+version = "0.1.0"
+edition = "2021"
+description = "APDRV100 v3 kernel-module package parser, structural validator, and inspector mirroring the Purple OS loader checks (signature authenticity remains AegisDetect/kernel-side)"
+publish = false
+
+[dependencies]
