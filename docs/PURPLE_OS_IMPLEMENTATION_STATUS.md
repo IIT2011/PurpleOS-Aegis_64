@@ -29,7 +29,7 @@ See [current verification status](../STATUS.md) for the native Firefox applicati
 - **IPv4 (`src/net/ipv4.rs`):** Header parsing, checksum generation, routing, and protocol demuxing.
 - **ICMP (`src/net/icmp.rs`):** Automated Echo Reply generation and client `ping` with round-trip measurement.
 - **UDP (`src/net/udp.rs`) & TCP (`src/net/tcp.rs`):** Transport layer packet parsing and framing.
-- **NIC Hardware DMA Integration:** Connected to Intel 82540EM (`src/drivers/e1000.rs`) with coherent DMA descriptor rings.
+- **NIC Hardware DMA Integration:** Intel e1000 now lives in the genuine APDRV module `drivers-modules/e1000/` (compiled-in `src/drivers/e1000.rs` deleted; coherent DMA rings in module). RTL8139 compiled-in fallback retained in `src/drivers/rtl8139.rs`.
 
 ### B. Dedicated Storage Hierarchy & Virtual File System (VFS) (`src/fs/vfs.rs` & `src/drivers/block_dev.rs`)
 - **Root Filesystem (`/`):** Backed by PurpleFS (unified v2/v3/v4 driver) persistent journaled storage.
