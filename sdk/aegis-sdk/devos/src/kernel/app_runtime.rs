@@ -1,0 +1,1724 @@
+use crate::compositor::COMPOSITOR;
+use crate::kernel::{apapplication, apexec, posix, task, uaccess};
+use crate::mm::pmm::PageBuffer;
+use crate::mm::vmm::{PAGE_NO_EXECUTE, PAGE_WRITABLE};
+use crate::security::aegis_detect::{self, AppSigner};
+use crate::sync::Spinlock;
+
+const POLICY_PATH: &str = "/System/Applications/trust.policy";
+const POLICY_TAG: &[u8] = b"PurpleOS/APP-TRUST/v1\0";
+const POLICY_LIMIT: usize = 16 * 1024;
+const BUNDLE_LIMIT: usize = apapplication::MAX_BUNDLE_BYTES;
+const CONSOLE: u32 = 1;
+const SHELL: u32 = 4;
+const ALLOWED_CAPABILITIES: u32 = apapplication::GUI | CONSOLE | SHELL;
+const MAX_PRIORITY: u32 = task::TaskPriority::Normal as u32;
+const PAGE: u64 = crate::mm::pmm::PAGE_SIZE as u64;
+const STARTUP_ADDRESS: u64 = apexec::RESOURCE_BASE;
+const APP_DIR: &str = "System/Applications/";
+const APP_EXT: &str = ".apapplication";
+const MAX_ID: usize = 55 - APP_DIR.len() - APP_EXT.len();
+const MAX_USER_APPS: usize = 128;
+const USER_APP_DIR: &str = "/A";
+const USER_APP_INDEX: &str = "/A/index";
+const USER_APP_EXTENSION: &str = ".apapplication";
+
+pub const ABI_VERSION: u64 = 1;
+
+pub const SYS_ABI_VERSION: u64 = 0x1100;
+pub const SYS_STARTUP: u64 = 0x1101;
+pub const SYS_WINDOW_CREATE: u64 = 0x1102;
+pub const SYS_WINDOW_CLOSE: u64 = 0x1103;
+pub const SYS_WINDOW_PRESENT: u64 = 0x1104;
+pub const SYS_WINDOW_POLL: u64 = 0x1105;
+pub const SYS_WINDOW_SIZE: u64 = 0x1106;
+pub const SYS_CONSOLE_WRITE: u64 = 0x1107;
+pub const SYS_MEMORY_MAP: u64 = 0x1108;
+pub const SYS_MEMORY_UNMAP: u64 = 0x1109;
+pub const SYS_SHELL_COMMAND: u64 = 0x110a;
+pub const SYS_SHELL_PROMPT: u64 = 0x110b;
+#[cfg(feature = "development-sudo")]
+const SYS_TEST_SUDO: u64 = 0x110d;
+
+#[cfg(all(
+    feature = "development-sudo",
+    any(not(debug_assertions), feature = "signed-components")
+))]
+compile_error!("development-sudo is restricted to unprotected debug kernels");
+pub const SYS_WINDOW_GLASS: u64 = 0x110c;
+pub const SYS_PREFERENCE_GET: u64 = 0x110e;
+pub const SYS_PREFERENCE_SET: u64 = 0x110f;
+pub const SYS_NOTIFICATION_SEND: u64 = 0x1110;
+pub const SYS_CLIPBOARD_PUSH: u64 = 0x1111;
+pub const SYS_CLIPBOARD_GET: u64 = 0x1112;
+pub const SYS_INSTALL_APP: u64 = 0x1113;
+pub const SYS_REMOVE_APP: u64 = 0x1114;
+pub const SYS_DESKTOP_PIN_SET: u64 = 0x1115;
+pub const SYS_ACCOUNT_PROFILE_INFO: u64 = 0x1116;
+pub const SYS_ACCOUNT_PROFILE_SWITCH: u64 = 0x1117;
+pub const SYS_SYSTEM_TICKS: u64 = 0x1118;
+pub const SYS_MONITOR_SNAPSHOT: u64 = 0x1119;
+pub const SYS_TASK_CONTROL: u64 = 0x111a;
+pub const SYS_SLEEP_TICKS: u64 = 0x111b;
+pub const SYS_SPAWN_APP: u64 = 0x111c;
+pub const SYS_DNS_RESOLVE: u64 = 0x111d;
+pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
+
+static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
+const MAX_LAUNCHERS: usize = 32;
+static LAUNCHERS: Spinlock<[Option<AppId>; MAX_LAUNCHERS]> = Spinlock::new([None; MAX_LAUNCHERS]);
+static USER_APPLICATIONS: Spinlock<[UserApplication; MAX_USER_APPS]> =
+    Spinlock::new([UserApplication::EMPTY; MAX_USER_APPS]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppId {
+    bytes: [u8; MAX_ID],
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct UserApplication {
+    id: [u8; MAX_ID],
+    id_len: usize,
+    slot: u32,
+}
+
+impl UserApplication {
+    const EMPTY: Self = Self {
+        id: [0; MAX_ID],
+        id_len: 0,
+        slot: 0,
+    };
+
+    fn matches(&self, id: &str) -> bool {
+        self.slot != 0 && self.id_len == id.len() && &self.id[..self.id_len] == id.as_bytes()
+    }
+}
+
+impl AppId {
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+pub fn launcher_for_id(id: &str) -> Option<AppId> {
+    LAUNCHERS
+        .lock()
+        .iter()
+        .flatten()
+        .copied()
+        .find(|entry| entry.as_str() == id)
+}
+
+pub fn launchers() -> impl Iterator<Item = AppId> {
+    (*LAUNCHERS.lock()).into_iter().flatten()
+}
+
+/// Install a publisher-approved bundle into the current account's app store.
+/// The system-signed APTRUST1 policy remains the authority for app IDs and keys.
+pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
+    if !super::posix::normal_home_child(source_path)
+        || !source_path.ends_with(APP_EXT)
+        || source_path.len() > 128
+    {
+        return Err("Choose an .apapplication file inside your home folder");
+    }
+    if !crate::kernel::storage::is_read_write() {
+        return Err("The system volume is read-only; remount it read-write to install apps");
+    }
+    let size = crate::fs::vfs::file_size(source_path)?;
+    if size == 0 || size > BUNDLE_LIMIT {
+        return Err("Application bundle exceeds the PurpleFS volume capacity");
+    }
+    let bytes = snapshot(source_path, BUNDLE_LIMIT)?;
+    let limits = {
+        let engine = COMPOSITOR.lock();
+        (engine.width as u32, engine.height as u32)
+    };
+    let bundle = apapplication::Bundle::parse(&bytes, BUNDLE_LIMIT, limits)
+        .map_err(|_| "Malformed application bundle")?;
+    if bundle.id.len() > MAX_ID {
+        return Err("Application ID exceeds the catalog limit");
+    }
+    let id = bundle.id;
+    let (key, mask, priority) =
+        signer(id, bundle.key_id).ok_or("Publisher is not authorized by APTRUST1")?;
+    let policy = [AppSigner {
+        public_key: &key,
+        app_id: id,
+        scope: apapplication::Scope::System,
+        capability_ceiling: mask,
+        priority_ceiling: priority,
+    }];
+    aegis_detect::verify_application(
+        &bytes,
+        id,
+        apapplication::Scope::System,
+        &policy,
+        (ALLOWED_CAPABILITIES, MAX_PRIORITY),
+        BUNDLE_LIMIT,
+        limits,
+    )
+    .map_err(|_| "AegisDetect rejected the application bundle")?;
+    if bundle.capabilities & apapplication::GUI == 0 {
+        return Err("Only GUI application bundles can be installed here");
+    }
+    let mut entries = *USER_APPLICATIONS.lock();
+    let existing = entries.iter().position(|entry| entry.matches(id));
+    let old_slot = existing.map(|index| entries[index].slot);
+    let already_listed = LAUNCHERS
+        .lock()
+        .iter()
+        .flatten()
+        .any(|installed| installed.as_str() == id);
+    if !already_listed && LAUNCHERS.lock().iter().all(Option::is_some) {
+        return Err("Launcher application catalog is full");
+    }
+    let entry_index = match existing {
+        Some(index) => index,
+        None => entries
+            .iter()
+            .position(|entry| entry.slot == 0)
+            .ok_or("User application catalog is full")?,
+    };
+    let directory = user_application_directory()?;
+    if !crate::fs::vfs::is_directory(&directory) {
+        let account = super::accounts::local();
+        crate::fs::vfs::mkdir_owned_mode(&directory, account.uid, account.gid, 0o700)?;
+    }
+
+    let mut slot = None;
+    for candidate in 1..=MAX_USER_APPS as u32 + 32 {
+        let path = user_application_path(candidate)?;
+        if crate::fs::vfs::file_size(&path).is_err() {
+            slot = Some(candidate);
+            break;
+        }
+    }
+    let slot = slot.ok_or("No free user application storage slot")?;
+    let destination = user_application_path(slot)?;
+    let clean_destination = destination.trim_start_matches('/');
+    let account = super::accounts::local();
+    let write_result = crate::kernel::storage::with_fs(|fs| {
+        let written = fs.write_file_at_owned(clean_destination, 0, &bytes, account.uid, account.gid)?;
+        if written != bytes.len() {
+            return Err("Incomplete application bundle write");
+        }
+        fs.set_mode(clean_destination, 0o600)?;
+        Ok(())
+    })
+    .ok_or("System filesystem unavailable")?;
+    if let Err(error) = write_result {
+        let _ = crate::fs::vfs::delete(&destination);
+        return Err(error);
+    }
+
+    let mut new_entry = UserApplication::EMPTY;
+    new_entry.id[..id.len()].copy_from_slice(id.as_bytes());
+    new_entry.id_len = id.len();
+    new_entry.slot = slot;
+    entries[entry_index] = new_entry;
+
+    if let Err(error) = persist_user_application_index(&entries) {
+        let _ = crate::fs::vfs::delete(&destination);
+        return Err(error);
+    }
+    *USER_APPLICATIONS.lock() = entries;
+    if let Some(old_slot) = old_slot {
+        if old_slot != slot {
+            if let Ok(old_path) = user_application_path(old_slot) {
+                let _ = crate::fs::vfs::delete(&old_path);
+            }
+        }
+    }
+
+    let mut app_id = AppId {
+        bytes: [0; MAX_ID],
+        len: id.len(),
+    };
+    app_id.bytes[..id.len()].copy_from_slice(id.as_bytes());
+    let mut launchers = LAUNCHERS.lock();
+    if !launchers.iter().flatten().any(|installed| *installed == app_id) {
+        if let Some(slot) = launchers.iter_mut().find(|entry| entry.is_none()) {
+            *slot = Some(app_id);
+        }
+    }
+    Ok(())
+}
+
+fn persist_user_application_index(
+    entries: &[UserApplication; MAX_USER_APPS],
+) -> Result<(), &'static str> {
+    let index_path = user_application_index_path()?;
+    if index_path.len() > 55 {
+        return Err("User app catalog path exceeds filesystem limits");
+    }
+    let mut index = [0; 10 * 1024];
+    let mut position = 0;
+    append_index(&mut index, &mut position, b"USERAPPS1\n")?;
+    for entry in entries.iter().filter(|entry| entry.slot != 0) {
+        append_index(&mut index, &mut position, &entry.id[..entry.id_len])?;
+        append_index(&mut index, &mut position, b"=")?;
+        append_slot(&mut index, &mut position, entry.slot)?;
+        append_index(&mut index, &mut position, b"\n")?;
+    }
+    let clean_index = index_path.trim_start_matches('/');
+    let account = super::accounts::local();
+    let result = crate::kernel::storage::with_fs(|fs| {
+        let written = fs.write_file_at_owned(clean_index, 0, &index, account.uid, account.gid)?;
+        if written != index.len() {
+            return Err("Incomplete application catalog write");
+        }
+        fs.set_mode(clean_index, 0o600)?;
+        Ok(())
+    })
+    .ok_or("System filesystem unavailable")?;
+    result?;
+    crate::kernel::storage::sync()
+}
+
+/// Remove a per-user bundle selected from the user's own app directory.
+pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
+    if !super::posix::normal_home_child(path) || path.len() > 55 {
+        return Err("Choose an app installed in this user's home folder");
+    }
+    let mut entries = *USER_APPLICATIONS.lock();
+    let Some(index) = entries.iter().position(|entry| {
+        if entry.slot == 0 {
+            return false;
+        }
+        user_application_path(entry.slot).is_ok_and(|installed| installed == path)
+    }) else {
+        return Err("This file is not registered as a user-installed app");
+    };
+    let removed = entries[index];
+    let id = core::str::from_utf8(&removed.id[..removed.id_len])
+        .map_err(|_| "Invalid user app catalog entry")?;
+    let mut running = [task::NativeTaskInfo::EMPTY; 32];
+    let count = task::native_snapshot(&mut running);
+    if running[..count]
+        .iter()
+        .any(|entry| entry.app_id.is_some_and(|app_id| app_id.as_str() == id))
+    {
+        return Err("Close this application before removing it");
+    }
+
+    entries[index] = UserApplication::EMPTY;
+    persist_user_application_index(&entries)?;
+    crate::fs::vfs::delete(path)?;
+    crate::kernel::storage::sync()?;
+    *USER_APPLICATIONS.lock() = entries;
+
+    let mut system_path = alloc::string::String::new();
+    system_path
+        .try_reserve_exact(APP_DIR.len() + id.len() + APP_EXT.len())
+        .map_err(|_| "Out of memory")?;
+    system_path.push_str(APP_DIR);
+    system_path.push_str(id);
+    system_path.push_str(APP_EXT);
+    if crate::fs::vfs::file_size(&system_path).is_err() {
+        let removed_id = AppId {
+            bytes: removed.id,
+            len: removed.id_len,
+        };
+        for entry in LAUNCHERS.lock().iter_mut() {
+            if *entry == Some(removed_id) {
+                *entry = None;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_index(output: &mut [u8], position: &mut usize, value: &[u8]) -> Result<(), &'static str> {
+    let end = position.checked_add(value.len()).ok_or("Catalog size overflow")?;
+    if end > output.len() {
+        return Err("User application catalog is full");
+    }
+    output[*position..end].copy_from_slice(value);
+    *position = end;
+    Ok(())
+}
+
+fn append_slot(output: &mut [u8], position: &mut usize, slot: u32) -> Result<(), &'static str> {
+    let mut digits = [b'0'; 8];
+    let mut value = slot;
+    for index in (0..digits.len()).rev() {
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    append_index(output, position, &digits)
+}
+
+fn snapshot(path: &str, limit: usize) -> Result<PageBuffer, &'static str> {
+    crate::kernel::storage::with_fs(|fs| {
+        let inode = fs
+            .lookup(path.trim_start_matches('/'))
+            .ok_or("File not found")?;
+        let size = fs.get_file_size(inode).ok_or("Could not read file size")?;
+        if size == 0 || size > limit {
+            return Err("File exceeds runtime limits");
+        }
+        let mut bytes = PageBuffer::new(size).ok_or("Out of memory")?;
+        if fs.read_file(inode, &mut bytes) != size {
+            return Err("Incomplete file read");
+        }
+        Ok(bytes)
+    })
+    .unwrap_or(Err("System filesystem unavailable"))
+}
+
+fn hex(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn policy_entry(line: &str) -> Option<(&str, [u8; 32], u32, u32)> {
+    let mut fields = line.split_ascii_whitespace();
+    let id = fields
+        .next()
+        .filter(|id| apapplication::valid_id(id) && id.len() <= MAX_ID)?;
+    let key = fields.next()?.as_bytes();
+    let capabilities = u32::from_str_radix(fields.next()?, 16).ok()?;
+    let priority = fields.next()?.parse().ok()?;
+    if key.len() != 64
+        || capabilities & !ALLOWED_CAPABILITIES != 0
+        || !(1..=MAX_PRIORITY).contains(&priority)
+        || fields.next().is_some()
+    {
+        return None;
+    }
+    let mut public_key = [0; 32];
+    for (slot, pair) in public_key.iter_mut().zip(key.chunks_exact(2)) {
+        *slot = (hex(pair[0])? << 4) | hex(pair[1])?;
+    }
+    Some((id, public_key, capabilities, priority))
+}
+
+/// Load a boot-scoped trust snapshot. Missing or invalid policy disables
+/// launch (no exceptions).
+pub fn init() {
+    load_user_applications();
+    let Ok(bytes) = snapshot(POLICY_PATH, POLICY_LIMIT) else {
+        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        #[cfg(feature = "dev-os")]
+        merge_dev_launchers();
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        #[cfg(feature = "dev-os")]
+        merge_dev_launchers();
+        return;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some("APTRUST1")
+        || !lines.all(|line| policy_entry(line).is_some())
+        || !aegis_detect::verify_control_file(POLICY_PATH, POLICY_TAG, &bytes)
+    {
+        crate::drivers::serial::println("AegisDetect: GUI application trust policy rejected");
+        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        #[cfg(feature = "dev-os")]
+        merge_dev_launchers();
+        return;
+    }
+    let mut catalog = [None; MAX_LAUNCHERS];
+    let mut count = 0;
+    for (id, _, mask, _) in text.lines().skip(1).filter_map(policy_entry) {
+        if count == catalog.len() {
+            break;
+        }
+        if mask & apapplication::GUI == 0
+            || catalog[..count]
+                .iter()
+                .flatten()
+                .any(|entry: &AppId| entry.as_str() == id)
+        {
+            continue;
+        }
+        let Ok(path) = application_path(id) else {
+            continue;
+        };
+        if crate::fs::vfs::file_size(&path).is_err() {
+            continue;
+        }
+        let mut entry = AppId {
+            bytes: [0; MAX_ID],
+            len: id.len(),
+        };
+        entry.bytes[..id.len()].copy_from_slice(id.as_bytes());
+        catalog[count] = Some(entry);
+        count += 1;
+    }
+    catalog[..count].sort_unstable_by_key(|entry| match entry.as_ref().map(AppId::as_str) {
+        Some("terminal") => 0,
+        Some("purple.files") => 1,
+        Some("purple.settings") => 2,
+        Some("purple.monitor") => 3,
+        _ => 4,
+    });
+    *LAUNCHERS.lock() = catalog;
+    *POLICY.lock() = Some(bytes);
+    #[cfg(feature = "dev-os")]
+    merge_dev_launchers();
+    crate::drivers::serial::println("AegisDetect: GUI application trust policy authenticated");
+}
+
+fn signer(id: &str, key_id: &[u8; 32]) -> Option<([u8; 32], u32, u32)> {
+    let policy = POLICY.lock();
+    let text = core::str::from_utf8(policy.as_deref()?).ok()?;
+    let mut matches = text
+        .lines()
+        .skip(1)
+        .filter_map(policy_entry)
+        .filter(|record| record.0 == id && crate::crypto::sha256::hash(&record.1) == *key_id);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((first.1, first.2, first.3))
+}
+
+fn application_path(id: &str) -> Result<alloc::string::String, &'static str> {
+    if !apapplication::valid_id(id) || id.len() > MAX_ID {
+        return Err("Invalid application ID");
+    }
+    if let Some(slot) = USER_APPLICATIONS
+        .lock()
+        .iter()
+        .find(|entry| entry.matches(id))
+        .map(|entry| entry.slot)
+    {
+        if let Ok(path) = user_application_path(slot) {
+            if crate::fs::vfs::file_size(&path).is_ok() {
+                return Ok(path);
+            }
+        }
+    }
+    let mut system_path = alloc::string::String::new();
+    system_path
+        .try_reserve_exact(APP_DIR.len() + id.len() + APP_EXT.len())
+        .map_err(|_| "Out of memory")?;
+    system_path.push_str(APP_DIR);
+    system_path.push_str(id);
+    system_path.push_str(APP_EXT);
+    if crate::fs::vfs::file_size(&system_path).is_ok() {
+        Ok(system_path)
+    } else {
+        Err("Application is not installed")
+    }
+}
+
+fn user_application_directory() -> Result<alloc::string::String, &'static str> {
+    let account = super::accounts::local();
+    let mut home_buffer = [0; 28];
+    let home = account.home(&mut home_buffer);
+    let mut path = alloc::string::String::new();
+    path.try_reserve_exact(home.len() + USER_APP_DIR.len())
+        .map_err(|_| "Out of memory")?;
+    path.push_str(home);
+    path.push_str(USER_APP_DIR);
+    Ok(path)
+}
+
+fn user_application_index_path() -> Result<alloc::string::String, &'static str> {
+    let account = super::accounts::local();
+    let mut home_buffer = [0; 28];
+    let home = account.home(&mut home_buffer);
+    let mut path = alloc::string::String::new();
+    path.try_reserve_exact(home.len() + USER_APP_INDEX.len())
+        .map_err(|_| "Out of memory")?;
+    path.push_str(home);
+    path.push_str(USER_APP_INDEX);
+    Ok(path)
+}
+
+fn user_application_path(slot: u32) -> Result<alloc::string::String, &'static str> {
+    if slot == 0 || slot > 99_999_999 {
+        return Err("Invalid user application slot");
+    }
+    let account = super::accounts::local();
+    let mut home_buffer = [0; 28];
+    let home = account.home(&mut home_buffer);
+    let mut path = alloc::string::String::new();
+    path.try_reserve_exact(home.len() + 3 + 8 + USER_APP_EXTENSION.len())
+        .map_err(|_| "Out of memory")?;
+    path.push_str(home);
+    path.push_str("/A/");
+    let mut digits = [b'0'; 8];
+    let mut value = slot;
+    for index in (0..digits.len()).rev() {
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    path.push_str(core::str::from_utf8(&digits).unwrap_or("00000000"));
+    path.push_str(USER_APP_EXTENSION);
+    if path.len() > 55 {
+        return Err("User application path exceeds filesystem limits");
+    }
+    Ok(path)
+}
+
+fn load_user_applications() {
+    *USER_APPLICATIONS.lock() = [UserApplication::EMPTY; MAX_USER_APPS];
+    let Ok(index_path) = user_application_index_path() else {
+        return;
+    };
+    let Ok(size) = crate::fs::vfs::file_size(&index_path) else {
+        return;
+    };
+    if size > 10 * 1024 {
+        return;
+    }
+    let mut bytes = [0; 10 * 1024];
+    let Ok(length) = crate::fs::vfs::read(&index_path, &mut bytes) else {
+        return;
+    };
+    let parsed_len = bytes[..length.min(size)].iter().position(|byte| *byte == 0).unwrap_or(length.min(size));
+    let Ok(text) = core::str::from_utf8(&bytes[..parsed_len]) else {
+        return;
+    };
+    let mut entries = [UserApplication::EMPTY; MAX_USER_APPS];
+    let mut count = 0;
+    for line in text.lines() {
+        let Some((id, slot_text)) = line.split_once('=') else {
+            continue;
+        };
+        let Ok(slot) = slot_text.parse::<u32>() else {
+            continue;
+        };
+        if slot == 0 || id.is_empty() || id.len() > MAX_ID || !apapplication::valid_id(id) {
+            continue;
+        }
+        let Ok(path) = user_application_path(slot) else {
+            continue;
+        };
+        if crate::fs::vfs::file_size(&path).is_err()
+            || entries[..count].iter().any(|entry| entry.matches(id))
+        {
+            continue;
+        }
+        let mut entry = UserApplication::EMPTY;
+        entry.id[..id.len()].copy_from_slice(id.as_bytes());
+        entry.id_len = id.len();
+        entry.slot = slot;
+        entries[count] = entry;
+        count += 1;
+        if count == MAX_USER_APPS {
+            break;
+        }
+    }
+    *USER_APPLICATIONS.lock() = entries;
+}
+
+/// Build the Linux x86-64 initial process stack (argc, argv, envp, auxv)
+/// for an ABI v2 image at the top of its mapped stack, returning the
+/// initial rsp. musl's `_start`/`__libc_start_main` parses this layout;
+/// AT_PHDR points at the ELF program headers preserved by the packer so
+/// static TLS initialization finds PT_TLS. The whole blob fits in the
+/// top stack page, which is remapped with its contents.
+fn linux_initial_stack(
+    space: &apexec::AddressSpace,
+    image: &apexec::Image<'_>,
+    argv0: &str,
+) -> Option<u64> {
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
+    const AT_PAGESZ: u64 = 6;
+    const AT_FLAGS: u64 = 8;
+    const AT_ENTRY: u64 = 9;
+    const AT_UID: u64 = 11;
+    const AT_EUID: u64 = 12;
+    const AT_GID: u64 = 13;
+    const AT_EGID: u64 = 14;
+    const AT_HWCAP: u64 = 16;
+    const AT_CLKTCK: u64 = 17;
+    const AT_SECURE: u64 = 23;
+    const AT_RANDOM: u64 = 25;
+    const AT_EXECFN: u64 = 31;
+    const AT_NULL: u64 = 0;
+
+    let top_page = apexec::STACK_TOP - PAGE;
+    let mut page = [0u8; PAGE as usize];
+    let slot = |addr: u64| -> usize { (addr - top_page) as usize };
+    let mut put_word = |page: &mut [u8; PAGE as usize], addr: u64, value: u64| {
+        let at = slot(addr);
+        page[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+
+    let mut cursor = apexec::STACK_TOP;
+    // AT_RANDOM bytes.
+    cursor -= 16;
+    let random_addr = cursor;
+    let mut seed = task::get_ticks() ^ image.entry.rotate_left(7) ^ image.phdr ^ 0x9e37_79b9_7f4a_7c15;
+    {
+        let at = slot(random_addr);
+        for chunk in page[at..at + 16].chunks_exact_mut(8) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            chunk.copy_from_slice(&seed.to_le_bytes());
+        }
+    }
+    // argv[0] string.
+    cursor -= (argv0.len() + 1) as u64;
+    if cursor < top_page {
+        return None;
+    }
+    let argv0_addr = cursor;
+    {
+        let at = slot(argv0_addr);
+        page[at..at + argv0.len()].copy_from_slice(argv0.as_bytes());
+    }
+    // Align down to 16 bytes for the vector block.
+    cursor &= !0xfu64;
+    // Words: argc, argv[0], NULL, envp NULL, auxv pairs, AT_NULL pair.
+    let aux: [(u64, u64); 15] = [
+        (AT_PHDR, image.phdr),
+        (AT_PHENT, 56),
+        (AT_PHNUM, image.phnum),
+        (AT_PAGESZ, PAGE),
+        (AT_ENTRY, image.entry),
+        (AT_FLAGS, 0),
+        (AT_HWCAP, 0),
+        (AT_CLKTCK, 100),
+        (AT_UID, 0),
+        (AT_EUID, 0),
+        (AT_GID, 0),
+        (AT_EGID, 0),
+        (AT_SECURE, 0),
+        (AT_EXECFN, argv0_addr),
+        (AT_RANDOM, random_addr),
+    ];
+    let words = 1 + 2 + 1 + (aux.len() + 1) * 2;
+    cursor -= (words * 8) as u64;
+    if cursor < top_page {
+        return None;
+    }
+    let rsp = cursor;
+    put_word(&mut page, rsp, 1);
+    put_word(&mut page, rsp + 8, argv0_addr);
+    put_word(&mut page, rsp + 16, 0);
+    put_word(&mut page, rsp + 24, 0);
+    let mut at = rsp + 32;
+    for (kind, value) in aux {
+        put_word(&mut page, at, kind);
+        put_word(&mut page, at + 8, value);
+        at += 16;
+    }
+    put_word(&mut page, at, AT_NULL);
+    put_word(&mut page, at + 8, 0);
+
+    space.map_data(top_page, PAGE, &page, PAGE_WRITABLE | PAGE_NO_EXECUTE)?;
+    Some(rsp)
+}
+
+pub fn launch(id: &str) -> Result<u32, &'static str> {
+    launch_with_parent(id, 0, None)
+}
+
+/// DEV-OS ONLY: runtime confirmation for unsigned embedded bundles.
+/// Prints to the serial console and waits up to 60 s (100 Hz ticks) for
+/// a 'y'/'Y' keypress; anything else (or timeout) denies launch.
+#[cfg(feature = "dev-os")]
+fn dev_confirm_unsigned(id: &str, bundle: &apapplication::Bundle<'_>) -> bool {
+    use crate::drivers::serial;
+    serial::println("=================================================");
+    serial::print("DEV-OS: UNSIGNED dev application requests launch: id=");
+    serial::println(id);
+    serial::print("        name=");
+    serial::println(bundle.name);
+    serial::println("        This build is for development only and not for daily use.");
+    serial::print("Type Y and press Enter within 60 seconds to ALLOW, any other key DENIES: ");
+    let deadline = crate::drivers::pit::get_ticks() + 6000;
+    loop {
+        if serial::has_char() {
+            let c = serial::getchar();
+            serial::println("");
+            return c == b'y' || c == b'Y';
+        }
+        if crate::drivers::pit::get_ticks() >= deadline {
+            serial::println("DEV-OS: confirmation timed out - DENIED");
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// DEV-OS ONLY: append embedded dev app ids to the launcher catalog.
+#[cfg(feature = "dev-os")]
+fn merge_dev_launchers() {
+    let mut catalog = LAUNCHERS.lock();
+    for id in crate::kernel::dev_apps::ids() {
+        if catalog.iter().flatten().any(|entry| entry.as_str() == id) {
+            continue;
+        }
+        if let Some(slot) = catalog.iter_mut().find(|entry| entry.is_none()) {
+            let mut entry = AppId { bytes: [0; MAX_ID], len: id.len() };
+            entry.bytes[..id.len()].copy_from_slice(id.as_bytes());
+            *slot = Some(entry);
+        }
+    }
+}
+
+/// DEV-OS ONLY (offline zyrix helper): embedded ids + whether registered.
+#[cfg(feature = "dev-os")]
+pub fn dev_list() -> alloc::vec::Vec<(&'static str, bool)> {
+    let catalog = LAUNCHERS.lock();
+    crate::kernel::dev_apps::ids()
+        .map(|id| (id, catalog.iter().flatten().any(|e| e.as_str() == id)))
+        .collect()
+}
+
+/// DEV-OS ONLY (offline zyrix helper): register an embedded app.
+#[cfg(feature = "dev-os")]
+pub fn dev_register(id: &str) -> bool {
+    if crate::kernel::dev_apps::find(id).is_none() {
+        return false;
+    }
+    merge_dev_launchers();
+    let catalog = LAUNCHERS.lock();
+    catalog.iter().flatten().any(|e| e.as_str() == id)
+}
+
+pub fn launch_with_parent(
+    id: &str,
+    parent_pid: u32,
+    stdio: Option<[i32; 3]>,
+) -> Result<u32, &'static str> {
+    // DEV-OS (SDK copy only): embedded dev bundles are a byte source when
+    // no installed file exists (or take precedence when present).
+    #[cfg(feature = "dev-os")]
+    let dev_embedded: Option<&'static [u8]> = crate::kernel::dev_apps::find(id);
+    #[cfg(not(feature = "dev-os"))]
+    let dev_embedded: Option<&'static [u8]> = None;
+    let path = match application_path(id) {
+        Ok(path) => path,
+        Err(err) => {
+            #[cfg(feature = "dev-os")]
+            if dev_embedded.is_some() {
+                alloc::string::String::new()
+            } else {
+                return Err(err);
+            }
+            #[cfg(not(feature = "dev-os"))]
+            {
+                let _ = dev_embedded;
+                return Err(err);
+            }
+        }
+    };
+    let mut app_id = AppId {
+        bytes: [0; MAX_ID],
+        len: id.len(),
+    };
+    app_id.bytes[..id.len()].copy_from_slice(id.as_bytes());
+    let mut snapshot_buf: Option<PageBuffer> = None;
+    let bytes: &[u8] = if let Some(embedded) = dev_embedded {
+        embedded
+    } else {
+        snapshot_buf = Some(snapshot(&path, BUNDLE_LIMIT)?);
+        snapshot_buf.as_ref().unwrap()
+    };
+    let limits = {
+        let engine = COMPOSITOR.lock();
+        (engine.width as u32, engine.height as u32)
+    };
+    let bundle = apapplication::Bundle::parse(&bytes, BUNDLE_LIMIT, limits)
+        .map_err(|_| "Malformed application bundle")?;
+    let (bundle, image) = {
+        let trusted = signer(id, bundle.key_id);
+        #[cfg(feature = "dev-os")]
+        let dev_unsigned_path = dev_embedded.is_some() && trusted.is_none();
+        #[cfg(not(feature = "dev-os"))]
+        let dev_unsigned_path = false;
+        if dev_unsigned_path {
+            // DEV-OS ONLY (SDK copy): unsigned embedded bundle. The runtime
+            // confirmation prompt is the gate; capability/priority ceilings
+            // still apply. This path never compiles into production kernels.
+            #[cfg(feature = "dev-os")]
+            {
+                if !dev_confirm_unsigned(id, &bundle) {
+                    return Err("Unsigned dev application launch denied");
+                }
+                if bundle.capabilities & !ALLOWED_CAPABILITIES != 0
+                    || bundle.priority > MAX_PRIORITY
+                {
+                    return Err("Dev application exceeds dev-os ceilings");
+                }
+                let image = apexec::Image::parse(bundle.executable)
+                    .map_err(|_| "Malformed executable")?;
+                (bundle, image)
+            }
+            #[cfg(not(feature = "dev-os"))]
+            {
+                unreachable!()
+            }
+        } else {
+            let (key, mask, priority) = trusted.ok_or("Application signer is not trusted")?;
+            let policy = [AppSigner {
+                public_key: &key,
+                app_id: id,
+                scope: apapplication::Scope::System,
+                capability_ceiling: mask,
+                priority_ceiling: priority,
+            }];
+            let app = aegis_detect::verify_application(
+                &bytes,
+                id,
+                apapplication::Scope::System,
+                &policy,
+                (ALLOWED_CAPABILITIES, MAX_PRIORITY),
+                BUNDLE_LIMIT,
+                limits,
+            )
+            .map_err(|_| "AegisDetect rejected the application")?;
+            (app.bundle, app.image)
+        }
+    };
+    if bundle.capabilities & apapplication::GUI == 0 {
+        return Err("A GUI capability is required");
+    }
+
+    let space = apexec::AddressSpace::new(&image).ok_or("Unable to map executable")?;
+    let stack_base = apexec::STACK_TOP - image.stack_size;
+    space
+        .map_data(
+            stack_base,
+            image.stack_size,
+            &[],
+            PAGE_WRITABLE | PAGE_NO_EXECUTE,
+        )
+        .ok_or("Unable to map user stack")?;
+    let mut cursor = STARTUP_ADDRESS + PAGE;
+    let mut map_section = |bytes: &[u8]| -> Result<(u64, u64), &'static str> {
+        if bytes.is_empty() {
+            return Ok((0, 0));
+        }
+        let address = cursor;
+        let size = bytes.len() as u64;
+        cursor = cursor
+            .checked_add(size.next_multiple_of(PAGE))
+            .ok_or("Invalid resource range")?;
+        if cursor > stack_base - PAGE {
+            return Err("Resource section exceeds address space");
+        }
+        space
+            .map_data(address, size, bytes, PAGE_NO_EXECUTE)
+            .ok_or("Unable to map application section")?;
+        Ok((address, size))
+    };
+    let (resources, resources_len) = map_section(bundle.resources)?;
+    let (metadata, metadata_len) = map_section(bundle.metadata)?;
+
+    let is_csd = matches!(
+        bundle.id,
+        "purple.files" | "purple.settings" | "purple.monitor"
+    );
+    let mut compositor = COMPOSITOR.lock();
+    let window = compositor
+        .create_client_window(
+            None,
+            bundle.id,
+            bundle.name,
+            bundle.width as usize,
+            bundle.height as usize,
+            is_csd,
+        )
+        .ok_or("Unable to allocate initial window")?;
+    let rsp = if image.abi == 2 {
+        linux_initial_stack(&space, &image, id).ok_or("Unable to build guest initial stack")?
+    } else {
+        apexec::STACK_TOP - 16
+    };
+    let committed = (|| {
+        let fields = [
+            ABI_VERSION,
+            window as u64,
+            u64::from(bundle.width),
+            u64::from(bundle.height),
+            resources,
+            resources_len,
+            metadata,
+            metadata_len,
+        ];
+        let mut record = [0; 64];
+        for (field, slot) in fields.into_iter().zip(record.chunks_exact_mut(8)) {
+            slot.copy_from_slice(&field.to_le_bytes());
+        }
+        space.map_data(STARTUP_ADDRESS, PAGE, &record, PAGE_NO_EXECUTE)?;
+        space.install_with_parent(
+            bundle.name,
+            task::TaskPriority::from_u32(bundle.priority),
+            (image.entry, rsp),
+            task::NativeContext {
+                capabilities: bundle.capabilities,
+                app_id,
+            },
+            parent_pid,
+            stdio,
+        )
+    })();
+    let Some(id) = committed else {
+        compositor.close_window(window);
+        return Err("Unable to start application task");
+    };
+    if let Some(win) = compositor.get_window_mut(window) {
+        win.owner = Some(id);
+        win.app_id = Some(app_id);
+        win.client_event([crate::compositor::client::EVENT_FOCUS, 1, 0, 0]);
+    }
+    compositor.mark_scene_dirty();
+    let mut launchers = LAUNCHERS.lock();
+    if let Some(index) = launchers.iter().position(|entry| *entry == Some(app_id)) {
+        launchers[..=index].rotate_right(1);
+    }
+    Ok(id)
+}
+
+fn switch_account_profile(owner: u32, index: usize) -> Result<i64, i64> {
+    if index >= crate::kernel::accounts::profile_count() {
+        return Err(-posix::EINVAL);
+    }
+    if crate::kernel::accounts::active_profile() == index {
+        return Ok(0);
+    }
+    if !crate::kernel::accounts::switch_profile(index) {
+        return Err(-posix::EINVAL);
+    }
+
+    let mut tasks = [task::NativeTaskInfo::EMPTY; task::MAX_TASKS];
+    let count = task::native_snapshot(&mut tasks);
+    for info in tasks[..count].iter() {
+        if info.id != owner {
+            let _ = task::kill_native(info.id);
+        }
+    }
+    {
+        let mut compositor = COMPOSITOR.lock();
+        let mut windows = [0usize; crate::compositor::MAX_WINDOWS];
+        let mut window_count = 0;
+        for window in compositor.windows.iter().flatten() {
+            if window.owner != Some(owner) {
+                windows[window_count] = window.id;
+                window_count += 1;
+            }
+        }
+        for id in windows[..window_count].iter().copied() {
+            compositor.close_window(id);
+        }
+        compositor.close_panels();
+    }
+
+    crate::kernel::preferences::init();
+    crate::kernel::desktop_services::reset_user_session();
+    let account = crate::kernel::accounts::local();
+    let mut home = [0u8; 28];
+    let home = account.home(&mut home);
+    task::set_current_account(account.uid, account.gid, home);
+    crate::kernel::desktop_lock::init();
+    init(); // Rebuild the launcher catalog against the selected home directory.
+    Ok(0)
+}
+
+pub fn dispatch(
+    owner: u32,
+    native: task::NativeContext,
+    number: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> i64 {
+    use crate::compositor::client;
+    if native.capabilities & apapplication::GUI == 0 {
+        return -posix::EPERM;
+    }
+    let result = match number {
+        crate::kernel::syscall::SYS_EXIT | crate::kernel::syscall::SYS_EXIT_GROUP => {
+            let mut engine = COMPOSITOR.lock();
+            let mut to_close = [0; crate::compositor::MAX_WINDOWS];
+            let mut count = 0;
+            for win in engine.windows.iter().flatten() {
+                if win.owner == Some(owner) {
+                    to_close[count] = win.id;
+                    count += 1;
+                }
+            }
+            for &id in &to_close[..count] {
+                engine.close_window(id);
+            }
+            drop(engine);
+            task::exit()
+        }
+        crate::kernel::syscall::SYS_SCHED_YIELD => {
+            task::yield_now();
+            Ok(0)
+        }
+        crate::kernel::syscall::SYS_GETPID => Ok(i64::from(owner)),
+        SYS_ABI_VERSION => Ok(ABI_VERSION as i64),
+        SYS_STARTUP => Ok(STARTUP_ADDRESS as i64),
+        SYS_WINDOW_CREATE => client::create(owner, native.app_id, a, b, c),
+        SYS_WINDOW_CLOSE => client::close(owner, a),
+        SYS_WINDOW_PRESENT => client::present(owner, a, b, c),
+        SYS_WINDOW_POLL => client::poll(owner, a, b),
+        SYS_WINDOW_SIZE => client::size(owner, a),
+        SYS_WINDOW_GLASS => client::set_glass(owner, a, b),
+        SYS_PREFERENCE_GET => preference_get(a, b, c),
+        SYS_PREFERENCE_SET if native.app_id.as_str() == "purple.settings" => {
+            preference_set(a, b, c)
+        }
+        SYS_DESKTOP_PIN_SET => {
+            if native.app_id.as_str() != "purple.settings"
+                || crate::kernel::desktop_lock::is_locked()
+            {
+                Err(-posix::EPERM)
+            } else {
+                crate::drivers::serial::println("Desktop PIN update requested by Settings");
+                let mut pin = [0u8; 12];
+                let length = b as usize;
+                if !(4..=12).contains(&length) {
+                    Err(-posix::EINVAL)
+                } else if let Err(error) = uaccess::copy_from_user(a, &mut pin[..length]) {
+                    crate::drivers::serial::println("Desktop PIN update rejected: invalid app memory");
+                    Err(error)
+                } else {
+                    let res = crate::kernel::desktop_lock::configure(&pin[..length]);
+                    pin.fill(0);
+                    match res {
+                        Ok(()) => {
+                            crate::drivers::serial::println("Desktop PIN verifier persisted");
+                            Ok(0)
+                        }
+                        Err(reason) => {
+                            crate::drivers::serial::print("Desktop lock PIN update failed: ");
+                            crate::drivers::serial::println(reason);
+                            Err(-posix::EIO)
+                        }
+                    }
+                }
+            }
+        }
+        SYS_ACCOUNT_PROFILE_INFO if native.app_id.as_str() == "purple.settings" => {
+            Ok(((crate::kernel::accounts::profile_count() as u64) << 32
+                | crate::kernel::accounts::active_profile() as u64) as i64)
+        }
+        SYS_ACCOUNT_PROFILE_SWITCH if native.app_id.as_str() == "purple.settings" => {
+            switch_account_profile(owner, a as usize)
+        }
+        SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
+        SYS_MONITOR_SNAPSHOT => monitor_snapshot(a, b),
+        SYS_TASK_CONTROL if native.app_id.as_str() == "purple.monitor" => {
+            task_control(owner, a, b)
+        }
+        SYS_SLEEP_TICKS => {
+            task::sleep(a.clamp(1, 100));
+            Ok(0)
+        }
+        SYS_SPAWN_APP => spawn_app_sys(owner, a, b, c),
+        SYS_DNS_RESOLVE => dns_resolve_sys(a, b, c),
+        SYS_HTTPS_ROOTS => https_roots_sys(a, b),
+        SYS_NOTIFICATION_SEND => notification_send(a, b, c),
+        SYS_CLIPBOARD_PUSH => clipboard_push(a, b),
+        SYS_CLIPBOARD_GET => clipboard_get(owner, a, b, c),
+        #[cfg(feature = "dev-os")]
+        SYS_INSTALL_APP | SYS_REMOVE_APP => Err(-posix::EPERM),
+        #[cfg(not(feature = "dev-os"))]
+        SYS_INSTALL_APP if native.app_id.as_str() == "purple.files" => install_app(a),
+        #[cfg(not(feature = "dev-os"))]
+        SYS_REMOVE_APP if native.app_id.as_str() == "purple.files" => remove_app(a),
+        SYS_CONSOLE_WRITE if native.capabilities & CONSOLE != 0 => write_console(a, b),
+        SYS_MEMORY_MAP => map_memory(a),
+        SYS_MEMORY_UNMAP => unmap_memory(a),
+        SYS_SHELL_COMMAND if native.capabilities & SHELL != 0 => shell_command(owner, a, b, c),
+        SYS_SHELL_PROMPT if native.capabilities & SHELL != 0 => shell_prompt(owner, a, b),
+        #[cfg(feature = "development-sudo")]
+        SYS_TEST_SUDO if native.capabilities & SHELL != 0 => test_sudo(owner, a, b, c),
+        _ => Err(-posix::EPERM),
+    };
+    result.unwrap_or_else(|error| error)
+}
+
+fn spawn_app_sys(owner: u32, id_ptr: u64, id_len: u64, stdio_ptr: u64) -> Result<i64, i64> {
+    if id_len == 0 || id_len > 128 {
+        return Err(-posix::EINVAL);
+    }
+    let mut raw = [0u8; 128];
+    let len = id_len as usize;
+    uaccess::copy_from_user(id_ptr, &mut raw[..len])?;
+    let mut id_str = core::str::from_utf8(&raw[..len]).map_err(|_| -posix::EINVAL)?;
+    if let Some(rest) = id_str.strip_prefix("/system/applications/") {
+        id_str = rest;
+    } else if let Some(rest) = id_str.strip_prefix("/apps/") {
+        id_str = rest;
+    }
+    if let Some(stripped) = id_str.strip_suffix(".apapplication") {
+        id_str = stripped;
+    }
+    let stdio = if stdio_ptr != 0 {
+        let mut buf = [0u8; 12];
+        uaccess::copy_from_user(stdio_ptr, &mut buf)?;
+        Some([
+            i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        ])
+    } else {
+        None
+    };
+    match launch_with_parent(id_str, owner, stdio) {
+        Ok(child_pid) => Ok(child_pid as i64),
+        Err("Application signer is not trusted") | Err("Invalid application ID") => Err(-posix::EACCES),
+        Err(_) => Err(-posix::ENOENT),
+    }
+}
+
+fn dns_resolve_sys(host_ptr: u64, host_len: u64, out_ip_ptr: u64) -> Result<i64, i64> {
+    if host_len == 0 || host_len > 253 {
+        return Err(-posix::EINVAL);
+    }
+    let mut raw = [0u8; 253];
+    let len = host_len as usize;
+    uaccess::copy_from_user(host_ptr, &mut raw[..len])?;
+    let host = core::str::from_utf8(&raw[..len]).map_err(|_| -posix::EINVAL)?;
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        [127, 0, 0, 1]
+    } else {
+        crate::net::dns::resolve_auto(host).map_err(|_| -posix::ENOENT)?
+    };
+    uaccess::copy_to_user(&ip, out_ip_ptr)?;
+    Ok(0)
+}
+
+fn https_roots_sys(buf_ptr: u64, buf_len: u64) -> Result<i64, i64> {
+    let total = crate::net::https_roots::bundle_len().ok_or(-posix::ENOENT)?;
+    if buf_ptr == 0 && buf_len == 0 {
+        return Ok(total as i64);
+    }
+    let cap = (buf_len as usize).min(total).min(1024 * 1024);
+    let mut tmp = alloc::vec![0u8; cap];
+    let copied = crate::net::https_roots::copy_bundle(&mut tmp).ok_or(-posix::ENOENT)?;
+    uaccess::copy_to_user(&tmp[..copied], buf_ptr)?;
+    Ok(copied as i64)
+}
+
+fn notification_send(title_ptr: u64, body_ptr: u64, level: u64) -> Result<i64, i64> {
+    let mut title = [0; 65];
+    let mut body = [0; 129];
+    let title_len = uaccess::copy_str_from_user(title_ptr, &mut title)?;
+    let body_len = uaccess::copy_str_from_user(body_ptr, &mut body)?;
+    let level = match level {
+        0 => crate::kernel::desktop_services::NotificationLevel::Info,
+        1 => crate::kernel::desktop_services::NotificationLevel::Success,
+        2 => crate::kernel::desktop_services::NotificationLevel::Warning,
+        3 => crate::kernel::desktop_services::NotificationLevel::Error,
+        _ => return Err(-posix::EINVAL),
+    };
+    let title = core::str::from_utf8(&title[..title_len]).map_err(|_| -posix::EINVAL)?;
+    let body = core::str::from_utf8(&body[..body_len]).map_err(|_| -posix::EINVAL)?;
+    crate::kernel::desktop_services::notify(title, body, level)
+        .map(|id| id as i64)
+        .ok_or(-posix::EINVAL)
+}
+
+fn clipboard_push(text_ptr: u64, private: u64) -> Result<i64, i64> {
+    if private > 1 {
+        return Err(-posix::EINVAL);
+    }
+    let mut text = [0; 257];
+    let length = uaccess::copy_str_from_user(text_ptr, &mut text)?;
+    let value = core::str::from_utf8(&text[..length]).map_err(|_| -posix::EINVAL)?;
+    Ok(crate::kernel::desktop_services::clipboard_push(value, private != 0) as i64)
+}
+
+fn clipboard_get(owner: u32, index: u64, output_ptr: u64, capacity: u64) -> Result<i64, i64> {
+    let index = usize::try_from(index).map_err(|_| -posix::EINVAL)?;
+    let capacity = usize::try_from(capacity).map_err(|_| -posix::EINVAL)?;
+    if capacity > 256 {
+        return Err(-posix::EINVAL);
+    }
+    let focused = {
+        let compositor = COMPOSITOR.lock();
+        compositor.windows.iter().flatten().any(|window| {
+            window.owner == Some(owner)
+                && window.is_focused
+                && window.is_visible
+                && !window.is_minimized
+        })
+    };
+    if !focused {
+        return Err(-posix::EPERM);
+    }
+    let item = crate::kernel::desktop_services::clipboard_get(index).ok_or(-posix::ENOENT)?;
+    let value = item.as_str().as_bytes();
+    if value.len() > capacity {
+        return Err(-posix::EINVAL);
+    }
+    uaccess::copy_to_user(value, output_ptr)?;
+    Ok(value.len() as i64)
+}
+
+fn install_app(path_ptr: u64) -> Result<i64, i64> {
+    let mut path = [0; 129];
+    let length = uaccess::copy_str_from_user(path_ptr, &mut path)?;
+    let path = core::str::from_utf8(&path[..length]).map_err(|_| -posix::EINVAL)?;
+    match install_user_application(path) {
+        Ok(()) => Ok(0),
+        Err(reason) => {
+            crate::drivers::serial::print("User app install rejected: ");
+            crate::drivers::serial::println(reason);
+            Err(-posix::EPERM)
+        }
+    }
+}
+
+fn remove_app(path_ptr: u64) -> Result<i64, i64> {
+    let mut path = [0; 129];
+    let length = uaccess::copy_str_from_user(path_ptr, &mut path)?;
+    let path = core::str::from_utf8(&path[..length]).map_err(|_| -posix::EINVAL)?;
+    match remove_user_application(path) {
+        Ok(()) => Ok(0),
+        Err(reason) => {
+            crate::drivers::serial::print("User app removal rejected: ");
+            crate::drivers::serial::println(reason);
+            Err(-posix::EPERM)
+        }
+    }
+}
+
+fn preference_get(key_ptr: u64, output_ptr: u64, capacity: u64) -> Result<i64, i64> {
+    let mut key = [0; 33];
+    let key_len = uaccess::copy_str_from_user(key_ptr, &mut key)?;
+    let capacity = usize::try_from(capacity).map_err(|_| -posix::EINVAL)?;
+    if capacity > 64 {
+        return Err(-posix::EINVAL);
+    }
+    let mut value = [0; 64];
+    let Some(length) =
+        crate::kernel::preferences::get(&key[..key_len], &mut value).map_err(|_| -posix::EINVAL)?
+    else {
+        return Err(-posix::ENOENT);
+    };
+    if capacity < length {
+        return Err(-posix::EINVAL);
+    }
+    uaccess::copy_to_user(&value[..length], output_ptr)?;
+    Ok(length as i64)
+}
+
+fn preference_set(key_ptr: u64, value_ptr: u64, length: u64) -> Result<i64, i64> {
+    let mut key = [0; 33];
+    let key_len = uaccess::copy_str_from_user(key_ptr, &mut key)?;
+    let length = usize::try_from(length).map_err(|_| -posix::EINVAL)?;
+    if length > 64 {
+        return Err(-posix::EINVAL);
+    }
+    let mut value = [0; 64];
+    uaccess::copy_from_user(value_ptr, &mut value[..length])?;
+    let persisted = crate::kernel::preferences::set(&key[..key_len], &value[..length])
+        .map_err(|_| -posix::EINVAL)?;
+    Ok(if persisted { 0 } else { 1 })
+}
+
+fn map_memory(length: u64) -> Result<i64, i64> {
+    if length == 0 || length > apexec::HEAP_SIZE {
+        return Err(-posix::EINVAL);
+    }
+    let length = length.next_multiple_of(PAGE);
+    let mut scheduler = task::SCHED.lock();
+    let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
+    let target_cr3 = scheduler.tasks[cur_idx].cr3;
+    let owner_idx = scheduler
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+        })
+        .min_by_key(|(_, t)| t.id)
+        .map(|(i, _)| i)
+        .unwrap_or(cur_idx);
+    if scheduler.tasks[owner_idx].native_heap.len() >= task::NATIVE_MAPPINGS {
+        return Err(-posix::ENOSPC);
+    }
+    scheduler.tasks[owner_idx]
+        .native_heap
+        .try_reserve(1)
+        .map_err(|_| -posix::ENOMEM)?;
+    let limit = apexec::HEAP_BASE + apexec::HEAP_SIZE;
+    let mut address = apexec::HEAP_BASE;
+    loop {
+        let end = address + length;
+        if end > limit {
+            return Err(-posix::ENOMEM);
+        }
+        // Check across all tasks sharing this CR3 (including unreaped threads) so
+        // concurrent or exited threads never cause HEAP_BASE address reuse.
+        let overlap = scheduler
+            .tasks
+            .iter()
+            .filter(|t| t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused))
+            .flat_map(|t| t.native_heap.iter())
+            .filter(|&&(base, size)| address < base + size && base < end)
+            .map(|&(base, size)| base + size)
+            .max();
+        let Some(after) = overlap else {
+            break;
+        };
+        address = after;
+    }
+    apexec::map_private(
+        target_cr3 as *mut _,
+        address,
+        length,
+        &[],
+        PAGE_WRITABLE | PAGE_NO_EXECUTE,
+    )
+    .ok_or(-posix::ENOMEM)?;
+    scheduler.tasks[owner_idx].native_heap.push((address, length));
+    Ok(address as i64)
+}
+
+fn unmap_memory(address: u64) -> Result<i64, i64> {
+    let mut scheduler = task::SCHED.lock();
+    let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
+    let target_cr3 = scheduler.tasks[cur_idx].cr3;
+    for t in scheduler.tasks.iter_mut() {
+        if t.cr3 != target_cr3
+            || matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+        {
+            continue;
+        }
+        if let Some(pos) = t.native_heap.iter().position(|&(base, _)| base == address) {
+            let (_, length) = t.native_heap.swap_remove(pos);
+            crate::mm::vmm::free_user_range(target_cr3 as *mut _, address, address + length);
+            return Ok(0);
+        }
+    }
+    Err(-posix::EINVAL)
+}
+
+fn write_console(source: u64, length: u64) -> Result<i64, i64> {
+    let mut bytes = [0; 256];
+    let size = usize::try_from(length).map_err(|_| -posix::EINVAL)?;
+    let bytes = bytes.get_mut(..size).ok_or(-posix::EINVAL)?;
+    uaccess::copy_from_user(source, bytes)?;
+    let text = core::str::from_utf8(bytes).map_err(|_| -posix::EINVAL)?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(-posix::EINVAL);
+    }
+    crate::drivers::serial::print(text);
+    Ok(size as i64)
+}
+
+fn shell_command(owner: u32, source: u64, length: u64, destination: u64) -> Result<i64, i64> {
+    let mut input = [0; 240];
+    let input = input.get_mut(..length as usize).ok_or(-posix::EINVAL)?;
+    uaccess::copy_from_user(source, input)?;
+    let line = core::str::from_utf8(input)
+        .map_err(|_| -posix::EINVAL)?
+        .trim();
+    if !line
+        .bytes()
+        .all(|byte| (b' '..=b'~').contains(&byte) && !b"&;<".contains(&byte))
+    {
+        return Err(-posix::EINVAL);
+    }
+    let capacity = crate::drivers::serial::CAPTURE_LIMIT;
+    uaccess::validate_user_range(destination, capacity, true)?;
+    let mut output = alloc::vec::Vec::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| -posix::ENOMEM)?;
+    output.resize(capacity, 0);
+    let length = crate::kernel::shell::gui_command(owner, line, &mut output);
+    uaccess::copy_to_user(&output[..length], destination)?;
+    Ok(length as i64)
+}
+
+#[cfg(feature = "development-sudo")]
+fn test_sudo(owner: u32, source: u64, length: u64, destination: u64) -> Result<i64, i64> {
+    const PASSWORD: &[u8] = b"12345";
+    let mut request = [0u8; 245];
+    let request = request.get_mut(..length as usize).ok_or(-posix::EINVAL)?;
+    uaccess::copy_from_user(source, request)?;
+    let (password, command) = request
+        .split_at_checked(PASSWORD.len())
+        .ok_or(-posix::EINVAL)?;
+    if password != PASSWORD {
+        return Err(-posix::EACCES);
+    }
+    let command = core::str::from_utf8(command).map_err(|_| -posix::EINVAL)?;
+    let command = command.trim();
+    if command.is_empty()
+        || !command
+            .bytes()
+            .all(|byte| (b' '..=b'~').contains(&byte) && !b"&;<>|".contains(&byte))
+    {
+        return Err(-posix::EINVAL);
+    }
+    let capacity = crate::drivers::serial::CAPTURE_LIMIT;
+    uaccess::validate_user_range(destination, capacity, true)?;
+    let mut output = alloc::vec::Vec::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| -posix::ENOMEM)?;
+    output.resize(capacity, 0);
+    let size = crate::kernel::shell::gui_sudo_command(owner, command, &mut output);
+    uaccess::copy_to_user(&output[..size], destination)?;
+    Ok(size as i64)
+}
+
+fn shell_prompt(owner: u32, destination: u64, capacity: u64) -> Result<i64, i64> {
+    let mut prompt = [0; crate::kernel::shell::GUI_PROMPT_CAPACITY];
+    let length = crate::kernel::shell::gui_prompt(owner, &mut prompt);
+    if capacity < length as u64 {
+        return Err(-posix::ENOSPC);
+    }
+    uaccess::copy_to_user(&prompt[..length], destination)?;
+    Ok(length as i64)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MonitorTaskEntry {
+    id: u32,
+    ppid: u32,
+    state: u8,
+    priority: u8,
+    is_user: u8,
+    is_native: u8,
+    cpu_id: u8,
+    name_len: u8,
+    cgroup_id: u16,
+    cpu_ticks: u64,
+    mem_kib: u32,
+    _pad: u32,
+    name: [u8; 32],
+}
+
+impl MonitorTaskEntry {
+    const EMPTY: Self = Self {
+        id: 0,
+        ppid: 0,
+        state: 0,
+        priority: 0,
+        is_user: 0,
+        is_native: 0,
+        cpu_id: 0,
+        name_len: 0,
+        cgroup_id: 0,
+        cpu_ticks: 0,
+        mem_kib: 0,
+        _pad: 0,
+        name: [0; 32],
+    };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MonitorSnapshot {
+    ticks: u64,
+    online_cpus: u32,
+    sched_policy: u8,
+    gpu_3d_active: u8,
+    disk_mounted: u8,
+    cpu_brand_len: u8,
+    total_ram_kib: u64,
+    free_ram_kib: u64,
+    used_ram_kib: u64,
+    heap_used_bytes: u64,
+    heap_total_bytes: u64,
+    zram_saved_kib: u64,
+    zram_pages: u32,
+    task_count: u16,
+    refresh_hz: u16,
+    cpu_brand: [u8; 48],
+    core_kinds: [u8; 16],
+    core_busy_ticks: [u64; 16],
+    tasks: [MonitorTaskEntry; 32],
+}
+
+fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
+    let needed = core::mem::size_of::<MonitorSnapshot>();
+    if (capacity as usize) < needed {
+        return Err(-posix::ENOSPC);
+    }
+
+    let total_frames = crate::mm::pmm::total_frames_count() as u64;
+    let free_frames = crate::mm::pmm::free_frames_count() as u64;
+    let used_frames = total_frames.saturating_sub(free_frames);
+    let (heap_used, heap_total) = crate::mm::heap::get_status();
+    let (zram_slots, _zram_cap, zram_orig, zram_comp) = crate::mm::zram::stats();
+    let (topo, policy) = crate::kernel::topology_sched::snapshot();
+    let cpu_info = crate::arch::x86_64::cpu::get_bsp_info();
+    let brand_bytes = cpu_info.brand_str().as_bytes();
+
+    let mut snap = MonitorSnapshot {
+        ticks: crate::drivers::pit::get_ticks(),
+        online_cpus: crate::kernel::smp::get_online_count(),
+        sched_policy: policy as u8,
+        gpu_3d_active: u8::from(crate::drivers::gpu_accel::is_available()),
+        disk_mounted: u8::from(crate::kernel::storage::is_mounted()),
+        cpu_brand_len: brand_bytes.len().min(48) as u8,
+        total_ram_kib: total_frames * 4,
+        free_ram_kib: free_frames * 4,
+        used_ram_kib: used_frames * 4,
+        heap_used_bytes: heap_used as u64,
+        heap_total_bytes: heap_total as u64,
+        zram_saved_kib: zram_orig.saturating_sub(zram_comp) / 1024,
+        zram_pages: zram_slots as u32,
+        task_count: 0,
+        refresh_hz: crate::compositor::desktop::ANIMATION_HZ as u16,
+        cpu_brand: [0; 48],
+        core_kinds: [0; 16],
+        core_busy_ticks: [0; 16],
+        tasks: [MonitorTaskEntry::EMPTY; 32],
+    };
+
+    let blen = snap.cpu_brand_len as usize;
+    snap.cpu_brand[..blen].copy_from_slice(&brand_bytes[..blen]);
+    for (i, node) in topo.iter().enumerate().take(16) {
+        snap.core_kinds[i] = node.core_kind as u8;
+    }
+
+    {
+        let sched = task::SCHED.lock();
+        // User separation: non-root callers only see their own tasks
+        // (matches /proc/tasks filtering in VFS).
+        let caller_uid = crate::kernel::posix::posix_geteuid();
+        let mut count = 0usize;
+        for t in sched.tasks.iter() {
+            if matches!(
+                t.state,
+                task::TaskState::Unused | task::TaskState::Terminated
+            ) {
+                continue;
+            }
+            if caller_uid != 0 && t.uid != caller_uid as u16 {
+                continue;
+            }
+            let cpu_idx = (t.last_cpu as usize).min(15);
+            if t.priority != task::TaskPriority::Idle {
+                snap.core_busy_ticks[cpu_idx] =
+                    snap.core_busy_ticks[cpu_idx].saturating_add(t.cpu_ticks);
+            }
+
+            if count < snap.tasks.len() {
+                let mut entry = MonitorTaskEntry::EMPTY;
+                entry.id = t.id;
+                entry.ppid = t.ppid;
+                entry.state = match t.state {
+                    task::TaskState::Running => 1,
+                    task::TaskState::Ready => 2,
+                    task::TaskState::Sleeping => 3,
+                    task::TaskState::Blocked => 4,
+                    task::TaskState::Stopped => 5,
+                    _ => 0,
+                };
+                entry.priority = t.priority as u8;
+                entry.is_user = u8::from(t.is_user);
+                entry.is_native = u8::from(t.native.is_some());
+                entry.cpu_id = t.last_cpu as u8;
+                entry.cgroup_id = t.cgroup_id;
+                entry.cpu_ticks = t.cpu_ticks;
+
+                let mut pages = if t.stack_pages > 0 {
+                    t.stack_pages as u64
+                } else if !t.is_user {
+                    task::TASK_STACK_PAGES as u64
+                } else {
+                    0
+                };
+                for vma in t.vmas.iter() {
+                    if vma.in_use && vma.end > vma.start {
+                        pages = pages.saturating_add((vma.end - vma.start) / 4096);
+                    }
+                }
+                for &(_, len) in t.native_heap.iter() {
+                    pages = pages.saturating_add((len + 4095) / 4096);
+                }
+                entry.mem_kib = (pages * 4).min(u32::MAX as u64) as u32;
+
+                let raw_name = if let Some(ref nat) = t.native {
+                    nat.app_id.as_str().as_bytes()
+                } else {
+                    let nlen = t.name.iter().position(|&b| b == 0).unwrap_or(t.name.len());
+                    &t.name[..nlen]
+                };
+                let nlen = raw_name.len().min(32);
+                entry.name_len = nlen as u8;
+                entry.name[..nlen].copy_from_slice(&raw_name[..nlen]);
+
+                snap.tasks[count] = entry;
+                count += 1;
+            }
+        }
+        snap.task_count = count as u16;
+    }
+
+    let bytes = unsafe {
+        core::slice::from_raw_parts((&snap as *const MonitorSnapshot) as *const u8, needed)
+    };
+    uaccess::copy_to_user(bytes, destination)?;
+    Ok(needed as i64)
+}
+
+fn task_control(owner: u32, op: u64, target: u64) -> Result<i64, i64> {
+    let target_id = u32::try_from(target).map_err(|_| -posix::EINVAL)?;
+    // User separation: ops 1-3 (kill/suspend/resume) may only act on tasks
+    // owned by the caller's user (op 4 is the global scheduler policy and
+    // remains gated by the purple.monitor app identity at dispatch).
+    if op <= 3 {
+        let caller_uid = task::task_uid_by_id(owner).unwrap_or(0);
+        if caller_uid != 0 {
+            match task::task_uid_by_id(target_id) {
+                Some(tuid) if tuid == caller_uid => {}
+                Some(_) => {
+                    crate::crypto::audit::record(
+                        crate::crypto::audit::AuditKind::UserSepDenied,
+                        owner,
+                        op,
+                        "task_control cross-user denied",
+                    );
+                    return Err(-posix::EPERM);
+                }
+                None => return Err(-posix::ESRCH),
+            }
+        }
+    }
+    match op {
+        1 => {
+            if target_id == owner {
+                return Err(-posix::EPERM);
+            }
+            task::kill_native(target_id)
+                .map(|()| 0)
+                .map_err(|_| -posix::ESRCH)
+        }
+        2 => {
+            if target_id == owner || target_id <= 1 {
+                return Err(-posix::EPERM);
+            }
+            task::suspend_task(target_id)
+                .map(|()| 0)
+                .map_err(|_| -posix::ESRCH)
+        }
+        3 => task::resume_task(target_id)
+            .map(|()| 0)
+            .map_err(|_| -posix::ESRCH),
+        4 => {
+            let policy = crate::kernel::topology_sched::SchedPolicy::from_u8(target_id as u8);
+            crate::kernel::topology_sched::set_policy(policy);
+            Ok(0)
+        }
+        _ => Err(-posix::EINVAL),
+    }
+}

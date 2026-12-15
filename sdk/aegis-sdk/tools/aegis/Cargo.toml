@@ -1,0 +1,21 @@
+[package]
+name = "aegis"
+version = "0.1.0"
+edition = "2021"
+description = "Aegis64/PurpleOS native SDK command-line tool: doctor, info, new, build, check, inspect, package, test, run, clean, docs, zyrix helpers"
+publish = false
+
+[[bin]]
+name = "aegis"
+path = "src/main.rs"
+
+[dependencies]
+apapplication = { path = "../../libraries/apapplication" }
+apdrv = { path = "../../libraries/apdrv" }
+sha2 = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "rand_core", "fast"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[workspace]

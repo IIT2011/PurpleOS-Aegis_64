@@ -1,0 +1,15 @@
+[package]
+name = "hello-purple"
+version = "0.1.0"
+edition.workspace = true
+description = "Official minimal Purple OS GUI starter application (freestanding, ABI v1)"
+publish = false
+
+[[bin]]
+name = "hello-purple"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+purple-application-api = { path = "../../../libraries/purple-application-api" }

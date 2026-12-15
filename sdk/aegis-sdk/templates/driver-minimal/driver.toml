@@ -1,0 +1,20 @@
+# Driver declaration (source-side; the .apdrv header is authoritative
+# once packaged). Keep in sync with src/lib.rs constants.
+
+name = "{{MODULE_NAME}}"
+description = "Minimal APDRV driver (SDK template)"
+author = "Purple OS"
+
+# PCI matcher (0xFFFF = wildcard). Replace with your device identity;
+# wildcard drivers must self-check generation/revision in probe/init
+# before touching hardware (see kernel APDRV spec, GPU bundle section).
+target_vendor = "0xFFFF"
+target_device = "0xFFFF"
+
+# Driver ABI: header.reserved low16 = major (0 legacy fixture, 2 current),
+# high16 = capability mask (bit0 DMA coherent, bit1 PCI, bit2 MMIO,
+# bit3 net exports). Keep caps to what you actually use.
+abi_major = 2
+abi_caps = "0x2"
+
+mod_version = "0x00010000"

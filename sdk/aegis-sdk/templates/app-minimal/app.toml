@@ -1,0 +1,24 @@
+# Source-side manifest (not embedded in the bundle; the bundle carries the
+# fixed 336-byte APAPP200 header). See SDK/docs/APPLICATION_FORMAT.md.
+
+id = "{{APP_ID}}"
+name = "{{APP_TITLE}}"
+version = "{{VERSION}}"
+author = "Purple OS"
+description = "Minimal Purple OS application (SDK template)"
+
+# CONSOLE only: this template needs serial output and nothing else.
+# Width/height must be zero without the GUI capability.
+capabilities = "0x01"
+priority = 2
+width = 0
+height = 0
+stack = 262144
+binary = "{{APP_NAME}}"
+
+[zyrix]
+min_abi = 1
+min_kernel = 0
+caps_above_bundle = "0x0"
+license = "APPL-3.0"
+dependencies = []

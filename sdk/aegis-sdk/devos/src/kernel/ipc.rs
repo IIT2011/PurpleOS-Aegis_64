@@ -1,0 +1,412 @@
+//! Aegis64 Inter-Process Communication (IPC)
+//!
+//! Provides fundamental kernel IPC primitives:
+//!   - POSIX-Compliant Pipes: Thread-safe ring buffer FIFO with reference-counted
+//!     read/write endpoints, EOF detection, and EPIPE / SIGPIPE semantics.
+//!   - Shared Memory: Page-level cross-task mappings.
+
+use crate::kernel::posix::EPIPE;
+use crate::sync::Spinlock;
+
+pub const PIPE_BUFFER_SIZE: usize = 4096;
+
+pub struct Pipe {
+    buffer: [u8; PIPE_BUFFER_SIZE],
+    head: usize,
+    tail: usize,
+    count: usize,
+    pub readers_count: usize,
+    pub writers_count: usize,
+}
+
+impl Pipe {
+    pub const fn new() -> Self {
+        Self {
+            buffer: [0; PIPE_BUFFER_SIZE],
+            head: 0,
+            tail: 0,
+            count: 0,
+            readers_count: 1,
+            writers_count: 1,
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<usize, i64> {
+        // POSIX requirement: writing to a pipe with no readers returns -EPIPE and raises SIGPIPE
+        if self.readers_count == 0 {
+            return Err(-EPIPE);
+        }
+        let mut written = 0;
+        for &byte in data.iter() {
+            if self.count >= PIPE_BUFFER_SIZE {
+                break;
+            }
+            self.buffer[self.head] = byte;
+            self.head = (self.head + 1) % PIPE_BUFFER_SIZE;
+            self.count += 1;
+            written += 1;
+        }
+        Ok(written)
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
+        if self.count == 0 {
+            // If all write ends are closed and buffer is empty, return 0 (EOF)
+            if self.writers_count == 0 {
+                return Ok(0);
+            }
+            return Err(-crate::kernel::posix::EAGAIN);
+        }
+
+        let mut read_bytes = 0;
+        while read_bytes < buf.len() && self.count > 0 {
+            buf[read_bytes] = self.buffer[self.tail];
+            self.tail = (self.tail + 1) % PIPE_BUFFER_SIZE;
+            self.count -= 1;
+            read_bytes += 1;
+        }
+        Ok(read_bytes)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+}
+
+pub const MAX_PIPES: usize = 16;
+static PIPE_REGISTRY: Spinlock<[Option<Pipe>; MAX_PIPES]> = Spinlock::new([
+    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+]);
+
+pub fn create_pipe() -> Option<usize> {
+    let mut reg = PIPE_REGISTRY.lock();
+    for (i, slot) in reg.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(Pipe::new());
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn pipe_write(id: usize, data: &[u8]) -> Result<usize, i64> {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id >= MAX_PIPES {
+        return Err(-crate::kernel::posix::EBADF);
+    }
+    match reg[id].as_mut() {
+        Some(pipe) => pipe.write(data),
+        None => Err(-crate::kernel::posix::EBADF),
+    }
+}
+
+pub fn pipe_read(id: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id >= MAX_PIPES {
+        return Err(-crate::kernel::posix::EBADF);
+    }
+    match reg[id].as_mut() {
+        Some(pipe) => pipe.read(buf),
+        None => Err(-crate::kernel::posix::EBADF),
+    }
+}
+
+pub fn pipe_add_reader(id: usize) {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        if let Some(pipe) = reg[id].as_mut() {
+            pipe.readers_count = pipe.readers_count.saturating_add(1);
+        }
+    }
+}
+
+pub fn pipe_add_writer(id: usize) {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        if let Some(pipe) = reg[id].as_mut() {
+            pipe.writers_count = pipe.writers_count.saturating_add(1);
+        }
+    }
+}
+
+pub fn pipe_close_reader(id: usize) {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        if let Some(pipe) = reg[id].as_mut() {
+            pipe.readers_count = pipe.readers_count.saturating_sub(1);
+            if pipe.readers_count == 0 && pipe.writers_count == 0 {
+                reg[id] = None;
+            }
+        }
+    }
+}
+
+pub fn pipe_close_writer(id: usize) {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        if let Some(pipe) = reg[id].as_mut() {
+            pipe.writers_count = pipe.writers_count.saturating_sub(1);
+            if pipe.readers_count == 0 && pipe.writers_count == 0 {
+                reg[id] = None;
+            }
+        }
+    }
+}
+
+pub fn pipe_readable_bytes(id: usize) -> usize {
+    let reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        if let Some(pipe) = reg[id].as_ref() {
+            return pipe.count;
+        }
+    }
+    0
+}
+
+pub fn pipe_poll_state(id: usize) -> (bool, bool, bool, bool) {
+    let reg = PIPE_REGISTRY.lock();
+    if id >= MAX_PIPES {
+        return (false, false, false, true);
+    }
+    match reg[id].as_ref() {
+        Some(pipe) => (
+            pipe.count > 0 || pipe.writers_count == 0,
+            pipe.readers_count > 0 && pipe.count < PIPE_BUFFER_SIZE,
+            pipe.writers_count == 0 || pipe.readers_count == 0,
+            false,
+        ),
+        None => (false, false, false, true),
+    }
+}
+
+pub fn pipe_close_legacy(id: usize) {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        reg[id] = None;
+    }
+}
+
+pub fn pipe_close(id: usize) {
+    pipe_close_reader(id);
+    pipe_close_writer(id);
+}
+
+pub fn destroy_pipe(id: usize) {
+    let mut reg = PIPE_REGISTRY.lock();
+    if id < MAX_PIPES {
+        reg[id] = None;
+    }
+}
+
+pub fn active_pipe_count() -> usize {
+    let reg = PIPE_REGISTRY.lock();
+    reg.iter().filter(|p| p.is_some()).count()
+}
+
+// ============================================================================
+// Shared Memory IPC Regions (Zero-Copy Inter-Process Memory)
+// ============================================================================
+
+pub const MAX_SHM_REGIONS: usize = 16;
+pub const MAX_SHM_PAGES: usize = 64;
+
+#[derive(Copy, Clone)]
+pub struct ShmRegion {
+    pub in_use: bool,
+    pub key: u64,
+    pub phys_base: usize,
+    pub pages: usize,
+    pub owner_pid: u32,
+    pub owner_uid: u16,
+    pub ref_count: u32,
+}
+
+impl ShmRegion {
+    const EMPTY: Self = Self {
+        in_use: false,
+        key: 0,
+        phys_base: 0,
+        pages: 0,
+        owner_pid: 0,
+        owner_uid: 0,
+        ref_count: 0,
+    };
+}
+
+static SHM_REGISTRY: Spinlock<[ShmRegion; MAX_SHM_REGIONS]> =
+    Spinlock::new([ShmRegion::EMPTY; MAX_SHM_REGIONS]);
+
+pub fn shm_create(
+    key: u64,
+    pages: usize,
+    owner_pid: u32,
+    owner_uid: u16,
+) -> Result<usize, &'static str> {
+    if pages == 0 || pages > MAX_SHM_PAGES {
+        return Err("Invalid shared memory page count");
+    }
+    let mut reg = SHM_REGISTRY.lock();
+    if key != 0 {
+        for (idx, r) in reg.iter().enumerate() {
+            if r.in_use && r.key == key {
+                return Ok(idx);
+            }
+        }
+    }
+    let slot = reg
+        .iter()
+        .position(|r| !r.in_use)
+        .ok_or("Shared memory table full")?;
+    let phys_base = crate::mm::pmm::alloc_frames(pages).ok_or("Out of memory for SHM")?;
+    unsafe {
+        core::ptr::write_bytes(phys_base as *mut u8, 0, pages * crate::mm::pmm::PAGE_SIZE);
+    }
+    reg[slot] = ShmRegion {
+        in_use: true,
+        key,
+        phys_base,
+        pages,
+        owner_pid,
+        owner_uid,
+        ref_count: 0,
+    };
+    Ok(slot)
+}
+
+pub fn shm_pages(id: usize) -> Option<usize> {
+    let reg = SHM_REGISTRY.lock();
+    if id < MAX_SHM_REGIONS && reg[id].in_use {
+        Some(reg[id].pages)
+    } else {
+        None
+    }
+}
+
+/// Returns `(owner_pid, owner_uid)` for an in-use region.
+pub fn shm_owner(id: usize) -> Option<(u32, u16)> {
+    let reg = SHM_REGISTRY.lock();
+    if id < MAX_SHM_REGIONS && reg[id].in_use {
+        Some((reg[id].owner_pid, reg[id].owner_uid))
+    } else {
+        None
+    }
+}
+
+pub fn shm_map(
+    id: usize,
+    pml4: *mut crate::mm::vmm::PageTable,
+    vaddr: u64,
+    writable: bool,
+) -> Result<usize, &'static str> {
+    if (vaddr & 0xFFF) != 0 {
+        return Err("Unaligned SHM virtual address");
+    }
+    let (phys_base, pages) = {
+        let mut reg = SHM_REGISTRY.lock();
+        if id >= MAX_SHM_REGIONS || !reg[id].in_use {
+            return Err("Invalid SHM region");
+        }
+        reg[id].ref_count = reg[id].ref_count.saturating_add(1);
+        (reg[id].phys_base, reg[id].pages)
+    };
+    // Intentionally omit PAGE_SW_OWNED so process teardown never frees shared backing frames.
+    let mut flags = crate::mm::vmm::PAGE_PRESENT
+        | crate::mm::vmm::PAGE_USER
+        | crate::mm::vmm::PAGE_NO_EXECUTE;
+    if writable {
+        flags |= crate::mm::vmm::PAGE_WRITABLE;
+    }
+    for i in 0..pages {
+        let page_v = vaddr + (i as u64 * 4096);
+        let page_p = (phys_base as u64) + (i as u64 * 4096);
+        if let Err(e) = crate::mm::vmm::map_page(pml4, page_v, page_p, flags) {
+            for j in 0..i {
+                let _ = crate::mm::vmm::unmap_page(pml4, vaddr + (j as u64 * 4096));
+            }
+            let mut reg = SHM_REGISTRY.lock();
+            if id < MAX_SHM_REGIONS && reg[id].in_use {
+                reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+            }
+            return Err(e);
+        }
+    }
+    Ok(pages * 4096)
+}
+
+/// Unmaps a previously mapped SHM region from `pml4` at `vaddr` and drops
+/// one attachment reference. The backing frames are intentionally left alive
+/// for the remaining attachers; use `shm_destroy` once `ref_count` reaches 0.
+pub fn shm_unmap(
+    id: usize,
+    pml4: *mut crate::mm::vmm::PageTable,
+    vaddr: u64,
+) -> Result<(), &'static str> {
+    if (vaddr & 0xFFF) != 0 {
+        return Err("Unaligned SHM virtual address");
+    }
+    let pages = {
+        let reg = SHM_REGISTRY.lock();
+        if id >= MAX_SHM_REGIONS || !reg[id].in_use {
+            return Err("Invalid SHM region");
+        }
+        reg[id].pages
+    };
+    for i in 0..pages {
+        crate::mm::vmm::unmap_page(pml4, vaddr + i as u64 * 4096)?;
+    }
+    let mut reg = SHM_REGISTRY.lock();
+    if id < MAX_SHM_REGIONS && reg[id].in_use {
+        reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+    }
+    Ok(())
+}
+
+/// Finds a free user virtual range of `pages` pages in `pml4`, scanning from
+/// a high scratch base that sits clear of the APEXEC image/heap/stack layout.
+pub fn find_free_user_range(
+    pml4: *mut crate::mm::vmm::PageTable,
+    pages: usize,
+) -> Option<u64> {
+    if pages == 0 || pages > MAX_SHM_PAGES {
+        return None;
+    }
+    let len = pages as u64 * 4096;
+    let mut candidate: u64 = 0x0000_2000_0000_0000;
+    const LIMIT: u64 = 0x0000_7000_0000_0000;
+    while candidate + len <= LIMIT {
+        let mut free = true;
+        let mut addr = candidate;
+        while addr < candidate + len {
+            if crate::mm::vmm::get_mapping(pml4, addr).is_some() {
+                free = false;
+                break;
+            }
+            addr += 4096;
+        }
+        if free {
+            return Some(candidate);
+        }
+        candidate += 4096;
+    }
+    None
+}
+
+pub fn shm_destroy(id: usize) -> Result<(), &'static str> {
+    let mut reg = SHM_REGISTRY.lock();
+    if id >= MAX_SHM_REGIONS || !reg[id].in_use {
+        return Err("Invalid SHM region");
+    }
+    if reg[id].ref_count > 0 {
+        return Err("SHM region still attached");
+    }
+    let phys = reg[id].phys_base;
+    let pages = reg[id].pages;
+    reg[id] = ShmRegion::EMPTY;
+    drop(reg);
+    let _ = crate::mm::pmm::free_frames(phys, pages);
+    Ok(())
+}
