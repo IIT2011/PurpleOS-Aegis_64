@@ -1,6 +1,6 @@
 # Purple OS Driver Support Matrix
 
-Current as of December 9, 2026. Hardware support and test coverage are listed separately where they differ.
+Current as of December 16, 2026. Hardware support and test coverage are listed separately where they differ. Driver *loading* is dynamic (APDRVB bundles + standalone `.apdrv`, data-driven discovery, specificity-ordered probing — `docs/DRIVER_ABI.md`); "compiled-in" below means the fallback/core implementation in `src/drivers/`.
 
 | Area | Current support | Source or verification |
 | --- | --- | --- |
@@ -10,12 +10,12 @@ Current as of December 9, 2026. Hardware support and test coverage are listed se
 | Intel Iris Xe Alder Lake-P (`8086:46a6`) | Physical VFIO tests passed for PCI discovery, render forcewake, and reversible GGTT entry access. Aperture-read test awaits hardware verification. Render queue and hardware 3D are pending | `src/drivers/intel_gpu.rs` |
 | AMD Radeon | Detection and PM4 staging exist. Generation-specific queue initialization and hardware rendering remain pending | `src/drivers/gpu_accel.rs` |
 | NVIDIA | Experimental FIFO code. Hardware rendering is unverified | `src/drivers/gpu_accel.rs` |
-| GPU driver packages | `gpu.apdrv` can hold signed `igd.apdrv` and `amdrdn.apdrv` members. The loader matches and authenticates member images and logs the source package for each loaded member | [APDRV format](APDRV_FORMAT_SPECIFICATION.md) |
+| GPU driver packages | Retired `gpu.apdrv` concatenation replaced by signed `GPU.apdrvb` category bundle (Intel `igd` + AMD `amdrdn` members, dual-signed). Loader rejects the legacy magic with a diagnostic | [APDRVB format](APDRVB_FORMAT_SPECIFICATION.md), [DRIVER_ABI](DRIVER_ABI.md) |
 | Keyboard and mouse | PS/2 input and USB HID keyboard enumeration in QEMU | `src/drivers/keyboard.rs`, `src/drivers/mouse.rs`, `src/drivers/usb.rs` |
-| Network | E1000 and RTL8139 drivers with a native IPv4 stack | `src/drivers/e1000.rs`, `src/drivers/rtl8139.rs`, `src/net/` |
+| Network | **Genuine APDRV modules** for Intel e1000 (`drivers-modules/e1000/`, compiled-in e1000 deleted) and RTL8139 (`drivers-modules/rtl8139/`, compiled-in fallback retained), preferred via `apdrv::net_ops()` when bound; native IPv4/TCP-stream/TLS stack in `src/net/`. Creator-signed QEMU MAC/TX/RX proof for both modules still pending | `drivers-modules/`, `src/drivers/rtl8139.rs`, `src/net/`, [networking](NETWORKING_AND_TLS.md) |
 | Audio | Intel HDA path and PC-speaker fallback | `src/drivers/audio.rs` |
 | Storage | ATA PIO, AHCI and first-active NVMe namespace paths. USB mass storage and SD block I/O remain unavailable | `src/drivers/storage/` |
 | Filesystems | PurpleFS (unified v2/v3/v4 driver; current format v4) is the system filesystem | `src/fs/`, [PurpleFS contract](PURPLEFS_V3_CONTRACT.md), [v2 design](PURPLEFS_DESIGN.md) |
-| Driver authentication | AegisDetect verifies APDRV signatures. The module loader applies W^X to mapped sections | `src/security/aegis_detect.rs`, `src/kernel/apdrv.rs` |
+| Driver authentication | AegisDetect verifies APDRV + APDRVB bundle/member RSA-2048 signatures (fail-closed, ABI/caps checked). The module loader applies W^X to mapped sections. Other category bundles (CPU/RAM/Storage/Input/Audio/USB/Filesystems) are loader fixtures — real work is compiled-in | `src/security/aegis_detect.rs`, `src/kernel/apdrv.rs`, [DRIVER_ABI](DRIVER_ABI.md) |
 
 See [Testing](../TESTING.md) for commands and [Status](../STATUS.md) for the verification record.

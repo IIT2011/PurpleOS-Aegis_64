@@ -1,6 +1,11 @@
 # APDRVB Driver Category Registry
 
 Registry version 1. 1113 standard categories.
+
+> **2026-12-16:** registry is live — `mkpfs2_disk` stages the bundles
+> for CPU/RAM/GPU/Storage/Network/Input/Audio/USB/Filesystems/ME;
+> unknown category IDs warn and load on member metadata (no kernel
+> rebuild). Format: `docs/APDRVB_FORMAT_SPECIFICATION.md`.
 IDs are stable: assigned sequentially in registry order, never reused.
 Range 0xF000..=0xFFFF is reserved for vendor-private categories.
 Unknown numeric IDs at load time: loader warns and proceeds on member

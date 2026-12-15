@@ -1,0 +1,121 @@
+# Purple OS Networking and TLS — complete reference
+
+Status: current as of 2026-12-16. Code: `src/net/` (pure Rust, no_std),
+`src/crypto/` (RSA/SHA-256/SHA-512 primitives), `src/drivers/rtl8139.rs`
+(compiled-in NIC fallback) and the genuine APDRV NIC modules
+(`drivers-modules/e1000/`, `drivers-modules/rtl8139/`). Companion docs:
+`docs/DRIVER_ABI.md` (module NIC exports), `docs/SYSTEM_OVERVIEW.md` §7.
+
+## 1. Stack layout
+
+| Layer | File(s) | Role |
+|---|---|---|
+| NIC selection / dispatch | `src/net/mod.rs` | `poll()`, `process_packet()`, `send_raw()`, stats, static config (`configure`/`set_config`), loopback accounting |
+| Ethernet II | `src/net/eth.rs` | framing, EtherType demux (`0x0800` IPv4, `0x0806` ARP), MTU 1500 |
+| ARP | `src/net/arp.rs` | cache, request generation, reply handling |
+| IPv4 | `src/net/ipv4.rs` | header parse/build, checksum, routing decision |
+| ICMP | `src/net/icmp.rs` | echo request/reply; backs the shell `ping` (`net::ping`) |
+| UDP | `src/net/udp.rs` | datagrams; backs DNS/DHCP and the socket syscall path |
+| TCP | `src/net/tcp.rs` | datagram-style send/recv **plus** session streams (below) |
+| Sockets | `src/net/socket.rs` | in-kernel socket table behind POSIX socket syscalls (loopback IPC, `SCM_RIGHTS`) |
+| DHCP | `src/net/dhcp.rs` | client: `discover_and_acquire() -> DhcpLease`, `last_lease()` |
+| DNS | `src/net/dns.rs` | `resolve(host, server)`, `resolve_auto(host)` |
+| HTTP | `src/net/http.rs` | plaintext `http_get()` — kernel-internal tooling only (see §5) |
+| TLS 1.3 client | `src/net/tls.rs`, `src/net/tls_prim.rs`, `src/net/sha512.rs` | HTTPS client (§3) |
+| HTTPS roots | `src/net/https_roots.rs` | AegisDetect-authenticated root bundle accessor |
+| Firewall | `src/net/firewall.rs` | VOIDGATE rules engine (design: `docs/VOIDGATE_FIREWALL_DESIGN.md`) |
+
+Configuration is static IPv4 plus optional DHCP lease (`set_config` /
+`configure`); the shell `ip`/`network` commands (registered only in
+`/System/CLI/cmd.dtbase`, per `AGENTS.md`) display and change it at runtime.
+
+## 2. NIC selection order
+
+1. A **bound APDRV network module** exporting all four net operations
+   (`net_send/net_recv/net_mac/net_ready`, ABI v2) — returned by
+   `apdrv::net_ops()`. Requires `bound_devices > 0`, i.e. the module's
+   `probe` returned 0 for a real PCI device. Intel e1000 (8086:100E/
+   100F/10D3) and RTL8139 are genuine modules today; both are preferred
+   over compiled-in code when bound.
+2. The **compiled-in RTL8139** driver (`src/drivers/rtl8139.rs`) as fallback.
+3. No NIC: loopback-only internal tests still run; off-host traffic fails.
+
+GUI apps reach the network only through the Purple raw-net ABI
+(`src/kernel/purple_abi.rs`), which dispatches through the same
+module-first helpers (`module_net()`, `nic_is_module()`, `nic_ready()` in
+`src/net/mod.rs`); there is no socket syscall shortcut for GUI bundles.
+
+## 3. TCP streams API
+
+`src/net/tcp.rs` exposes connection-oriented sessions on top of the
+existing TCP packet machinery:
+
+- `MAX_TCP_SESSIONS = 4` concurrent sessions; `TcpStream` is an opaque
+  handle into the session table.
+- `stream_connect(...)` — active open (SYN/SYN-ACK/ACK, ACK-number and
+  sequence tracking, retransmit of unacked data on the packet path).
+- `stream_send(h, data) -> Result<usize, &'static str>`
+- `stream_recv(h, out, timeout_ms) -> Result<usize, &'static str>` —
+  0 with `is_eof` means orderly FIN shutdown.
+- `stream_is_eof(h)`, `stream_close(h)` — FIN/teardown, session slot freed.
+
+The datagram-style `tcp_send`/`tcp_recv` path used by the raw-net ABI is
+unchanged; streams are layered beside it, not a replacement.
+
+## 4. TLS 1.3 client (V1 profile, fail-closed)
+
+Implemented in `src/net/tls.rs` (kernel/certificate-signature side) and
+`src/net/tls_prim.rs` (pure, host-testable primitives: X.509 parsing,
+hostname matching, HKDF-SHA-256, ChaCha20-Poly1305 record layer,
+X25519). Public entry points: `https_get`, `https_get_accept`,
+`https_get_vec` (vectored response assembly).
+
+**V1 profile — deliberately narrow, every failure aborts (fail-closed):**
+
+- Key exchange: **X25519 only**. No legacy RSA key transport, no DHE groups.
+- Record cipher: **`TLS_CHACHA20_POLY1305_SHA256` only** (HKDF-SHA-256,
+  SHA-256 transcript). No AES-GCM, no TLS 1.2 fallback.
+- Certificates: RSA-2048/4096 chains signed with SHA-256 (PKCS#1 v1.5
+  chain signatures; `CertificateVerify` PKCS#1 v1.5 or PSS-SHA-256), and
+  ECDSA chains are supported. Other key sizes/algorithms are rejected —
+  never downgraded.
+- Chain validation terminates at the **AegisDetect-authenticated roots
+  bundle** (`/System/Network/https-roots.pem` + `.sig`, staged only with
+  `--https-roots`; accessor in `https_roots.rs`). There is no built-in
+  public-CA fallback and no unauthenticated mode.
+- SAN hostname verification against the requested host, SNI sent,
+  validity window checked against the kernel RTC wall clock.
+- Record I/O bounded (`MAX_RECORD = 18432 + 2048`, 500 ms I/O timeout);
+  oversized or malformed records abort the connection.
+- **No plaintext HTTP path exists in the TLS module.** Any handshake,
+  chain, hostname, or validity failure aborts; callers cannot retry over HTTP.
+
+TLS authenticates the *endpoint only*. Package trust is a separate axis:
+ZYRIX/repository trust still flows through AegisDetect
+(`verify_application`, `verify_repo_index`) — a valid TLS connection
+never grants package trust by itself.
+
+`src/net/sha512.rs` provides SHA-512 for the crypto surface that needs
+it (ECDSA P-384 signature hashing paths and general kernel use);
+SHA-256 remains in `src/crypto/sha256.rs` / `src/zyrix/sha256.rs`.
+
+## 5. Plaintext HTTP
+
+`src/net/http.rs::http_get` exists for kernel-internal diagnostics and
+offline tooling against explicitly addressed hosts. It is **not** used
+by ZYRIX repository fetches (https-only, enforced in the coordinator)
+and must not be treated as a secure transport: it provides no peer
+authentication and no confidentiality. New code that moves package or
+user data must use the TLS client above.
+
+## 6. Known limitations
+
+- Static IPv4 by default; DHCP is a client acquisition path, not a
+  managed lease lifecycle (no renewal daemon).
+- IPv6 is not implemented; EtherType handling is IPv4/ARP only.
+- TCP is a bounded in-kernel implementation (4 stream sessions);
+  congestion control is intentionally minimal for the LAN/test profile.
+- TLS V1 profile is single-cipher/single-KEX by design (see §4);
+  interoperability with servers requiring other suites will fail closed.
+- Genuine NIC module RX/TX end-to-end proof (Creator-signed QEMU run)
+  is still pending for e1000/RTL8139 — see `docs/DRIVER_ABI.md`.

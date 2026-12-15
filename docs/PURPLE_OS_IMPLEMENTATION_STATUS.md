@@ -1,6 +1,17 @@
 # Purple OS / Aegis64 — Kernel Implementation Status
 
-See [current verification status](../STATUS.md#december-11-2026-update) for the native Firefox application, multi-app signing pipeline, and the futex/socket/task-reclamation fixes. The [December 9 update](../STATUS.md#december-9-2026-update) covers disk-backed UEFI boot, PCI discovery, APDRV provenance, and TmpFS copy behavior. The [December 8 update](../STATUS.md#december-8-2026-update) covers graphics and native applications.
+> **Current as of 2026-12-16:** see `STATUS.md` (Dec 12–16 entries),
+> `docs/SYSTEM_OVERVIEW.md` §11 (known limitations), and
+> `docs/SECURITY_MODEL.md`. Corrections to §1 below: compiled-in
+> `src/drivers/e1000.rs` is **deleted** (genuine APDRV module in
+> `drivers-modules/e1000/`; signed QEMU RX/TX proof pending); TCP now
+> has stream sessions and a TLS 1.3 client (`docs/NETWORKING_AND_TLS.md`);
+> `fork`/`execve` are **real** (deep-clone fork, APEX execve with
+> ABI v1/v2 stacks — §F below is superseded by
+> `docs/POSIX_CONFORMANCE_MATRIX.md`); ZYRIX kernel has landed
+> (`src/zyrix/`, `docs/ZYRIX_FORMATS.md`).
+
+See [current verification status](../STATUS.md) for the native Firefox application, multi-app signing pipeline, and the futex/socket/task-reclamation fixes. The [December 9 update](../STATUS.md#december-9-2026-update) covers disk-backed UEFI boot, PCI discovery, APDRV provenance, and TmpFS copy behavior. The [December 8 update](../STATUS.md#december-8-2026-update) covers graphics and native applications.
 
 ## Repository & Subsystem State
 - Repository: `IIT2011/PurpleOS-Aegis_64`
@@ -48,7 +59,7 @@ See [current verification status](../STATUS.md#december-11-2026-update) for the 
 ### F. Pure Rust POSIX 2024 / IEEE Std 1003.1 Subsystem (`src/kernel/posix.rs` & `src/kernel/syscall.rs`)
 - **Syscall Calling Convention:** Linux x86_64 ABI MSR-based `SYSCALL`/`SYSRET` (`RAX`=vector, `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9`).
 - **Standard Syscalls:** `open`, `close`, `read`, `write`, `lseek`, `stat`, `fstat`, `pipe`, `dup`, `dup2`, `wait4`, `kill`, `mmap`, `munmap`, `brk`, `clock_gettime`, `nanosleep`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `unlink`, `getpid`, `getppid`, `getuid`, `getgid`.
-- **Process creation:** `fork` and `execve` return `ENOSYS`.
+- **Process creation:** ~~`fork`/`execve` return `ENOSYS`~~ — **superseded 2026-12-12:** both are real (deep-clone fork; APEX execve with ABI v1/v2 stacks). See `docs/POSIX_CONFORMANCE_MATRIX.md` + `docs/AEGIS64_USERSPACE_ABI.md`.
 - **Futex:** `SYS_FUTEX (202)` waiters are scoped by the caller `CR3`; `FUTEX_WAKE` only wakes waiters in the same address space and an unwoken wait returns `-ETIMEDOUT`. The futex word is re-checked under the waiter-table lock before sleeping.
 - **Per-Task File Descriptor Table:** 32 descriptors per task (0=stdin, 1=stdout, 2=stderr, 3..31=VFS/pipes).
 - **Dynamic RTC Epoch:** Dynamic astronomical leap-year Gregorian calendar to Unix epoch seconds calculation from CMOS hardware RTC.

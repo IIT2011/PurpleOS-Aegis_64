@@ -1,5 +1,9 @@
 # Purple OS / Aegis64 — ARM64 (AArch64) Porting Architecture
 
+> **2026-12-16:** groundwork only — the shipping kernel remains
+> x86_64 (`x86_64-unknown-none`); no AArch64 boot path is implemented.
+> Target spec `os = "aegis64"` note below is current.
+
 **Status:** Architectural groundwork (`src/arch/aarch64/mod.rs`, `aarch64-aegis64.json`). The target spec now declares `"os": "aegis64"` (previously `"none"`), matching `x86_64-aegis64.json` so `target_os = "aegis64"` cfg gates can be shared.
 **Boot Status:** **Not yet bootable / not yet QEMU-verified.** Only `x86_64` is boot-tested.
 

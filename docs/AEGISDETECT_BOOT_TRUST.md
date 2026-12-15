@@ -6,7 +6,9 @@ Boot halts before external driver loading, desktop startup, and shell startup if
 
 Scripts use a sibling `<filename>.sig` containing exactly 512 ASCII hex characters with no newline. Sign the ASCII tag `PurpleOS/SHELL-SCRIPT/v1`, one NUL byte, then the complete script bytes using the Creator RSA-2048 PKCS#1 v1.5 SHA-256 key.
 
-`build/mkpfs2_disk --signing-key <key>` creates a signed manifest of required seeded system components, excluding `path.dtbase` and optional text/documentation files such as `motd` and `LICENSE.txt`. The manifest covers compositor configuration and descriptors, fonts, icons, drivers, and the command database. Build the kernel with Cargo feature `signed-components` to require this manifest. Compiled-in components, including the compositor implementation and desktop artwork, are part of the kernel ELF.
+`build/mkpfs2_disk --signing-key <key>` creates a signed manifest of required seeded system components, excluding `path.dtbase`, optional text/documentation files such as `motd` and `LICENSE.txt`, runtime-mutable user apps (`Users/<acct>/A/*` — listing them would halt the next boot on any install/remove), and ZYRIX state (`System/Zyrix/*` — generations/blobs/repos are self-verifying: ZPYDB1 trailer + per-blob SHA-256, see `docs/ZYRIX_FORMATS.md`). The manifest covers compositor configuration and descriptors, fonts, icons, drivers (APDRVB bundles + any standalone `.apdrv`), and the command database. Build the kernel with Cargo feature `signed-components` to require this manifest. Compiled-in components, including the compositor implementation and desktop artwork, are part of the kernel ELF.
+
+ZYRIX repository indexes add one more AegisDetect decision point: `verify_repo_index(index_bytes, signature_hex)` verifies the Creator RSA-2048 signature BEFORE any index entry is trusted (domain `PurpleOS/ZYRIX-REPO/v1`). Configuration (`repos`, `sources.dtbase`) grants no trust by itself, TLS proves only the endpoint (`docs/NETWORKING_AND_TLS.md`), and per-package trust remains `verify_application`. The complete trust map is `docs/SECURITY_MODEL.md`.
 
 ## Native Secure Boot chain
 

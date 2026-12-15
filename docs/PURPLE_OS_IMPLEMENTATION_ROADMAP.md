@@ -1,50 +1,60 @@
 # Purple OS Implementation Roadmap
 
-The immediate Intel milestone is a bounded render-context submission that writes a verified completion marker. Follow it with an offscreen pixel test and then a compositor operation. AMD hardware support requires generation-specific initialization.
+> **Updated 2026-12-16 — most phases below are complete.** This file
+> originally predated the work; statuses now reflect the tree. The
+> immediate Intel milestone remains a bounded render-context
+> submission writing a verified completion marker, then an offscreen
+> pixel test, then a compositor operation. AMD hardware support
+> requires generation-specific initialization.
 
 ## Phase 0 — repository audit and spec gate
-Status: complete for repository forensics; pending strict v3 doc gate
-
-Completed:
-- Confirmed repo exists and branch is `Aegis_Purple`
-- Confirmed core source layout and build system
-- Confirmed PurpleFS implementation (unified v2/v3/v4, current format v4) and APDRV support exist
-- Confirmed AegisDetect and scheduler foundations exist
-- Confirmed host test and QEMU automation scripts exist
-
-Blocked:
-- Authoritative PurpleFS v3 / boot image architecture documents are missing on this branch
+Status: **complete**. Specs exist: `docs/PURPLEFS_V3_CONTRACT.md`
+(authoritative), `docs/SYSTEM_OVERVIEW.md`, `docs/DRIVER_ABI.md`.
 
 ## Phase 1 — core interfaces and architecture freeze
-Status: not yet started as a formal phase
+Status: **substantially complete**. Stable contracts frozen in code +
+docs: block/char VFS, driver lifecycle + DMA via ksym (`ksym.rs`,
+24 imports), resource/logging surfaces. GUI ABI v1
+(`docs/PURPLE_GUI_ABI.md`) and native ABIs `0x1000–0x111F` are versioned.
 
-Target:
-- Finalize stable interfaces for block, char, driver lifecycle, DMA, resource state, logging, and dependencies
-- Freeze kernel subsystem contracts before v3 implementation
-
-## Phase 2 — PurpleFS v3
-Status: not yet started; no concrete v3 implementation or spec present
-
-Required before implementation:
-- v3 superblock and metadata format
-- v3 inode/indirect pointer rules
-- part-boundary and journal sizing policy
-- crash-recovery semantics
+## Phase 2 — PurpleFS v3 (+v4)
+Status: **complete, locked in**. Unified v2/v3/v4 driver
+(`src/fs/purplefs_v4.rs`); v3 superblock extension, snapshots,
+compression; v4 u64 geometry/tree mapping/journal hardening
+(cases #1–#40). Format is locked — no changes without authorization.
 
 ## Phase 3 — storage image builder and GPT validation
-Status: not yet started
+Status: **complete**. `build/mkpfs2_disk` (v2/v3/v4) +
+`scripts/build_uefi_disk.py` (GPT + ESP).
 
 ## Phase 4 — UEFI boot and recovery
-Status: not yet started
+Status: **complete for boot** (signed `kernel.elf`/`kernel.sig` chain,
+`AegisX64.efi` loader). Recovery = component-manifest verification +
+updater diagnostics (`src/kernel/updater.rs`); no separate rescue
+partition in the shipped image.
 
 ## Phase 5 — `.apdrv` ecosystem
-Status: partially implemented via `src/drivers/apdrv.c`; needs formal package specification and validation tooling
+Status: **complete as a platform**. APDRV v3 format + ABI v2
+(caps/exports), dual-signed APDRVB category bundles, data-driven
+discovery at `/System/Drivers/`, specificity-ordered PCI probing.
+Specs: `docs/APDRV_FORMAT_SPECIFICATION.md`,
+`docs/APDRVB_FORMAT_SPECIFICATION.md`, `docs/DRIVER_ABI.md`.
 
 ## Phase 6 — driver development program
-Status: partially implemented; many drivers exist in the source tree and tests mention them
+Status: **in progress, per-driver**. Genuine modules: e1000, RTL8139
+(signed QEMU RX/TX proof pending). Remaining category bundles are
+fixtures; real work stays compiled-in (`src/drivers/`). GPU 3D
+bring-up (forcewake/GGTT verified; command execution pending) is the
+main open hardware item.
 
 ## Phase 7 — AegisDetect and trust
-Status: implemented in source, but must be audited against policy and key provisioning requirements
+Status: **implemented and load-bearing** (boot, manifest, cmd.dtbase,
+apps, drivers/bundles, ZYRIX repos). See `docs/SECURITY_MODEL.md`.
+Ongoing: key custody discipline + sandbox-artifact hygiene.
 
 ## Phase 8 onward
-Status: future roadmap items remain as designed in the repository; no final verification here
+Status: **ZYRIX kernel landed** (`src/zyrix/`, default-on
+`zyrix-kernel` feature; formats in `docs/ZYRIX_FORMATS.md`); Package
+Center GUI + signed end-to-end module proofs are the next milestones.
+Experimental subsystems (eBPF/io_uring/hypervisor cores) remain
+unexposed by design — see `docs/EXPERIMENTAL_SUBSYSTEMS.md`.

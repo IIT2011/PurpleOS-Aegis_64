@@ -4,6 +4,18 @@ Category-organized container for independently signed `.apdrv` driver
 modules. One bundle per category (see `docs/DRIVER_CATEGORIES.md`),
 staged as `/System/Drivers/<Category>.apdrvb` on PurpleFS.
 
+**Status (2026-12-16): implemented and kernel-loaded.** The loader
+(`src/kernel/apdrv.rs`, `load_matching_drivers`) discovers every
+staged `*.apdrvb` (and legacy standalone `*.apdrv`) in `/System/Drivers/`
+in name order — no kernel boot table. `build/mkpfs2_disk` stages the
+bundles in `build/drivers_apdrv/*.apdrvb` **instead of** individual
+`.apdrv` files when bundles exist (staging both would let legacy
+fixtures shadow bundle members); standalone staging is the dev
+fallback only. Current bundles: CPU, RAM, GPU, Storage, Network,
+Input, Audio, USB, Filesystems, and ME (empty). Member binding after
+load uses specificity-ordered PCI probing (exact > wildcard) — see
+`docs/DRIVER_ABI.md`.
+
 ## Layout
 
 ```
