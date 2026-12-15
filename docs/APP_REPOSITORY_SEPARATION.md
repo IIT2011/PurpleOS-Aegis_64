@@ -15,7 +15,7 @@ between the two repositories:
 
 The OS owns its interfaces; applications own their implementations.
 Packaged `.apapplication` artifacts staged in `build/applications/`
-and `build/user_applications/` are distribution artifacts, not
+are distribution artifacts, not
 canonical source, and remain governed by the packaging architecture
 (Creator-signed trust policy + AegisDetect verification).
 
@@ -36,7 +36,7 @@ cannot boot or provide its core services without it.
 | `sdk/purple_crt/` | C runtime shim (libc/pthread ABI) shared infrastructure |
 | `sdk/rust_std_aegis64/` | Rust std PAL/toolchain integration for the target |
 | `build/mkpfs2_disk`, UEFI packager, `scripts/package_gui_app.py`, signing/staging scripts | OS build & packaging infrastructure |
-| `build/applications/*.apapplication`, `trust.policy*`, `build/user_applications/vlc.apapplication` | Packaged artifacts (not source) |
+| `build/applications/*.apapplication`, `trust.policy*` | Packaged artifacts (not source) |
 
 ### B. Non-essential applications — canonical source in applications repo
 
@@ -84,8 +84,7 @@ checkout by default (`$PURPLE_APPS_DIR`, default
   `$PURPLE_APPS_DIR/<app>/build.sh` with `PURPLE_OS_ROOT` pointing at
   this repo (linker script + packer interfaces).
 - `scripts/sign_and_stage_apps.sh` stages built bundles from
-  `$PURPLE_APPS_DIR/<app>/build/` into `build/applications/` (VLC to
-  `build/user_applications/`).
+  `$PURPLE_APPS_DIR/<app>/build/` into `build/applications/`.
 
 If the applications checkout is absent, app builds are skipped by the
 driver script (no `build.sh` found) rather than failing the OS build;
@@ -133,9 +132,10 @@ is used or permitted as a substitute.
    the linker script and packer).
 2. The OS packaging flow (Creator-signed trust policy +
    AegisDetect) stages the resulting `.apapplication` bundle into
-   `build/applications/` (or `build/user_applications/` for the
-   preinstalled VLC exception) via `scripts/purpleos-aegis64` /
-   `scripts/sign_and_stage_apps.sh`.
+   `build/applications/` via `scripts/purpleos-aegis64` /
+   `scripts/sign_and_stage_apps.sh`. (VLC is GPL software and is
+   deliberately **not** shipped or preinstalled in the OS image —
+   see the VLC note under Reproducibility limitations.)
 3. The signed system image is built from staged artifacts only;
    application source is never required at image-build time beyond
    step 1's optional rebuild.

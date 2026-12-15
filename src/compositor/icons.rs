@@ -922,36 +922,6 @@ pub enum TablerAppIcon {
     Settings,
 }
 
-pub fn official_vlc_icon(dst: &mut Surface, x: i32, y: i32, size: usize) {
-    const EDGE: usize = 64;
-    const IMAGE: &[u8; EDGE * EDGE * 4] = include_bytes!("../../assets/icons/vlc-official.rgba");
-    if size == 0 || !dst.is_valid() {
-        return;
-    }
-    for row in 0..size {
-        let py = y + row as i32;
-        if py < 0 || py as usize >= dst.height {
-            continue;
-        }
-        for col in 0..size {
-            let px = x + col as i32;
-            if px < 0 || px as usize >= dst.width {
-                continue;
-            }
-            let offset = ((row * EDGE / size) * EDGE + col * EDGE / size) * 4;
-            let color = u32::from_be_bytes([
-                IMAGE[offset + 3],
-                IMAGE[offset],
-                IMAGE[offset + 1],
-                IMAGE[offset + 2],
-            ]);
-            if IMAGE[offset + 3] != 0 {
-                dst.blend_pixel_coverage(px as usize, py as usize, color);
-            }
-        }
-    }
-}
-
 pub fn tabler_app_icon(
     dst: &mut Surface,
     icon: TablerAppIcon,

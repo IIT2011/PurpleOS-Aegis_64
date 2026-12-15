@@ -186,10 +186,14 @@ pub fn alloc_frames(count: usize) -> Option<usize> {
     if state.free_frames < count {
         return None;
     }
+    // Next-fit scan starting at the alloc_frame hint (two linear
+    // passes: hint..end, then 0..hint; runs never wrap). Previously
+    // every multi-frame allocation rescanned from frame 0.
+    let start = state.last_alloc_frame % TOTAL_FRAMES;
     let mut run_start = 0;
     let mut run_len = 0;
 
-    for i in 0..TOTAL_FRAMES {
+    for i in start..TOTAL_FRAMES {
         if !bitmap_test(&state.alloc_bitmap, i) && !bitmap_test(&state.reserved_bitmap, i) {
             if run_len == 0 {
                 run_start = i;
@@ -201,6 +205,27 @@ pub fn alloc_frames(count: usize) -> Option<usize> {
                 }
                 state.free_frames -= count;
                 state.allocated_frames += count;
+                state.last_alloc_frame = (run_start + count) % TOTAL_FRAMES;
+                return Some(run_start * PAGE_SIZE);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    run_len = 0;
+    for i in 0..start {
+        if !bitmap_test(&state.alloc_bitmap, i) && !bitmap_test(&state.reserved_bitmap, i) {
+            if run_len == 0 {
+                run_start = i;
+            }
+            run_len += 1;
+            if run_len == count {
+                for j in run_start..(run_start + count) {
+                    bitmap_set(&mut state.alloc_bitmap, j);
+                }
+                state.free_frames -= count;
+                state.allocated_frames += count;
+                state.last_alloc_frame = (run_start + count) % TOTAL_FRAMES;
                 return Some(run_start * PAGE_SIZE);
             }
         } else {
