@@ -33,7 +33,11 @@ pub fn parse(text: &str) -> Result<Database, String> {
     let mut declared_sum: Option<String> = None;
     let mut body_start = text.len();
     let mut offset = 0usize;
-    for line in text.lines() {
+    // Walk inclusive line chunks so offsets stay exact for CRLF files too
+    // (line.len() + 1 drifts by one per line under \r\n, corrupting both
+    // the body slice and the checksum).
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\n', '\r']);
         if let Some(rest) = line.strip_prefix("# CHECKSUM:") {
             declared_sum = Some(rest.trim().to_string());
         }
@@ -41,7 +45,7 @@ pub fn parse(text: &str) -> Result<Database, String> {
             body_start = offset;
             break;
         }
-        offset += line.len() + 1;
+        offset += chunk.len();
     }
     let body = &text[body_start..];
     let checksum_ok = match &declared_sum {
@@ -49,7 +53,7 @@ pub fn parse(text: &str) -> Result<Database, String> {
             let mut hasher = Sha256::new();
             hasher.update(body.as_bytes());
             let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            actual == *expected
+            actual == expected.trim().to_lowercase()
         }
         None => false,
     };
@@ -104,5 +108,19 @@ mod tests {
         assert_eq!(db.records.len(), 1);
         assert_eq!(db.records[0].name, "doctor");
         assert_eq!(db.records[0].category, "Diag");
+    }
+
+    #[test]
+    fn parses_crlf_file_with_checksum() {
+        let payload = "[cmd:doctor]\r\ncat=Diag\r\ntarget=aegis:doctor\r\ndesc=Diagnose env\r\nusage=aegis doctor\r\n\r\n";
+        let mut hasher = Sha256::new();
+        hasher.update(payload.as_bytes());
+        let sum: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let text = format!("# AEGIS64 SDK COMMAND DATABASE\r\n# CHECKSUM: {sum}\r\n\r\n{payload}");
+        let db = parse(&text).unwrap();
+        assert!(db.checksum_ok, "CRLF checksum must verify");
+        assert_eq!(db.records.len(), 1);
+        assert_eq!(db.records[0].name, "doctor");
+        assert_eq!(db.records[0].desc, "Diagnose env");
     }
 }

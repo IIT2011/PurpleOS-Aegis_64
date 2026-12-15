@@ -130,15 +130,22 @@ fn rasterize(
     }
 }
 
-/// Run the app offscreen for `frames` frames at 1500×950 and write PNG.
+/// Run the app offscreen for `frames` frames and write PNG.
+/// Size: `$PURPLE_STUDIO_SCREENSHOT_SIZE=WxH`, else the configured
+/// window size (no more fixed 1500×950).
 pub fn capture(app: &mut crate::StudioApp, out_path: &str, frames: u32) -> Result<(), String> {
+    let fallback = (
+        app.settings.window_width.max(320.0) as usize,
+        app.settings.window_height.max(240.0) as usize,
+    );
     let (w, h) = std::env::var("PURPLE_STUDIO_SCREENSHOT_SIZE")
         .ok()
         .and_then(|v| {
             let mut it = v.split('x');
             Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
         })
-        .unwrap_or((1500usize, 950usize));
+        .unwrap_or(fallback);
+    let (w, h) = (w.max(16), h.max(16));
     let ctx = egui::Context::default();
     let mut textures: HashMap<egui::TextureId, CpuTexture> = HashMap::new();
     let mut framebuffer = vec![36u8; w * h * 4];
@@ -162,11 +169,16 @@ pub fn capture(app: &mut crate::StudioApp, out_path: &str, frames: u32) -> Resul
     }
     let Some(out) = full_output else { return Err("no frames rendered".into()) };
     if std::env::var("PURPLE_STUDIO_DEBUG_ATLAS").is_ok() {
+        let atlas_dir = std::env::var("PURPLE_STUDIO_DEBUG_ATLAS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("purple-studio-atlas"));
+        let _ = std::fs::create_dir_all(&atlas_dir);
         for (id, tex) in &textures {
             let inverted: Vec<u8> = tex.rgba.as_chunks::<4>().0.iter().flat_map(|px| { let a = px[3]; [255 - a, 255 - a, 255 - a, 255] }).collect();
-            let img = image::RgbaImage::from_raw(tex.w as u32, tex.h as u32, inverted).unwrap();
-            let _ = img.save(format!("/tmp/opencode/atlas-{id:?}.png"));
-            eprintln!("atlas saved {id:?}");
+            if let Some(img) = image::RgbaImage::from_raw(tex.w as u32, tex.h as u32, inverted) {
+                let _ = img.save(atlas_dir.join(format!("atlas-{id:?}.png")));
+                eprintln!("atlas saved {id:?}");
+            }
         }
     }
     let clipped = ctx.tessellate(out.shapes, 1.0);

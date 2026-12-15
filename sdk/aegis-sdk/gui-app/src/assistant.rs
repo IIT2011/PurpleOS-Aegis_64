@@ -45,9 +45,11 @@ pub fn spawn_mcp_server(
     tool_name: &str,
     tx: Sender<UiEvent>,
 ) -> Result<(Child, Sender<String>), String> {
-    let mut parts = command_line.split_whitespace();
+    // Shell-word splitting (quotes honoured) so server paths/args with
+    // spaces work; plain split_whitespace mangled them.
+    let mut parts = crate::runner::shell_words(command_line).into_iter();
     let program = parts.next().ok_or("empty MCP server command")?;
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&program);
     cmd.args(parts)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -373,11 +375,44 @@ mod serde_json_lite {
                             b'b' => out.push('\u{8}'),
                             b'f' => out.push('\u{c}'),
                             b'u' => {
-                                let hex = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
-                                let hex = std::str::from_utf8(hex).map_err(|_| ())?;
-                                let cp = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+                                let read_hex4 = |p: &Parser| -> Result<u32, ()> {
+                                    let hex = p.bytes.get(p.pos..p.pos + 4).ok_or(())?;
+                                    let hex = std::str::from_utf8(hex).map_err(|_| ())?;
+                                    u32::from_str_radix(hex, 16).map_err(|_| ())
+                                };
+                                let cp = read_hex4(self)?;
                                 self.pos += 4;
-                                out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                                if (0xD800..0xDC00).contains(&cp) {
+                                    // High surrogate: combine with a following
+                                    // \uDC00..\uDFFF low surrogate if present,
+                                    // instead of emitting two replacement chars.
+                                    let mut combined = None;
+                                    if self.bytes.get(self.pos) == Some(&b'\\')
+                                        && self.bytes.get(self.pos + 1) == Some(&b'u')
+                                    {
+                                        let save = self.pos;
+                                        self.pos += 2;
+                                        if let Ok(lo) = read_hex4(self) {
+                                            if (0xDC00..0xE000).contains(&lo) {
+                                                combined = Some(
+                                                    0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00),
+                                                );
+                                                self.pos += 4;
+                                            } else {
+                                                self.pos = save;
+                                            }
+                                        } else {
+                                            self.pos = save;
+                                        }
+                                    }
+                                    out.push(
+                                        combined
+                                            .and_then(char::from_u32)
+                                            .unwrap_or('\u{fffd}'),
+                                    );
+                                } else {
+                                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                                }
                             }
                             _ => return Err(()),
                         }
@@ -410,9 +445,12 @@ pub fn chat_request_body(model: &str, history: &[(String, String)]) -> String {
         .iter()
         .map(|(role, text)| format!("{{\"role\":{},\"content\":{}}}", json_str(role), json_str(text)))
         .collect();
+    // Empty model: $OPENAI_MODEL if set, else the documented default.
+    // (Still the only sensible hardcode — the API requires a model name.)
+    let fallback = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
     format!(
         "{{\"model\":{},\"messages\":[{}]}}",
-        json_str(if model.trim().is_empty() { "gpt-4o-mini" } else { model.trim() }),
+        json_str(if model.trim().is_empty() { &fallback } else { model.trim() }),
         msgs.join(",")
     )
 }
@@ -426,6 +464,16 @@ mod tests {
         let sample = r#"{"choices":[{"message":{"role":"assistant","content":"hello from mock"}}]}"#;
         assert_eq!(extract_chat_content(sample).as_deref(), Some("hello from mock"));
         assert_eq!(extract_chat_content("not json"), None);
+    }
+
+    #[test]
+    fn surrogate_pairs_decode_to_real_characters() {
+        // U+1F600 GRINNING FACE encoded as a surrogate pair.
+        let v = serde_json_lite::parse(r#"{"content":"\ud83d\ude00 ok"}"#).unwrap();
+        assert_eq!(v.pointer("/content").and_then(|x| x.as_str()), Some("\u{1f600} ok"));
+        // Lone surrogate degrades to replacement char, never panics.
+        let v = serde_json_lite::parse(r#"{"content":"\ud83d lone"}"#).unwrap();
+        assert!(v.pointer("/content").and_then(|x| x.as_str()).unwrap().contains('\u{fffd}'));
     }
 
     #[test]

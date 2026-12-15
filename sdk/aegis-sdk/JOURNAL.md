@@ -189,3 +189,155 @@ Windows exe rebuilt. Still uncommitted (owner rule).
   predicate, optional model, STUDIO_OK test prompt) with Check/Test
   buttons + Paired banner. Predicates unit-tested. Docs: PAIRING_OPENCODE.md.
 - Still uncommitted (owner rule).
+
+## Checkpoint: gui-app audit + native dialogs + x86_64 AppImage (2026-12-15)
+
+- Bug audit of `gui-app/src` (~4.3k lines) + fixes: highlight tokenizer
+  rewritten char-safe (byte slicing panicked on non-ASCII; duplicate
+  `break;` warning gone); `find_aegis` now probes release + triple-dir
+  layouts (was PATH-fallback bare `aegis`); QEMU stderr drained (piped-
+  but-unread pipe could stall boot); close-tab index shift; output-exit
+  race (collectors now finalize after a drain grace period); editor no
+  longer clones the whole file twice per frame; scroll areas use
+  stick-to-bottom + height fractions (fixed max-heights removed);
+  default project + screenshot seed bundle found dynamically (both
+  broke in the relocation); dtbase CRLF checksum; MCP surrogate-pair
+  decoding; shell-word quoting for terminal/MCP command lines.
+- Native pickers (`src/dialog.rs`): XDG portal FileChooser via an
+  embedded Python/Gio client that holds the D-Bus connection for the
+  request lifetime (one-shot `gdbus call` gets its request cancelled
+  on disconnect — verified live against the KDE backend: handle
+  acquired, dialog stayed open), then kdialog/zenity/qarma, then a
+  built-in egui browser listing real files. `purple-studio
+  --pick-folder/--pick-file` CLI probe (exit 0/1/2).
+- Dynamic settings (`src/config.rs`): persisted window size/presets/
+  fullscreen/maximized/zoom, QEMU display+memory auto-detection
+  (`-display help`, `/proc/meminfo`), project dir, AI defaults, log
+  caps — ⚙ Window panel (Ctrl+,), Ctrl+O opens the folder dialog.
+  Collapsible project tree; log buffers are capped VecDeques.
+- Relocation fixes in `tools/aegis` (from the AppImage work): templates/
+  dtbase lookup accepts both `templates/` and `SDK/templates` layouts;
+  `aegis new` destination dir creation. 9/9 CLI tests, 28/28 GUI tests.
+- `dist/PurpleStudio-x86_64.AppImage` rebuilt with the new Studio
+  (4.5 MB): verified ELF x86-64, headless screenshot runs (normal +
+  browser + settings demos), bundled `aegis doctor/new/check/build`
+  loop inside the AppDir layout.
+- Portal dialog follow-ups (owner-reported): pygobject signal callback
+  arity (6-arg callback vs 7 delivered) hung the picker_thread after
+  Cancel — callback is now variadic + exception-proof, subscribe with
+  sender=None; picking a folder reported "cancelled" because
+  `params.unpack()` already yields native values and the old code called
+  `.unpack()` again on the `uris` list (reproduced with a fake frontend
+  SUCCESS response). Fixed extraction for native-or-Variant shapes,
+  `current_folder` fallback for directory mode, response code 2 now
+  falls through to the next backend instead of reporting cancel.
+  GUI recovers from stuck pickers (disconnected channel clears state;
+  stale >2 s pending dialog force-resets on reopen).
+- QA batch: insp/new-app collector flags only armed on successful
+  spawn; AI busy checked before consuming input; MCP send failure and
+  HTTP temp cleanup; dirty-tab close confirmation; manual window
+  resize tracked into persisted settings; tree/watcher entry caps
+  (huge folders), 2 MB editor open cap, atomic saves, O(n²) highlight
+  allocation removed, browser dotfile hiding + symlink dirs, no
+  `opencode --version` spawn in tests. AppImage repacked (atomic
+  replace while user's instance ran).
+- Owner-reported: `aegis compile` inside the AppImage failed with
+  "dev OS copy not found at /tmp/.mount_…/devos" (exit 4) — the
+  AppImage never bundled `devos/`, and a mount is read-only anyway.
+  Fix: `aegis` resolves devos via $AEGIS_DEVOS_DIR /
+  $PURPLE_STUDIO_SDK_ROOT / SDK root / ancestors / ~/Projects globs
+  (`find_devos_source`), copies read-only sources to a writable cache
+  (`~/.cache/purple-studio/devos`, owner-write restored on copied
+  files; dry-run never copies), doctor probes it; Studio's Boot uses
+  the same candidate locations for `dev-uefi.img`. AppImage now
+  bundles `devos/` (6.3 MB). Verified end-to-end: read-only bundled
+  devos → cache copy → kernel rebuild → 256 MiB dev-uefi.img;
+  host-checkout bundle-only path unchanged. CLI tests 12, GUI 29.
+- Owner QA round: screen-fill after QEMU close (zoom-to-fit +
+  maximized-size persistence — auto display is now embedded, WM
+  maximized sizes no longer synced into settings); compile is now
+  staged-by-default (`--embed` legacy): staged bundles are not
+  registered/launchable until `zyrix install <id>` (single-id
+  register; boot merge only under DEV_APPS_PREINSTALLED). Dev-os
+  unsigned launches no longer prompt (60 s serial spin made GUI
+  launches look frozen) — allowed + logged, ceilings stay. First-run
+  PIN enrollment skipped in dev-os and KDF rounds 100k→100 (100k
+  HMAC rounds in emulation read as a hang). Permanent draw-only
+  watermark pill bottom-right in compositor + lock screen
+  (dev-os only, no hit-test). Studio embeds the QEMU display in its
+  own Dev OS tab via QMP screendump/`input-send-event` (this QEMU
+  build has no VNC server — verified); egui Key->qcode mapping fixed
+  (Equals/OpenBracket real variants; binding-pattern bug). Live
+  harness vs staged purple-files image: PIN skipped → list
+  [available] → launch rejected → install → launch 0.1 s → watermark
+  pixels present. CLI 14, GUI 31 tests.
+- Owner-reported: Compile on purple-files failed locating the built
+  ELF at `<app>/target/...` (workspace members build into the
+  workspace-root target). `aegis compile` now locates the ELF via
+  `cargo metadata` target_directory + ancestor/env fallbacks
+  (profile-major); `aegis build` prints the real output dir. Verified
+  host bundle-only and full AppImage-flow compile of purple-files.
+  CLI tests 14.
+- Owner-reported: window/display auto-resize (“fills my screen,
+  won’t resize back” + tiny guest image with consoles swallowing the
+  center). No auto-resize anywhere now: size-sync tracking removed,
+  startup size forced once (unmaximize + configured InnerSize, no
+  persisted-maximized restore), guest display native 1:1 in a scroll
+  area (Fit is opt-in), consoles panel capped at 45% screen height,
+  legacy gtk,zoom-to-fit config values migrate to embedded. GUI
+  tests 31 (+1 ignored live QMP test, run green once).
+- Owner follow-up: circled consoles panel still auto-fit (grew to
+  its 45% cap on log volume, squeezing the display). Panel is now
+  exact_height(240), non-resizable — content can never change it.
+  Startup size enforcement retries unmaximize+InnerSize until the
+  WM cooperates (~3 s budget), then never touches the window again.
+- Owner QA: embedded-display keyboard input never reached the guest
+  (egui resp.has_focus() on a click/drag sense widget never engages)
+  — replaced with explicit display_focused tracking (press inside
+  focuses, outside/Esc releases, violet border shows state).
+  Consoles panel: user-drag resizable again (default 240, min 120,
+  max 60% screen) but scroll areas capped at the panel's current
+  inner height so content can't grow it; Output toggle button +
+  persisted show_consoles setting hide/show the panel.
+- Owner QA: embedded input still dead — QMP schema on this QEMU
+  rejects "mouse-move", "rel-mouse" AND "abs-mouse" tags (verified:
+  GenericError per event, silently swallowed before now). Mouse
+  motion goes via HMP `mouse_move` (proven: cursor moves, logo click
+  logs), buttons via HMP `mouse_button` mask (wheel stays QMP `btn`,
+  accepted), QMP errors now surface in the output pane (first 3).
+  Focus-gain slam-to-origin syncs relative cursor. Also: dev builds
+  now bake in exactly one preinstalled app — `terminal` (per-entry
+  registry flags; compiled app staged unless --embed). Live harness:
+  terminal [registered] at boot + launchable, purple.files staged →
+  rejected → install → launched; watermark present.
+- QMP I/O lag pass: split QMP into writer thread (input sent
+  immediately, mouse bursts coalesced, HMP mouse_button mask) +
+  reader thread (id-routed responses, screendump only while display
+  visible at 100 ms, first QMP errors surfaced); UI clones
+  framebuffer pixels only on version change (was: full 3 MB clone
+  every frame). `aegis compile` reuses the writable devos cache
+  copy when a content stamp matches (repeat compiles incremental
+  instead of recopy+full rebuild); compile --run OVMF vars unique
+  per boot. Live QMP test green (first frame <1 s); GUI 33, CLI 16.
+- Dev OS desktop redesign (devos copy only): top-bar Debug/Help pill
+  buttons; Help panel with 7 bundled documentation pages (getting
+  started, zyrix install, shell/serial, shortcuts, building apps,
+  debugger, troubleshooting); inbuilt Debugger panel (live kernel
+  task snapshot, select + Kill/Suspend/Resume with kernel guards,
+  watchpoint filter typing, kernel-event tail). Panel glide upgraded
+  to a 44px EaseOutBack spring (reduced-motion snaps instantly) and
+  anim resets only on panel-kind change (fixes launcher/filter
+  typing jitter). Verified live in QEMU via QMP clicks: Help list,
+  Debugger tasks, filter typing, FS_WRITE event in tail, watermark.
+- Still uncommitted (owner rule).
+- UI redesign around the crystal-P logo (pink→cyan neon on near-black):
+  logo processed to `gui-app/assets/logo.png` (1024px, luminance-keyed
+  alpha) embedded via include_bytes; cinematic splash (fade/scale/
+  breathing halo/gradient progress, 2.4 s, click-or-key skip,
+  PURPLE_STUDIO_NO_SPLASH / screenshot-mode bypass, FORCE_SPLASH for
+  captures); neon theme (selection pink, hyperlink cyan, floating
+  scrollbars, rounder widgets, roomier spacing); logo thumbnail +
+  two-tone wordmark in top bar; status dot pulses while QEMU runs.
+  Layout/workflows unchanged. AppImage icon replaced with logo.
+- Still uncommitted (owner rule).
+

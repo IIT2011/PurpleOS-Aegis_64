@@ -722,39 +722,29 @@ pub fn launch(id: &str) -> Result<u32, &'static str> {
     launch_with_parent(id, 0, None)
 }
 
-/// DEV-OS ONLY: runtime confirmation for unsigned embedded bundles.
-/// Prints to the serial console and waits up to 60 s (100 Hz ticks) for
-/// a 'y'/'Y' keypress; anything else (or timeout) denies launch.
+/// DEV-OS ONLY: unsigned embedded bundles are ALLOWED without a
+/// runtime confirmation prompt. The old serial prompt busy-waited up
+/// to 60 s on a GUI launch (the user sees a frozen first app — the
+/// prompt lives on serial, invisible in the QEMU window). Dev builds
+/// are watermarked and never leave this copy; capability/priority
+/// ceilings still apply in the caller.
 #[cfg(feature = "dev-os")]
 fn dev_confirm_unsigned(id: &str, bundle: &apapplication::Bundle<'_>) -> bool {
     use crate::drivers::serial;
-    serial::println("=================================================");
-    serial::print("DEV-OS: UNSIGNED dev application requests launch: id=");
-    serial::println(id);
-    serial::print("        name=");
+    serial::print("DEV-OS: allowing UNSIGNED dev application launch: id=");
+    serial::print(id);
+    serial::print(" name=");
     serial::println(bundle.name);
-    serial::println("        This build is for development only and not for daily use.");
-    serial::print("Type Y and press Enter within 60 seconds to ALLOW, any other key DENIES: ");
-    let deadline = crate::drivers::pit::get_ticks() + 6000;
-    loop {
-        if serial::has_char() {
-            let c = serial::getchar();
-            serial::println("");
-            return c == b'y' || c == b'Y';
-        }
-        if crate::drivers::pit::get_ticks() >= deadline {
-            serial::println("DEV-OS: confirmation timed out - DENIED");
-            return false;
-        }
-        core::hint::spin_loop();
-    }
+    true
 }
 
-/// DEV-OS ONLY: append embedded dev app ids to the launcher catalog.
+/// DEV-OS ONLY: append preinstalled dev app ids (terminal, plus the
+/// compiled app only under legacy `--embed`) to the launcher catalog.
+/// Staged bundles stay unregistered until `zyrix install`.
 #[cfg(feature = "dev-os")]
 fn merge_dev_launchers() {
     let mut catalog = LAUNCHERS.lock();
-    for id in crate::kernel::dev_apps::ids() {
+    for id in crate::kernel::dev_apps::preinstalled_ids() {
         if catalog.iter().flatten().any(|entry| entry.as_str() == id) {
             continue;
         }
@@ -775,15 +765,35 @@ pub fn dev_list() -> alloc::vec::Vec<(&'static str, bool)> {
         .collect()
 }
 
-/// DEV-OS ONLY (offline zyrix helper): register an embedded app.
+/// DEV-OS ONLY: is this id in the launcher catalog (policy-installed
+/// or zyrix-registered)? Staged embedded bundles are NOT launchable
+/// until this is true.
+#[cfg(feature = "dev-os")]
+pub fn dev_is_registered(id: &str) -> bool {
+    LAUNCHERS.lock().iter().flatten().any(|e| e.as_str() == id)
+}
+
+/// DEV-OS ONLY (offline zyrix helper): register ONE embedded app
+/// (the old code merged *all* embedded apps on any install).
 #[cfg(feature = "dev-os")]
 pub fn dev_register(id: &str) -> bool {
     if crate::kernel::dev_apps::find(id).is_none() {
         return false;
     }
-    merge_dev_launchers();
-    let catalog = LAUNCHERS.lock();
-    catalog.iter().flatten().any(|e| e.as_str() == id)
+    if dev_is_registered(id) {
+        return true;
+    }
+    let mut catalog = LAUNCHERS.lock();
+    let Some(slot) = catalog.iter_mut().find(|entry| entry.is_none()) else {
+        return false;
+    };
+    if id.len() > MAX_ID {
+        return false;
+    }
+    let mut entry = AppId { bytes: [0; MAX_ID], len: id.len() };
+    entry.bytes[..id.len()].copy_from_slice(id.as_bytes());
+    *slot = Some(entry);
+    true
 }
 
 pub fn launch_with_parent(
@@ -797,6 +807,13 @@ pub fn launch_with_parent(
     let dev_embedded: Option<&'static [u8]> = crate::kernel::dev_apps::find(id);
     #[cfg(not(feature = "dev-os"))]
     let dev_embedded: Option<&'static [u8]> = None;
+    // DEV-OS staged mode: an embedded-but-unregistered bundle is NOT
+    // launchable — `zyrix install <id>` (shell, offline) registers it
+    // first. Policy-installed apps are in the catalog already.
+    #[cfg(feature = "dev-os")]
+    if dev_embedded.is_some() && !dev_is_registered(id) {
+        return Err("dev app not installed - run `zyrix install <id>` first");
+    }
     let path = match application_path(id) {
         Ok(path) => path,
         Err(err) => {

@@ -3287,7 +3287,7 @@ impl Shell {
                 if crate::kernel::app_runtime::dev_register(arg) {
                     serial::print("zyrix: offline-installed ");
                     serial::println(arg);
-                    serial::println("zyrix: launch still requires per-app confirmation (unsigned dev build)");
+                    serial::println("zyrix: launch it with `launch <id>` (unsigned dev apps allowed in DEV-OS)");
                 } else {
                     serial::println("zyrix: no such embedded dev app (try: zyrix list)");
                 }

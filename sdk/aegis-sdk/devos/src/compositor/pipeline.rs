@@ -56,7 +56,34 @@ impl CompositorPipeline {
 
         // Pass 4: Render Cursor Overlay on Top
         super::desktop::render_panel(target, panel, cursor, windows);
+        #[cfg(feature = "dev-os")]
+        Self::render_dev_watermark(target);
         cursor.draw(target);
+    }
+
+    /// DEV-OS ONLY: permanent bottom-right watermark. Draw-only — it
+    /// is not a window, has no hit-test entry, and cannot block clicks
+    /// or be removed by any guest-app/setting. Compiled out entirely
+    /// of production kernels (no `dev-os` feature).
+    #[cfg(feature = "dev-os")]
+    pub fn render_dev_watermark(target: &mut Surface) {
+        const TEXT: &str = "PurpleOS-Dev Build - For Dev use only";
+        const MARGIN: usize = 10;
+        let tw = crate::drivers::font::text_width(
+            TEXT,
+            crate::drivers::font::FontWeight::Regular,
+        );
+        let th = crate::drivers::font::DESKTOP_HEIGHT;
+        if target.width <= tw + MARGIN * 2 || target.height <= th + MARGIN * 2 {
+            return;
+        }
+        let x = target.width - tw - MARGIN * 2;
+        let y = target.height - th - MARGIN * 2;
+        target.fill_rect(
+            super::surface::Rect::new(x as i32, y as i32, tw + MARGIN * 2, th + MARGIN * 2),
+            0xC0141024,
+        );
+        target.draw_text(x + MARGIN, y + MARGIN, TEXT, 0xFFCDBCF5, 0, true);
     }
 
     /// Sort and render visible windows in ascending Z-order

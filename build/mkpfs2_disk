@@ -467,6 +467,15 @@ Library = libcompositor.a
         "System/Configuration/desktop.cfg": desktop_cfg,
         "System/Services/Compositor": compositor_service,
         "System/Frameworks/Compositor.framework/compositor.conf": compositor_fw_conf,
+        # ZYRIX runtime state (manifest-excluded below): zero-length
+        # genesis placeholder replaced by the coordinator on first
+        # boot, plus the (empty) online-repository configuration.
+        "System/Zyrix/db000000": b"",
+        "System/Zyrix/repos": b"# ZYRIX online repositories (https only; configuration grants no trust)\n",
+        "System/Zyrix/sources.dtbase": (
+            b"# ZYRIX source repositories (git; https only, grants no trust)\n"
+            b"SysApps|https://github.com/IIT2011/PurpleOS-Aegis64-SysApps.git|10\n"
+        ),
     }
 
     # Seed APDRVB category bundles (canonical format). When bundles
@@ -571,6 +580,9 @@ Library = libcompositor.a
             # User apps are mutable at runtime (install/remove rewrites A/index
             # and slots); listing them would halt the next boot on any change.
             and not (name.startswith("Users/") and "/A/" in name)
+            # ZYRIX state is likewise mutable at runtime (generations,
+            # blobs, repo config) and self-verifying; never manifest-list it.
+            and not name.startswith("System/Zyrix/")
         )
         signature = sign_payload_rsa(b"PurpleOS/COMPONENTS/v1\0" + manifest, signing_key)
         files[manifest_path] = manifest
@@ -685,8 +697,8 @@ if __name__ == "__main__":
     parser.add_argument("--account-profile", help="configure and sign a local account profile")
     parser.add_argument("--kernel", help="stage the kernel ELF at /System/Kernel/kernel.elf")
     parser.add_argument("--kernel-signature", help="stage the metadata produced by build_aegis_efi.py")
-    parser.add_argument("--format", dest="fs_format", choices=["v2", "v3", "v4"], default="v3",
-                        help="PurpleFS format version (default v3; v2 remains mountable)")
+    parser.add_argument("--format", dest="fs_format", choices=["v2", "v3", "v4"], default="v4",
+                        help="PurpleFS format version (default v4; ZYRIX storage targets v4, v2/v3 remain mountable)")
     parser.add_argument("--v4-total-blocks", type=int, default=32768,
                         help="v4 volume size in 4 KiB blocks (max 2^34 = 64 TiB; sparse image)")
     parser.add_argument("--disk-sectors", type=int, default=2097152,

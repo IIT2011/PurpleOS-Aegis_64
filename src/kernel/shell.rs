@@ -224,6 +224,7 @@ mod con {
 }
 
 use self::con as serial;
+use alloc::borrow::ToOwned;
 use crate::drivers::keyboard;
 use crate::drivers::video;
 
@@ -394,7 +395,120 @@ pub(crate) fn gui_prompt(owner: u32, output: &mut [u8; GUI_PROMPT_CAPACITY]) -> 
     used
 }
 
+struct SudoPending {
+    owner: u32,
+    command: alloc::string::String,
+    tick: u64,
+}
+
+static SUDO_PENDING: crate::sync::Spinlock<[Option<SudoPending>; 8]> =
+    crate::sync::Spinlock::new([None, None, None, None, None, None, None, None]);
+
+fn zyrix_gui_readonly(args: &str) -> bool {
+    let mut words = args.split_ascii_whitespace();
+    match words.next().unwrap_or("") {
+        "status" | "list" | "info" | "search" | "policy" | "history" | "verify" | "plan" => true,
+        "source" => matches!(words.next().unwrap_or(""), "" | "list" | "test" | "apps"),
+        "repo" => words.next() == Some("list"),
+        "doctor" => matches!(words.next().unwrap_or(""), "" | "info" | "status"),
+        _ => false,
+    }
+}
+
+fn write_gui_text(output: &mut [u8], text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(output.len());
+    output[..n].copy_from_slice(&bytes[..n]);
+    n
+}
+
+/// ZYRIX in the GUI terminal: browsing verbs run as the calling user;
+/// mutating verbs require `sudo` (desktop-PIN verified elevation).
+/// Returns Some(bytes written) when the line was handled here.
+fn gui_zyrix_command(owner: u32, command: &str, output: &mut [u8]) -> Option<usize> {
+    let trimmed = command.trim();
+    // Pending sudo password: this line is the password attempt.
+    {
+        let mut pending = SUDO_PENDING.lock();
+        if let Some(idx) = pending.iter().position(|p| {
+            matches!(p, Some(entry) if entry.owner == owner)
+        }) {
+            let entry = pending[idx].take().expect("position checked");
+            let expired = crate::drivers::pit::get_ticks()
+                .saturating_sub(entry.tick)
+                > 120 * 100;
+            if expired {
+                return Some(capture_gui_output(output, || {
+                    serial::println("sudo: password prompt expired");
+                }));
+            }
+            if crate::kernel::desktop_lock::verify_pin(trimmed.as_bytes()) {
+                crate::crypto::audit::record(
+                    crate::crypto::audit::AuditKind::PolicyCheck,
+                    owner,
+                    0,
+                    "sudo zyrix",
+                );
+                let args = entry
+                    .command
+                    .strip_prefix("zyrix")
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                drop(pending);
+                let caller = crate::zyrix::kernel::Caller::elevated_from_current();
+                let out = crate::zyrix::kernel::shell_command_as(&args, &caller);
+                return Some(write_gui_text(output, &out));
+            }
+            return Some(capture_gui_output(output, || {
+                serial::println("sudo: incorrect password");
+            }));
+        }
+    }
+    if trimmed == "sudo" || trimmed.starts_with("sudo ") {
+        let rest = trimmed[4..].trim();
+        if rest == "zyrix" || rest.starts_with("zyrix ") {
+            let mut pending = SUDO_PENDING.lock();
+            let slot_pos = pending
+                .iter()
+                .position(|p| p.is_none())
+                .or_else(|| pending.iter().position(|p| matches!(p, Some(e) if e.owner == owner)));
+            return match slot_pos {
+                Some(idx) => {
+                    pending[idx] = Some(SudoPending {
+                        owner,
+                        command: rest.to_owned(),
+                        tick: crate::drivers::pit::get_ticks(),
+                    });
+                    Some(capture_gui_output(output, || {
+                        serial::print("[sudo] password: ");
+                    }))
+                }
+                None => Some(capture_gui_output(output, || {
+                    serial::println("sudo: too many pending prompts");
+                })),
+            };
+        }
+        return None;
+    }
+    if trimmed == "zyrix" || trimmed.starts_with("zyrix ") {
+        let args = trimmed[5..].trim();
+        if zyrix_gui_readonly(args) {
+            let caller = crate::zyrix::kernel::Caller::gui_from_current();
+            let out = crate::zyrix::kernel::shell_command_as(args, &caller);
+            return Some(write_gui_text(output, &out));
+        }
+        let verb = args.split_ascii_whitespace().next().unwrap_or("");
+        let text = alloc::format!("zyrix: '{verb}' requires sudo — run: sudo zyrix {args}\n");
+        return Some(write_gui_text(output, &text));
+    }
+    None
+}
+
 pub(crate) fn gui_command(owner: u32, command: &str, output: &mut [u8]) -> usize {
+    if let Some(length) = gui_zyrix_command(owner, command, output) {
+        return length;
+    }
     let mut session = gui_session(owner);
     session.1.history_push(command);
     run_gui_command(&mut session.1, command, output)
@@ -2163,6 +2277,19 @@ impl Shell {
 
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
+
+        // Command availability comes from /System/CLI/cmd.dtbase (see
+        // AGENTS.md): handlers bind by record target, never by hardcoded
+        // command name. The Ring-3 gui_command path intentionally does
+        // not resolve ring0:zyrix.
+        if let Some(rec) = crate::kernel::cmddb::lookup(cmd) {
+            if rec.target() == "ring0:zyrix" {
+                let rest = line[cmd.len()..].trim_start();
+                let out = crate::zyrix::kernel::shell_command(rest);
+                serial::print(&out);
+                return;
+            }
+        }
 
         match cmd {
             "help" | "?" => {

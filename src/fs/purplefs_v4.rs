@@ -5403,6 +5403,59 @@ impl<'a> PurpleFsV4<'a> {
         self.flush_device()
     }
 
+    /// Live volume generation from the superblock extension. It
+    /// increments on snapshot create and restore and is never rolled
+    /// back by a restore (the frozen descriptors keep their own older
+    /// generation), which makes it a usable snapshot-event witness.
+    pub fn volume_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Count of unused inodes (mode == 0) across the inode table.
+    pub fn free_inode_count(&mut self) -> usize {
+        let mut count = 0usize;
+        let mut block = [0u8; PFS2_BLOCK_SIZE];
+        for b in 0..self.inode_block_count {
+            if self.read_fs_block(self.inode_start + b, &mut block).is_err() {
+                break;
+            }
+            for off in (0..PFS2_BLOCK_SIZE).step_by(128) {
+                let mode = u16::from_le_bytes(block[off..off + 2].try_into().unwrap());
+                if mode == 0 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Free bytes in the single root directory block. Deleted entries
+    /// keep their record length with inode 0; the tail after the last
+    /// record is free as well.
+    pub fn free_dirent_bytes(&mut self) -> usize {
+        let mut block = [0u8; PFS2_BLOCK_SIZE];
+        if self.read_fs_block(self.root_block, &mut block).is_err() {
+            return 0;
+        }
+        let mut free = 0usize;
+        let mut off = 0usize;
+        while off + 8 <= PFS2_BLOCK_SIZE {
+            let ino = u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
+            let rec_len =
+                u16::from_le_bytes(block[off + 4..off + 6].try_into().unwrap()) as usize;
+            if rec_len == 0 || rec_len < 8 || rec_len % 4 != 0 || rec_len > PFS2_BLOCK_SIZE - off
+            {
+                free += PFS2_BLOCK_SIZE - off;
+                break;
+            }
+            if ino == 0 {
+                free += rec_len;
+            }
+            off += rec_len;
+        }
+        free
+    }
+
     fn patch_sb_ext(
         sb: &mut [u8; PFS2_BLOCK_SIZE],
         features: u32,

@@ -70,12 +70,55 @@ reported as system messages, never fabricated answers.
 
 ## Linux AppImage
 
-`dist/PurpleStudio-aarch64.AppImage` (built with appimagetool):
-contains `purple-studio` + `aegis` + `sdkcmds.dtbase` + templates/docs.
-Needs standard glibc + X11/Wayland runtime libraries on the host for
-window mode (screenshot mode works headless). Verified here via
-`--appimage-extract-and-run` + `PURPLE_STUDIO_SCREENSHOT` (no FUSE).
+`dist/PurpleStudio-aarch64.AppImage` and `dist/PurpleStudio-x86_64.AppImage`
+(built with appimagetool): contain `purple-studio` + `aegis` +
+`sdkcmds.dtbase` + templates/docs + `libraries/` + `build/common`
+(the SDK-root markers the bundled `aegis` needs to resolve its root
+inside the mount). Needs standard glibc + X11/Wayland runtime libraries
+on the host for window mode (screenshot mode works headless). Verified
+here via `--appimage-extract-and-run` + `PURPLE_STUDIO_SCREENSHOT`
+(no FUSE).
 
-Rebuild AppDir with appimagetool (aarch64) from the layout in
-`dist/` sources: binaries in `usr/bin`, `sdkcmds.dtbase` at AppDir root
-(`AEGIS_SDK_ROOT` is set by AppRun), desktop file + icon included.
+Rebuild with appimagetool for your arch (`ARCH=x86_64` for the runtime):
+binaries in `usr/bin`, `sdkcmds.dtbase` at AppDir root (`AEGIS_SDK_ROOT`
+is set by AppRun), desktop file + icon included. Note the mount is
+read-only: Dev OS *compile* (which writes into `<sdk>/devos/`) needs a
+real writable SDK checkout; browsing/check/build/package work from the
+AppImage. Override the cargo pin in `sdk/aegis-sdk/.cargo/config.toml`
+(which defaults to aarch64) with an explicit `--target`:
+
+```sh
+cargo build --release --target x86_64-unknown-linux-gnu \
+  --manifest-path sdk/aegis-sdk/gui-app/Cargo.toml
+cargo build --release --target x86_64-unknown-linux-gnu \
+  --manifest-path sdk/aegis-sdk/tools/aegis/Cargo.toml
+```
+
+## Native dialogs, settings, dynamic defaults
+
+- **Folder/file pickers** (`Browse…` buttons, `Ctrl+O`): XDG portal
+  FileChooser first — the KDE dialog on Plasma/Wayland — driven by a
+  small embedded Python/Gio helper that holds the D-Bus connection for
+  the request's lifetime (`src/dialog.rs`); then `kdialog`, `zenity`/
+  `qarma`; finally a built-in egui browser listing the real files.
+  `$PURPLE_STUDIO_DIALOG` overrides with a custom program (initial path
+  as arg, chosen path on stdout). CLI probe: `purple-studio
+  --pick-folder [dir]` / `--pick-file [path]` (exit 0/1/2).
+- **⚙ Window settings** (`Ctrl+,`): window size (typed/drag/presets),
+  fullscreen, maximized, UI zoom, QEMU display/memory with
+  auto-detection (installed QEMU backends via `-display help`, RAM via
+  `/proc/meminfo`), log caps. Persisted to
+  `$XDG_CONFIG_HOME/purple-studio/config.txt` (`$PURPLE_STUDIO_CONFIG`
+  overrides) and restored on launch; `PURPLE_STUDIO_WIDTH`/`_HEIGHT`
+  override for one run.
+- **Embedded Dev OS display:** Boot Dev OS renders the guest inside
+  Studio's *Dev OS display* tab via QMP screendump polling +
+  `input-send-event` keyboard/mouse forwarding (this QEMU build has
+  no VNC server). Serial stays live in parallel for
+  `zyrix list → zyrix install <id> → launch <id>`. Typing a backend
+  like `gtk` in the display field restores a detached QEMU window.
+  The AppImage bundles `devos/`; read-only copies are cached to
+  `~/.cache/purple-studio/devos` on first compile.
+- **No hardcoded machine facts:** SDK/apps locations, the `aegis`
+  binary (debug+release, triple layouts), OVMF firmware, QEMU display
+  backends and RAM are all discovered at runtime.

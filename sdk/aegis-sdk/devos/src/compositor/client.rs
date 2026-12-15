@@ -304,6 +304,39 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
         compositor.mark_scene_dirty();
         return true;
     }
+    if let Panel::Debugger(mut dbg) = compositor.panel {
+        match byte {
+            27 => compositor.panel = Panel::Closed,
+            b'\r' | b'\n' => dbg.clear_filter(),
+            8 | 127 => dbg.backspace(),
+            32..=126 => dbg.push_byte(byte),
+            _ => {}
+        }
+        if matches!(compositor.panel, Panel::Debugger(_)) {
+            compositor.panel = Panel::Debugger(dbg);
+        }
+        compositor.mark_scene_dirty();
+        return true;
+    }
+    if let Panel::Help(mut help) = compositor.panel {
+        match byte {
+            27 => {
+                if help.page.is_some() {
+                    help.page = None;
+                    compositor.panel = Panel::Help(help);
+                } else {
+                    compositor.panel = Panel::Closed;
+                }
+            }
+            8 | 127 => {
+                help.page = None;
+                compositor.panel = Panel::Help(help);
+            }
+            _ => {}
+        }
+        compositor.mark_scene_dirty();
+        return true;
+    }
     if byte == 27
         && matches!(
             compositor.panel,

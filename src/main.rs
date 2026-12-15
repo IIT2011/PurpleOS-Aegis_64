@@ -26,6 +26,7 @@ pub mod mm;
 pub mod net;
 pub mod security;
 pub mod sync;
+pub mod zyrix;
 
 extern "C" {
     static _kernel_start: u8;
@@ -152,6 +153,8 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::preferences::init();
     kernel::cpu_power::apply(kernel::preferences::power_profile());
     kernel::app_runtime::init();
+    #[cfg(feature = "zyrix-kernel")]
+    zyrix::kernel::init();
     drivers::serial::println("Boot milestone: system trust checks complete");
 
     // 14. Peripheral Discovery Daemon

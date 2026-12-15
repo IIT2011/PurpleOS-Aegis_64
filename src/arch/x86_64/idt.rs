@@ -1,3 +1,17 @@
+/*
+ * IDT stuff — basically how the CPU figures out where to go when an interrupt
+ * or exception hits.
+ *
+ * Each entry points to a handler and tells the CPU how to get there, which
+ * code segment to use, and what kind of gate it is. There's also the IST field
+ * for cases where an interrupt needs a specific stack.
+ *
+ * This struct is the raw hardware layout, so the field order and sizes matter
+ * a lot. It's packed to match what the CPU expects, not just for convenience.
+ *
+ * The rest of this file handles setting up the table and wiring interrupt
+ * vectors to their handlers.
+ */
 use core::arch::asm;
 use core::mem::size_of;
 

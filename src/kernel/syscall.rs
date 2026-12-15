@@ -506,7 +506,7 @@ fn syscall_dispatch_inner(
 ) -> i64 {
     if let Some((id, native)) = crate::kernel::task::current_native() {
         if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION
-            && sys_no <= crate::kernel::app_runtime::SYS_HTTPS_ROOTS
+            && sys_no <= crate::kernel::app_runtime::SYS_ZYRIX_DISPATCH
         {
             crate::kernel::task::record_current_syscall();
             return crate::kernel::app_runtime::dispatch(id, native, sys_no, a1, a2, a3);

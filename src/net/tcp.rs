@@ -95,9 +95,12 @@ impl TcpHeader {
         out[hlen..hlen + payload.len()].copy_from_slice(payload);
         let seg_len = hlen + payload.len();
         out[16..18].copy_from_slice(&[0, 0]);
-        if let Some(csum) =
-            super::ipv4::transport_checksum(source, destination, super::ipv4::IP_PROTO_TCP, &out[..seg_len])
-        {
+        if let Some(csum) = super::ipv4::transport_checksum(
+            source,
+            destination,
+            super::ipv4::IP_PROTO_TCP,
+            &out[..seg_len],
+        ) {
             out[16..18].copy_from_slice(&csum.to_be_bytes());
         }
         seg_len
@@ -123,9 +126,13 @@ pub struct TcpStats {
 }
 
 struct ActiveTcpSession {
+    id: u64,
     local_port: u16,
     remote_ip: [u8; 4],
     remote_port: u16,
+    src_ip: [u8; 4],
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
     snd_nxt: u32,
     rcv_nxt: u32,
     state: TcpState,
@@ -135,14 +142,66 @@ struct ActiveTcpSession {
     rx_len: usize,
 }
 
-static TCP_SESSION: crate::sync::Spinlock<Option<ActiveTcpSession>> =
-    crate::sync::Spinlock::new(None);
+pub const MAX_TCP_SESSIONS: usize = 4;
+static TCP_SESSIONS: crate::sync::Spinlock<[Option<ActiveTcpSession>; MAX_TCP_SESSIONS]> =
+    crate::sync::Spinlock::new([None, None, None, None]);
+static TCP_SESSION_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    TCP_SESSION_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Opaque handle to a stream session (slot index + generation id so a
+/// reused slot can never alias a stale handle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpStream {
+    slot: usize,
+    id: u64,
+}
+
+fn alloc_session(
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    src_ip: [u8; 4],
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    isn: u32,
+) -> Result<(usize, u64), &'static str> {
+    let mut guard = TCP_SESSIONS.lock();
+    let Some(slot) = guard.iter().position(|s| s.is_none()) else {
+        return Err("Too many concurrent TCP sessions");
+    };
+    let id = next_session_id();
+    guard[slot] = Some(ActiveTcpSession {
+        id,
+        local_port,
+        remote_ip,
+        remote_port,
+        src_ip,
+        src_mac,
+        dst_mac,
+        snd_nxt: isn.wrapping_add(1),
+        rcv_nxt: 0,
+        state: TcpState::SynSent,
+        rst_received: false,
+        fin_received: false,
+        rx_buf: [0; 4096],
+        rx_len: 0,
+    });
+    Ok((slot, id))
+}
+
+fn session_matches(guard: &[Option<ActiveTcpSession>; MAX_TCP_SESSIONS], h: TcpStream) -> bool {
+    matches!(guard.get(h.slot), Some(Some(s)) if s.id == h.id)
+}
 static TCP_TOTAL_TX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TCP_TOTAL_RX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn get_stats() -> TcpStats {
-    let sess = TCP_SESSION.lock();
-    let (active_port, remote_ip, remote_port, state) = match sess.as_ref() {
+    let guard = TCP_SESSIONS.lock();
+    let first = guard.iter().flatten().next();
+    let (active_port, remote_ip, remote_port, state) = match first {
         Some(s) => (
             s.local_port,
             s.remote_ip,
@@ -197,12 +256,7 @@ fn send_tcp_segment(
         checksum: 0,
         urgent_ptr: 0,
     }
-    .write_ipv4(
-        payload,
-        src_ip,
-        dst_ip,
-        &mut frame[eth_len + ip_hdr_len..],
-    );
+    .write_ipv4(payload, src_ip, dst_ip, &mut frame[eth_len + ip_hdr_len..]);
     if tcp_len == 0 {
         return Err("TCP segment serialization failed");
     }
@@ -229,13 +283,19 @@ pub(super) fn receive(src_ip: [u8; 4], dst_ip: [u8; 4], segment: &[u8]) {
     let Some((hdr, payload)) = TcpHeader::parse_ipv4(segment, src_ip, dst_ip) else {
         return;
     };
-    let mut guard = TCP_SESSION.lock();
-    let Some(sess) = guard.as_mut() else {
+    let mut guard = TCP_SESSIONS.lock();
+    let idx = guard.iter().position(|s| {
+        matches!(s, Some(sess)
+            if sess.remote_ip == src_ip
+                && sess.remote_port == hdr.src_port
+                && sess.local_port == hdr.dst_port)
+    });
+    let Some(idx) = idx else {
         return;
     };
-    if src_ip != sess.remote_ip || hdr.src_port != sess.remote_port || hdr.dst_port != sess.local_port {
+    let Some(sess) = guard[idx].as_mut() else {
         return;
-    }
+    };
 
     let flags = hdr.data_offset_flags;
     if (flags & TCP_FLAG_RST) != 0 {
@@ -299,32 +359,32 @@ pub fn tcp_exchange(
     let local_port = 49152 + (u16::from_be_bytes([rand_bytes[0], rand_bytes[1]]) & 0x3FFF);
     let isn = u32::from_be_bytes([rand_bytes[2], rand_bytes[3], rand_bytes[4], rand_bytes[5]]);
 
-    {
-        let mut guard = TCP_SESSION.lock();
-        if guard.is_some() {
-            return Err("Another TCP transfer is currently active");
-        }
-        *guard = Some(ActiveTcpSession {
-            local_port,
-            remote_ip: target_ip,
-            remote_port: target_port,
-            snd_nxt: isn.wrapping_add(1),
-            rcv_nxt: 0,
-            state: TcpState::SynSent,
-            rst_received: false,
-            fin_received: false,
-            rx_buf: [0; 4096],
-            rx_len: 0,
-        });
-    }
+    let (slot, session_id) = alloc_session(
+        local_port,
+        target_ip,
+        target_port,
+        config.ip,
+        my_mac,
+        dst_mac,
+        isn,
+    )?;
 
-    struct TcpCleanup;
+    struct TcpCleanup {
+        slot: usize,
+        id: u64,
+    }
     impl Drop for TcpCleanup {
         fn drop(&mut self) {
-            *TCP_SESSION.lock() = None;
+            let mut guard = TCP_SESSIONS.lock();
+            if matches!(guard.get(self.slot), Some(Some(s)) if s.id == self.id) {
+                guard[self.slot] = None;
+            }
         }
     }
-    let _cleanup = TcpCleanup;
+    let _cleanup = TcpCleanup {
+        slot,
+        id: session_id,
+    };
 
     // 1. Send SYN
     send_tcp_segment(
@@ -345,8 +405,8 @@ pub fn tcp_exchange(
     let rcv_nxt = loop {
         super::poll();
         {
-            let guard = TCP_SESSION.lock();
-            if let Some(s) = guard.as_ref() {
+            let guard = TCP_SESSIONS.lock();
+            if let Some(s) = guard[slot].as_ref() {
                 if s.rst_received {
                     return Err("TCP connection refused (RST)");
                 }
@@ -397,7 +457,7 @@ pub fn tcp_exchange(
         sent += send_len;
         seq_now = seq_now.wrapping_add(send_len as u32);
         TCP_TOTAL_TX.fetch_add(send_len as u64, core::sync::atomic::Ordering::Relaxed);
-        if let Some(s) = TCP_SESSION.lock().as_mut() {
+        if let Some(s) = TCP_SESSIONS.lock()[slot].as_mut() {
             s.snd_nxt = seq_now;
         }
     }
@@ -408,8 +468,8 @@ pub fn tcp_exchange(
     loop {
         super::poll();
         let (done, cur_rcv, rx_len) = {
-            let guard = TCP_SESSION.lock();
-            if let Some(s) = guard.as_ref() {
+            let guard = TCP_SESSIONS.lock();
+            if let Some(s) = guard[slot].as_ref() {
                 (
                     s.fin_received || s.rst_received || s.rx_len >= s.rx_buf.len(),
                     s.rcv_nxt,
@@ -461,8 +521,8 @@ pub fn tcp_exchange(
     );
 
     let copied = {
-        let guard = TCP_SESSION.lock();
-        if let Some(s) = guard.as_ref() {
+        let guard = TCP_SESSIONS.lock();
+        if let Some(s) = guard[slot].as_ref() {
             let n = s.rx_len.min(rx_out.len());
             rx_out[..n].copy_from_slice(&s.rx_buf[..n]);
             n
@@ -471,4 +531,266 @@ pub fn tcp_exchange(
         }
     };
     Ok(copied)
+}
+
+// ---- Stream API (used by the TLS client; up to MAX_TCP_SESSIONS
+// concurrent sessions). `stream_recv` returns Ok(0) on timeout with
+// no data; use `stream_is_eof` to distinguish orderly peer FIN.
+
+pub fn stream_connect(
+    target_ip: [u8; 4],
+    target_port: u16,
+    timeout_ms: u64,
+) -> Result<TcpStream, &'static str> {
+    let config = *super::NET_CONFIG.lock();
+    if config.ip == [0; 4] {
+        return Err("Configure IPv4 before opening TCP connections");
+    }
+    let my_mac = super::get_my_mac().ok_or("No active Ethernet NIC online")?;
+    let next_hop = super::resolve_next_hop(&config, target_ip)?;
+    let dst_mac = super::resolve_mac_blocking(next_hop, 1500)?;
+    // Retry with a fresh ephemeral port on timeout/RST: a just-closed
+    // session's port can still be in TIME_WAIT at the peer/NAT, which
+    // silently drops the new SYN.
+    let mut last_err: &'static str = "TCP handshake timed out";
+    for _attempt in 0..3 {
+        let mut rand_bytes = [0u8; 6];
+        crate::crypto::fill_random(&mut rand_bytes);
+        let mut local_port = 49152 + (u16::from_be_bytes([rand_bytes[0], rand_bytes[1]]) & 0x3FFF);
+        for _ in 0..16 {
+            let taken = TCP_SESSIONS
+                .lock()
+                .iter()
+                .any(|s| matches!(s, Some(sess) if sess.local_port == local_port));
+            if !taken {
+                break;
+            }
+            crate::crypto::fill_random(&mut rand_bytes);
+            local_port = 49152 + (u16::from_be_bytes([rand_bytes[0], rand_bytes[1]]) & 0x3FFF);
+        }
+        let isn = u32::from_be_bytes([rand_bytes[2], rand_bytes[3], rand_bytes[4], rand_bytes[5]]);
+        let (slot, id) = alloc_session(
+            local_port,
+            target_ip,
+            target_port,
+            config.ip,
+            my_mac,
+            dst_mac,
+            isn,
+        )?;
+        let handle = TcpStream { slot, id };
+        let cleanup = |h: TcpStream| {
+            let mut guard = TCP_SESSIONS.lock();
+            if matches!(guard.get(h.slot), Some(Some(s)) if s.id == h.id) {
+                guard[h.slot] = None;
+            }
+        };
+        if let Err(e) = send_tcp_segment(
+            config.ip,
+            target_ip,
+            dst_mac,
+            my_mac,
+            local_port,
+            target_port,
+            isn,
+            0,
+            TCP_FLAG_SYN,
+            &[],
+        ) {
+            cleanup(handle);
+            last_err = e;
+            continue;
+        }
+        let t0 = crate::drivers::pit::get_ticks();
+        let mut rcv_nxt = 0u32;
+        let mut refused = false;
+        loop {
+            super::poll();
+            {
+                let guard = TCP_SESSIONS.lock();
+                if let Some(s) = guard[slot].as_ref() {
+                    if s.id != id || s.rst_received {
+                        refused = true;
+                        break;
+                    }
+                    if s.state == TcpState::Established {
+                        rcv_nxt = s.rcv_nxt;
+                        break;
+                    }
+                } else {
+                    refused = true;
+                    break;
+                }
+            }
+            if crate::drivers::pit::ticks_to_millis(
+                crate::drivers::pit::get_ticks().saturating_sub(t0),
+            ) >= timeout_ms
+            {
+                break;
+            }
+            crate::drivers::pit::delay_ms(2);
+        }
+        if rcv_nxt == 0 {
+            cleanup(handle);
+            last_err = if refused {
+                "TCP connection refused (RST)"
+            } else {
+                "TCP handshake timed out"
+            };
+            continue;
+        }
+        let _ = send_tcp_segment(
+            config.ip,
+            target_ip,
+            dst_mac,
+            my_mac,
+            local_port,
+            target_port,
+            isn.wrapping_add(1),
+            rcv_nxt,
+            TCP_FLAG_ACK,
+            &[],
+        );
+        return Ok(handle);
+    }
+    Err(last_err)
+}
+
+fn stream_tuple(
+    h: TcpStream,
+) -> Result<([u8; 4], [u8; 6], [u8; 6], u16, [u8; 4], u16, u32, u32), &'static str> {
+    let guard = TCP_SESSIONS.lock();
+    let s = guard
+        .get(h.slot)
+        .and_then(|o| o.as_ref())
+        .filter(|s| s.id == h.id)
+        .ok_or("TCP stream closed")?;
+    Ok((
+        s.src_ip,
+        s.src_mac,
+        s.dst_mac,
+        s.local_port,
+        s.remote_ip,
+        s.remote_port,
+        s.snd_nxt,
+        s.rcv_nxt,
+    ))
+}
+
+pub fn stream_send(h: TcpStream, data: &[u8]) -> Result<usize, &'static str> {
+    let (src_ip, src_mac, dst_mac, local_port, remote_ip, remote_port, _, _) = stream_tuple(h)?;
+    let mut seq_now = stream_tuple(h)?.6;
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let send_len = (data.len() - sent).min(1400);
+        let rcv = stream_tuple(h)?.7;
+        send_tcp_segment(
+            src_ip,
+            remote_ip,
+            dst_mac,
+            src_mac,
+            local_port,
+            remote_port,
+            seq_now,
+            rcv,
+            TCP_FLAG_PSH | TCP_FLAG_ACK,
+            &data[sent..sent + send_len],
+        )?;
+        sent += send_len;
+        seq_now = seq_now.wrapping_add(send_len as u32);
+        TCP_TOTAL_TX.fetch_add(send_len as u64, core::sync::atomic::Ordering::Relaxed);
+        let mut guard = TCP_SESSIONS.lock();
+        if session_matches(&guard, h) {
+            if let Some(s) = guard[h.slot].as_mut() {
+                s.snd_nxt = seq_now;
+            }
+        } else {
+            return Err("TCP stream closed");
+        }
+    }
+    Ok(sent)
+}
+
+pub fn stream_recv(h: TcpStream, out: &mut [u8], timeout_ms: u64) -> Result<usize, &'static str> {
+    let t0 = crate::drivers::pit::get_ticks();
+    let mut last_acked: Option<u32> = None;
+    loop {
+        super::poll();
+        let (n, cur_rcv, fin) = {
+            let mut guard = TCP_SESSIONS.lock();
+            let Some(s) = guard.get_mut(h.slot).and_then(|o| o.as_mut()) else {
+                return Err("TCP stream closed");
+            };
+            if s.id != h.id {
+                return Err("TCP stream closed");
+            }
+            if s.rst_received {
+                return Err("TCP connection reset");
+            }
+            let n = s.rx_len.min(out.len());
+            if n > 0 {
+                out[..n].copy_from_slice(&s.rx_buf[..n]);
+                let remain = s.rx_len - n;
+                s.rx_buf.copy_within(n..n + remain, 0);
+                s.rx_len = remain;
+            }
+            (n, s.rcv_nxt, s.fin_received)
+        };
+        if last_acked != Some(cur_rcv) {
+            last_acked = Some(cur_rcv);
+            if let Ok((src_ip, src_mac, dst_mac, local_port, remote_ip, remote_port, snd, _)) =
+                stream_tuple(h)
+            {
+                let _ = send_tcp_segment(
+                    src_ip,
+                    remote_ip,
+                    dst_mac,
+                    src_mac,
+                    local_port,
+                    remote_port,
+                    snd,
+                    cur_rcv,
+                    TCP_FLAG_ACK,
+                    &[],
+                );
+            }
+        }
+        if n > 0 || fin {
+            return Ok(n);
+        }
+        if crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks().saturating_sub(t0))
+            >= timeout_ms
+        {
+            return Ok(0);
+        }
+        crate::drivers::pit::delay_ms(2);
+    }
+}
+
+pub fn stream_is_eof(h: TcpStream) -> bool {
+    let guard = TCP_SESSIONS.lock();
+    matches!(guard.get(h.slot), Some(Some(s)) if s.id == h.id && s.fin_received && s.rx_len == 0)
+}
+
+pub fn stream_close(h: TcpStream) {
+    if let Ok((src_ip, src_mac, dst_mac, local_port, remote_ip, remote_port, snd, rcv)) =
+        stream_tuple(h)
+    {
+        let _ = send_tcp_segment(
+            src_ip,
+            remote_ip,
+            dst_mac,
+            src_mac,
+            local_port,
+            remote_port,
+            snd,
+            rcv,
+            TCP_FLAG_FIN | TCP_FLAG_ACK,
+            &[],
+        );
+    }
+    let mut guard = TCP_SESSIONS.lock();
+    if matches!(guard.get(h.slot), Some(Some(s)) if s.id == h.id) {
+        guard[h.slot] = None;
+    }
 }
