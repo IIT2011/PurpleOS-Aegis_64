@@ -1,0 +1,273 @@
+# Purple OS / Aegis64 — Complete System Overview
+
+This is the entry document for Purple OS: what it is, how it boots, how
+the kernel is organized, how applications and drivers load, how trust
+works, and how to build and test it. For dated change history see
+`STATUS.md`; for the authoritative filesystem format see
+`docs/PURPLEFS_V3_CONTRACT.md`; for the driver ABI see
+`docs/DRIVER_ABI.md`.
+
+---
+
+## 1. What Purple OS is
+
+Purple OS is an independent, native-first 64-bit operating system
+written from scratch in **pure bare-metal Rust** (`#![no_std]`,
+`#![no_main]`, target `x86_64-unknown-none`). There is no C runtime, no
+dynamic linker, and no borrowed kernel: scheduler, memory manager,
+filesystems, network stack, window server, shell, crypto, and drivers
+are all in-tree Rust (`src/`, ~93k lines) plus a small UEFI bootloader
+(`boot/`, ~800 lines).
+
+| Name | Meaning |
+|---|---|
+| **Aegis64** | The kernel |
+| **AegisSched_64** | The multi-core preemptive scheduler |
+| **PurpleFS** | The native filesystem (unified v2/v3/v4 driver, current format v4) |
+| **AegisDetect** | Cryptographic boot/app verification authority |
+| **APDRV v3** | Dynamically loadable driver modules (`.apdrv` / `.apdrvb`) |
+| **APEXEC** | Application executable container inside `.apapplication` bundles |
+| **ZYRIX** | Native software lifecycle / package manager |
+
+This repository holds the OS, its interfaces (GUI ABI, driver ABI,
+SDK), and packaged artifacts. Application *sources* (Files, Terminal,
+Settings, Monitor, VLC, Firefox/Gecko port) live in the sibling
+**Aegis_Purple-Applications** repository — see
+`docs/APP_REPOSITORY_SEPARATION.md`. Nothing in this repo needs an
+application source tree to build the kernel.
+
+## 2. Boot chain
+
+```
+UEFI firmware
+  └─ ESP (FAT partition): AegisX64.efi            (boot/uefi, PE/COFF)
+       ├─ reads /System/Kernel/kernel.elf + kernel.sig from PurpleFS
+       ├─ verifies RSA-2048 signature with the embedded Creator modulus
+       └─ jumps to kernel entry (_start → _start_rust, src/main.rs)
+            ├─ CPUID/feature discovery, PMM from UEFI memory map
+            ├─ GDT/IDT, PIC, PIT timer, SMP AP startup (up to 8 CPUs)
+            ├─ PCI enumeration + PurpleDetect hardware inventory
+            ├─ mount PurpleFS system volume; AegisDetect boot policy
+            │    (component manifest if present, cmd.dtbase signature)
+            ├─ APDRV boot drivers load from /System/Drivers/*.apdrv
+            ├─ network init (no NIC identity until a driver binds)
+            ├─ framebuffer + compositor bring-up, desktop first frame
+            └─ AegisShell 2.5 prompt on serial + desktop session
+```
+
+Security note: the kernel refuses to run unless loaded from
+`/System/Kernel` by the stub (`AegisX64 native UEFI disk loader
+detected` in the boot log). With the `signed-components` feature it
+additionally requires a Secure Boot handoff flag; development images
+(`--development`) permit Secure Boot to be off.
+
+## 3. Kernel architecture (`src/`)
+
+| Area | Files | Role |
+|---|---|---|
+| Entry/init | `main.rs`, `boot.s` | boot sequencer, milestone logging |
+| Scheduler/tasks | `kernel/task.rs`, `kernel/smp.rs`, `arch/` | preemptive SMP scheduler (global spinlock, per-CPU current slots, 4 priority tiers), fork/execve, native app tasks |
+| Syscalls | `kernel/syscall.rs`, `kernel/posix.rs`, `kernel/purple_abi.rs` | Linux x86-64 syscall surface (203 defined / 202 dispatched / 201 functional) + Purple native ABI (`0x1100+`) + ZYRIX dispatch (`0x111f`) |
+| Memory | `mm/pmm.rs`, `mm/vmm.rs` | physical bitmap allocator (4 GiB window), 4-level paging, per-process PML4, MMIO identity maps, W^X enforced for modules |
+| Filesystem | `fs/purplefs_v4.rs`, `fs/vfs.rs`, `fs/{ext2,fat,iso9660,ramfs,gpt}.rs` | PurpleFS v2/v3/v4 driver (see §4), unified VFS over `/System`, `/Users`, `/dev`, `/proc`, `/tmp`, block devices |
+| Drivers | `drivers/` | PCI enumeration, serial, PS/2 keyboard/mouse, xHCI + USB HID keyboard, AHCI/ATA/NVMe storage, e1000/RTL8139 NICs (e1000 now external, see §6), Intel GPU bring-up, battery/EC, audio (AC97 fallback) |
+| Module loader | `kernel/apdrv.rs`, `kernel/ksym.rs` | APDRV v3 loader (see §6), kernel symbol import table |
+| Network | `net/` | Ethernet II, ARP, IPv4, ICMP, UDP, TCP (streams API), TLS client primitives + SHA-512, HTTPS roots verification |
+| GUI | `compositor/` | software window server: windows, dock, panels, lock screen (first-run PIN enrollment), virtual text console menus; GUI client ABI in `compositor/client.rs` + `sdk/gui/` |
+| Shell | `kernel/shell.rs` | AegisShell 2.5 (MS-DOS + POSIX hybrid). **Every user-facing command comes from `/System/CLI/cmd.dtbase`** (generated from `scripts/generate_cmd_dtbase.py`, Creator-signed) — see `AGENTS.md`: never hardcode command lists |
+| Security | `security/aegis_detect.rs`, `crypto/` | RSA-2048/SHA-256 verification, boot policy, APDRV signature checks, app bundle verification, repository-index verification for ZYRIX |
+| ZYRIX | `zyrix/` | package-manager core (see §8) |
+| Apps runtime | `kernel/app_runtime.rs`, `apexec.rs`, `apapplication.rs` | bundle parsing/verification, launcher catalog, APEXEC image loader (ABI v1 startup record, ABI v2 Linux initial stack), user-app install into `/Users/<acct>/A/` |
+
+Locking rule of thumb discovered the hard way: scheduler/compositor
+locks are spinlocks with interrupts disabled on acquire. Code that
+terminates a task must let it unwind through its own syscall return
+(deferred kill, §6) — terminating a task mid-syscall strands its locks.
+
+## 4. PurpleFS (format locked)
+
+Authoritative contract: `docs/PURPLEFS_V3_CONTRACT.md`; handoff:
+`AI_RESUME_PURPLEFS_V4.md`. One unified driver (`src/fs/purplefs_v4.rs`)
+reads/writes **v2, v3, and v4** volumes:
+
+- **v2** — flat geometry, journaled block writes (one logical block per
+  transaction, copy-on-write staging), inode CRCs, read-only integrity
+  checker. Builder default historically.
+- **v3** — in-place upgrade from v2; adds extension superblock with
+  feature bits (snapshots, compression), generation counter, alternate
+  metadata selector, snapshot table. LZSS whole-file compression via
+  transactional publish; audit snapshot capture/restore is
+  non-consuming.
+- **v4** — u64 geometry (64 TiB volume / 8 TiB file), segmented bitmap
+  directory, 4-level tree file mapping (legacy-mapped files readable,
+  writes require per-file copy migration — no in-place converter),
+  63-entry journal, sparse-aware copy, interval-based bounded-memory
+  validation. Snapshot pointer-page **and** legacy-table COW.
+
+Integrity evidence is RAM-disk fault injection + QEMU flush semantics
+(`run_journal_fault_tests`, cases #1–#40) — **not** hardware
+power-loss proof. Do not change the format without explicit
+authorization.
+
+## 5. Applications
+
+Applications ship as **`.apapplication` bundles**: a signed container
+(APPLICATION_SPECIFICATION) holding an APEXEC ELF image plus metadata
+(identity, capabilities, size, resources). Boot catalog:
+
+- System apps live in `/System/Applications/`; the kernel builds the
+  launcher catalog **only** from Creator-signed `trust.policy`
+  (APTRUST1) entries whose bundle file exists. A bundle without a
+  policy entry is invisible (this bit Terminal until its entry was
+  added — see `STATUS.md` Dec 15).
+- User apps live in `/Users/<account>/A/<slot>.apapplication` with an
+  `A/index` (`USERAPPS1` format); installable at runtime from the
+  home folder, still verified against the system policy (sole
+  exception: the unsigned preinstalled VLC user copy).
+- Capabilities are enforced at verify time (GUI/CONSOLE/SHELL bits,
+  priority ceiling); AegisDetect is the only decision point.
+- The packer (`scripts/package_gui_app.py`) enforces the loader
+  contract: high-base (≥ 2^39) ET_EXEC images, ≤16 PT_LOADs, stack
+  ≤ 1 MiB, optional `--linux-abi` (PT_TLS + phdr preservation →
+  kernel builds argc/argv/envp/auxv with `AT_PHDR`).
+
+Current system set: Terminal, Purple Files, Purple Settings,
+Purple Monitor (sources in the applications repo). Firefox/Gecko is
+canonical there too, frozen at the FreeType wall — not in this image.
+
+## 6. Drivers: compiled-in core + dynamic APDRV modules
+
+Two tiers coexist deliberately:
+
+1. **Compiled-in** (`src/drivers/`): serial console, PCI enumeration,
+   PS/2 keyboard/mouse, xHCI, AHCI/ATA/NVMe storage, RTL8139 NIC,
+   framebuffer/GPU fallback, battery/EC. These are boot-critical or
+   chicken-and-egg (APDRV logs go to serial, etc.).
+2. **Dynamic APDRV modules** (`/System/Drivers/*.apdrv`, plus
+   `.apdrvb` category bundles staged instead when present): signed
+   machine-code modules loaded at boot by `apdrv::init()`, matched by
+   category/PCI identity, relocated (ABS64/32/PC32/PLT32), mapped
+   W^X into kernel space, called via `init/probe/ioctl/fini` entries.
+   Imports resolve by name from the ksym table (17 symbols).
+
+**ABI v2** (header `reserved` = major | capabilities<<16) adds
+capability negotiation and named exports. The Intel e1000 NIC is the
+first genuine migration: `drivers-modules/e1000/` is an independent
+Rust crate packaged by `scripts/build_driver_apdrv.py`, loaded from
+disk, probe-bound to 8086:100E/100F/10D3, and preferred by the
+network stack via `apdrv::net_ops()`; no e1000 code remains in the
+kernel. The other boot packages (cpu/ram/filesystems/storage/input/
+gpu/network/audio/usb) are still **fixture modules** from
+`scripts/build_apdrv.py` — real work for those classes remains
+compiled-in. Full spec, workflow, and the known probe-binding issue
+(first-match-wins lets a fixture claim the NIC first): `docs/DRIVER_ABI.md`.
+
+Missing, corrupt, unsigned, or ABI-incompatible modules fail closed
+at load (logged + counted) and boot continues on compiled-in
+fallbacks. Runtime unload exists but is **not yet safe** (no IRQ/DMA
+quiescing) — boot-time loading is the supported lifecycle.
+
+## 7. Networking & TLS
+
+Pure-Rust L2–L4: Ethernet II framing, ARP cache, IPv4 static config
+(shell `ip`/`network` commands via cmd.dtbase), ICMP echo, UDP,
+TCP (datagram send/recv plus session `TcpStream` connect/send/recv),
+and a TLS client stack (`tls.rs`, `tls_prim.rs`, `sha512.rs`, RSA in
+`crypto/`) verifying against `/System/Network/https-roots.pem` when
+staged. NIC selection order: bound APDRV network module → RTL8139 →
+none (loopback tests remain internal). MTU 1500.
+
+## 8. ZYRIX package manager
+
+Kernel-side implementation in `src/zyrix/` (feature `zyrix-kernel`,
+default on): identity/versioning, bounded metadata codec, version
+constraints, resolver, repository index/schema codecs, transaction
+FSM, and a kernel coordinator/store/dispatch (`SYS_ZYRIX_DISPATCH
+0x111f`). Trust model is strict: AegisDetect stays the sole
+verification authority (repo indexes are Creator-signed metadata;
+package trust is still per-bundle `verify_application`); ZYRIX never
+re-parses policy itself (it consumes `app_runtime` trust snapshots +
+policy epoch). On-disk state lives in `/System/Zyrix/` (manifest-
+excluded, runtime-mutable, self-verifying). Shell exposes read-only
+ZYRIX commands through the standard cmd.dtbase path. Design docs:
+`docs/ZYRIX_PHASE0_DISCOVERY.md`, `docs/ZYRIX_IMPLEMENTATION_PLAN.md`.
+
+## 9. Building and testing
+
+```bash
+cargo check --target x86_64-unknown-none          # fast kernel type-check
+python3 scripts/build_aegis_efi.py --build-kernel --development \
+  --signing-key keys/creator_private_key.pem     # kernel + loader + kernel.sig
+python3 build/mkpfs2_disk target/system.img --format v4 \
+  --signing-key keys/creator_private_key.pem \
+  --applications-dir build/applications \
+  --kernel target/x86_64-unknown-none/debug/aegis64 \
+  --kernel-signature target/kernel.sig           # system volume (omit
+                                                 # --user-applications-dir for none)
+python3 scripts/build_uefi_disk.py --development \
+  --loader target/Aegisx64.efi --system-disk target/system.img \
+  target/purpleos-uefi.img target/purpleos-esp.img
+```
+
+Creator-key passphrase: the key is encrypted; scripts read
+`AEGIS_CREATOR_KEY_PASSPHRASE` env or `keys/creator_key.txt`
+(never commit either). For sandboxed tests, the ephemeral-key
+workflow in `AI_RESUME_PURPLEFS_V4.md` applies (patch modulus,
+sign test artifacts, **restore byte-identically and delete the
+ephemeral key** afterward).
+
+Guest verification layers: `native test` (25 subsystem checks incl.
+PurpleFS fault cases #1–#40 as test 21), `ring3 test` (userspace
+fork/execve/IPC/socket exercise), `scripts/test_qemu_posix.py`
+(12/12 core + 15/15 extended), `posix test` in-shell. Expected native
+result: **24/25** (raw network telemetry 6/10 is a known pre-existing
+failure). CI: `.github/workflows/purple-os-ci.yml`.
+
+Boot the finished image:
+
+```bash
+cp firmware/uefi/OVMF_VARS.4m.fd /tmp/OVMF_VARS.fd
+qemu-system-x86_64 -machine q35 \
+  -drive if=pflash,unit=0,format=raw,readonly=on,file=firmware/uefi/OVMF_CODE.4m.fd \
+  -drive if=pflash,unit=1,format=raw,file=/tmp/OVMF_VARS.fd \
+  -drive file=target/purpleos-uefi.img,format=raw,index=0,media=disk \
+  -snapshot -m 256M -smp 4
+```
+
+First boot on a fresh volume requires desktop PIN enrollment
+(4–12 digits, entered twice).
+
+## 10. Repository map
+
+| Path | Contents |
+|---|---|
+| `src/` | kernel (see §3) |
+| `boot/uefi/` | AegisX64 UEFI loader |
+| `build/mkpfs2_disk` | PurpleFS image builder (v2/v3/v4) |
+| `build/drivers_apdrv/`, APDRV bundles | signed driver modules staged to `/System/Drivers/` |
+| `build/applications/` | packaged system-app bundles + trust policy (artifacts, not source) |
+| `build/cmd.dtbase` | generated+Creator-signed command database (never hand-edit) |
+| `drivers-modules/` | independently built driver crates (e1000 today) |
+| `sdk/` | OS-owned interfaces: `gui/` ABI, `purple_crt/`, `rust_std_aegis64/`, `aegis-sdk/` (DevOS + Purple Studio + aegis CLI) |
+| `scripts/` | build/sign/test tooling (`build_apdrv.py` fixtures, `build_driver_apdrv.py` genuine-module packager, `purpleos-aegis64` full pipeline) |
+| `docs/` | specs & contracts (this file is the map; `STATUS.md` is the changelog) |
+| `assets/` | fonts/icons/wallpapers staged into the image |
+
+## 11. Known limitations (honest list)
+
+- **e1000 binding:** fixture `network.apdrv` can claim the NIC before
+  the genuine e1000 module probes (first-match-wins) — see
+  `docs/DRIVER_ABI.md` Known issues. Module RX/TX not yet verified.
+- **Runtime driver unload unsafe** (no interrupt/DMA quiescing).
+- **APDRV fixtures** for cpu/ram/storage/input/gpu/network/audio/usb
+  are synthetic entry stubs; real functionality is compiled-in.
+- **Signal delivery:** `rt_sigreturn` is `-ENOSYS` (no signal frames
+  yet); `fork`/`execve` are real but single-process-oriented.
+- **Networking:** static IPv4 config; HTTPS roots only when staged;
+  raw-net syscall path exists for GUI-capable apps.
+- **GPU 3D:** bring-up (forcewake/GGTT verified on Iris Xe hardware;
+  command execution pending). USB mass-storage/SD paths exist but
+  are inactive. Filesystem ACL isolation between user homes is
+  unimplemented.
+- **Verification depth:** durability evidence is RAM-disk fault
+  injection + QEMU semantics, not hardware power-loss testing.

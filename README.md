@@ -12,6 +12,8 @@
 
 Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS (unified v2/v3/v4 driver, current format v4)**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
 
+**New readers start here:** [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) explains the whole system — boot chain, kernel architecture, PurpleFS, apps, drivers/driver ABI, networking/TLS, ZYRIX, security model, and build/test workflows.
+
 **Current status:** PurpleFS v4 — Locked In (see [PurpleFS contract](docs/PURPLEFS_V3_CONTRACT.md)). Application sources live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall — it does not build end-to-end yet. **ZYRIX** (the package manager) kernel implementation has landed (`src/zyrix/`, behind the default-on `zyrix-kernel` feature; AegisDetect remains sole trust authority). The network stack gained TCP streams and a TLS client implementation (`src/net/tcp.rs`, `tls*.rs`, `sha512.rs`). APDRV drivers now stage as category bundles (`.apdrvb`) when present, with individual `.apdrv` fallback.
 
 ---
