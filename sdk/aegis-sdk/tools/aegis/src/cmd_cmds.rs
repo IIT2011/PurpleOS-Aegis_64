@@ -3,17 +3,18 @@
 //! registry, cross-checked against `SDK/sdkcmds.dtbase` on disk when
 //! present (same record format as the kernel's `cmd.dtbase`).
 
-use crate::cli::{json_escape, sdk_root, Args, CliError, CliResult, EXIT_FAILURE};
+use crate::cli::{dtbase_path, json_escape, sdk_root, Args, CliError, CliResult, EXIT_FAILURE};
 use crate::registry::{self, CmdEntry};
 use std::path::PathBuf;
 
 /// Path to the on-disk database: $AEGIS_SDK_CMDS_DB, else
-/// `<sdk-root>/SDK/sdkcmds.dtbase`.
+/// `<sdk-root>/sdkcmds.dtbase` (new layout; `<sdk-root>/SDK/sdkcmds.dtbase`
+/// in the old monorepo layout — see `cli::dtbase_path`).
 pub fn db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AEGIS_SDK_CMDS_DB") {
         return Some(PathBuf::from(p));
     }
-    sdk_root().map(|r| r.join("SDK/sdkcmds.dtbase"))
+    sdk_root().map(|r| dtbase_path(&r))
 }
 
 fn load_disk() -> Option<(registry::ParsedDb, PathBuf)> {

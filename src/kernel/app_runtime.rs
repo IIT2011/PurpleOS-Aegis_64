@@ -63,8 +63,12 @@ pub const SYS_SLEEP_TICKS: u64 = 0x111b;
 pub const SYS_SPAWN_APP: u64 = 0x111c;
 pub const SYS_DNS_RESOLVE: u64 = 0x111d;
 pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
+pub const SYS_ZYRIX_DISPATCH: u64 = 0x111f;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
+/// Boot-scoped trust-policy epoch: 0 = no valid snapshot this boot,
+/// incremented on every successful (re)load in `init()`.
+static POLICY_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const MAX_LAUNCHERS: usize = 32;
 static LAUNCHERS: Spinlock<[Option<AppId>; MAX_LAUNCHERS]> = Spinlock::new([None; MAX_LAUNCHERS]);
 static USER_APPLICATIONS: Spinlock<[UserApplication; MAX_USER_APPS]> =
@@ -200,7 +204,8 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     let clean_destination = destination.trim_start_matches('/');
     let account = super::accounts::local();
     let write_result = crate::kernel::storage::with_fs(|fs| {
-        let written = fs.write_file_at_owned(clean_destination, 0, &bytes, account.uid, account.gid)?;
+        let written =
+            fs.write_file_at_owned(clean_destination, 0, &bytes, account.uid, account.gid)?;
         if written != bytes.len() {
             return Err("Incomplete application bundle write");
         }
@@ -238,7 +243,11 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     };
     app_id.bytes[..id.len()].copy_from_slice(id.as_bytes());
     let mut launchers = LAUNCHERS.lock();
-    if !launchers.iter().flatten().any(|installed| *installed == app_id) {
+    if !launchers
+        .iter()
+        .flatten()
+        .any(|installed| *installed == app_id)
+    {
         if let Some(slot) = launchers.iter_mut().find(|entry| entry.is_none()) {
             *slot = Some(app_id);
         }
@@ -332,7 +341,9 @@ pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
 }
 
 fn append_index(output: &mut [u8], position: &mut usize, value: &[u8]) -> Result<(), &'static str> {
-    let end = position.checked_add(value.len()).ok_or("Catalog size overflow")?;
+    let end = position
+        .checked_add(value.len())
+        .ok_or("Catalog size overflow")?;
     if end > output.len() {
         return Err("User application catalog is full");
     }
@@ -457,6 +468,7 @@ pub fn init() {
     });
     *LAUNCHERS.lock() = catalog;
     *POLICY.lock() = Some(bytes);
+    POLICY_EPOCH.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     crate::drivers::serial::println("AegisDetect: GUI application trust policy authenticated");
 }
 
@@ -475,6 +487,135 @@ fn signer(id: &str, key_id: &[u8; 32]) -> Option<([u8; 32], u32, u32)> {
     Some((first.1, first.2, first.3))
 }
 
+// ---- ZYRIX trust coordination surface (pub(crate) only) ----
+// These accessors expose *decisions* made from the canonical policy
+// snapshot. ZYRIX never re-parses policy and never verifies signatures
+// itself; `verify_application` remains the only bundle decision point.
+
+pub(crate) fn policy_epoch() -> crate::zyrix::PolicyEpoch {
+    crate::zyrix::PolicyEpoch(POLICY_EPOCH.load(core::sync::atomic::Ordering::SeqCst))
+}
+
+pub(crate) struct TrustSnapshotView {
+    pub epoch: crate::zyrix::PolicyEpoch,
+    pub present: bool,
+    pub signer_count: usize,
+}
+
+pub(crate) fn trust_snapshot_view() -> TrustSnapshotView {
+    let policy = POLICY.lock();
+    let present = policy.is_some();
+    let signer_count = match policy.as_deref() {
+        Some(bytes) => core::str::from_utf8(bytes)
+            .map(|text| {
+                text.lines()
+                    .skip(1)
+                    .filter(|line| policy_entry(line).is_some())
+                    .count()
+            })
+            .unwrap_or(0),
+        None => 0,
+    };
+    TrustSnapshotView {
+        epoch: policy_epoch(),
+        present,
+        signer_count,
+    }
+}
+
+/// Classification from policy + placement only. Never from claims
+/// inside the bundle.
+pub(crate) fn classify_package(
+    id: &str,
+    key_id: &[u8; 32],
+    user_placement: bool,
+) -> crate::zyrix::PackageClass {
+    use crate::zyrix::PackageClass;
+    if signer(id, key_id).is_some() {
+        if user_placement {
+            PackageClass::UserApp
+        } else {
+            PackageClass::SystemApp
+        }
+    } else if id == "vlc" && user_placement {
+        // Pinned non-trusted class (see TrustResult::UnsignedException).
+        PackageClass::UnsignedException
+    } else {
+        PackageClass::Unknown
+    }
+}
+
+fn map_bundle_error(error: apapplication::Error) -> crate::zyrix::TrustResult {
+    use crate::zyrix::TrustResult;
+    match error {
+        apapplication::Error::Trust => TrustResult::UnknownPublisher,
+        apapplication::Error::Signature => TrustResult::RejectedSignature,
+        apapplication::Error::Policy => TrustResult::PolicyDenied,
+        apapplication::Error::Format => TrustResult::Malformed,
+        apapplication::Error::Unsupported => TrustResult::Unsupported,
+        apapplication::Error::Memory => TrustResult::Unavailable,
+        apapplication::Error::Executable(_) => TrustResult::Malformed,
+    }
+}
+
+/// Digest-bound verification for ZYRIX. `bytes` is the exact snapshot
+/// the caller will stage; the digest is recomputed here over those
+/// same bytes before any trust decision is delegated.
+pub(crate) fn verify_bundle_for_zyrix(
+    bytes: &[u8],
+    expected_id: &str,
+    digest: &[u8; 32],
+    limits: (u32, u32),
+) -> crate::zyrix::TrustResult {
+    use crate::zyrix::TrustResult;
+    if POLICY_EPOCH.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+        return TrustResult::Unavailable;
+    }
+    if crate::crypto::sha256::hash(bytes) != *digest {
+        return TrustResult::DigestMismatch;
+    }
+    let bundle = match apapplication::Bundle::parse(bytes, BUNDLE_LIMIT, limits) {
+        Ok(b) => b,
+        Err(e) => return map_bundle_error(e),
+    };
+    if bundle.id != expected_id {
+        return TrustResult::PolicyDenied;
+    }
+    let Some((key, mask, priority)) = signer(expected_id, bundle.key_id) else {
+        return TrustResult::UnknownPublisher;
+    };
+    let policy = [AppSigner {
+        public_key: &key,
+        app_id: expected_id,
+        scope: apapplication::Scope::System,
+        capability_ceiling: mask,
+        priority_ceiling: priority,
+    }];
+    match aegis_detect::verify_application(
+        bytes,
+        expected_id,
+        apapplication::Scope::System,
+        &policy,
+        (ALLOWED_CAPABILITIES, MAX_PRIORITY),
+        BUNDLE_LIMIT,
+        limits,
+    ) {
+        Ok(app) => TrustResult::Verified {
+            key_id: *app.bundle.key_id,
+            caps_ceiling: mask,
+            priority_ceiling: priority,
+            policy_epoch: policy_epoch(),
+        },
+        Err(e) => map_bundle_error(e),
+    }
+}
+
+/// Rebuild the launcher/user-app catalog from on-disk state. Called by
+/// the ZYRIX coordinator after activation changes derived files.
+pub(crate) fn refresh_catalog() {
+    init();
+}
+
 fn application_path(id: &str) -> Result<alloc::string::String, &'static str> {
     if !apapplication::valid_id(id) || id.len() > MAX_ID {
         return Err("Invalid application ID");
@@ -489,6 +630,13 @@ fn application_path(id: &str) -> Result<alloc::string::String, &'static str> {
             if crate::fs::vfs::file_size(&path).is_ok() {
                 return Ok(path);
             }
+        }
+    }
+    // ZYRIX system store (non-critical system apps): resolution only;
+    // launch still re-verifies the bundle through verify_application.
+    if let Some(path) = crate::zyrix::kernel::active_system_path(id) {
+        if crate::fs::vfs::file_size(&path).is_ok() {
+            return Ok(path);
         }
     }
     let mut system_path = alloc::string::String::new();
@@ -570,7 +718,10 @@ fn load_user_applications() {
     let Ok(length) = crate::fs::vfs::read(&index_path, &mut bytes) else {
         return;
     };
-    let parsed_len = bytes[..length.min(size)].iter().position(|byte| *byte == 0).unwrap_or(length.min(size));
+    let parsed_len = bytes[..length.min(size)]
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(length.min(size));
     let Ok(text) = core::str::from_utf8(&bytes[..parsed_len]) else {
         return;
     };
@@ -647,7 +798,8 @@ fn linux_initial_stack(
     // AT_RANDOM bytes.
     cursor -= 16;
     let random_addr = cursor;
-    let mut seed = task::get_ticks() ^ image.entry.rotate_left(7) ^ image.phdr ^ 0x9e37_79b9_7f4a_7c15;
+    let mut seed =
+        task::get_ticks() ^ image.entry.rotate_left(7) ^ image.phdr ^ 0x9e37_79b9_7f4a_7c15;
     {
         let at = slot(random_addr);
         for chunk in page[at..at + 16].chunks_exact_mut(8) {
@@ -957,7 +1109,9 @@ pub fn dispatch(
                 if !(4..=12).contains(&length) {
                     Err(-posix::EINVAL)
                 } else if let Err(error) = uaccess::copy_from_user(a, &mut pin[..length]) {
-                    crate::drivers::serial::println("Desktop PIN update rejected: invalid app memory");
+                    crate::drivers::serial::println(
+                        "Desktop PIN update rejected: invalid app memory",
+                    );
                     Err(error)
                 } else {
                     let res = crate::kernel::desktop_lock::configure(&pin[..length]);
@@ -985,9 +1139,7 @@ pub fn dispatch(
         }
         SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
         SYS_MONITOR_SNAPSHOT => monitor_snapshot(a, b),
-        SYS_TASK_CONTROL if native.app_id.as_str() == "purple.monitor" => {
-            task_control(owner, a, b)
-        }
+        SYS_TASK_CONTROL if native.app_id.as_str() == "purple.monitor" => task_control(owner, a, b),
         SYS_SLEEP_TICKS => {
             task::sleep(a.clamp(1, 100));
             Ok(0)
@@ -995,6 +1147,9 @@ pub fn dispatch(
         SYS_SPAWN_APP => spawn_app_sys(owner, a, b, c),
         SYS_DNS_RESOLVE => dns_resolve_sys(a, b, c),
         SYS_HTTPS_ROOTS => https_roots_sys(a, b),
+        SYS_ZYRIX_DISPATCH if native.app_id.as_str() == "zyrix" => {
+            crate::zyrix::kernel::dispatch(a, b, c)
+        }
         SYS_NOTIFICATION_SEND => notification_send(a, b, c),
         SYS_CLIPBOARD_PUSH => clipboard_push(a, b),
         SYS_CLIPBOARD_GET => clipboard_get(owner, a, b, c),
@@ -1041,7 +1196,9 @@ fn spawn_app_sys(owner: u32, id_ptr: u64, id_len: u64, stdio_ptr: u64) -> Result
     };
     match launch_with_parent(id_str, owner, stdio) {
         Ok(child_pid) => Ok(child_pid as i64),
-        Err("Application signer is not trusted") | Err("Invalid application ID") => Err(-posix::EACCES),
+        Err("Application signer is not trusted") | Err("Invalid application ID") => {
+            Err(-posix::EACCES)
+        }
         Err(_) => Err(-posix::ENOENT),
     }
 }
@@ -1206,7 +1363,11 @@ fn map_memory(length: u64) -> Result<i64, i64> {
         .iter()
         .enumerate()
         .filter(|(_, t)| {
-            t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+            t.cr3 == target_cr3
+                && !matches!(
+                    t.state,
+                    task::TaskState::Unused | task::TaskState::Terminated
+                )
         })
         .min_by_key(|(_, t)| t.id)
         .map(|(i, _)| i)
@@ -1248,7 +1409,9 @@ fn map_memory(length: u64) -> Result<i64, i64> {
         PAGE_WRITABLE | PAGE_NO_EXECUTE,
     )
     .ok_or(-posix::ENOMEM)?;
-    scheduler.tasks[owner_idx].native_heap.push((address, length));
+    scheduler.tasks[owner_idx]
+        .native_heap
+        .push((address, length));
     Ok(address as i64)
 }
 
@@ -1258,7 +1421,10 @@ fn unmap_memory(address: u64) -> Result<i64, i64> {
     let target_cr3 = scheduler.tasks[cur_idx].cr3;
     for t in scheduler.tasks.iter_mut() {
         if t.cr3 != target_cr3
-            || matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+            || matches!(
+                t.state,
+                task::TaskState::Unused | task::TaskState::Terminated
+            )
         {
             continue;
         }

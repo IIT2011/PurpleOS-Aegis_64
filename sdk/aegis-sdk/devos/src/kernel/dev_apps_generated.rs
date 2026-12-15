@@ -2,4 +2,9 @@
 //! Rewritten on every compile with the current embedded dev bundles.
 //! Pristine checkout: no embedded apps.
 
-pub static DEV_APPS: &[(&str, &[u8])] = &[];
+/// (app_id, bundle_bytes, preinstalled) — preinstalled entries are
+/// auto-registered at boot; staged entries (the default for the
+/// compiled app) stay unregistered/unlaunchable until
+/// `zyrix install <id>`. `aegis compile` always marks `terminal`
+/// preinstalled — it is the one app baked into every dev build.
+pub static DEV_APPS: &[(&str, &[u8], bool)] = &[];

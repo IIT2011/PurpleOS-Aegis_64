@@ -1,6 +1,6 @@
 //! `aegis new app|driver`: generate a project from an SDK template.
 
-use crate::cli::{sdk_root, Args, CliError, CliResult};
+use crate::cli::{sdk_root, templates_dir, Args, CliError, CliResult};
 use std::path::{Path, PathBuf};
 
 fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
@@ -28,6 +28,11 @@ fn copy_tree(
     dry_run: bool,
     log: &mut Vec<String>,
 ) -> CliResult<()> {
+    // Top-level files are written directly into `dst`; it must exist before
+    // the first write (only subdirectories were created previously).
+    if !dry_run {
+        std::fs::create_dir_all(dst).map_err(|e| CliError::new(e.to_string()))?;
+    }
     for entry in std::fs::read_dir(src)
         .map_err(|e| CliError::new(format!("read template {}: {e}", src.display())))?
     {
@@ -89,7 +94,7 @@ pub fn run_app(args: &Args) -> CliResult<()> {
     let template = args.get("template").unwrap_or("ui");
     let root = sdk_root()
         .ok_or_else(|| CliError::environment("SDK root not found (set AEGIS_SDK_ROOT)"))?;
-    let src_tpl = root.join("SDK/templates").join(format!("app-{template}"));
+    let src_tpl = templates_dir(&root).join(format!("app-{template}"));
     if !src_tpl.is_dir() {
         return Err(CliError::usage(format!(
             "unknown app template {template:?} (expected ui|console|network|minimal)"
@@ -170,7 +175,7 @@ pub fn run_driver(args: &Args) -> CliResult<()> {
         .ok_or_else(|| CliError::usage("usage: aegis new driver <name> [--dest DIR]"))?;
     let root = sdk_root()
         .ok_or_else(|| CliError::environment("SDK root not found (set AEGIS_SDK_ROOT)"))?;
-    let src_tpl = root.join("SDK/templates/driver-minimal");
+    let src_tpl = templates_dir(&root).join("driver-minimal");
     if !src_tpl.is_dir() {
         return Err(CliError::environment(format!(
             "driver template missing at {}",

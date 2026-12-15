@@ -13,7 +13,9 @@
 pub mod blend;
 pub mod client;
 pub mod cursor;
+pub mod debugger;
 pub mod desktop;
+pub mod help;
 pub mod icons;
 pub mod lock_screen;
 pub mod motion;
@@ -705,6 +707,46 @@ impl CompositorEngine {
     }
 
     /// Process mouse coordinates, button flags, and optional scroll wheel delta (`detail >> 8`).
+    /// Debugger panel actions: kind 0=Kill, 1=Suspend, 2=Resume.
+    /// Results are reported back into the panel's status message and
+    /// on serial (where the harness/users can see them).
+    fn debugger_act(&mut self, id: u32, kind: u8) {
+        use debugger::DbgMsg;
+        let result = match kind {
+            0 => crate::kernel::task::kill(id),
+            1 => crate::kernel::task::suspend_task(id),
+            _ => crate::kernel::task::resume_task(id),
+        };
+        let msg = match (kind, result) {
+            (_, Ok(())) => match kind {
+                0 => DbgMsg::Killed,
+                1 => DbgMsg::Suspended,
+                _ => DbgMsg::Resumed,
+            },
+            _ => DbgMsg::Denied,
+        };
+        crate::drivers::serial::print("Debugger: ");
+        crate::drivers::serial::print(match kind {
+            0 => "kill",
+            1 => "suspend",
+            _ => "resume",
+        });
+        crate::drivers::serial::print(" pid=");
+        crate::drivers::serial::print_u64(u64::from(id));
+        crate::drivers::serial::print(" -> ");
+        crate::drivers::serial::println(match msg {
+            DbgMsg::Killed => "killed",
+            DbgMsg::Suspended => "suspended",
+            DbgMsg::Resumed => "resumed",
+            _ => "DENIED (see task guards)",
+        });
+        if let desktop::Panel::Debugger(mut dbg) = self.panel {
+            dbg.msg = msg;
+            self.panel = desktop::Panel::Debugger(dbg);
+        }
+        self.scene_dirty = true;
+    }
+
     pub fn handle_mouse_event(&mut self, x: i32, y: i32, detail: u32) {
         let buttons = (detail & 0xFF) as u8;
         self.mouse_x = x;
@@ -971,6 +1013,36 @@ impl CompositorEngine {
                     } else {
                         Some(Panel::AppError("This application is not installed"))
                     }
+                }
+                DesktopAction::OpenHelpPage(page) => {
+                    self.panel = desktop::Panel::Help(help::HelpState { page: Some(page) });
+                    self.scene_dirty = true;
+                    return;
+                }
+                DesktopAction::HelpBack => {
+                    self.panel = desktop::Panel::Help(help::HelpState::NEW);
+                    self.scene_dirty = true;
+                    return;
+                }
+                DesktopAction::DebuggerSelect(id) => {
+                    if let desktop::Panel::Debugger(mut dbg) = self.panel {
+                        dbg.selected = id;
+                        self.panel = desktop::Panel::Debugger(dbg);
+                    }
+                    self.scene_dirty = true;
+                    return;
+                }
+                DesktopAction::DebuggerKill(id) => {
+                    self.debugger_act(id, 0);
+                    return;
+                }
+                DesktopAction::DebuggerSuspend(id) => {
+                    self.debugger_act(id, 1);
+                    return;
+                }
+                DesktopAction::DebuggerResume(id) => {
+                    self.debugger_act(id, 2);
+                    return;
                 }
                 DesktopAction::StopTask(id) => {
                     let focused_owner = self
@@ -1258,7 +1330,12 @@ impl CompositorEngine {
             }
         }
         let panel_changed = self.panel != self.painted_panel;
-        if panel_changed && self.panel != desktop::Panel::Closed {
+        // Glide restarts only on panel-KIND change (in-panel state
+        // edits like launcher search / debugger filter typing must
+        // not restart the slide animation every keystroke).
+        let panel_kind_changed =
+            desktop::panel_kind(self.panel) != desktop::panel_kind(self.painted_panel);
+        if panel_kind_changed && self.panel != desktop::Panel::Closed {
             self.panel_anim_step = 0;
         } else if self.panel_anim_step < 6 {
             self.panel_anim_step += 1;
@@ -1483,6 +1560,10 @@ impl CompositorEngine {
             );
             if crate::kernel::desktop_lock::is_locked() {
                 lock_screen::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
+                #[cfg(feature = "dev-os")]
+                crate::compositor::pipeline::CompositorPipeline::render_dev_watermark(
+                    &mut self.back_buffer,
+                );
                 self.cursor.draw(&mut self.back_buffer);
             } else {
                 let now_pit = crate::drivers::pit::get_ticks();

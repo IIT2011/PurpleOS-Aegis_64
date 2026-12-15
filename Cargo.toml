@@ -20,6 +20,8 @@ debug = false
 overflow-checks = false
 
 [features]
+default = ["zyrix-kernel"]
+zyrix-kernel = []
 signed-components = []
 development-sudo = []
 

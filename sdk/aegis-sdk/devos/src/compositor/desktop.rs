@@ -6,6 +6,11 @@
 
 use super::blend::{frost_backdrop, interpolate_color, scale_alpha};
 use super::cursor::Cursor;
+use super::debugger::{
+    dbg_button_rects, render_debugger, snapshot_tasks, task_row_rect, DebuggerState,
+    MAX_VISIBLE_TASKS,
+};
+use super::help::{help_back_rect, help_row_rect, render_help, HelpState, HELP_PAGES};
 use super::icons::{shell_icon, ShellIcon};
 use super::surface::{Rect, Surface};
 use super::window::Window;
@@ -171,6 +176,17 @@ fn bar_rect(width: usize, _tick: u64) -> Rect {
 
 fn logo_rect(_bar: Rect) -> Rect {
     Rect::new(0, 0, 40, BAR_HEIGHT)
+}
+
+/// Top-bar Help button (fixed from the right edge, left of any
+/// clock-width variance — see render_desktop_shell layout).
+fn help_button_rect(bar: Rect) -> Rect {
+    Rect::new(bar.right() - 60, 2, 52, BAR_HEIGHT - 4)
+}
+
+/// Top-bar Debug button (immediately left of Help).
+fn debug_button_rect(bar: Rect) -> Rect {
+    Rect::new(bar.right() - 120, 2, 52, BAR_HEIGHT - 4)
 }
 
 fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
@@ -346,6 +362,12 @@ pub enum DesktopAction {
     Power(crate::kernel::power::Action),
     SetPowerProfile(u8),
     LaunchApp(crate::kernel::app_runtime::AppId),
+    OpenHelpPage(u8),
+    HelpBack,
+    DebuggerSelect(u32),
+    DebuggerKill(u32),
+    DebuggerSuspend(u32),
+    DebuggerResume(u32),
 }
 
 #[inline(always)]
@@ -469,6 +491,7 @@ fn render_purple_bar(
     target: &mut Surface,
     anim_tick: u64,
     active_app: Option<&str>,
+    cursor: Option<&Cursor>,
 ) {
     if !target.is_valid()
         || target.width < LOGO_SIZE + EDGE_MARGIN * 2
@@ -516,7 +539,33 @@ fn render_purple_bar(
     let text_y = (BAR_HEIGHT.saturating_sub(font::DESKTOP_HEIGHT)) / 2;
 
     // 4. Right Side macOS Status Items (Clock, Control Center, Battery, Volume, WiFi)
-    let mut right_x = target.width as i32 - 12;
+    // Debug + Help buttons at the far right (fixed rects, see hit_test);
+    // the tray items then lay out leftward from there.
+    let help_rect = help_button_rect(bar);
+    let dbg_rect = debug_button_rect(bar);
+    for (rect, label) in [(dbg_rect, "Debug"), (help_rect, "Help")] {
+        let hov = cursor.is_some_and(|c| rect.contains(c.x, c.y));
+        render_rounded_glass_rect(
+            target,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            10,
+            if hov { 0xD6473364 } else { 0x289933EA },
+            0x409C60E8,
+        );
+        let tw = font::text_width(label, FontWeight::Bold) as i32;
+        target.draw_text_bold(
+            (rect.x + (rect.w as i32 - tw) / 2).max(0) as usize,
+            text_y,
+            label,
+            COLOR_TEXT_PRIMARY,
+            0,
+            true,
+        );
+    }
+    let mut right_x = dbg_rect.x - 8;
 
     // 4a. Digital Clock: "Sat 21 Nov 13:10"
     let time = crate::drivers::rtc::get_time();
@@ -842,7 +891,7 @@ pub fn render_top_bar(
     tick: u64,
     active_app: Option<&str>,
 ) {
-    render_purple_bar(target, tick, active_app);
+    render_purple_bar(target, tick, active_app, None);
 }
 
 pub fn render_desktop_shell(
@@ -855,7 +904,7 @@ pub fn render_desktop_shell(
     active_app: Option<&str>,
     panel: Panel,
 ) {
-    render_purple_bar(target, tick, active_app);
+    render_purple_bar(target, tick, active_app, Some(cursor));
     render_purple_dock(
         target,
         layout,
@@ -988,6 +1037,12 @@ pub fn hit_test(
     if logo_rect(bar).contains(x, y) {
         return DesktopAction::PurpleLogoClick;
     }
+    if debug_button_rect(bar).contains(x, y) {
+        return DesktopAction::ShowPanel(Panel::Debugger(DebuggerState::NEW));
+    }
+    if help_button_rect(bar).contains(x, y) {
+        return DesktopAction::ShowPanel(Panel::Help(HelpState::NEW));
+    }
     if tray_rect(bar).contains(x, y) {
         return DesktopAction::TrayClick;
     }
@@ -1073,6 +1128,8 @@ pub enum Panel {
     Notifications,
     Clipboard,
     GlobalMenu(u8, i32),
+    Help(HelpState),
+    Debugger(DebuggerState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1241,8 +1298,40 @@ pub fn set_panel_anim_step(step: u8) {
 
 #[inline]
 fn panel_glide_offset() -> i32 {
-    const EASE: [i32; 7] = [14, 9, 5, 3, 1, 0, 0];
-    EASE[PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed).min(6) as usize]
+    // Springy 44px settle via the shared motion engine (EaseOutBack
+    // overshoots slightly, then rests). Reduced-motion/minimal tier
+    // snaps instantly via duration_scale 0.
+    if super::motion::duration_scale_pct() == 0 {
+        return 0;
+    }
+    let step = PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed).min(6) as i32;
+    let eased = super::motion::EaseCurve::EaseOutBack.evaluate_permille(step * 1000 / 6);
+    ((44 * (1000 - eased)) / 1000).clamp(-6, 44)
+}
+
+/// Coarse panel identity for animation resets: restarts the glide
+/// only when the panel *kind* changes, not on in-panel state edits
+/// (launcher search / debugger filter typing used to restart the
+/// glide every keystroke).
+pub fn panel_kind(panel: Panel) -> u8 {
+    match panel {
+        Panel::Closed => 0,
+        Panel::Applications(_) => 1,
+        Panel::DockWindows(..) => 2,
+        Panel::AppError(_) => 3,
+        Panel::QuickSettings => 4,
+        Panel::Detail(_) => 5,
+        Panel::Power => 6,
+        Panel::PowerBusy => 7,
+        Panel::PowerError(_) => 8,
+        Panel::Overview => 9,
+        Panel::TaskManager => 10,
+        Panel::Notifications => 11,
+        Panel::Clipboard => 12,
+        Panel::GlobalMenu(..) => 13,
+        Panel::Help(_) => 14,
+        Panel::Debugger(_) => 15,
+    }
 }
 
 pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
@@ -1355,6 +1444,8 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         Panel::QuickSettings => (342, 284),
         Panel::Overview => (360, 326),
         Panel::TaskManager => (360, 326),
+        Panel::Help(_) => (392, 430),
+        Panel::Debugger(_) => (470, 486),
         Panel::Notifications | Panel::Clipboard => (360, 326),
         Panel::GlobalMenu(idx, _) => {
             let count = global_menu_entries(idx).len().max(1);
@@ -1391,7 +1482,7 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
     }
 }
 
-fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
+pub(super) fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
     let high_contrast = crate::kernel::preferences::accessibility_flags().1;
     render_rounded_glass_rect(
         target,
@@ -1415,7 +1506,7 @@ fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
     );
 }
 
-fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
+pub(super) fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
     let color = if crate::kernel::preferences::accessibility_flags().1 && color == COLOR_TEXT_MUTED
     {
         COLOR_TEXT_PRIMARY
@@ -1994,6 +2085,12 @@ pub fn render_panel(
                 );
             }
         }
+        Panel::Help(state) => {
+            render_help(target, area, state, cursor);
+        }
+        Panel::Debugger(state) => {
+            render_debugger(target, area, state, cursor);
+        }
         Panel::TaskManager => {
             text(
                 target,
@@ -2328,7 +2425,7 @@ pub fn render_power_transition(
     render_rounded_glass_rect(target, bar_x, bar_y, fill_w, 8, 4, icon_col, icon_col);
 }
 
-fn clipped_text(
+pub(super) fn clipped_text(
     target: &mut Surface,
     x: i32,
     y: i32,
@@ -2474,6 +2571,39 @@ pub fn panel_action(
             {
                 if index < PANEL_ROWS && list_row(area, index, 42).contains(x, y) {
                     return DesktopAction::FocusWindow(window.id);
+                }
+            }
+        }
+        Panel::Help(state) => {
+            if state.page.is_some() {
+                if help_back_rect(area).contains(x, y) {
+                    return DesktopAction::HelpBack;
+                }
+            } else {
+                for (i, _) in HELP_PAGES.iter().enumerate() {
+                    if help_row_rect(area, i).contains(x, y) {
+                        return DesktopAction::OpenHelpPage(i as u8);
+                    }
+                }
+            }
+        }
+        Panel::Debugger(state) => {
+            let (tasks, count) = snapshot_tasks();
+            for (i, row) in tasks[..count.min(MAX_VISIBLE_TASKS)].iter().enumerate() {
+                if task_row_rect(area, i).contains(x, y) {
+                    return DesktopAction::DebuggerSelect(row.id);
+                }
+            }
+            if state.selected != 0 {
+                let buttons = dbg_button_rects(area);
+                if buttons[0].contains(x, y) {
+                    return DesktopAction::DebuggerKill(state.selected);
+                }
+                if buttons[1].contains(x, y) {
+                    return DesktopAction::DebuggerSuspend(state.selected);
+                }
+                if buttons[2].contains(x, y) {
+                    return DesktopAction::DebuggerResume(state.selected);
                 }
             }
         }

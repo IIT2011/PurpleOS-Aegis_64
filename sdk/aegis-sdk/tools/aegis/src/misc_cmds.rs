@@ -1,6 +1,8 @@
 //! test / run / clean / docs / zyrix / sdk subcommand groups.
 
-use crate::cli::{json_escape, sdk_root, Args, CliError, CliResult, EXIT_UNSUPPORTED};
+use crate::cli::{
+    json_escape, sdk_root, templates_dir, Args, CliError, CliResult, EXIT_UNSUPPORTED,
+};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -361,8 +363,9 @@ pub fn run_sdk(args: &Args) -> CliResult<()> {
             let checks = [
                 root.join("libraries/apapplication/Cargo.toml").exists(),
                 root.join("libraries/apdrv/Cargo.toml").exists(),
-                root.join("SDK/tools/aegis/Cargo.toml").exists(),
-                root.join("SDK/templates").is_dir(),
+                root.join("tools/aegis/Cargo.toml").exists()
+                    || root.join("SDK/tools/aegis/Cargo.toml").exists(),
+                templates_dir(&root).is_dir(),
             ];
             if args.dry_run {
                 println!(

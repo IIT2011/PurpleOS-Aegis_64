@@ -3,7 +3,8 @@
 //! never installs or modifies anything.
 
 use crate::cli::{
-    json_escape, kernel_root, out, sdk_root, Args, CliError, CliResult, EXIT_ENVIRONMENT,
+    dir_writable, dtbase_path, find_devos_source, json_escape, kernel_root, out, sdk_root,
+    templates_dir, Args, CliError, CliResult, EXIT_ENVIRONMENT,
 };
 use std::process::Command;
 
@@ -111,7 +112,7 @@ pub fn run(args: &Args) -> CliResult<()> {
                 status: if ld.exists() { "ok" } else { "missing" },
                 detail: ld.display().to_string(),
             });
-            let db = root.join("SDK/sdkcmds.dtbase");
+            let db = dtbase_path(&root);
             probes.push(Probe {
                 name: "sdkcmds.dtbase registry",
                 status: if db.exists() { "ok" } else { "warn" },
@@ -121,12 +122,32 @@ pub fn run(args: &Args) -> CliResult<()> {
                     "missing (run: aegis cmd generate)".to_string()
                 },
             });
-            let templates = root.join("SDK/templates");
+            let templates = templates_dir(&root);
             probes.push(Probe {
                 name: "templates",
                 status: if templates.is_dir() { "ok" } else { "missing" },
                 detail: templates.display().to_string(),
             });
+            match find_devos_source(&root) {
+                Some(devos) => {
+                    let writable_note = if dir_writable(&devos) {
+                        ""
+                    } else {
+                        " (read-only: copied to writable cache on compile)"
+                    };
+                    probes.push(Probe {
+                        name: "dev OS copy (devos)",
+                        status: "ok",
+                        detail: format!("{}{writable_note}", devos.display()),
+                    });
+                }
+                None => probes.push(Probe {
+                    name: "dev OS copy (devos)",
+                    status: "warn",
+                    detail: "not found (compile needs it: clone PurpleOS-Aegis_64 or set PURPLE_STUDIO_SDK_ROOT)"
+                        .into(),
+                }),
+            }
         }
         None => probes.push(Probe {
             name: "sdk root",

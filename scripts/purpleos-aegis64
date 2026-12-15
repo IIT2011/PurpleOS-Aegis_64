@@ -77,6 +77,8 @@ def main():
     parser.add_argument("--system-image", type=Path, default=Path("target/purpleos-aegis64-system.img"))
     parser.add_argument("--uefi-image", type=Path, default=Path("target/purpleos-aegis64-uefi.img"))
     parser.add_argument("--esp-image", type=Path, default=Path("target/purpleos-aegis64-esp.img"))
+    parser.add_argument("--https-roots", type=Path, default=None,
+                        help="CA bundle PEM to stage+Creator-sign (default: build/https-roots.pem or /etc/ssl/certs/ca-certificates.crt)")
     args = parser.parse_args()
 
     if not args.build_kernel or not args.sign_and_verify:
@@ -148,7 +150,8 @@ def main():
         ("purple-files", "purple.files.apapplication", "purple.files", ["purple_files_publisher.pem"], "6 2"),
         ("purple-settings", "purple.settings.apapplication", "purple.settings", ["purple_settings_publisher.pem"], "6 2"),
         ("purple-monitor", "purple.monitor.apapplication", "purple.monitor", ["purple_monitor_publisher.pem"], "2 2"),
-        ("firefox", "purple.gecko.apapplication", "purple.gecko", ["gecko_publisher.pem", "purple_settings_publisher.pem"], "2 2"),
+        # Firefox/Gecko is intentionally not preinstalled by this script;
+        # its sources live in the applications repo and are not built here.
     ]
 
     try:
@@ -175,7 +178,9 @@ def main():
             built_bundle = out_dir / bundle_name
             if built_bundle.is_file():
                 if app_id == "purple.settings":
+                    (app_source / "build").mkdir(parents=True, exist_ok=True)
                     shutil.copy2(built_bundle, app_source / "build" / bundle_name)
+                applications.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(built_bundle, applications / bundle_name)
                 policy_lines.append(f"{app_id} {pub_hex(pub_key)} {caps}")
 
@@ -189,18 +194,52 @@ def main():
         ], {**env, "AEGIS_CREATOR_PRIVATE_KEY": str(key)})
         run_step("Build all APDRV hardware drivers", [
             python, ROOT / "scripts/build_apdrv.py",
+            "--signing-key", key,
         ], env)
         run_step("Build, sign, and verify the current kernel", [
             python, ROOT / "scripts/build_aegis_efi.py",
             "--build-kernel", "--build-std", "--development",
             "--signing-key", key,
         ], env)
-        run_step("Package verified kernel and applications", [
+        # Stage + Creator-sign the HTTPS CA bundle (single passphrase
+        # unlock above is reused by every signing step via env).
+        roots_src = args.https_roots
+        if roots_src is None:
+            for cand in (ROOT / "build/https-roots.pem",
+                         Path("/etc/ssl/certs/ca-certificates.crt")):
+                if cand.is_file():
+                    roots_src = cand
+                    break
+        staged_roots = None
+        if roots_src is not None and Path(roots_src).is_file():
+            staged_roots = ROOT / "target/https-roots.pem"
+            staged_roots.parent.mkdir(parents=True, exist_ok=True)
+            if staged_roots.exists():
+                staged_roots.unlink()
+            # Content-only copy: copy2 would preserve the source bundle's
+            # read-only mode (0444), breaking the next run's overwrite.
+            shutil.copyfile(roots_src, staged_roots)
+            sys.path.insert(0, str(ROOT / "scripts"))
+            from sign_cmddb import sign_payload_rsa
+            sig = sign_payload_rsa(b"PurpleOS/HTTPS-ROOTS/v1\0" + staged_roots.read_bytes(), str(key))
+            staged_roots.with_name("https-roots.pem.sig").write_text(sig)
+            print(f"Staged signed HTTPS roots from {roots_src}")
+        elif args.https_roots is not None:
+            parser.error(f"HTTPS roots bundle not found: {args.https_roots}")
+        else:
+            print("Warning: no HTTPS roots bundle found; TLS will be unavailable in the image.")
+
+        mkpfs_cmd = [
             python, ROOT / "build/mkpfs2_disk", system_image,
+            "--format", "v4",
+            "--signing-key", key,
             "--applications-dir", applications,
             "--kernel", KERNEL,
             "--kernel-signature", ROOT / "target/kernel.sig",
-        ], env)
+        ]
+        if staged_roots is not None:
+            mkpfs_cmd += ["--https-roots", staged_roots]
+        run_step("Package verified kernel and applications", mkpfs_cmd, env)
         run_step("Build the multiboot development UEFI disk", [
             python, ROOT / "scripts/build_uefi_disk.py",
             str(uefi_image), str(esp_image), "--development",

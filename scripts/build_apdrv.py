@@ -166,8 +166,14 @@ def build_module(filename, name, desc, author, vendor, device, imports, signing_
     struct.pack_into("<I", full_binary, CHECKSUM_OFFSET, checksum)
     full_binary = bytes(full_binary)
     if signing_key:
+        sign_cmd = ["openssl", "dgst", "-sha256", "-sign", signing_key]
+        pass_file = Path(signing_key).parent / "creator_key.txt"
+        if pass_file.is_file():
+            sign_cmd.extend(["-passin", f"file:{pass_file}"])
+        elif os.environ.get("AEGIS_CREATOR_KEY_PASSPHRASE"):
+            sign_cmd.extend(["-passin", "env:AEGIS_CREATOR_KEY_PASSPHRASE"])
         signed = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", signing_key],
+            sign_cmd,
             input=full_binary,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -193,6 +193,9 @@ COMMANDS = [
     ("view", "CLI", "ring0:view", "View file with scroll pager", "view <file>"),
     ("pager", "CLI", "ring0:view", "Terminal pager for text viewing", "pager <file>"),
     ("prompt", "CLI", "ring0:prompt", "Customize interactive shell prompt format", "prompt [format]"),
+
+    # Package management (handler bound by target in kernel shell dispatch)
+    ("zyrix", "Packages", "ring0:zyrix", "ZYRIX package manager console", "zyrix <verb> [args]"),
 ]
 
 def build_payload():

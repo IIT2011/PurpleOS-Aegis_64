@@ -200,6 +200,21 @@ pub fn verify_bundle_signature(binary: &[u8]) -> bool {
     verify_signature(&binary[..payload_end], &binary[payload_end..])
 }
 
+/// Verify a ZYRIX repository index: Creator RSA-2048 signature (512
+/// ASCII hex chars) over `PurpleOS/ZYRIX-REPO/v1\0` || index bytes.
+/// This authenticates metadata provenance only; package trust remains
+/// `verify_application` per bundle.
+pub fn verify_repo_index(index_bytes: &[u8], signature_hex: &[u8]) -> bool {
+    const DOMAIN: &[u8] = b"PurpleOS/ZYRIX-REPO/v1\0";
+    let mut message = alloc::vec::Vec::new();
+    if message.try_reserve_exact(DOMAIN.len() + index_bytes.len()).is_err() {
+        return false;
+    }
+    message.extend_from_slice(DOMAIN);
+    message.extend_from_slice(index_bytes);
+    verify_signature(&message, signature_hex)
+}
+
 /// Verify an APDRV package whose final 512 ASCII bytes hold an RSA signature
 /// over every preceding byte. Unsigned packages are rejected.
 pub fn verify_driver(_mod_name: &str, binary: &[u8]) -> bool {

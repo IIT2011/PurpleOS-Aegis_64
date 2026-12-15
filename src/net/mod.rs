@@ -17,8 +17,11 @@ pub mod http;
 pub mod https_roots;
 pub mod icmp;
 pub mod ipv4;
+pub mod sha512;
 pub mod socket;
 pub mod tcp;
+pub mod tls;
+pub mod tls_prim;
 pub mod udp;
 
 use core::sync::atomic::{AtomicU64, Ordering};
