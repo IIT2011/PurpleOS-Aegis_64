@@ -1,5 +1,9 @@
 # PurpleFS v3 — Phase 0 Discovery (verified checkpoint)
 
+> **Superseded (2026-12-16):** v3 (and v4) are implemented and locked in.
+> This Phase-0 snapshot is retained as history; the normative format is
+> `docs/PURPLEFS_V3_CONTRACT.md`, handoff `AI_RESUME_PURPLEFS_V4.md`.
+
 Status: **Phase 0 complete. No PurpleFS v3 code implemented, nothing built or
 tested this round** (standing constraint: Firefox port in progress — no
 builds; Gecko/browser files untouched). This document verifies prior claims

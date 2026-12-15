@@ -19,9 +19,9 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 ---
 
 
-### ZYRIX package manager (planned — discovery complete, no code yet)
+### ZYRIX package manager (kernel landed 2026-12-16)
 
-[ZYRIX](docs/ZYRIX_IMPLEMENTATION_PLAN.md) is the planned PurpleOS package manager (package identity/versioning, metadata, dependency constraints, install/remove transactions on top of PurpleFS + AegisDetect). As of 2026-12-14: Phase 0 architecture discovery is complete ([gap analysis](docs/ZYRIX_PHASE0_DISCOVERY.md), gaps G-1…G-14) and the phased, evidence-gated implementation plan is written — **no ZYRIX code has been implemented yet**. The first buildable slice is a standalone host-testable `zyrix-core` crate (identity/version/metadata encoding with resource caps); kernel integration, signing flows, and any GUI follow only after that core is tested. AegisDetect remains the sole trust authority — ZYRIX adds no parallel trust root — and capabilities PurpleFS does not prove (e.g. atomic rename) are planned as honestly-labelled fallbacks, never simulated as atomic. Application sources for any future ZYRIX GUI will live in the applications repository like every other non-essential app.
+[ZYRIX](docs/ZYRIX_IMPLEMENTATION_PLAN.md) is the PurpleOS package manager (package identity/versioning, metadata, dependency constraints, install/remove transactions on top of PurpleFS + AegisDetect). Phase 0 discovery ([gap analysis](docs/ZYRIX_PHASE0_DISCOVERY.md), gaps G-1…G-14) is complete and the **kernel implementation has landed** (`src/zyrix/`, default-on `zyrix-kernel` feature): ZMET metadata, ZIDX1 repo indexes, ZPYDB1 generation DBs, resolver, transaction FSM, and dispatch via `SYS_ZYRIX_DISPATCH (0x111f)` — formats in [`docs/ZYRIX_FORMATS.md`](docs/ZYRIX_FORMATS.md). AegisDetect remains the sole trust authority — ZYRIX adds no parallel trust root — and capabilities PurpleFS does not prove (e.g. atomic rename) are honestly-labelled fallbacks, never simulated as atomic. The Package Center GUI is future work in the applications repository; the kernel dispatch + shell verbs are the live surface today. Full system map: [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md); security model: [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md).
 
 ## 1. Architectural Overview
 

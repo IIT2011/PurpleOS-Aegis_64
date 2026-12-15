@@ -1,5 +1,10 @@
 # VOIDGATE — Firewall Architecture & Structure
 
+> **2026-12-16:** the rules engine this design specifies is implemented
+> in `src/net/firewall.rs` (max 32 rules, default policies, packet
+> check + stats). This document remains the design record; API truth
+> is the code + `docs/NETWORKING_AND_TLS.md`.
+
 | Field | Value |
 |---|---|
 | Name | **voidgate** (display name "Voidgate") |

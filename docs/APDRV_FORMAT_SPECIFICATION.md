@@ -1,24 +1,27 @@
 # APDRV v3 Native Kernel Module Format Specification
 
-## GPU category bundle
+## GPU category bundle — RETIRED (2026-12-14)
 
-`/System/Drivers/gpu.apdrv` can hold two complete APDRV v3 images. Its header
-contains the eight bytes `APDRVGPU`, the Intel image length, and the AMD image
-length. Both lengths are little-endian 32-bit integers. The Intel image follows
-the header, followed by the AMD image, with a total size limit of 256 KiB.
-
-The Intel module is named `igd` and targets PCI vendor `8086`. The AMD module
-is named `amdrdn` and targets vendor `1002`. The loader matches the signed
-module's PCI device ID to a display controller. A module with device ID `FFFF`
-must perform its own device and graphics-generation checks before initializing
-hardware. Each matching image must carry its normal APDRV signature.
+The former `/System/Drivers/gpu.apdrv` concatenation container
+(magic `APDRVGPU`, Intel `igd` + AMD `amdrdn` images, 256 KiB cap) is
+**retired**. The loader rejects that magic diagnostically
+(`Legacy APDRVGPU bundle retired; use GPU.apdrvb`). GPU drivers are
+now ordinary members of the signed `GPU.apdrvb` category bundle
+(`docs/APDRVB_FORMAT_SPECIFICATION.md`): bundle signature verified
+first, then each member through this APDRV v3 pipeline. The Intel
+member targets vendor `8086`, the AMD member vendor `1002`; a member
+with device ID `FFFF` must perform its own device/generation checks
+before initializing hardware. Use the bundle packer instead:
 
 ```sh
-python3 scripts/build_apdrv.py --gpu-bundle build/drivers_apdrv/gpu.apdrv igd.apdrv amdrdn.apdrv
+python3 scripts/apdrvb.py pack ...   # see docs/APDRVB_FORMAT_SPECIFICATION.md
+python3 scripts/build_apdrv.py       # regenerates members + bundles
 ```
 
-The packer preserves the member bytes. Use the real driver modules as inputs.
-Existing single-module GPU packages still use the APDRV v3 loader.
+Standalone single-module `.apdrv` files remain loadable (legacy
+fallback staging and dropped-in modules); see `docs/DRIVER_ABI.md`
+for discovery, ABI v2 (`reserved` = major | capabilities<<16),
+exports, and the 24-entry ksym import table.
 
 **Document Version:** 3.0.0  
 **Target Architecture:** x86_64 (`x86_64-unknown-none`)  

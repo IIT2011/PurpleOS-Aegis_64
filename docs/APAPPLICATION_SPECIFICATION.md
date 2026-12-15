@@ -2,7 +2,7 @@
 
 The freestanding Rust VLC frontend now produces a native ELF with the shared GUI linker script. An ELF still needs an authorized publisher signature and deployment before the kernel will launch it as an application.
 
-**Status:** System-installed GUI bundles launch through the [GUI runtime ABI](PURPLE_GUI_ABI.md). User-profile installation and the additional capability classes in this format remain reserved for future runtime support.
+**Status (2026-12-16):** System-installed GUI bundles launch through the [GUI runtime ABI](PURPLE_GUI_ABI.md), built into the launcher catalog **only** from Creator-signed `trust.policy` entries (a bundle without a policy line is invisible). User-profile installation is **implemented**: publisher-authorized bundles install into `/Users/<account>/A/` (`0x1113`, Purple Files) and remove via `0x1114`, always re-verified; there are no unsigned exceptions. ZYRIX packages consume this same format plus ZMET metadata in the metadata section (`docs/ZYRIX_FORMATS.md`).
 
 ## 1. File format
 

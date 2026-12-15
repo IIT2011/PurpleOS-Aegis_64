@@ -3,6 +3,12 @@
 Established 2026-12-13. This document is the ownership contract
 between the two repositories:
 
+> **Still current (2026-12-16).** Since establishment: ZYRIX kernel
+> landed here (`src/zyrix/`) while its future Package Center GUI
+> belongs to the applications repo; the SDK copy under `sdk/aegis-sdk/`
+> (DevOS + Purple Studio + `aegis` CLI) is OS-owned interface/tooling,
+> not application source — see `sdk/aegis-sdk/docs/DEV_OS.md`.
+
 - **This repository** (`PurpleOS-Aegis_64`): the operating system —
   kernel, bootloader, drivers, filesystems, security/trust
   infrastructure, core services, the application ABI and loader, and

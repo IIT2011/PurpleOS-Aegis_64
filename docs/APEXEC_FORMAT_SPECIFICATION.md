@@ -1,5 +1,12 @@
 # APEXEC — PURPLE OS NATIVE EXECUTABLE FORMAT SPECIFICATION (v1.0)
 
+> **2026-12-16:** loader contract additions — the packer
+> (`scripts/package_gui_app.py`) enforces high-base ET_EXEC images
+> (≥ 2^39), ≤16 PT_LOADs, stack ≤ 1 MiB, and optional `--linux-abi`
+> (PT_TLS + phdr preservation; kernel builds argc/argv/envp/auxv with
+> `AT_PHDR`). APEX images also load via `execve` (ABI v1 startup
+> record / ABI v2 Linux stack — `docs/AEGIS64_USERSPACE_ABI.md`).
+
 The 64 KiB default in the executable header describes the user stack. The kernel allocates a separate 64 KiB task kernel stack for syscall and interrupt work.
 
 **Document ID:** SPEC-APEXEC-20261025  

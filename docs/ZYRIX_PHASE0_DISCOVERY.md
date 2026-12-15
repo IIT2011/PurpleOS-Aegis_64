@@ -1,5 +1,9 @@
 # ZYRIX Phase 0 — Architecture Discovery (recorded checkpoint)
 
+> **Superseded (2026-12-16):** discovery checkpoint retained as history.
+> The kernel implementation has since landed (`src/zyrix/`); formats in
+> `docs/ZYRIX_FORMATS.md`, plan status in `docs/ZYRIX_IMPLEMENTATION_PLAN.md`.
+
 Status: **Phase 0 discovery complete. No ZYRIX code implemented yet.**
 Constraints in force during discovery: no builds/tests/QEMU (Firefox port in
 progress — `Apps Sources/firefox`, `gecko-src`, `sdk/gecko*` excluded and

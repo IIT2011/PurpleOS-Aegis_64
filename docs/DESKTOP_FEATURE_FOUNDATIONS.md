@@ -1,5 +1,10 @@
 # Desktop feature foundations
 
+> **2026-12-16:** design record; the implemented surface is the GUI ABI
+> (`docs/PURPLE_GUI_ABI.md`, calls `0x1100–0x111F` incl. spawn/DNS/roots/
+> ZYRIX dispatch) and compositor in `src/compositor/`. Where this design
+> and the ABI doc disagree, the ABI doc + code win.
+
 Purple OS already has a native compositor, isolated application ABI, searchable
 application launcher, dynamic dock, settings app, VFS, display controls, task
 telemetry, and signed application catalog. This work adds shared primitives

@@ -1,5 +1,9 @@
 # PurpleFS v3 64-Bit Addressing Architecture Review & Verification Report (Final Pass)
 
+> **Historical review (2026-12-16):** the proposed 64-bit addressing
+> design was implemented as PurpleFS **v4** (locked in). Normative
+> contract: `docs/PURPLEFS_V3_CONTRACT.md`.
+
 This is a design and verification review for a proposed format. Current desktop and GPU bring-up use PurpleFS v2.
 
 > **Superseded:** PurpleFS v3 and v4 (64-bit addressing) were subsequently implemented in the unified driver `src/fs/purplefs_v4.rs` (the former `purplefs_v2.rs`, renamed 2026-12-13; the design-only `purplefs_v3.rs` stub was deleted). See `docs/PURPLEFS_V3_CONTRACT.md` for the current format contract. Historical `src/fs/purplefs_v2.c` references below are as-found at review time.

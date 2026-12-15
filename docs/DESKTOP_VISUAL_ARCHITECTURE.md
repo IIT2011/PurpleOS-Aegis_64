@@ -1,5 +1,10 @@
 # Purple Desktop visual architecture
 
+> **2026-12-16:** design record for the software compositor. Current
+> implemented behavior: `docs/PURPLE_GUI_ABI.md` + `src/compositor/`
+> (glass `0x110C`, preferences `0x110E/0x110F`, notifications/clipboard).
+> Hardware 3D remains experimental (`docs/EXPERIMENTAL_SUBSYSTEMS.md`).
+
 This document describes the compositor and appearance work present in the
 current tree. The desktop is a native framebuffer application environment: it
 uses the CPU software compositor and remains usable without a working 3D GPU

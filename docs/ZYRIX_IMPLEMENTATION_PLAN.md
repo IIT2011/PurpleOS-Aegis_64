@@ -1,5 +1,15 @@
 # ZYRIX Implementation Plan (phased, evidence-gated)
 
+> **Status update (2026-12-16): the kernel implementation has landed.**
+> Phases 1–8 are implemented in `src/zyrix/` (identity, ZMET metadata,
+> trust coordination, resolver, ZIDX1 index codec, artifact store,
+> transaction FSM, ZPYDB1 generations) behind the default-on
+> `zyrix-kernel` feature, dispatched via `SYS_ZYRIX_DISPATCH (0x111f)`.
+> Formats/ABI: `docs/ZYRIX_FORMATS.md`. Remaining: Package Center GUI
+> (applications repo), Creator-signed end-to-end install flows in QEMU,
+> broader failure injection. The plan below is retained as the record;
+> phase rows now read as history where marked done.
+
 Companion: `docs/ZYRIX_PHASE0_DISCOVERY.md` (gap analysis G-1…G-14).
 Rules inherited from the master prompt, non-negotiable: no fake success, no
 mock-as-real, no atomicity/rollback claims beyond what PurpleFS proves, no

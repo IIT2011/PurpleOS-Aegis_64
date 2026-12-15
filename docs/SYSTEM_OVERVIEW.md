@@ -122,8 +122,10 @@ Applications ship as **`.apapplication` bundles**: a signed container
   added — see `STATUS.md` Dec 15).
 - User apps live in `/Users/<account>/A/<slot>.apapplication` with an
   `A/index` (`USERAPPS1` format); installable at runtime from the
-  home folder, still verified against the system policy (sole
-  exception: the unsigned preinstalled VLC user copy).
+  home folder (Purple Files `0x1113`), still verified against the
+  system policy. There are **no unsigned exceptions** — the former
+  preinstalled unsigned VLC user copy was removed with the VLC
+  preinstall (2026-12-15).
 - Capabilities are enforced at verify time (GUI/CONSOLE/SHELL bits,
   priority ceiling); AegisDetect is the only decision point.
 - The packer (`scripts/package_gui_app.py`) enforces the loader
@@ -148,7 +150,17 @@ Two tiers coexist deliberately:
    machine-code modules loaded at boot by `apdrv::init()`, matched by
    category/PCI identity, relocated (ABS64/32/PC32/PLT32), mapped
    W^X into kernel space, called via `init/probe/ioctl/fini` entries.
-   Imports resolve by name from the ksym table (17 symbols).
+   Imports resolve by name from the ksym table (24 slots in
+  `src/kernel/ksym.rs`, incl. ABI v2 `pci_find_bar0`, `mmio_map_range`,
+  `dma_alloc_coherent/free`, `log_str`, port-I/O and `memcpy/memset/memmove`).
+  Boot loading is **data-driven discovery**: the loader lists
+  `/System/Drivers/` in name order and loads every `*.apdrvb` bundle
+  (dual-signed: bundle first, then per-member) and legacy standalone
+  `*.apdrv`; there is no compiled-in bundle table, so adding a driver
+  or category never needs a kernel rebuild. PCI binding probes in
+  specificity order (exact vendor:device > wildcard), so a fixture
+  cannot shadow a genuine exact-match driver. See `docs/DRIVER_ABI.md`
+  and `docs/APDRVB_FORMAT_SPECIFICATION.md`.
 
 **ABI v2** (header `reserved` = major | capabilities<<16) adds
 capability negotiation and named exports. The Intel e1000 NIC is the
@@ -159,8 +171,14 @@ network stack via `apdrv::net_ops()`; no e1000 code remains in the
 kernel. The other boot packages (cpu/ram/filesystems/storage/input/
 gpu/network/audio/usb) are still **fixture modules** from
 `scripts/build_apdrv.py` — real work for those classes remains
-compiled-in. Full spec, workflow, and the known probe-binding issue
-(first-match-wins lets a fixture claim the NIC first): `docs/DRIVER_ABI.md`.
+compiled-in. RTL8139 is the second genuine module
+(`drivers-modules/rtl8139/`, polling PIO, port-I/O ksym exports);
+compiled-in `src/drivers/e1000.rs` is deleted, compiled-in RTL8139
+remains as fallback. The old first-match-wins probe bug is **fixed**
+(specificity-ordered probing + network fixture retargeted to RTL8139);
+what remains pending is the Creator-signed QEMU proof that the genuine
+modules bind and pass MAC/TX/RX — do not claim module network service
+until that run exists. Full spec: `docs/DRIVER_ABI.md`.
 
 Missing, corrupt, unsigned, or ABI-incompatible modules fail closed
 at load (logged + counted) and boot continues on compiled-in
@@ -170,12 +188,17 @@ quiescing) — boot-time loading is the supported lifecycle.
 ## 7. Networking & TLS
 
 Pure-Rust L2–L4: Ethernet II framing, ARP cache, IPv4 static config
-(shell `ip`/`network` commands via cmd.dtbase), ICMP echo, UDP,
-TCP (datagram send/recv plus session `TcpStream` connect/send/recv),
-and a TLS client stack (`tls.rs`, `tls_prim.rs`, `sha512.rs`, RSA in
-`crypto/`) verifying against `/System/Network/https-roots.pem` when
-staged. NIC selection order: bound APDRV network module → RTL8139 →
-none (loopback tests remain internal). MTU 1500.
+plus DHCP client acquisition (shell `ip`/`network` commands via
+cmd.dtbase), ICMP echo, UDP, TCP (datagram send/recv plus session
+`TcpStream` connect/send/recv/eof/close, max 4 sessions), DNS
+resolution, and a fail-closed **TLS 1.3 client** (`tls.rs`,
+`tls_prim.rs`, `sha512.rs`, RSA in `crypto/`): X25519 +
+ChaCha20-Poly1305-SHA256 only, RSA-2048/4096 + ECDSA chains to the
+AegisDetect-authenticated `/System/Network/https-roots.pem` (staged
+only with `--https-roots`), SAN/SNI/validity checks, no plaintext
+fallback. NIC selection order: bound APDRV network module → compiled-in
+RTL8139 → none (loopback tests remain internal). MTU 1500. Full
+reference: `docs/NETWORKING_AND_TLS.md`.
 
 ## 8. ZYRIX package manager
 
@@ -247,7 +270,7 @@ First boot on a fresh volume requires desktop PIN enrollment
 | `build/drivers_apdrv/`, APDRV bundles | signed driver modules staged to `/System/Drivers/` |
 | `build/applications/` | packaged system-app bundles + trust policy (artifacts, not source) |
 | `build/cmd.dtbase` | generated+Creator-signed command database (never hand-edit) |
-| `drivers-modules/` | independently built driver crates (e1000 today) |
+| `drivers-modules/` | independently built driver crates (e1000, rtl8139) |
 | `sdk/` | OS-owned interfaces: `gui/` ABI, `purple_crt/`, `rust_std_aegis64/`, `aegis-sdk/` (DevOS + Purple Studio + aegis CLI) |
 | `scripts/` | build/sign/test tooling (`build_apdrv.py` fixtures, `build_driver_apdrv.py` genuine-module packager, `purpleos-aegis64` full pipeline) |
 | `docs/` | specs & contracts (this file is the map; `STATUS.md` is the changelog) |
@@ -255,9 +278,10 @@ First boot on a fresh volume requires desktop PIN enrollment
 
 ## 11. Known limitations (honest list)
 
-- **e1000 binding:** fixture `network.apdrv` can claim the NIC before
-  the genuine e1000 module probes (first-match-wins) — see
-  `docs/DRIVER_ABI.md` Known issues. Module RX/TX not yet verified.
+- **Genuine NIC modules unverified end-to-end:** the probe-binding
+  precedence bug is fixed (specificity-ordered probing), but the
+  Creator-signed QEMU run proving e1000/RTL8139 binding + MAC/TX/RX
+  is still pending — see `docs/DRIVER_ABI.md` Known issues.
 - **Runtime driver unload unsafe** (no interrupt/DMA quiescing).
 - **APDRV fixtures** for cpu/ram/storage/input/gpu/network/audio/usb
   are synthetic entry stubs; real functionality is compiled-in.
@@ -271,3 +295,33 @@ First boot on a fresh volume requires desktop PIN enrollment
   unimplemented.
 - **Verification depth:** durability evidence is RAM-disk fault
   injection + QEMU semantics, not hardware power-loss testing.
+
+## 12. Security model, experimental subsystems, and document index
+
+Trust boundaries (Creator key, boot chain, accounts/PIN/sudo, app
+trust, capability gating, driver/network trust, explicit non-claims)
+are specified in `docs/SECURITY_MODEL.md`. Advanced but partially
+integrated kernel subsystems (topology scheduler, gaming mode, health,
+event bus, updater, eBPF core, io_uring core, hypervisor probe,
+livepatch, containers) are inventoried with exact wiring status in
+`docs/EXPERIMENTAL_SUBSYSTEMS.md` — several are compile-present cores
+with **no userspace ABI yet**; do not claim them as features.
+
+| Topic | Document |
+|---|---|
+| Boot trust / signing workflow | `docs/AEGISDETECT_BOOT_TRUST.md`, `docs/SECURITY_MODEL.md` |
+| PurpleFS format (authoritative) | `docs/PURPLEFS_V3_CONTRACT.md` (+ `AI_RESUME_PURPLEFS_V4.md` handoff) |
+| Image root layout (actual builder output) | `docs/PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md` |
+| App bundle / executable formats | `docs/APAPPLICATION_SPECIFICATION.md`, `docs/APEXEC_FORMAT_SPECIFICATION.md` |
+| GUI ABI (calls `0x1100–0x111F`) | `docs/PURPLE_GUI_ABI.md`, `docs/AEGIS64_USERSPACE_ABI.md` |
+| POSIX surface | `docs/POSIX_CONFORMANCE_MATRIX.md` |
+| Driver ABI / modules / binding | `docs/DRIVER_ABI.md`, `docs/APDRV_FORMAT_SPECIFICATION.md` |
+| APDRVB bundles / categories | `docs/APDRVB_FORMAT_SPECIFICATION.md`, `docs/DRIVER_CATEGORIES.md` |
+| Networking + TLS | `docs/NETWORKING_AND_TLS.md` |
+| ZYRIX formats + dispatch | `docs/ZYRIX_FORMATS.md`, `docs/ZYRIX_IMPLEMENTATION_PLAN.md`, `docs/ZYRIX_PHASE0_DISCOVERY.md` |
+| User/user separation | `docs/USER_SEPARATION.md` |
+| Firewall (VOIDGATE) | `docs/VOIDGATE_FIREWALL_DESIGN.md` (design; engine in `src/net/firewall.rs`) |
+| Desktop design history | `docs/DESKTOP_FEATURE_FOUNDATIONS.md`, `docs/DESKTOP_VISUAL_ARCHITECTURE.md`, `docs/PURPLE_DESKTOP_*.md` |
+| App repo split | `docs/APP_REPOSITORY_SEPARATION.md` |
+| Status / changelog / tests | `STATUS.md`, `TESTING.md`, `docs/CHANGES-2026-12-15.md` (snapshot) |
+| Kernel design notes | `ARCHITECTURE.md`, `MEMORY_DESIGN.md`, `SCHEDULER_DESIGN.md` |

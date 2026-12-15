@@ -1,5 +1,10 @@
 # Purple Desktop UI Specification
 
+> **2026-12-16:** UI design record. The CPU renderer described here is
+> still the shipping path; hardware 3D (Intel forcewake/GGTT verified,
+> command execution pending) is tracked in
+> `docs/PURPLE_OS_DRIVER_SUPPORT_MATRIX.md`.
+
 The current renderer is CPU-based. Mode changes, damage-based presentation, and native GUI apps work through the framebuffer without relying on hardware 3D.
 
 > **Implementation note:** Sections 2–4 retain the original visual concept and

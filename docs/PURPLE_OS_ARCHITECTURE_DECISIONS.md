@@ -1,5 +1,10 @@
 # Purple OS Architecture Decisions
 
+> **2026-12-16:** decisions record. GPU packaging below is superseded:
+> the `gpu.apdrv` concatenation is retired in favor of the signed
+> `GPU.apdrvb` bundle (`docs/APDRVB_FORMAT_SPECIFICATION.md`,
+> `docs/DRIVER_ABI.md`). Software rendering remains the shipping path.
+
 The native desktop retains a software rendering path while Intel and AMD hardware backends are developed. GPU category packaging and a verified render queue are separate concerns.
 
 > **Update (2026-12-13):** PurpleFS v3/v4 have since been implemented in the unified driver `src/fs/purplefs_v4.rs` (formerly `purplefs_v2.rs`); decision 3 below reflects the base commit audit time. See `docs/PURPLEFS_V3_CONTRACT.md`.

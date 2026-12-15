@@ -2,6 +2,20 @@
 
 The recent GUI and GPU work adds no POSIX conformance claims. The native GUI ABI is documented separately in [Purple OS GUI runtime ABI](PURPLE_GUI_ABI.md).
 
+> **2026-12-16 update:** syscall surface is now **203 defined /
+> 202 dispatched / 201 functional** (was the table below's snapshot):
+> real `fork` (deep `clone_pml4`, child resumes at parent's
+> post-syscall RIP/RSP) and `execve` (APEX, ABI v1 startup record +
+> ABI v2 Linux initial stack, CLOEXEC close, capability-preserving),
+> full socket suite incl. `SCM_RIGHTS` over loopback, `epoll`
+> (level/edge + `EPOLLONESHOT`), `eventfd2`, `timerfd_*`, `ppoll`,
+> `pselect6`, `openat`/`faccessat`/`newfstatat`/`statx` (ns timestamps),
+> `readv`/`writev`, TSC-interpolated `CLOCK_MONOTONIC` (1 ns when
+> calibrated). `rt_sigreturn` (15) remains explicit `-ENOSYS`.
+> Row-level detail below predates some of this; the normative
+> per-call list is `docs/AEGIS64_USERSPACE_ABI.md` §2. Native-task
+> range now ends at `0x111f` (`SYS_ZYRIX_DISPATCH`).
+
 **Operating System:** Purple OS  
 **Kernel:** Aegis_64 Kernel (Pure Rust Edition `#![no_std]`)  
 **Target Specification:** POSIX.1-2024 (IEEE Std 1003.1-2024 / Issue 8)  

@@ -1,5 +1,9 @@
 # Purple Desktop Implementation Blueprint
 
+> **2026-12-16:** historical blueprint (Dec 8 damage-coalescing notes
+> below still describe the compositor copy path). Current contracts:
+> `docs/PURPLE_GUI_ABI.md`, `docs/SYSTEM_OVERVIEW.md` §3/§5.
+
 December 8 update: The compositor coalesces drag damage and uses a local redraw when a window is isolated from other damage. Framebuffer copies preserve pixel alignment, and video mode changes prepare the new surface before changing hardware mode.
 
 **Status:** Implementation contract for future desktop work
