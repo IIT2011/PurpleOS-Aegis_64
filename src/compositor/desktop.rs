@@ -21,10 +21,9 @@ pub const COLOR_CYAN_ACCENT: u32 = 0xFF38BDF8; // Electric cyan
 pub const COLOR_TEXT_PRIMARY: u32 = 0xFFF8FAFC;
 pub const COLOR_TEXT_MUTED: u32 = 0xFF94A3B8;
 
-const PINNED: [DockItem; 5] = [
+const PINNED: [DockItem; 4] = [
     DockItem::Pinned("terminal"),
     DockItem::Pinned("purple.files"),
-    DockItem::Pinned("vlc"),
     DockItem::Monitor,
     DockItem::Pinned("purple.settings"),
 ];
@@ -204,9 +203,7 @@ fn dock_icon(dock: Rect, index: usize, lift: u8) -> Rect {
 }
 
 fn global_app_menu_items(app_name: &str) -> &'static [&'static str] {
-    if app_name.starts_with("VLC") {
-        &["Media", "Playback", "Audio", "Video", "Subtitle", "Tools", "View", "Help"]
-    } else if app_name.starts_with("Terminal") {
+    if app_name.starts_with("Terminal") {
         &["Shell", "Edit", "View", "Window", "Help"]
     } else if app_name.contains("Files") {
         &["File", "Edit", "View", "Go", "Help"]
@@ -702,7 +699,6 @@ fn render_purple_bar(
 
 fn active_app_label(active_app: Option<&str>) -> &str {
     match active_app {
-        Some(title) if title.contains("VLC") || title.contains("vlc") => "VLC",
         Some(title) if title.contains("Terminal") => "Terminal",
         Some(title) if title.contains("Files") => "Purple Files",
         Some(title) if title.contains("Monitor") || title.contains("Resources") => {
@@ -779,11 +775,7 @@ fn render_purple_dock(
             scale_alpha(accent, 120),
         );
         let inset = (DOCK_ICON_SIZE as i32 - 24) / 2;
-        if item.app_id() == Some("vlc") {
-            super::icons::official_vlc_icon(target, ix + inset, iy + inset, 24);
-        } else {
-            super::icons::tabler_app_icon(target, glyph, ix + inset, iy + inset, 24, accent);
-        }
+        super::icons::tabler_app_icon(target, glyph, ix + inset, iy + inset, 24, accent);
         let mut open = false;
         let mut visible = false;
         let mut focused = false;
@@ -1115,11 +1107,6 @@ fn app_appearance(id: &str) -> (&str, super::icons::TablerAppIcon, u32) {
             "System Monitor",
             super::icons::TablerAppIcon::Monitor,
             0xFF38BDF8,
-        ),
-        "vlc" => (
-            "VLC Media Player",
-            super::icons::TablerAppIcon::Monitor,
-            0xFFFF9E44,
         ),
         "purple.gecko" => (
             "Purple Gecko",
@@ -1679,18 +1666,7 @@ pub fn render_panel(
                         );
                     }
                     let (label, icon, color) = app_appearance(entry.as_str());
-                    if entry.as_str() == "vlc" {
-                        super::icons::official_vlc_icon(target, row.x + 8, row.y + 7, 27);
-                    } else {
-                        super::icons::tabler_app_icon(
-                            target,
-                            icon,
-                            row.x + 8,
-                            row.y + 7,
-                            27,
-                            color,
-                        );
-                    }
+                    super::icons::tabler_app_icon(target, icon, row.x + 8, row.y + 7, 27, color);
                     clipped_text(
                         target,
                         row.x + 40,
@@ -1699,7 +1675,7 @@ pub fn render_panel(
                         label,
                         FontWeight::Bold,
                     );
-                    let category = if entry.as_str() == "vlc" { "MEDIA" } else { "SYSTEM" };
+                    let category = "SYSTEM";
                     let category_w = font::text_width(category, FontWeight::Regular);
                     target.draw_text_styled(
                         (row.right() - category_w as i32 - 12).max(0) as usize,

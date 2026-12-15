@@ -54,11 +54,6 @@ TERM_PUB="$(openssl pkey -in "$TERM_KEY" -pubout -outform DER | tail -c 32 | pyt
 FILES_PUB="$(openssl pkey -in "$FILES_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 SETTINGS_PUB="$(openssl pkey -in "$SETTINGS_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 MONITOR_PUB="$(openssl pkey -in "$MONITOR_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
-VLC_PUB="$(awk '$1 == "vlc" { print $2 }' build/applications/trust.policy)"
-if VLC_KEY="$(resolve_key vlc_publisher.pem 2>/dev/null)"; then
-    VLC_PUB="$(openssl pkey -in "$VLC_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
-fi
-
 # Application sources live in the dedicated applications repository
 # (sibling checkout by default; override with PURPLE_APPS_DIR).
 PURPLE_APPS_DIR="${PURPLE_APPS_DIR:-../Aegis_Purple-Applications/applications}"
@@ -68,17 +63,10 @@ cp "$PURPLE_APPS_DIR/purple-settings/build/purple.settings.apapplication" "build
 if [[ -f "$PURPLE_APPS_DIR/purple-monitor/build/purple.monitor.apapplication" ]]; then
     cp "$PURPLE_APPS_DIR/purple-monitor/build/purple.monitor.apapplication" "build/applications/purple.monitor.apapplication"
 fi
-mkdir -p build/user_applications
-if [[ -f "$PURPLE_APPS_DIR/vlc/build/vlc.apapplication" ]]; then
-    # VLC is not core: preinstall it into each account's user apps folder.
-    cp "$PURPLE_APPS_DIR/vlc/build/vlc.apapplication" "build/user_applications/vlc.apapplication"
-fi
-
 cat > build/applications/trust.policy <<EOF
 APTRUST1
 terminal $TERM_PUB 6 2
 purple.files $FILES_PUB 6 2
-vlc ${VLC_PUB:-b0de26cb9d3d192db8356e14a57217a3cd84bb0ed9fce882411a48aa0ee7de3f} 2 2
 purple.settings $SETTINGS_PUB 6 2
 purple.monitor $MONITOR_PUB 2 2
 EOF
@@ -95,7 +83,6 @@ python3 scripts/build_aegis_efi.py --development --build-kernel --signing-key "$
 
 echo "Rebuilding build/disk.img with the signed /System/Kernel files..."
 python3 build/mkpfs2_disk build/disk.img --applications-dir build/applications \
-    --user-applications-dir build/user_applications \
     --kernel "$KERNEL" --kernel-signature target/kernel.sig
 
 echo "Rebuilding build/aegis64-uefi.img..."

@@ -172,25 +172,6 @@ def format_purplefs_v2(total_blocks, label, files):
 
     return data
 
-# VLC is not a core system app: it ships preinstalled in each account's
-# user apps folder (Users/<account>/A/) instead of /System/Applications/.
-PREINSTALLED_USER_APP = "vlc.apapplication"
-
-def account_names_from_profile(account_profile):
-    """Account usernames from an APACCOUNT1 profile, or the kernel default."""
-    if not account_profile:
-        return ["User"]
-    fields = Path(account_profile).read_text(encoding="ascii").split()
-    if not fields or fields[0] != "APACCOUNT1" or (len(fields) - 1) % 3:
-        raise ValueError("Invalid account profile for preinstalled user apps")
-    names = fields[1::3]
-    if not names or len(names) > 4 or any(
-        not (1 <= len(name) <= 21) or not all(c.isalnum() or c in "_-" for c in name)
-        for name in names
-    ):
-        raise ValueError("Invalid account profile for preinstalled user apps")
-    return names
-
 def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
     """Write a v4 image sparsely at byte offset `base` in open file `f`.
 
@@ -398,7 +379,7 @@ def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
 
 def build_gpt_disk(disk_path, total_disk_sectors=2097152, signing_key=None, applications_dir=None,
                    https_roots=None, account_profile=None, kernel=None, kernel_signature=None,
-                   user_applications_dir=None, fs_format="v3", v4_total_blocks=32768): # 1024 MiB
+                   fs_format="v3", v4_total_blocks=32768): # 1024 MiB
     os.makedirs(os.path.dirname(os.path.abspath(disk_path)), exist_ok=True)
     
     # Files to seed into PurpleFS
@@ -542,34 +523,12 @@ Library = libcompositor.a
         files["System/Kernel/kernel.elf"] = kernel_bytes
         files["System/Kernel/kernel.sig"] = signature_bytes
 
-    # Preinstalled user apps: bundles staged for <home>/A/, keyed by filename.
-    user_bundles = {}
-    if user_applications_dir:
-        for bundle in sorted(Path(user_applications_dir).glob("*.apapplication")):
-            user_bundles[bundle.name] = bundle.read_bytes()
-
     if applications_dir:
         application_sources = Path(applications_dir)
         for name in ("trust.policy", "trust.policy.sig"):
             files[f"System/Applications/{name}"] = (application_sources / name).read_bytes()
         for bundle in sorted(application_sources.glob("*.apapplication")):
-            if bundle.name == PREINSTALLED_USER_APP:
-                # Direct invocations that still stage VLC with the system
-                # apps: divert it to the user apps folder (see below).
-                user_bundles.setdefault(bundle.name, bundle.read_bytes())
-                continue
             files[f"System/Applications/{bundle.name}"] = bundle.read_bytes()
-
-    if user_bundles:
-        # Seed each account's A/ slot files plus its USERAPPS1 index, in the
-        # on-disk format app_runtime::load_user_applications() expects:
-        # slot 1..N in filename order, one `<id>=<8-digit slot>` line each.
-        for account in account_names_from_profile(account_profile):
-            index_lines = ["USERAPPS1"]
-            for slot, (name, data) in enumerate(sorted(user_bundles.items()), start=1):
-                files[f"Users/{account}/A/{slot:08d}.apapplication"] = data
-                index_lines.append(f"{name[:-len('.apapplication')]}={slot:08d}")
-            files[f"Users/{account}/A/index"] = ("\n".join(index_lines) + "\n").encode("ascii")
 
     if https_roots:
         bundle = Path(https_roots)
@@ -713,7 +672,6 @@ if __name__ == "__main__":
     parser.add_argument("output_image")
     parser.add_argument("--signing-key")
     parser.add_argument("--applications-dir", help="stage an existing signed application policy and bundles")
-    parser.add_argument("--user-applications-dir", help="stage preinstalled user apps (e.g. vlc) into each account's /A/ folder")
     parser.add_argument("--https-roots", help="stage an approved CA bundle and its AegisDetect .sig sidecar")
     parser.add_argument("--account-profile", help="configure and sign a local account profile")
     parser.add_argument("--kernel", help="stage the kernel ELF at /System/Kernel/kernel.elf")
@@ -729,5 +687,5 @@ if __name__ == "__main__":
                    signing_key=args.signing_key, applications_dir=args.applications_dir,
                    https_roots=args.https_roots, account_profile=args.account_profile,
                    kernel=args.kernel, kernel_signature=args.kernel_signature,
-                   user_applications_dir=args.user_applications_dir, fs_format=args.fs_format,
+                   fs_format=args.fs_format,
                    v4_total_blocks=args.v4_total_blocks)

@@ -3385,11 +3385,20 @@ impl<'a> PurpleFsV4<'a> {
         txn: Option<&mut BitmapTxn>,
     ) -> Result<TreeLayout, &'static str> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
-        let ino_off = ((ino % 32) * 128) as usize;
         let mut iblock_page =
             crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
+        self.validate_tree_inode_inner(ino, txn, iblock)
+    }
+
+    fn validate_tree_inode_inner(
+        &mut self,
+        ino: u32,
+        txn: Option<&mut BitmapTxn>,
+        iblock: &[u8; PFS2_BLOCK_SIZE],
+    ) -> Result<TreeLayout, &'static str> {
+        let ino_off = ((ino % 32) * 128) as usize;
         let mode = u16::from_le_bytes(iblock[ino_off..ino_off + 2].try_into().unwrap());
         if mode & 0xF000 != 0x8000 {
             return Err("Target inode is not a regular file");
@@ -3454,11 +3463,20 @@ impl<'a> PurpleFsV4<'a> {
         txn: Option<&mut BitmapTxn>,
     ) -> Result<LegacyLayoutV4, &'static str> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
-        let ino_off = ((ino % 32) * 128) as usize;
         let mut iblock_page =
             crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
+        self.collect_legacy_v4_inner(ino, txn, iblock)
+    }
+
+    fn collect_legacy_v4_inner(
+        &mut self,
+        ino: u32,
+        txn: Option<&mut BitmapTxn>,
+        iblock: &[u8; PFS2_BLOCK_SIZE],
+    ) -> Result<LegacyLayoutV4, &'static str> {
+        let ino_off = ((ino % 32) * 128) as usize;
         let rd32 = |off: usize| u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64;
         let flag = iblock[ino_off + 0x64];
         if flag > 1 {
@@ -3578,39 +3596,46 @@ impl<'a> PurpleFsV4<'a> {
         exclude: u32,
     ) -> Result<alloc::vec::Vec<(u64, u64)>, &'static str> {
         let mut all: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-        for ino in 2..PFS2_MAX_INODES {
-            if ino == exclude {
-                continue;
-            }
-            let blk_idx = self.inode_start + (ino / 32) as u64;
-            let ino_off = ((ino % 32) * 128) as usize;
+        // Perf: read each inode-table block once and share it with the
+        // per-inode collectors (8 device reads instead of up to 254).
+        // This runs on every tree read (PF-01 ownership check), so the
+        // walk must stay cheap when most inodes are empty.
+        for grp in 0..(PFS2_MAX_INODES / 32) {
+            let blk_idx = self.inode_start + grp as u64;
             let mut page =
                 crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(blk_idx, (&mut *page).try_into().unwrap())?;
-            let mode = u16::from_le_bytes(page[ino_off..ino_off + 2].try_into().unwrap());
-            if mode == 0 {
-                continue;
-            }
-            if mode & 0xF000 == 0x4000 {
-                let ino_arr: &[u8; PFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
-                let any_ptr = ino_arr[ino_off + 0x2C..ino_off + 0x64]
-                    .iter()
-                    .any(|&b| b != 0)
-                    || Self::tree_root_of(ino_arr, ino_off) != 0;
-                if any_ptr {
-                    return Err("Directory inode has data pointers");
+            let page_arr: &[u8; PFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
+            for slot in 0..32u32 {
+                let ino = grp * 32 + slot;
+                if ino < 2 || ino == exclude {
+                    continue;
                 }
-                continue;
-            }
-            let flag = page[ino_off + 0x64];
-            if flag >= 2 {
-                let l = self.validate_tree_inode(ino, None)?;
-                all.extend(l.phys_intervals);
-                all.extend(l.ptr_blocks.iter().map(|&b| (b, 1)));
-            } else {
-                let l = self.collect_legacy_v4(ino, None)?;
-                all.extend(l.phys_intervals);
-                all.extend(l.ptr_blocks.iter().map(|&b| (b, 1)));
+                let ino_off = (slot as usize) * 128;
+                let mode = u16::from_le_bytes(page_arr[ino_off..ino_off + 2].try_into().unwrap());
+                if mode == 0 {
+                    continue;
+                }
+                if mode & 0xF000 == 0x4000 {
+                    let any_ptr = page_arr[ino_off + 0x2C..ino_off + 0x64]
+                        .iter()
+                        .any(|&b| b != 0)
+                        || Self::tree_root_of(page_arr, ino_off) != 0;
+                    if any_ptr {
+                        return Err("Directory inode has data pointers");
+                    }
+                    continue;
+                }
+                let flag = page_arr[ino_off + 0x64];
+                if flag >= 2 {
+                    let l = self.validate_tree_inode_inner(ino, None, page_arr)?;
+                    all.extend(l.phys_intervals);
+                    all.extend(l.ptr_blocks.iter().map(|&b| (b, 1)));
+                } else {
+                    let l = self.collect_legacy_v4_inner(ino, None, page_arr)?;
+                    all.extend(l.phys_intervals);
+                    all.extend(l.ptr_blocks.iter().map(|&b| (b, 1)));
+                }
             }
         }
         Ok(sort_merge_intervals(all))
