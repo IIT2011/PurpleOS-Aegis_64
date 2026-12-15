@@ -1037,9 +1037,21 @@ pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
     *statbuf = PosixStat::default();
     statbuf.st_dev = 1;
     statbuf.st_nlink = 1;
+    let mut md_mode: Option<u16> = None;
     if let Some(md) = crate::fs::vfs::purplefs_metadata(clean) {
         statbuf.st_uid = md.uid as u32;
         statbuf.st_gid = md.gid as u32;
+        md_mode = Some(md.mode);
+    }
+    // /tmp entries carry real owner/mode (TmpEntry), not root/0644.
+    let tmp_name = clean
+        .strip_prefix("/tmp/")
+        .or_else(|| clean.strip_prefix("tmp/"));
+    let tmp_meta = tmp_name.and_then(crate::fs::vfs::tmpfs_entry_meta);
+    if let Some((mode, owner_uid, owner_gid)) = tmp_meta {
+        statbuf.st_uid = owner_uid as u32;
+        statbuf.st_gid = owner_gid as u32;
+        md_mode = Some(mode);
     }
 
     let rtc = crate::drivers::rtc::get_time();
@@ -1056,7 +1068,7 @@ pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
 
     if clean == "/" || clean == "." || clean == ".." || crate::fs::vfs::is_directory(clean) {
         statbuf.st_ino = fnv1a_64(clean.as_bytes());
-        statbuf.st_mode = S_IFDIR | 0o755;
+        statbuf.st_mode = S_IFDIR | md_mode.map(|m| (m & 0o7777) as u32).unwrap_or(0o755);
         statbuf.st_size = 4096;
         statbuf.st_blocks = 8;
         return Ok(());
@@ -1104,7 +1116,7 @@ pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
     match crate::fs::vfs::file_size(clean) {
         Ok(sz) => {
             statbuf.st_ino = fnv1a_64(clean.as_bytes());
-            statbuf.st_mode = S_IFREG | 0o644;
+            statbuf.st_mode = S_IFREG | md_mode.map(|m| (m & 0o7777) as u32).unwrap_or(0o644);
             statbuf.st_size = sz as i64;
             statbuf.st_blocks = ((sz as i64) + 511) / 512;
             Ok(())
@@ -2309,6 +2321,7 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
     let caller_uid =
         s.current[cpu].map_or_else(|| super::accounts::local().uid, |index| s.tasks[index].uid);
     let cur_idx = s.current[cpu];
+    let caller_pid = cur_idx.map_or(0, |i| s.tasks[i].id);
     for i in 0..crate::kernel::task::MAX_TASKS {
         let is_self = cur_idx == Some(i);
         let t = &mut s.tasks[i];
@@ -2316,7 +2329,7 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
             if caller_uid != 0 && caller_uid != t.uid {
                 crate::crypto::audit::record(
                     crate::crypto::audit::AuditKind::UserSepDenied,
-                    caller_uid as u32,
+                    caller_pid,
                     sig as u64,
                     "cross-user kill denied",
                 );
@@ -3474,10 +3487,23 @@ fn path_child(path: &str, directory: &str) -> bool {
         })
 }
 
+fn audit_user_denied(path: &str, needed: u64) {
+    let uid = posix_geteuid();
+    if uid != 0 {
+        crate::crypto::audit::record(
+            crate::crypto::audit::AuditKind::UserSepDenied,
+            posix_getpid() as u32,
+            needed,
+            path,
+        );
+    }
+}
+
 fn require_writable_path(path: &str) -> Result<(), i64> {
     if posix_geteuid() == 0 || normal_home_child(path) || path_child(path, "/tmp") {
         Ok(())
     } else {
+        audit_user_denied(path, 2);
         Err(-EACCES)
     }
 }
@@ -3571,6 +3597,7 @@ pub fn posix_mkdir(path: &str, _mode: u32) -> Result<(), i64> {
     let clean = resolve_task_path(path, &mut resolved)?;
     let uid = posix_geteuid() as u16;
     if uid != 0 && !in_current_home_or_tmp(clean) {
+        audit_user_denied(clean, 2);
         return Err(-EACCES);
     }
     match crate::fs::vfs::mkdir_owned(clean, uid, posix_getegid() as u16) {
@@ -3585,6 +3612,7 @@ pub fn posix_rmdir(path: &str) -> Result<(), i64> {
     let mut resolved = [0; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
     if posix_geteuid() != 0 && !in_current_home_or_tmp(clean) {
+        audit_user_denied(clean, 2);
         return Err(-EACCES);
     }
     match crate::fs::vfs::rmdir(clean) {
@@ -3598,6 +3626,7 @@ pub fn posix_unlink(path: &str) -> Result<(), i64> {
     let mut resolved = [0; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
     if posix_geteuid() != 0 && !in_current_home_or_tmp(clean) {
+        audit_user_denied(clean, 2);
         return Err(-EACCES);
     }
     if crate::fs::vfs::is_directory(clean) {
@@ -3613,6 +3642,7 @@ pub fn posix_chmod(path: &str, mode: u32) -> Result<(), i64> {
     posix_stat(clean, &mut statbuf)?;
     let euid = posix_geteuid();
     if euid != 0 && euid as u16 != statbuf.st_uid as u16 {
+        audit_user_denied(clean, 2);
         return Err(-EPERM);
     }
     crate::fs::vfs::set_mode(clean, (mode & 0o7777) as u16).map_err(|_| -EIO)
@@ -3665,6 +3695,7 @@ pub fn posix_access(path: &str, mode: i32) -> Result<(), i64> {
         statbuf.st_mode & 7
     };
     if (bits as i32 & mode) != mode {
+        audit_user_denied(clean, mode as u64);
         return Err(-EACCES);
     }
 
@@ -4726,7 +4757,7 @@ pub fn run_user_separation_tests() {
             passed += 1;
         }
         serial(&alloc::format!(
-            "[USERSEP TEST {n}/10] {label}... [{}]",
+            "[USERSEP TEST {n}] {label}... [{}]",
             if ok { "PASSED" } else { "FAILED" }
         ));
     };
@@ -4966,6 +4997,41 @@ pub fn run_user_separation_tests() {
         t10 = wrote && chmodded && group_read && other_denied;
     }
     report(10, t10, "chmod + group/other mode classes");
+
+    // 11. Raw-device reads require PURPLE_CAP_RAW_STORAGE: an
+    // unprivileged task (caps stripped, uid 1001) is denied /dev/kmsg.
+    let t11 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let saved_caps11 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !(crate::kernel::purple_abi::PURPLE_CAP_RAW_STORAGE
+                | crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN);
+            saved
+        };
+        let denied = posix_open("/dev/kmsg", O_RDONLY, 0).is_err();
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps11;
+        }
+        denied
+    };
+    report(11, t11, "Raw-device read requires RAW_STORAGE cap");
+
+    // 12. Denied cross-user write-open is audit-recorded
+    // (UserSepDenied counted in denial_count).
+    let t12 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let (_t_before, denials_before) = crate::crypto::audit::stats();
+        let denied = posix_open("/Users/UserA/own.txt", O_WRONLY, 0).is_err();
+        let (_t_after, denials_after) = crate::crypto::audit::stats();
+        denied && denials_after > denials_before
+    };
+    report(12, t12, "Cross-user write denial is audit-recorded");
 
     // Restore the caller's original identity.
     crate::kernel::task::set_current_account(orig_uid, orig_gid, &orig_home);

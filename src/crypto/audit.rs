@@ -5,7 +5,7 @@
 
 use crate::sync::Spinlock;
 
-pub const MAX_AUDIT_ENTRIES: usize = 32;
+pub const MAX_AUDIT_ENTRIES: usize = 128;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub fn record(kind: AuditKind, pid: u32, code: u64, detail: &str) {
         let mut log = AUDIT_LOG.lock();
         let seq = log.next_seq;
         log.next_seq = log.next_seq.saturating_add(1);
-        if matches!(kind, AuditKind::CapDenied | AuditKind::SigFail | AuditKind::AuthFail) {
+        if matches!(kind, AuditKind::CapDenied | AuditKind::SigFail | AuditKind::AuthFail | AuditKind::UserSepDenied) {
             log.denial_count = log.denial_count.saturating_add(1);
         }
         let idx = ((seq - 1) as usize) % MAX_AUDIT_ENTRIES;

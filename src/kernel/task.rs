@@ -706,6 +706,20 @@ pub(crate) fn install_user_task_with_parent(
         None
     };
 
+    // Identity inheritance lookup (before the mutable borrow of the
+    // new task below): parent's uid/gid/home if it still exists.
+    let parent_identity = if parent_pid != 0 {
+        s.tasks
+            .iter()
+            .find(|pt| {
+                pt.id == parent_pid
+                    && !matches!(pt.state, TaskState::Unused | TaskState::Terminated)
+            })
+            .map(|pt| (pt.uid, pt.gid, pt.home, pt.home_len))
+    } else {
+        None
+    };
+
     let t = &mut s.tasks[idx];
     t.id = tid;
     t.ppid = parent_pid;
@@ -754,12 +768,22 @@ pub(crate) fn install_user_task_with_parent(
     let (t_uid, t_gid, home_buf, home_len) = match account_override {
         Some((uid, gid, buf, len)) => (uid, gid, buf, len),
         None => {
-            let account = crate::kernel::accounts::local();
-            let mut tmp = [0u8; 28];
-            let h = account.home(&mut tmp);
-            let mut buf = [0u8; 64];
-            buf[..h.len()].copy_from_slice(h.as_bytes());
-            (account.uid, account.gid, buf, h.len())
+            // Identity inheritance: a spawned child runs as its
+            // parent task's user, not the globally active profile
+            // (which may have switched since the parent spawned).
+            // Only parentless spawns (boot/demo paths) fall back to
+            // the active profile.
+            match parent_identity {
+                Some(v) => v,
+                None => {
+                    let account = crate::kernel::accounts::local();
+                    let mut tmp = [0u8; 28];
+                    let h = account.home(&mut tmp);
+                    let mut buf = [0u8; 64];
+                    buf[..h.len()].copy_from_slice(h.as_bytes());
+                    (account.uid, account.gid, buf, h.len())
+                }
+            }
         }
     };
     t.uid = t_uid;

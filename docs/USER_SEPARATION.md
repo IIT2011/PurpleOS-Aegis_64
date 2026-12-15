@@ -63,7 +63,7 @@ caller pid, requested access bits, and the denied path/object.
 
 ## Verification
 
-`usersep test` in AegisShell runs a 10-check suite (temporarily
+`usersep test` in AegisShell runs a 12-check suite (temporarily
 switching the shell task between two synthetic users and restoring
 it): owner home write; cross-user open/stat/access denial; own-home
 read/write; `/tmp` sticky ownership; channel ownership; cross-user
@@ -71,3 +71,40 @@ signal denial; procfs per-user visibility; guest Ring3 tasks spawned
 under distinct uids (cross-user open; SHM map ownership); and
 `chmod` + group/other mode classes (`chmod`/`fchmod` syscalls 90/91
 are implemented as part of this work).
+
+## Post-audit corrections (2026-12-15)
+
+An adversarial audit of this feature found and this change fixes:
+
+- **Raw devices:** `/ssd|hdd|usb|sdxc|sdhc/` paths and raw
+  `/dev/kmsg`, `/dev/fb0`, `/dev/compositor`, and block-device
+  nodes now require `PURPLE_CAP_RAW_STORAGE` in
+  `check_path_access` (previously group/owner bits-for-everyone
+  let any non-root task read sector 0, bypassing the Purple ABI
+  storage gate).
+- **`/tmp` copy/redirect:** `copy_to_tmpfs` and `redirect_tmpfs`
+  now enforce the destination mode check plus sticky ownership
+  before overwriting an existing entry.
+- **Audit completeness:** `require_writable_path`, the
+  mkdir/rmdir/unlink home gates, and `chmod`/`access` denials now
+  record `UserSepDenied` like the VFS wrapper does; `posix_kill`
+  audit records now carry the caller pid (previously the uid).
+- **Stat coherence:** `posix_stat` reports real PurpleFS inode
+  modes and real `/tmp` owner uid/gid/mode (TmpEntry gained an
+  owner gid), so `access()` evaluates the caller's true class and
+  owners can `chmod` their own `/tmp` files.
+- **Monitor snapshot:** task enumeration is filtered to the
+  caller's uid for non-root callers (root sees all), matching
+  `/proc/tasks`.
+- **Spawn identity:** `install_user_task_with_parent` now inherits
+  the parent task's uid/gid/home (only parentless spawns use the
+  active profile); identity fallbacks in channel/SHM/task-control
+  fail closed instead of defaulting to root; `do_secaudit` gates
+  on SYS_ADMIN internally; `vfs::set_mode` enforces ownership at
+  the VFS layer; the audit ring grew to 128 entries and now counts
+  `UserSepDenied` in denial totals.
+
+Verified in QEMU (2026-12-15): `usersep test` 12/12 (incl. raw-device
+cap denial and audit-record checks) and POSIX core suite 12/12 pass. One pre-existing unrelated failure remains:
+POSIX EXT 1/10 (uname/sysinfo/clock_getres) — untouched by this
+change.

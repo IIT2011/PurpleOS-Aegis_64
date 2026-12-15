@@ -59,6 +59,31 @@ pub extern "C" fn driver_dma_free_coherent(ptr: *mut u8, size: u64) {
     unsafe { crate::drivers::dma::free_coherent(ptr, size as usize) }
 }
 
+/// Driver ABI v2: x86 port I/O (for PIO NICs such as RTL8139).
+pub extern "C" fn driver_port_read_u8(port: u16) -> u8 {
+    unsafe { crate::arch::x86_64::io::inb(port) }
+}
+
+pub extern "C" fn driver_port_read_u16(port: u16) -> u16 {
+    unsafe { crate::arch::x86_64::io::inw(port) }
+}
+
+pub extern "C" fn driver_port_read_u32(port: u16) -> u32 {
+    unsafe { crate::arch::x86_64::io::inl(port) }
+}
+
+pub extern "C" fn driver_port_write_u8(port: u16, value: u8) {
+    unsafe { crate::arch::x86_64::io::outb(port, value) }
+}
+
+pub extern "C" fn driver_port_write_u16(port: u16, value: u16) {
+    unsafe { crate::arch::x86_64::io::outw(port, value) }
+}
+
+pub extern "C" fn driver_port_write_u32(port: u16, value: u32) {
+    unsafe { crate::arch::x86_64::io::outl(port, value) }
+}
+
 /// Driver ABI v2: write a UTF-8 log string to the serial console.
 pub extern "C" fn driver_log_str(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
@@ -69,7 +94,7 @@ pub extern "C" fn driver_log_str(ptr: *const u8, len: usize) {
     crate::drivers::serial::print(text);
 }
 
-static SYMBOLS: Spinlock<[Symbol; 18]> = Spinlock::new([
+static SYMBOLS: Spinlock<[Symbol; 24]> = Spinlock::new([
     Symbol {
         name: "kprintf",
         addr: 0,
@@ -142,6 +167,30 @@ static SYMBOLS: Spinlock<[Symbol; 18]> = Spinlock::new([
         name: "memmove",
         addr: 0,
     },
+    Symbol {
+        name: "port_read_u8",
+        addr: 0,
+    },
+    Symbol {
+        name: "port_read_u16",
+        addr: 0,
+    },
+    Symbol {
+        name: "port_read_u32",
+        addr: 0,
+    },
+    Symbol {
+        name: "port_write_u8",
+        addr: 0,
+    },
+    Symbol {
+        name: "port_write_u16",
+        addr: 0,
+    },
+    Symbol {
+        name: "port_write_u32",
+        addr: 0,
+    },
 ]);
 
 pub fn init() {
@@ -165,6 +214,12 @@ pub fn init() {
         syms[15].addr = memcpy as *const () as usize as u64;
         syms[16].addr = memset as *const () as usize as u64;
         syms[17].addr = memmove as *const () as usize as u64;
+        syms[18].addr = driver_port_read_u8 as *const () as usize as u64;
+        syms[19].addr = driver_port_read_u16 as *const () as usize as u64;
+        syms[20].addr = driver_port_read_u32 as *const () as usize as u64;
+        syms[21].addr = driver_port_write_u8 as *const () as usize as u64;
+        syms[22].addr = driver_port_write_u16 as *const () as usize as u64;
+        syms[23].addr = driver_port_write_u32 as *const () as usize as u64;
     }
 
     crate::drivers::serial::print("KSYM: Kernel Symbol Table Initialized (");

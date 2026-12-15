@@ -56,10 +56,10 @@ pub const APDRV_CAPS_SUPPORTED: u32 = APDRV_CAP_DMA_COHERENT
     | APDRV_CAP_MMIO
     | APDRV_CAP_NET_EXPORTS;
 
-fn apdrv_crc32(image: &[u8]) -> u32 {
+fn apdrv_crc32_at(image: &[u8], crc_off: usize) -> u32 {
     let mut crc = u32::MAX;
     for (index, &byte) in image.iter().enumerate() {
-        let value = if (APDRV_CHECKSUM_OFFSET..APDRV_CHECKSUM_OFFSET + 4).contains(&index) {
+        let value = if (crc_off..crc_off + 4).contains(&index) {
             0
         } else {
             byte
@@ -71,6 +71,10 @@ fn apdrv_crc32(image: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+fn apdrv_crc32(image: &[u8]) -> u32 {
+    apdrv_crc32_at(image, APDRV_CHECKSUM_OFFSET)
 }
 
 #[repr(C, packed)]
@@ -225,181 +229,6 @@ static MODULE_REGISTRY: Spinlock<[LoadedModule; APDRV_MAX_MODULES]> = Spinlock::
 ]);
 
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum DriverCondition {
-    Core,
-    Category(crate::drivers::purple_detect::DeviceCategory),
-    PciDevice(u16, u16),
-}
-
-pub struct ApdrvBundleDriver {
-    pub name: &'static str,
-    pub filename: &'static str,
-    pub condition: DriverCondition,
-    pub description: &'static str,
-}
-
-pub static APDRV_BUNDLE: &[ApdrvBundleDriver] = &[
-    ApdrvBundleDriver {
-        name: "cpu",
-        filename: "cpu.apdrv",
-        condition: DriverCondition::Core,
-        description: "Unified CPU, SMP Multi-Core & APIC Subsystem",
-    },
-    ApdrvBundleDriver {
-        name: "ram",
-        filename: "ram.apdrv",
-        condition: DriverCondition::Core,
-        description: "Unified Memory Management (PMM, VMM, Dynamic Heap)",
-    },
-    ApdrvBundleDriver {
-        name: "filesystems",
-        filename: "filesystems.apdrv",
-        condition: DriverCondition::Core,
-        description: "Unified Filesystem Subsystem (PurpleFS, FAT, Ext4, ISO9660, RAMFS)",
-    },
-    ApdrvBundleDriver {
-        name: "storage",
-        filename: "storage.apdrv",
-        condition: DriverCondition::Category(
-            crate::drivers::purple_detect::DeviceCategory::Storage,
-        ),
-        description: "Unified Block Storage Driver (AHCI SATA, NVMe, ATA, SDXC)",
-    },
-    ApdrvBundleDriver {
-        name: "input",
-        filename: "input.apdrv",
-        condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Input),
-        description: "Unified Human Interface Device Driver (PS/2 & USB HID)",
-    },
-    ApdrvBundleDriver {
-        name: "gpu",
-        filename: "gpu.apdrv",
-        condition: DriverCondition::Category(
-            crate::drivers::purple_detect::DeviceCategory::Display,
-        ),
-        description: "Unified GPU Driver Stack (Bochs VBE 2D, igd, radeongd, nvgd 3D)",
-    },
-    ApdrvBundleDriver {
-        name: "network",
-        filename: "network.apdrv",
-        condition: DriverCondition::Category(
-            crate::drivers::purple_detect::DeviceCategory::Network,
-        ),
-        description: "Unified Network Driver (Intel E1000, RTL8139, TCP/IP L2)",
-    },
-    ApdrvBundleDriver {
-        name: "audio",
-        filename: "audio.apdrv",
-        condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Audio),
-        description: "Unified HD Audio Driver and PCM Streaming Pipeline",
-    },
-    ApdrvBundleDriver {
-        name: "usb",
-        filename: "usb.apdrv",
-        condition: DriverCondition::Category(crate::drivers::purple_detect::DeviceCategory::Bus),
-        description: "Unified USB 3.0 / 2.0 Host Controller Subsystem",
-    },
-    ApdrvBundleDriver {
-        // Genuine independently built hardware driver (ABI v2): the
-        // 8254x implementation lives in drivers-modules/e1000 and is
-        // staged as /System/Drivers/e1000.apdrv; the kernel contains
-        // no e1000 code. Probe filters the supported device IDs.
-        name: "e1000",
-        filename: "e1000.apdrv",
-        condition: DriverCondition::Category(
-            crate::drivers::purple_detect::DeviceCategory::Network,
-        ),
-        description: "Intel 8254x Gigabit Ethernet (dynamic APDRV module)",
-    },
-];
-
-impl ApdrvBundleDriver {
-    fn source(&self) -> alloc::string::String {
-        // Driver bundles are no longer compiled into the kernel; they
-        // are staged on the system volume and loaded dynamically at boot.
-        alloc::format!("/System/Drivers/{}", self.filename)
-    }
-
-    fn load_image(&self, image: &[u8], source: &str) -> Result<bool, &'static str> {
-        if self.name == "gpu" && image.starts_with(b"APDRVGPU") {
-            return load_gpu_bundle(image, source);
-        }
-        load_binary(image, Some(source)).map(|_| true)
-    }
-
-    fn load(&self, source: &str) -> Result<bool, &'static str> {
-        let max_size = if self.name == "gpu" { 256 * 1024 } else { 8192 };
-        let size = crate::fs::vfs::file_size(source)?;
-        if size == 0 || size > max_size {
-            return Err("Invalid boot module size");
-        }
-        let mut image = alloc::vec![0u8; size];
-        if crate::fs::vfs::read(source, &mut image)? != size {
-            return Err("Could not read the complete boot module");
-        }
-        self.load_image(&image, source)
-    }
-}
-
-/// The category contains two complete APDRV images. The normal module loader
-/// authenticates each matching member before it can execute.
-fn load_gpu_bundle(image: &[u8], source: &str) -> Result<bool, &'static str> {
-    let lengths = image.get(8..16).ok_or("Truncated GPU bundle header")?;
-    let intel_len = u32::from_le_bytes(lengths[..4].try_into().unwrap()) as usize;
-    let amd_len = u32::from_le_bytes(lengths[4..].try_into().unwrap()) as usize;
-    let payload = &image[16..];
-    if payload.len() > 256 * 1024 - 16 || intel_len.checked_add(amd_len) != Some(payload.len()) {
-        return Err("Invalid GPU bundle size");
-    }
-    let (intel, amd) = payload.split_at(intel_len);
-    let members = [
-        (intel, b"igd".as_slice(), 0x8086),
-        (amd, b"amdrdn".as_slice(), 0x1002),
-    ];
-    let mut matched = [false; 2];
-    for (index, &(member, name, vendor)) in members.iter().enumerate() {
-        if member.len() < core::mem::size_of::<ApdrvHeader>() {
-            return Err("Truncated GPU bundle member");
-        }
-        let header = unsafe { core::ptr::read_unaligned(member.as_ptr().cast::<ApdrvHeader>()) };
-        if &header.magic != APDRV_MAGIC
-            || !header.name.starts_with(name)
-            || header.name[name.len()] != 0
-            || header.target_vendor != vendor
-        {
-            return Err("Invalid GPU bundle member");
-        }
-        crate::drivers::pci::for_each_device(|device| {
-            if device.class_id == 0x03
-                && device.vendor_id == vendor
-                && (header.target_device == 0xffff || device.device_id == header.target_device)
-            {
-                matched[index] = true;
-            }
-        });
-        if matched[index] && !crate::security::aegis_detect::verify_driver("gpu", member) {
-            return Err("GPU bundle member signature verification failed");
-        }
-    }
-    for ((member, name, _), matches) in members.into_iter().zip(matched) {
-        let name = core::str::from_utf8(name).unwrap_or("unknown");
-        if matches {
-            load_binary(member, Some(source)).map_err(|reason| {
-                crate::kprintln!("APDRV: GPU member {} failed ({})", name, reason);
-                reason
-            })?;
-        } else {
-            crate::kprintln!(
-                "APDRV: skipped GPU member {} from {} (no matching PCI device)",
-                name,
-                source
-            );
-        }
-    }
-    Ok(matched.contains(&true))
-}
-
 pub fn load_matching_drivers() -> (usize, usize) {
     let mut loaded = 0usize;
     let mut skipped = 0usize;
@@ -407,37 +236,38 @@ pub fn load_matching_drivers() -> (usize, usize) {
 
     crate::drivers::serial::println("APDRV: selecting boot driver packages");
 
-    for drv in APDRV_BUNDLE.iter() {
-        let source = drv.source();
-        let missing = match drv.condition {
-            DriverCondition::Core => None,
-            DriverCondition::Category(cat) if !crate::drivers::purple_detect::has_category(cat) => {
-                Some(cat.as_str())
-            }
-            DriverCondition::PciDevice(v, d)
-                if !crate::drivers::purple_detect::has_pci_device(v, d) =>
-            {
-                Some("PCI device")
-            }
-            _ => None,
-        };
-
-        if let Some(device) = missing {
-            skipped += 1;
-            crate::kprintln!(
-                "APDRV: skipped {} (no matching {} hardware)",
-                source,
-                device
-            );
-            continue;
+    // Data-driven discovery: every staged *.apdrvb bundle and legacy
+    // standalone *.apdrv member in /System/Drivers, in name order.
+    // New categories/drivers need no kernel boot-table edit.
+    let mut files: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    match crate::fs::vfs::list_directory("/System/Drivers", |name, _size, is_dir| {
+        if !is_dir && (name.ends_with(".apdrvb") || name.ends_with(".apdrv")) {
+            files.push(alloc::format!("System/Drivers/{name}"));
         }
-        match drv.load(&source) {
-            Ok(true) => loaded += 1,
-            Ok(false) => skipped += 1,
+    }) {
+        Ok(()) => {}
+        Err(reason) => {
+            crate::kprintln!("APDRV: driver discovery failed ({})", reason);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        crate::kprintln!("APDRV: no driver bundles found in /System/Drivers");
+    }
+    for source in &files {
+        match read_driver_file(source) {
             Err(reason) => {
                 failed += 1;
-                crate::kprintln!("APDRV: failed to load {} ({})", source, reason);
+                crate::kprintln!("APDRV: failed to read {} ({})", source, reason);
             }
+            Ok(image) => match load_driver_image(&image, Some(source)) {
+                Ok(n) if n > 0 => loaded += 1,
+                Ok(_) => skipped += 1,
+                Err(reason) => {
+                    failed += 1;
+                    crate::kprintln!("APDRV: failed to load {} ({})", source, reason);
+                }
+            },
         }
     }
 
@@ -461,6 +291,218 @@ pub fn init() {
     crate::drivers::serial::print_u64(APDRV_MAX_MODULES as u64);
     crate::drivers::serial::println(", W^X Enforced)");
     load_matching_drivers();
+}
+
+
+/* ---- APDRVB category bundle container (v1) ---- */
+pub const APDRVB_MAGIC: &[u8; 8] = b"APDRVB01";
+pub const APDRVB_VERSION: u32 = 1;
+pub const APDRVB_HEADER_SIZE: usize = 48;
+pub const APDRVB_ENTRY_SIZE: usize = 56;
+pub const APDRVB_MAX_BUNDLE_SIZE: usize = 4 * 1024 * 1024;
+pub const APDRVB_MAX_MANIFEST_SIZE: usize = 256 * 1024;
+pub const APDRVB_MAX_MEMBERS: usize = 256;
+pub const APDRVB_MAX_MEMBER_SIZE: usize = 1024 * 1024;
+pub const APDRVB_BUNDLE_CRC_OFFSET: usize = 40;
+
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+pub struct ApdrvbHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub header_size: u32,
+    pub category_id: u32,
+    pub member_count: u32,
+    pub manifest_offset: u32,
+    pub manifest_size: u32,
+    pub total_size: u32,
+    pub flags: u32,
+    pub crc32: u32,
+    pub reserved: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+pub struct ApdrvbEntry {
+    pub name: [u8; APDRV_MAX_NAME],
+    pub offset: u32,
+    pub size: u32,
+    pub crc32: u32,
+    pub packed_vendor_device: u32,
+    pub abi_major: u32,
+    pub reserved: u32,
+}
+
+/// Read a driver file with an extension-dependent size cap.
+fn read_driver_file(source: &str) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let max_size = if source.ends_with(".apdrvb") {
+        APDRVB_MAX_BUNDLE_SIZE
+    } else {
+        APDRVB_MAX_MEMBER_SIZE
+    };
+    let size = crate::fs::vfs::file_size(source)?;
+    if size == 0 || size > max_size {
+        return Err("Driver file empty or exceeds size limit");
+    }
+    let mut image = alloc::vec![0u8; size];
+    if crate::fs::vfs::read(source, &mut image)? != size {
+        return Err("Could not read the complete driver file");
+    }
+    Ok(image)
+}
+
+/// Load a verified APDRVB bundle: bundle signature first, then each
+/// member through the existing verified APDRV pipeline. Returns the
+/// number of successfully loaded members. Bundle-level failures
+/// (signature, CRC, manifest, limits) reject the whole bundle;
+/// member-level failures reject only that member.
+fn load_bundle(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
+    if image.len() < APDRVB_HEADER_SIZE + crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE {
+        return Err("Bundle smaller than header+signature");
+    }
+    if !crate::security::aegis_detect::verify_bundle_signature(image) {
+        return Err("Bundle signature verification failed");
+    }
+    let payload_len = image.len() - crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE;
+    if payload_len > APDRVB_MAX_BUNDLE_SIZE {
+        return Err("Bundle exceeds maximum size");
+    }
+    let hdr = unsafe {
+        core::ptr::read_unaligned(image.as_ptr() as *const ApdrvbHeader)
+    };
+    if &hdr.magic != APDRVB_MAGIC {
+        return Err("Invalid bundle magic");
+    }
+    if hdr.version != APDRVB_VERSION {
+        return Err("Unsupported bundle format version");
+    }
+    if hdr.header_size as usize != APDRVB_HEADER_SIZE {
+        return Err("Invalid bundle header size");
+    }
+    if hdr.category_id == 0 {
+        return Err("Invalid bundle category (0)");
+    }
+    if hdr.category_id > 0xEFFF {
+        let category_id = hdr.category_id;
+        crate::kprintln!(
+            "APDRV: bundle category {} outside standard registry range (loading on member metadata)",
+            category_id
+        );
+    }
+    if hdr.total_size as usize != payload_len {
+        return Err("Bundle size mismatch (truncated or trailing data)");
+    }
+    let count = hdr.member_count as usize;
+    if count > APDRVB_MAX_MEMBERS {
+        return Err("Bundle resource limit exceeded (member count)");
+    }
+    let man_off = hdr.manifest_offset as usize;
+    let man_size = hdr.manifest_size as usize;
+    if man_size > APDRVB_MAX_MANIFEST_SIZE {
+        return Err("Bundle resource limit exceeded (manifest size)");
+    }
+    if man_off < APDRVB_HEADER_SIZE
+        || man_off.checked_add(man_size).map_or(true, |end| end > payload_len)
+    {
+        return Err("Bundle manifest out of bounds");
+    }
+    if man_size != count * APDRVB_ENTRY_SIZE {
+        return Err("Bundle manifest size mismatch");
+    }
+    if apdrv_crc32_at(&image[..payload_len], APDRVB_BUNDLE_CRC_OFFSET) != hdr.crc32 {
+        return Err("Bundle integrity failure (CRC mismatch)");
+    }
+    if count == 0 {
+        let category_id = hdr.category_id;
+        crate::kprintln!(
+            "APDRV: empty category bundle {} (category {})",
+            source.unwrap_or("?"),
+            category_id
+        );
+        return Ok(0);
+    }
+    // Parse + validate manifest before loading any member.
+    let mut entries: alloc::vec::Vec<ApdrvbEntry> = alloc::vec::Vec::new();
+    for i in 0..count {
+        let e = unsafe {
+            core::ptr::read_unaligned(
+                image.as_ptr().add(man_off + i * APDRVB_ENTRY_SIZE) as *const ApdrvbEntry,
+            )
+        };
+        let name_len = e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len());
+        if name_len == 0 {
+            return Err("Bundle manifest member with empty name");
+        }
+        let off = e.offset as usize;
+        let size = e.size as usize;
+        if size == 0 || size > APDRVB_MAX_MEMBER_SIZE {
+            return Err("Bundle resource limit exceeded (member size)");
+        }
+        if off < man_off + man_size
+            || off.checked_add(size).map_or(true, |end| end > payload_len)
+        {
+            return Err("Bundle member out of bounds");
+        }
+        for prev in &entries {
+            if prev.name == e.name {
+                return Err("Duplicate member in bundle manifest");
+            }
+            let (s1, e1) = (prev.offset as usize, prev.offset as usize + prev.size as usize);
+            if off < e1 && s1 < off + size {
+                return Err("Overlapping bundle members");
+            }
+        }
+        entries.push(e);
+    }
+    // Verified members enter the existing APDRV pipeline one by one.
+    let mut loaded = 0usize;
+    for e in &entries {
+        let off = e.offset as usize;
+        let size = e.size as usize;
+        let member = &image[off..off + size];
+        let mname = core::str::from_utf8(&e.name[..e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len())])
+            .unwrap_or("?");
+        match load_binary(member, source) {
+            Ok(_) => loaded += 1,
+            Err(reason) => {
+                crate::kprintln!("APDRV: bundle member {} rejected ({})", mname, reason);
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+/// Dispatch by magic: APDRVB01 bundle, legacy APDRVGPU (retired), or
+/// standalone APDRV100 member. Returns loaded member/module count.
+fn load_driver_image(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
+    if image.starts_with(APDRVB_MAGIC) {
+        return load_bundle(image, source);
+    }
+    if image.starts_with(b"APDRVGPU") {
+        return Err("Legacy APDRVGPU bundle retired; use GPU.apdrvb");
+    }
+    load_binary(image, source).map(|_| 1)
+}
+
+/// Restore default RW permissions on a module's pages before its
+/// frames are returned to the PMM. Freeing frames that keep their
+/// module mappings (text RX) makes the next load fault when it
+/// reuses the frames and copies sections in; unmapping instead
+/// faults the copy (the copy phase relies on identity mappings).
+/// Identity RW is the PMM frames' initial state, so restoring it
+/// makes freed frames safely reusable.
+fn restore_default_perms(pml4: *mut crate::mm::vmm::PageTable, base: u64, pages: usize) {
+    let flags = crate::mm::vmm::PAGE_PRESENT
+        | crate::mm::vmm::PAGE_WRITABLE
+        | crate::mm::vmm::PAGE_NO_EXECUTE;
+    for i in 0..pages {
+        let _ = crate::mm::vmm::map_page(
+            pml4,
+            base + (i as u64) * (PAGE_SIZE as u64),
+            base + (i as u64) * (PAGE_SIZE as u64),
+            flags,
+        );
+    }
 }
 
 fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
@@ -772,19 +814,8 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
         for page in 0..page_count {
             let address = (start_addr + page * PAGE_SIZE) as u64;
             if crate::mm::vmm::map_page(pml4, address, address, permissions).is_err() {
-                let default_flags = crate::mm::vmm::PAGE_PRESENT
-                    | crate::mm::vmm::PAGE_WRITABLE
-                    | crate::mm::vmm::PAGE_NO_EXECUTE;
-                let mut restored = true;
-                for rb in 0..mapped_pages {
-                    let rb_addr = (base_addr + rb * PAGE_SIZE) as u64;
-                    if crate::mm::vmm::map_page(pml4, rb_addr, rb_addr, default_flags).is_err() {
-                        restored = false;
-                    }
-                }
-                if restored {
-                    let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
-                }
+                restore_default_perms(pml4, base_addr as u64, total_pages);
+                let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
                 return Err("Failed to enforce APDRV W^X page permissions");
             }
             mapped_pages += 1;
@@ -922,6 +953,7 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
         let mut mods = MODULE_REGISTRY.lock();
         mods[idx] = LoadedModule::empty();
         drop(mods);
+        restore_default_perms(pml4, base_addr as u64, total_pages);
         let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
         Err("Module initialization failed")
     }
@@ -991,12 +1023,27 @@ pub fn net_ops() -> Option<NetOps> {
 }
 
 pub fn probe_pci_device(vendor: u16, device: u16) -> bool {
+    // Probe in specificity order (exact > partial > wildcard) so a
+    // generic/wildcard module cannot claim a device that a specific
+    // driver implements. Registry order decides within a tier.
+    // probe_fn is only called for modules in the highest matching
+    // tier that would be tried, and we fall through tiers on failure.
+    fn specificity(slot: &LoadedModule, vendor: u16, device: u16) -> Option<u8> {
+        let v_exact = slot.target_vendor == vendor;
+        let d_exact = slot.target_device == device;
+        let v_wild = slot.target_vendor == 0xFFFF;
+        let d_wild = slot.target_device == 0xFFFF;
+        if !(v_exact || v_wild) || !(d_exact || d_wild) {
+            return None;
+        }
+        Some((v_exact as u8) * 2 + (d_exact as u8))
+    }
     let mut mods = MODULE_REGISTRY.lock();
-    for slot in mods.iter_mut() {
-        if slot.state == ModuleState::Running {
-            let match_vendor = slot.target_vendor == 0xFFFF || slot.target_vendor == vendor;
-            let match_device = slot.target_device == 0xFFFF || slot.target_device == device;
-            if match_vendor && match_device {
+    for tier in (0u8..=3).rev() {
+        for slot in mods.iter_mut() {
+            if slot.state == ModuleState::Running
+                && specificity(slot, vendor, device) == Some(tier)
+            {
                 if let Some(probe_fn) = slot.fn_probe {
                     if probe_fn(vendor as u32, device as u32) == 0 {
                         slot.bound_devices += 1;
@@ -1061,15 +1108,24 @@ pub fn insmod(name: &str) {
 
         if let Some(ino) = target_ino {
             let file_size = fs.get_file_size(ino).unwrap_or(0);
-            if file_size == 0 || file_size > 512 * 1024 {
-                result = Err("Module file is empty or exceeds 512 KiB limit");
+            let cap = if clean.ends_with(".apdrvb") {
+                APDRVB_MAX_BUNDLE_SIZE
+            } else {
+                APDRVB_MAX_MEMBER_SIZE
+            };
+            if file_size == 0 || file_size > cap {
+                result = Err("Module file is empty or exceeds size limit");
             } else {
                 let mut buf = alloc::vec![0u8; file_size];
                 let len = fs.read_file(ino, &mut buf);
                 if len == 0 {
                     result = Err("Module file could not be read");
                 } else {
-                    result = load_binary(&buf[..len], None).map(|_| ());
+                    result = match load_driver_image(&buf[..len], None) {
+                        Ok(n) if n > 0 => Ok(()),
+                        Ok(_) => Err("No members loaded from driver file"),
+                        Err(reason) => Err(reason),
+                    };
                 }
             }
         }
@@ -1143,6 +1199,12 @@ pub fn unload_module(name: &str) -> Result<(), &'static str> {
             }
             let nlen = slot.name.iter().position(|&c| c == 0).unwrap_or(slot.name.len());
             if core::str::from_utf8(&slot.name[..nlen]).ok() == Some(clean) {
+                // Bound modules may still be reachable through cached
+                // export pointers (e.g. NetOps copies): refuse unload
+                // rather than freeing pages other code can call into.
+                if slot.bound_devices > 0 {
+                    return Err("Module has bound devices; unload refused");
+                }
                 let fini = slot.fn_fini;
                 let base = slot.base_addr;
                 let pages = slot.total_pages;
@@ -1165,15 +1227,7 @@ pub fn unload_module(name: &str) -> Result<(), &'static str> {
 
     let k_pml4 = crate::mm::vmm::get_kernel_pml4();
     if base_addr != 0 && total_pages > 0 {
-        for p in 0..total_pages {
-            let addr = (base_addr as u64) + (p as u64 * 4096);
-            let _ = crate::mm::vmm::map_page(
-                k_pml4,
-                addr,
-                addr,
-                crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_WRITABLE,
-            );
-        }
+        restore_default_perms(k_pml4, base_addr as u64, total_pages);
         let _ = crate::mm::pmm::free_frames(base_addr, total_pages);
     }
 

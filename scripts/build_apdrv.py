@@ -273,13 +273,16 @@ def main():
         ["kinfo", "block_dev_register"], signing_key
     )
 
-    # 5. network.apdrv (Unified Intel E1000 / Realtek RTL8139 / TCP-IP Network Driver)
+    # 5. network.apdrv (RTL8139 TCP/IP Network Driver fixture)
+    # NOTE: fixture must NOT claim Intel 8086:100E — the genuine e1000
+    # module (below) owns it. Targeting RTL8139 here makes this
+    # fixture's probe decline Intel devices.
     build_module(
         os.path.join(out_dir, "network.apdrv"),
         "network",
-        "Unified Network Driver (Intel E1000, RTL8139, TCP/IP L2)",
+        "Unified Network Driver (RTL8139, TCP/IP L2; Intel E1000 in e1000.apdrv)",
         "Purple OS Hardware Group",
-        0x8086, 0x100E,
+        0x10EC, 0x8139,
         ["kinfo", "netdev_register", "pci_enable_bus_mastering"], signing_key
     )
 
@@ -327,25 +330,39 @@ def main():
     # HARDWARE SUB-DRIVERS & LEGACY ALIAS PACKAGES
     # =========================================================================
 
-    # e1000.apdrv (Intel 82540EM PCIe Gigabit NIC)
-    build_module(
-        os.path.join(out_dir, "e1000.apdrv"),
-        "e1000",
-        "Intel 82540EM PCIe Gigabit Ethernet Driver",
-        "Purple OS Hardware Group",
-        0x8086, 0x100E,
-        ["kinfo", "netdev_register", "pci_enable_bus_mastering"], signing_key
-    )
+    # e1000.apdrv (Intel 82540EM PCIe Gigabit NIC) — GENUINE module
+    # built from drivers-modules/e1000 via build_driver_apdrv.py
+    # (replaces the former stub fixture of the same name). Vendor
+    # exact, device wildcard: the crate probe accepts
+    # 82540EM/82545EM/82574L and declines everything else.
+    drv_cmd = [
+        sys.executable,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_driver_apdrv.py"),
+        "--crate-dir", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "drivers-modules", "e1000"),
+        "--name", "e1000",
+        "--desc", "Intel 82540EM PCIe Gigabit Ethernet Driver",
+        "--vendor", "0x8086",
+        "--out", os.path.join(out_dir, "e1000.apdrv"),
+    ]
+    if signing_key:
+        drv_cmd += ["--signing-key", signing_key]
+    subprocess.run(drv_cmd, check=True)
 
-    # r8139.apdrv (Realtek RTL8139 Fast Ethernet NIC)
-    build_module(
-        os.path.join(out_dir, "r8139.apdrv"),
-        "r8139",
-        "Realtek RTL8139 Fast Ethernet Controller Driver",
-        "Purple OS Hardware Group",
-        0x10EC, 0x8139,
-        ["kinfo", "netdev_register", "pci_enable_bus_mastering"], signing_key
-    )
+    # r8139.apdrv (Realtek RTL8139 Fast Ethernet NIC) — GENUINE module
+    # built from drivers-modules/rtl8139 via build_driver_apdrv.py.
+    drv_cmd = [
+        sys.executable,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_driver_apdrv.py"),
+        "--crate-dir", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "drivers-modules", "rtl8139"),
+        "--name", "rtl8139",
+        "--desc", "Realtek RTL8139 Fast Ethernet Controller Driver",
+        "--vendor", "0x10EC",
+        "--device", "0x8139",
+        "--out", os.path.join(out_dir, "r8139.apdrv"),
+    ]
+    if signing_key:
+        drv_cmd += ["--signing-key", signing_key]
+    subprocess.run(drv_cmd, check=True)
 
     # xhci.apdrv (Extensible Host Controller Interface USB 3.0)
     build_module(
@@ -548,6 +565,36 @@ def main():
                 df.write(data)
             with open(os.path.join("build", src), "wb") as df:
                 df.write(data)
+
+    # --- APDRVB category bundles (canonical staging format) ---
+    # Members are the just-built .apdrv files above; each retains its
+    # own signature. The network fixture is deliberately NOT bundled
+    # (it would shadow the genuine RTL8139 at equal specificity).
+    try:
+        from apdrvb import pack as pack_bundle
+        bundle_map = [
+            ("NETWORK", "Network.apdrvb", ["e1000.apdrv", "r8139.apdrv"]),
+            ("GPU", "GPU.apdrvb", ["igd.apdrv", "gpu-amd.apdrv"]),
+            ("CPU", "CPU.apdrvb", ["cpu.apdrv"]),
+            ("RAM", "RAM.apdrvb", ["ram.apdrv"]),
+            ("STORAGE", "Storage.apdrvb", ["storage.apdrv"]),
+            ("INPUT", "Input.apdrvb", ["input.apdrv"]),
+            ("AUDIO", "Audio.apdrvb", ["audio.apdrv"]),
+            ("USB", "USB.apdrvb", ["usb.apdrv"]),
+            ("FS", "Filesystems.apdrvb", ["filesystems.apdrv", "purplefs.apdrv",
+                                           "fat32.apdrv", "ext4.apdrv",
+                                           "iso9660.apdrv", "ramfs.apdrv"]),
+            ("ME", "ME.apdrvb", []),
+        ]
+        for cat, fname, names in bundle_map:
+            paths = [os.path.join(out_dir, n) for n in names]
+            missing = [p for p in paths if not os.path.exists(p)]
+            if missing:
+                print(f"[WARN] bundle {cat}: missing members {missing}, skipped")
+                continue
+            pack_bundle(cat, paths, os.path.join(out_dir, fname), signing_key)
+    except Exception as exc:
+        print(f"[WARN] APDRVB bundle packing failed: {exc}")
 
     # Also copy all unified category drivers and hardware modules to build/
     for extra in [

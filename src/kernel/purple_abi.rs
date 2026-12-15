@@ -585,9 +585,15 @@ fn current_task_has_cap_quiet(cap: u64) -> (bool, u32) {
 }
 
 fn current_task_uid() -> u16 {
+    current_task_uid_opt().unwrap_or(0)
+}
+
+/// Fail-closed identity: `None` when no task is current on this CPU.
+/// Ownership checks must treat `None` as denial, never as root.
+fn current_task_uid_opt() -> Option<u16> {
     let cpu_id = task::get_current_cpu();
     let s = SCHED.lock();
-    s.current[cpu_id].map(|idx| s.tasks[idx].uid).unwrap_or(0)
+    s.current[cpu_id].map(|idx| s.tasks[idx].uid)
 }
 
 /// Channel access: only the creating task under its creating identity
@@ -595,8 +601,20 @@ fn current_task_uid() -> u16 {
 /// `set_current_account` does not retain its previous channels), root,
 /// or a SYS_ADMIN holder.
 fn chan_owner_ok(ch: &PurpleChannel) -> bool {
-    if (ch.owner_pid == current_task_id() && ch.owner_uid == current_task_uid())
-        || current_task_uid() == 0
+    let caller_uid = match current_task_uid_opt() {
+        Some(u) => u,
+        None => {
+            crate::crypto::audit::record(
+                crate::crypto::audit::AuditKind::UserSepDenied,
+                current_task_id(),
+                ch.owner_pid as u64,
+                "channel access denied",
+            );
+            return false;
+        }
+    };
+    if (ch.owner_pid == current_task_id() && ch.owner_uid == caller_uid)
+        || caller_uid == 0
         || current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN).0
     {
         return true;
@@ -614,7 +632,18 @@ fn chan_owner_ok(ch: &PurpleChannel) -> bool {
 fn shm_owner_ok(slot: usize) -> bool {
     match crate::kernel::ipc::shm_owner(slot) {
         Some((_, owner_uid)) => {
-            let caller = current_task_uid();
+            let caller = match current_task_uid_opt() {
+                Some(u) => u,
+                None => {
+                    crate::crypto::audit::record(
+                        crate::crypto::audit::AuditKind::UserSepDenied,
+                        current_task_id(),
+                        slot as u64,
+                        "shm access denied",
+                    );
+                    return false;
+                }
+            };
             if caller == 0
                 || caller == owner_uid
                 || current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN).0
@@ -631,6 +660,10 @@ fn shm_owner_ok(slot: usize) -> bool {
         }
         None => false,
     }
+}
+
+pub(crate) fn task_has_cap(cap: u64) -> bool {
+    current_task_has_cap_quiet(cap).0
 }
 
 fn current_task_has_cap(cap: u64) -> bool {

@@ -187,6 +187,19 @@ pub fn verify_control_file(path: &str, purpose: &[u8], payload: &[u8]) -> bool {
     verify_signature(&message, &signature[..APDRV_SIGNATURE_HEX_SIZE])
 }
 
+/// Verify an APDRVB bundle: same RSA-2048 signature scheme as
+/// verify_driver, without the APDRV-header minimum-length gate
+/// (a valid empty bundle is header+signature = 560 bytes).
+/// Fail-closed: anything malformed or unsigned is rejected.
+pub fn verify_bundle_signature(binary: &[u8]) -> bool {
+    let min_len = crate::kernel::apdrv::APDRVB_HEADER_SIZE + APDRV_SIGNATURE_HEX_SIZE;
+    if binary.len() < min_len {
+        return false;
+    }
+    let payload_end = binary.len() - APDRV_SIGNATURE_HEX_SIZE;
+    verify_signature(&binary[..payload_end], &binary[payload_end..])
+}
+
 /// Verify an APDRV package whose final 512 ASCII bytes hold an RSA signature
 /// over every preceding byte. Unsigned packages are rejected.
 pub fn verify_driver(_mod_name: &str, binary: &[u8]) -> bool {
