@@ -24,6 +24,7 @@ struct TmpEntry {
     len: usize,
     in_use: bool,
     owner_uid: u16,
+    owner_gid: u16,
     mode: u16,
 }
 
@@ -34,6 +35,7 @@ impl TmpEntry {
         len: 0,
         in_use: false,
         owner_uid: 0,
+        owner_gid: 0,
         mode: 0,
     };
 }
@@ -445,10 +447,28 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
     if matches!(clean, "dev/null" | "dev/zero" | "dev/console") {
         return if 0o666 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
     }
-    if ["ssd/", "hdd/", "usb/", "sdxc/", "sdhc/"]
-        .iter().any(|prefix| clean.starts_with(prefix))
-    {
-        return if 0o660 & needed == needed { Ok(()) } else { Err("Filesystem permission denied") };
+    // Raw block devices and sensitive /dev nodes require the
+    // RAW_STORAGE capability (same gate as the Purple ABI storage
+    // syscalls); uid 0 was already exempted above. The previous
+    // 0o660 group-for-everyone test let any caller read sector 0.
+    let dev_sub = clean.strip_prefix("dev/").unwrap_or("");
+    let raw_dev = ["ssd/", "hdd/", "usb/", "sdxc/", "sdhc/"]
+        .iter()
+        .any(|prefix| clean.starts_with(prefix))
+        || matches!(clean, "dev/kmsg" | "dev/fb0" | "dev/compositor")
+        || (clean.starts_with("dev/")
+            && !matches!(
+                dev_sub,
+                "null" | "zero" | "console" | "full" | "urandom" | "random" | "rtc0"
+            ));
+    if raw_dev {
+        return if crate::kernel::purple_abi::task_has_cap(
+            crate::kernel::purple_abi::PURPLE_CAP_RAW_STORAGE,
+        ) {
+            Ok(())
+        } else {
+            Err("Filesystem permission denied")
+        };
     }
     let metadata = purplefs_metadata(clean);
     let mode = if let Some(metadata) = metadata {
@@ -467,9 +487,33 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
     Ok(())
 }
 
-/// Sets file mode bits (owner-only at the POSIX layer; see posix_chmod).
+/// Sets file mode bits. Owner-only enforcement lives here (lowest
+/// layer) so no caller can bypass it: non-root callers may chmod
+/// only files they own (PurpleFS inode uid / TmpEntry owner_uid).
 pub fn set_mode(path: &str, mode: u16) -> Result<(), &'static str> {
     let (mount, sub) = classify_path(path);
+    let caller_uid =
+        crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    if caller_uid != 0 {
+        let owned = match mount {
+            VfsMountType::RootPurpleFs => purplefs_metadata(path)
+                .map(|md| md.uid == caller_uid)
+                .unwrap_or(false),
+            VfsMountType::TmpFs => tmpfs_entry_meta(sub)
+                .map(|(_, owner, _)| owner == caller_uid)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !owned {
+            crate::crypto::audit::record(
+                crate::crypto::audit::AuditKind::UserSepDenied,
+                crate::kernel::posix::posix_getpid() as u32,
+                2,
+                path,
+            );
+            return Err("Filesystem permission denied");
+        }
+    }
     match mount {
         VfsMountType::RootPurpleFs => crate::kernel::storage::with_fs(|fs| {
             fs.set_mode(sub, mode & 0o7777)
@@ -1350,6 +1394,38 @@ fn write_tmpfs_at(name: &str, offset: usize, content: &[u8]) -> Result<usize, &'
     write_tmpfs(name, Some(offset), false, content)
 }
 
+/// (mode, owner_uid, owner_gid) of an existing /tmp entry, for stat.
+pub fn tmpfs_entry_meta(name: &str) -> Option<(u16, u16, u16)> {
+    let tmp = TMPFS.lock();
+    tmp.entries.iter().filter(|e| e.in_use).find(|e| {
+        let name_len = e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len());
+        core::str::from_utf8(&e.name[..name_len]).unwrap_or("") == name
+    }).map(|e| (e.mode, e.owner_uid, e.owner_gid))
+}
+
+/// Destination gate for /tmp copy/redirect helpers: mode check via
+/// check_path_access plus sticky ownership (existing entries may
+/// only be overwritten by their owner or root).
+fn check_tmpfs_destination(name: &str, display_path: &str) -> Result<(), &'static str> {
+    let full = alloc::format!("/tmp/{name}");
+    check_path_access(&full, 2)?;
+    let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    if uid != 0 {
+        if let Some((_, owner, _)) = tmpfs_entry_meta(name) {
+            if owner != uid {
+                crate::crypto::audit::record(
+                    crate::crypto::audit::AuditKind::UserSepDenied,
+                    crate::kernel::posix::posix_getpid() as u32,
+                    2,
+                    display_path,
+                );
+                return Err("Filesystem permission denied");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn copy_to_tmpfs(source: &str, destination: &str) -> Result<usize, &'static str> {
     let (_, name) = classify_path(destination);
     let mut content = [0; MAX_TMPFS_SIZE + 1];
@@ -1363,6 +1439,7 @@ pub(crate) fn copy_to_tmpfs(source: &str, destination: &str) -> Result<usize, &'
     if count > MAX_TMPFS_SIZE {
         return Err("Source exceeds the 4096-byte TmpFS file limit");
     }
+    check_tmpfs_destination(name, destination)?;
     write_tmpfs(name, Some(0), true, &content[..count])
 }
 
@@ -1375,6 +1452,7 @@ pub(crate) fn redirect_tmpfs(
     let name = path
         .strip_prefix("/tmp/")
         .ok_or("GUI redirection writes only /tmp files.")?;
+    check_tmpfs_destination(name, path)?;
     write_tmpfs(name, if append { None } else { Some(0) }, true, content)
 }
 
@@ -1393,6 +1471,8 @@ fn write_tmpfs(
     // Capture caller identity before taking the TMPFS lock (lock order).
     let owner_uid =
         crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    let owner_gid =
+        crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
     let mut tmp = TMPFS.lock();
     let mut slot = None;
 
@@ -1436,6 +1516,7 @@ fn write_tmpfs(
         entry.len = 0;
         entry.in_use = true;
         entry.owner_uid = owner_uid;
+        entry.owner_gid = owner_gid;
         entry.mode = 0o644;
     }
 

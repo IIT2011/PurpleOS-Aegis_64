@@ -53,6 +53,8 @@ ALLOWED_IMPORTS = {
     "pci_find_bar0", "pci_enable_bus_mastering", "mmio_map_range",
     "dma_alloc_coherent", "dma_free_coherent", "log_str",
     "memcpy", "memset", "memmove",
+    "port_read_u8", "port_read_u16", "port_read_u32",
+    "port_write_u8", "port_write_u16", "port_write_u32",
 }
 
 SHT_SYMTAB = 2

@@ -5946,6 +5946,17 @@ impl Shell {
     }
 
     fn do_secaudit(&self) {
+        // Defense in depth: audit read requires SYS_ADMIN (or root),
+        // matching SYS_PURPLE_SEC_AUDIT_READ — the shell path must not
+        // bypass the syscall gate if it ever becomes GUI-reachable.
+        if crate::kernel::posix::posix_geteuid() != 0
+            && !crate::kernel::purple_abi::task_has_cap(
+                crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN,
+            )
+        {
+            serial::println("secaudit: permission denied (requires SYS_ADMIN)");
+            return;
+        }
         let (total, denials) = crate::crypto::audit::stats();
         let mut entries = [crate::crypto::audit::AuditEntry::EMPTY; 16];
         let n = crate::crypto::audit::read_recent(&mut entries);

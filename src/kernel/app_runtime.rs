@@ -1460,12 +1460,18 @@ fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
 
     {
         let sched = task::SCHED.lock();
+        // User separation: non-root callers only see their own tasks
+        // (matches /proc/tasks filtering in VFS).
+        let caller_uid = crate::kernel::posix::posix_geteuid();
         let mut count = 0usize;
         for t in sched.tasks.iter() {
             if matches!(
                 t.state,
                 task::TaskState::Unused | task::TaskState::Terminated
             ) {
+                continue;
+            }
+            if caller_uid != 0 && t.uid != caller_uid as u16 {
                 continue;
             }
             let cpu_idx = (t.last_cpu as usize).min(15);
@@ -1540,7 +1546,11 @@ fn task_control(owner: u32, op: u64, target: u64) -> Result<i64, i64> {
     // owned by the caller's user (op 4 is the global scheduler policy and
     // remains gated by the purple.monitor app identity at dispatch).
     if op <= 3 {
-        let caller_uid = task::task_uid_by_id(owner).unwrap_or(0);
+        // Fail closed: an unknown caller task is never treated as root.
+        let caller_uid = match task::task_uid_by_id(owner) {
+            Some(u) => u,
+            None => return Err(-posix::ESRCH),
+        };
         if caller_uid != 0 {
             match task::task_uid_by_id(target_id) {
                 Some(tuid) if tuid == caller_uid => {}

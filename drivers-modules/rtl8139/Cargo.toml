@@ -1,0 +1,19 @@
+[package]
+name = "aegis64-driver-rtl8139"
+version = "0.1.0"
+edition = "2021"
+description = "Realtek RTL8139 Fast Ethernet driver as an independently loadable APDRV module (ABI v2)"
+license = "MPL-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

@@ -238,9 +238,15 @@ pub fn init() {
 }
 
 pub fn for_each_device<F: FnMut(&PciDevice)>(mut f: F) {
-    let state = PCI_STATE.lock();
-    for i in 0..state.count {
-        f(&state.devices[i]);
+    // Snapshot under lock, invoke callback unlocked: callbacks may
+    // probe loadable drivers that call find_device (PCI_STATE) —
+    // holding the lock across the callback self-deadlocks.
+    let (snapshot, count) = {
+        let state = PCI_STATE.lock();
+        (state.devices, state.count)
+    };
+    for i in 0..count {
+        f(&snapshot[i]);
     }
 }
 

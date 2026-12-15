@@ -469,20 +469,29 @@ Library = libcompositor.a
         "System/Frameworks/Compositor.framework/compositor.conf": compositor_fw_conf,
     }
 
-    # Seed unified category modules and filesystem drivers
-    for mod_name in [
-        "cpu.apdrv", "ram.apdrv", "gpu.apdrv", "storage.apdrv", "network.apdrv",
-        "audio.apdrv", "usb.apdrv", "input.apdrv", "filesystems.apdrv",
-        "purplefs.apdrv", "fat32.apdrv", "ext4.apdrv", "iso9660.apdrv", "ramfs.apdrv"
-    ]:
-        mod_path = os.path.join("build/drivers_apdrv", mod_name)
-        if not os.path.exists(mod_path):
-            mod_path = os.path.join("build", mod_name)
-        if os.path.exists(mod_path):
-            files[f"System/Drivers/{mod_name}"] = open(mod_path, "rb").read()
-
-    if e1000_data:
-        files["System/Drivers/e1000.apdrv"] = e1000_data
+    # Seed APDRVB category bundles (canonical format). When bundles
+    # are present they are staged INSTEAD of individual .apdrv files
+    # (staging both would let legacy fixtures shadow bundle members).
+    import glob as _glob
+    bundle_paths = sorted(_glob.glob(os.path.join("build/drivers_apdrv", "*.apdrvb")))
+    if bundle_paths:
+        for mod_path in bundle_paths:
+            files[f"System/Drivers/{os.path.basename(mod_path)}"] = open(mod_path, "rb").read()
+    else:
+        # Legacy fallback: individual .apdrv files (dev builds without
+        # the bundle step).
+        for mod_name in [
+            "cpu.apdrv", "ram.apdrv", "gpu.apdrv", "storage.apdrv", "network.apdrv",
+            "audio.apdrv", "usb.apdrv", "input.apdrv", "filesystems.apdrv",
+            "purplefs.apdrv", "fat32.apdrv", "ext4.apdrv", "iso9660.apdrv", "ramfs.apdrv"
+        ]:
+            mod_path = os.path.join("build/drivers_apdrv", mod_name)
+            if not os.path.exists(mod_path):
+                mod_path = os.path.join("build", mod_name)
+            if os.path.exists(mod_path):
+                files[f"System/Drivers/{mod_name}"] = open(mod_path, "rb").read()
+        if e1000_data:
+            files["System/Drivers/e1000.apdrv"] = e1000_data
 
     # Seed System Fonts from assets/fonts/Inter
     font_files = [
