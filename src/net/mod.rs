@@ -466,7 +466,11 @@ pub fn process_packet(data: &[u8]) {
                 }
             }
         }
-        _ => {}
+        _ => {
+            // Non-IP ethertypes (incl. IPv6 when unsupported) are dropped
+            // before any hook; counted so `voidgate stats` shows why.
+            crate::kernel::sys_services::note_non_ip_drop();
+        }
     }
 }
 
@@ -517,6 +521,24 @@ fn send_icmp_reply(dst_ip: [u8; 4], dst_mac: [u8; 6], id: u16, seq: u16, payload
     }
 
     let total = eth_len + ip_len + icmp_len;
+    {
+        // Kernel-generated echo reply: LOCAL_OUT policy still applies
+        // (design §32 row 8), tagged as the IcmpReply service. No task
+        // owner is attached: this runs in whatever poll context.
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+            crate::kernel::sys_services::HOOK_LOCAL_OUT,
+        );
+        ctx.proto = ipv4::IP_PROTO_ICMP;
+        ctx.src_ip = my_ip;
+        ctx.dst_ip = dst_ip;
+        ctx.src_port = id; // ICMP identifier as pseudo-port (conntrack pairing)
+        ctx.icmp_type = icmp::ICMP_TYPE_ECHO_REPLY;
+        ctx.pkt_len = (ip_len + icmp_len) as u32;
+        ctx.service = crate::kernel::sys_services::SVC_ICMP_REPLY;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return;
+        }
+    }
     let _ = send_raw(&buf[..total]);
 }
 
@@ -835,6 +857,7 @@ pub fn send_ipv6(
             m[2..].copy_from_slice(&sol[12..16]);
             m
         };
+        ndp::note_request(target);
         send_ipv6_frame(&src, &ipv6::solicited_node(&target), sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], crate::kernel::sys_services::SVC_SYSTEM, 0, 0)?;
         let start = crate::drivers::pit::get_ticks();
         while mac.is_none() {
@@ -874,6 +897,7 @@ pub(crate) fn send_ipv6_ports(
         let sol = ipv6::solicited_node(&target);
         let mut sol_mac = [0x33, 0x33, 0, 0, 0, 0];
         sol_mac[2..].copy_from_slice(&sol[12..16]);
+        ndp::note_request(target);
         send_ipv6_frame(&src, &sol, sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], crate::kernel::sys_services::SVC_SYSTEM, 0, 0)?;
         let start = crate::drivers::pit::get_ticks();
         while mac.is_none() {
@@ -976,8 +1000,15 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                     }
                 }
                 Some(icmpv6::Parsed::NeighborSolicit { target, source_mac }) => {
+                    if hdr.hop_limit != 255 {
+                        return; // ND requires hop limit 255 (RFC 4861)
+                    }
                     if let Some(mac) = source_mac {
-                        if !ipv6::is_unspecified(&hdr.src_ip) {
+                        // Cache the source only if we asked for it: an
+                        // unsolicited solicitation must not poison NDP.
+                        if !ipv6::is_unspecified(&hdr.src_ip)
+                            && ndp::consume_pending(&hdr.src_ip)
+                        {
                             ndp::insert(hdr.src_ip, mac);
                         }
                     }
@@ -1016,6 +1047,9 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                     }
                 }
                 Some(icmpv6::Parsed::NeighborAdvert { target, target_mac, .. }) => {
+                    if hdr.hop_limit != 255 {
+                        return; // ND requires hop limit 255 (RFC 4861)
+                    }
                     let mac = target_mac.or_else(|| {
                         if ipv6::valid_wire_source(&hdr.src_ip) {
                             Some(eth_hdr.src_mac)
@@ -1023,7 +1057,9 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                             None
                         }
                     });
-                    if let Some(mac) = mac {
+                    // Only advertisements answering our own solicitation
+                    // enter the cache (ARP pending discipline).
+                    if let Some(mac) = mac.filter(|_| ndp::consume_pending(&target)) {
                         ndp::insert(target, mac);
                         let mut a = [0u8; 64];
                         let n = ipv6::format_addr(&target, &mut a);
@@ -1044,9 +1080,14 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                     }
                 }
                 Some(icmpv6::Parsed::RouterAdvert(ra)) => {
+                    if hdr.hop_limit != 255 || !ipv6::is_link_local(&hdr.src_ip) {
+                        return; // ND requires hop limit 255 (RFC 4861)
+                    }
                     crate::drivers::serial::println("IPv6: router advertisement received");
                     if let Some(mac) = ra.source_mac {
-                        ndp::insert(hdr.src_ip, mac);
+                        if ipv6::valid_wire_source(&hdr.src_ip) && ndp::consume_pending(&hdr.src_ip) {
+                            ndp::insert(hdr.src_ip, mac);
+                        }
                     }
                     if ra.router_lifetime > 0 {
                         ndp::set_gateway(hdr.src_ip);

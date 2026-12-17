@@ -420,21 +420,46 @@ pub fn shm_unmap(
         }
         reg[id].pages
     };
-    for i in 0..pages {
-        crate::mm::vmm::unmap_page(pml4, vaddr + i as u64 * 4096)?;
+    // Refuse to tear down bookkeeping for an address that was never mapped.
+    if crate::mm::vmm::get_mapping(pml4, vaddr).is_none() {
+        return Err("SHM mapping not found");
     }
-    let mut reg = SHM_REGISTRY.lock();
-    if id < MAX_SHM_REGIONS && reg[id].in_use {
-        reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
-        if let Some(rec) = reg[id]
-            .attaches
-            .iter_mut()
-            .find(|a| a.valid && a.pid == pid && a.cr3 == pml4 as u64 && a.vaddr == vaddr)
-        {
-            *rec = ShmAttach::EMPTY;
+    let mut first_error = None;
+    for i in 0..pages {
+        if let Err(e) = crate::mm::vmm::unmap_page(pml4, vaddr + i as u64 * 4096) {
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
         }
     }
-    Ok(())
+    // Bookkeeping runs even on a partial unmap: the caller's attachment is
+    // going away and must not keep the region alive forever.
+    let destroy_now = {
+        let mut reg = SHM_REGISTRY.lock();
+        if id < MAX_SHM_REGIONS && reg[id].in_use {
+            reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+            if let Some(rec) = reg[id]
+                .attaches
+                .iter_mut()
+                .find(|a| a.valid && a.pid == pid && a.cr3 == pml4 as u64 && a.vaddr == vaddr)
+            {
+                *rec = ShmAttach::EMPTY;
+            }
+            reg[id].ref_count == 0 && !reg[id].attaches.iter().any(|a| a.valid)
+        } else {
+            false
+        }
+    };
+    // No syscall removes SHM regions, so the last detacher frees the
+    // backing frames; otherwise every created region would leak pages
+    // until reboot (the registry only has MAX_SHM_REGIONS slots).
+    if destroy_now {
+        let _ = shm_destroy(id);
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// K-07 death sweep: detach every attachment of `tid`; destroy

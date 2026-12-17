@@ -2145,6 +2145,74 @@ pub fn dispatch_native_syscall(
             if let Err(e) = safe_copy_from_user(a1, &mut frame[..len]) {
                 return e;
             }
+            // Voidgate (§20): a raw frame is parsed and evaluated before it
+            // can reach the NIC — LOCAL_OUT for IP frames, the ARP hook for
+            // ARP. POSTROUTE still runs inside send_raw. Without this an
+            // app holding RAW_NET could bypass outbound policy entirely.
+            if len < 14 {
+                return -EINVAL;
+            }
+            let ether_type = u16::from_be_bytes([frame[12], frame[13]]);
+            let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                crate::kernel::sys_services::HOOK_LOCAL_OUT,
+            );
+            let (uid, h1, h2, pid, has_app) =
+                crate::kernel::sys_services::current_identity();
+            ctx.owner_uid = uid;
+            ctx.owner_pid = pid;
+            ctx.owner_app_hash = h1;
+            ctx.owner_app_hash2 = h2;
+            ctx.has_owner = 1;
+            ctx.has_app = has_app as u8;
+            ctx.pkt_len = len as u32;
+            match ether_type {
+                crate::net::eth::ETHERTYPE_IPV4 => {
+                    match crate::net::ipv4::Ipv4Header::parse(&frame[14..len]) {
+                        Some((ip, payload)) => {
+                            ctx.proto = ip.protocol;
+                            ctx.src_ip = ip.src_ip;
+                            ctx.dst_ip = ip.dst_ip;
+                            ctx.pkt_len = ip.total_len as u32;
+                            let (sp, dp) =
+                                crate::kernel::sys_services::ports_of(ip.protocol, payload);
+                            ctx.src_port = sp;
+                            ctx.dst_port = dp;
+                            if ip.protocol == crate::net::ipv4::IP_PROTO_TCP {
+                                ctx.tcp_flags =
+                                    crate::kernel::sys_services::tcp_flags_of(payload);
+                            }
+                            if ip.protocol == crate::net::ipv4::IP_PROTO_ICMP
+                                && payload.len() >= 2
+                            {
+                                ctx.icmp_type = payload[0];
+                                ctx.icmp_code = payload[1];
+                                if payload.len() >= 6 {
+                                    ctx.src_port =
+                                        u16::from_be_bytes([payload[4], payload[5]]);
+                                }
+                            }
+                        }
+                        None => return -EINVAL,
+                    }
+                    if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+                        return -EPERM;
+                    }
+                }
+                crate::net::eth::ETHERTYPE_ARP => {
+                    ctx.hook = crate::kernel::sys_services::HOOK_ARP;
+                    ctx.service = crate::kernel::sys_services::SVC_ARP;
+                    if !crate::kernel::sys_services::dispatch_arp(&ctx) {
+                        return -EPERM;
+                    }
+                }
+                _ => {
+                    // Other ethertypes: only Any-proto owner rules can
+                    // match; POSTROUTE drops them anyway.
+                    if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+                        return -EPERM;
+                    }
+                }
+            }
             match crate::net::send_raw(&frame[..len]) {
                 Ok(()) => {
                     let mut st = NET_STATS.lock();
@@ -3048,11 +3116,27 @@ pub fn dispatch_native_syscall(
             buf[4..8].copy_from_slice(&(len as u32).to_le_bytes());
             let rc = crate::kernel::sys_services::control((s - 0x10C0) as u32, buf.as_mut_ptr());
             if rc >= 0 {
-                // Copy back the (possibly updated) struct. Consume-on-copy
-                // (D.7) is engine-internal for drain-style ops; a copy-out
-                // fault after a successful op returns the copy error.
+                // Copy back the (possibly updated) struct.
                 if let Err(e) = safe_copy_to_user(&buf, a1) {
+                    // Engine-side rings are only consumed below, after a
+                    // fully successful copy: a fault mid-copy loses
+                    // nothing (hardening D.7, at-least-once).
                     return e;
+                }
+                // Consume-on-copy for the log-drain op.
+                if s == SYS_PURPLE_VOIDGATE_GET_LOG && rc > 8 {
+                    const LOG_ENTRY_SIZE: usize = 48;
+                    let n = ((rc as usize - 8) / LOG_ENTRY_SIZE) as u32;
+                    if n > 0 {
+                        let mut consume = [0u8; 16];
+                        consume[0..4].copy_from_slice(&1u32.to_le_bytes());
+                        consume[4..8].copy_from_slice(&16u32.to_le_bytes());
+                        consume[8..12].copy_from_slice(&n.to_le_bytes());
+                        let _ = crate::kernel::sys_services::control(
+                            crate::kernel::sys_services::VG_OP_LOG_CONSUME,
+                            consume.as_mut_ptr(),
+                        );
+                    }
                 }
             }
             rc

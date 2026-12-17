@@ -69,9 +69,5 @@ impl Meter {
     }
 }
 
-/// The top bar's rust-glass frame.
-pub static BAR: Meter = Meter::new("bar");
 /// The whole desktop scene pass.
 pub static SCENE: Meter = Meter::new("scene");
-/// The lock screen.
-pub static LOCK: Meter = Meter::new("lock");

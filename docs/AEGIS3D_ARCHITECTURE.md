@@ -71,6 +71,7 @@ single service instance in `src/drivers/aegis3d.rs`.
 | AMD Radeon primitives | PM4 type-3 framing and builders, dword ring accounting, memory-domain layout/classification, 64-bit fence timeline with IH signalling/timeout/recovery, capability translation | Implemented and host-tested. PSP/SMU/GFX firmware, IH and display initialization are not verified, so no AMD acceleration is advertised. |
 | Qualcomm Adreno | A6xx identity model, PM4 framing, bounded command queue with fences/timeout/recovery, ordered bring-up controller, power-state model | Queue and controller logic implemented and host-tested; physical bring-up remains blocked by GMU firmware, SMMU, clocks/power and platform support. Adreno 620 is not claimed as supported. |
 | Virtio-GPU | Spec control structs, split-virtqueue model, modern PCI capability parsing, status/feature handshake, queue setup, notify/ISR, control-queue 2D driver logic (resource create/attach/scanout/transfer/flush/unref) | Implemented and live-tested in QEMU 11.1.4 with `virtio-gpu-pci`: 1280x800 resource scanout and desktop mirroring verified. |
+| Virtio-GPU Virgl (3D) | Capset query, 3D context create/destroy, 3D resource create/attach/detach, `SUBMIT_3D`, 3D transfers, complete Virgl command encoder (blend, rasterizer, DSA, shader, vertex elements, surface, sampler objects; framebuffer, viewport, scissor, clear, draw, blit, copy-region, inline write), TGSI text emission lowered from the Aegis3D shader IR | Implemented. Host-validated against the installed virglrenderer 1.3.0 through its vtest server: the clear stream executed and read back correctly, and the complete triangle stream was accepted without a context error. On a PurpleOS boot under QEMU `virtio-gpu-gl-pci`, the context and command stream are accepted but the framebuffer clear did not reach the resource in the headless EGL environment, so the driver logs the probe result and stays on the verified 2D backend. |
 | Shader compilation | Validated IR, optimizer (constant folding, copy propagation, DCE), reference executor | Portable compilation is implemented and tested. Hardware ISA encoders are explicitly unavailable; no unverified Intel/Adreno machine code is emitted. |
 
 ## 5. GPU memory
@@ -154,12 +155,29 @@ blocked by unavailable documentation/firmware in this environment.
 
 ## 10. Virtio-GPU
 
-`virtio_gpu.rs` defines the control header and 2D command structures, display
-information, split-virtqueue descriptor chains, PCI vendor capabilities, and
-feature negotiation. It requires `VIRTIO_F_VERSION_1`, rejects unrequested
-features, and treats `VIRTIO_GPU_F_VIRGL` as the only basis for a possible 3D
-classification. The installed QEMU has no `virtio-gpu` device, so no transport
-or scanout was runtime-tested.
+`virtio_gpu.rs` defines the control header and command structures for both the
+2D and 3D halves of the specification (including capsets, 3D resource creation,
+3D transfers and `SUBMIT_3D`), split-virtqueue descriptor management, PCI
+vendor capabilities and feature negotiation. It requires `VIRTIO_F_VERSION_1`,
+rejects unrequested features, and treats `VIRTIO_GPU_F_VIRGL` as the only basis
+for a possible 3D classification.
+
+`virtio_2d.rs` implements the 2D control path (create/attach/scanout/transfer/
+flush/unref). `virtio_3d.rs` implements the 3D control path on top of the same
+control queue: capset query (`GET_CAPSET_INFO`/`GET_CAPSET`), context lifecycle,
+3D resource lifecycle, context attach/detach, `SUBMIT_3D`, and 3D transfers.
+`virgl.rs` is the guest-side Virgl command encoder, and `tgsi.rs` lowers the
+Aegis3D shader IR to TGSI text.
+
+The 2D scanout is live-tested in QEMU 11.1.4. The 3D path is validated on the
+host against virglrenderer 1.3.0 through its vtest server
+(`scripts/test_virgl_vtest.py`): the clear stream executes and reads back, and
+the complete triangle stream is accepted by the host. At boot the kernel probes
+a Virgl context when the device offers `VIRTIO_GPU_F_VIRGL` and only reports
+`gpu-3d` after a submitted clear was read back with the expected pixel; on the
+current headless QEMU/EGL host the clear does not reach the resource, so the
+probe is logged and the driver reports the verified 2D backend instead. The
+scanout resource always stays on the 2D display contract.
 
 ## 11. Compositor contract
 
@@ -227,6 +245,21 @@ Aegis3D: reason=CPU reference rasterizer
 - The active compositor consumes the Aegis3D capability contract for blur
   decisions and status reporting.
 - `gpu3d diag` is available in the serial shell (verified in QEMU).
+- The Virtio-GPU Virgl path was validated on the host against virglrenderer
+  1.3.0's vtest server: the Aegis3D clear stream executed and was read back
+  correctly, and the complete triangle stream (TGSI shaders, state objects,
+  vertex elements, draw, teardown) was accepted without a context error. The
+  vtest harness renders a control draw from virglrenderer's own test suite, but
+  pixel-level verification of the Aegis3D triangle draw in that harness is
+  still open.
+- A signed UEFI image built with the rotated Creator key booted in QEMU with
+  `virtio-gpu-gl-pci` to the AegisShell. The Virgl context, capset data and
+  command streams were accepted by the host, and GL transfers round-tripped,
+  but a probe clear did not become visible in either a 3D-created or a classic
+  2D resource in the headless EGL environment. The driver therefore reports the
+  verified `virtio-gpu-2d` backend and the desktop runs on the VBE framebuffer.
+  The Virgl engine stays implemented and is selected automatically on a host
+  where the clear probe succeeds.
 - Hardware shader ISA translation, Intel 3D submission and physical Adreno
   bring-up remain future work and are not reported as complete.
 - Adreno physical bring-up requires an Aegis64-capable platform with GPU

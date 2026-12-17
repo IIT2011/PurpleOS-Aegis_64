@@ -1,17 +1,24 @@
-//! Kernel Virtio-GPU 2D display backend.
+//! Kernel Virtio-GPU display backend.
 //!
 //! This is the real transport between the modern Virtio-PCI device and the
 //! hardware-independent Aegis3D driver logic: PCI capability mapping, split
 //! virtqueue memory, control-queue submission, resource backing and scanout.
-//! If the device is absent or any step fails, the caller keeps the existing
-//! VBE/software display path.
+//! When the device offers `VIRTIO_GPU_F_VIRGL`, the driver also creates a 3D
+//! context, renders a verified clear into a 3D scanout resource and only then
+//! reports hardware 3D.  If the device is absent or any step fails, the caller
+//! keeps the existing VBE/software display path.
 
 use ::aegis3d::capability::{feature, Capabilities, DeviceIdentity};
 use ::aegis3d::driver::{AccelerationLevel, BackendKind, BackendStatus};
-use ::aegis3d::virtio_2d::{ControlQueue, VirtioGpu2d};
+use ::aegis3d::virgl::{self, CommandStream, HandleAllocator};
+use ::aegis3d::virtio_2d::ControlQueue;
+use ::aegis3d::virtio_3d::{
+    bgra8_bytes, choose_capset, Capset, VirtioGpu3d, BIND_RENDER_TARGET_SCANOUT,
+};
 use ::aegis3d::virtio_gpu::{
-    format, negotiate, parse_pci_capabilities, pci_cfg_type, GpuFeatures, MemEntry, QueueRequest,
-    Rect, VirtioMmio, VirtioPciLayout, VirtioPciModern, DESC_F_NEXT, DESC_F_WRITE,
+    format, parse_pci_capabilities, Box3d, MemEntry, QueueRequest, Rect, VirtioMmio, VirtioPciLayout,
+    VirtioPciModern, CONTROL_QUEUE, DESC_F_NEXT, DESC_F_WRITE, VIRTIO_GPU_F_CONTEXT_INIT,
+    VIRTIO_GPU_F_VIRGL,
 };
 
 use crate::drivers::{dma, pci, serial};
@@ -23,8 +30,10 @@ const VIRTIO_GPU_VENDOR: u16 = 0x1af4;
 const VIRTIO_GPU_DEVICE: u16 = 0x1050;
 const QUEUE_SIZE: u16 = 64;
 const QUEUE_PAGES_BYTES: usize = 4096;
-const CONTROL_BUFFER_BYTES: usize = 4096;
-const CONTROL_RESPONSE_OFFSET: u64 = 2048;
+/// Control requests (including Virgl command streams) and responses share one
+/// DMA page split at the response offset.
+const CONTROL_BUFFER_BYTES: usize = 128 * 1024;
+const CONTROL_RESPONSE_OFFSET: u64 = 64 * 1024;
 const SUBMIT_TIMEOUT_TICKS: u64 = 100;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -188,6 +197,11 @@ fn write_u16(address: u64, value: u16) {
     unsafe { core::ptr::write_volatile(address as *mut u16, value) }
 }
 
+fn read_u32_from(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
 fn read_u32(address: u64) -> u32 {
     // SAFETY: see `read_u16`.
     unsafe { core::ptr::read_volatile(address as *const u32) }
@@ -279,7 +293,7 @@ impl ControlQueue for KernelControlQueue {
         write_u16(self.avail.cpu + 2, self.avail_index);
         fence(Ordering::SeqCst);
         self.transport
-            .notify_queue(0)
+            .notify_queue(CONTROL_QUEUE)
             .map_err(|_| VirtioGpuError::Queue)?;
 
         let start = crate::drivers::pit::get_ticks();
@@ -313,14 +327,22 @@ impl ControlQueue for KernelControlQueue {
     }
 }
 
+/// Verified Virgl state: a context and the 3D resource that is scanned out.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct VirglState {
+    context: u32,
+    capset_id: u32,
+}
+
 pub struct VirtioDisplay {
-    gpu: VirtioGpu2d<KernelControlQueue>,
+    gpu: VirtioGpu3d<KernelControlQueue>,
     resource: u32,
     backing_cpu: u64,
     backing_dma: u64,
     width: u32,
     height: u32,
     bytes: u64,
+    virgl: Option<VirglState>,
 }
 
 impl VirtioDisplay {
@@ -329,6 +351,9 @@ impl VirtioDisplay {
     }
 
     pub fn capabilities(&self) -> Capabilities {
+        if self.virgl.is_some() {
+            return self.gpu.capabilities();
+        }
         let mut caps = Capabilities::unverified(DeviceIdentity::virtio(VIRTIO_GPU_DEVICE));
         caps.features = feature::PRESENT_2D
             | feature::SHARED_MEMORY
@@ -376,8 +401,11 @@ impl VirtioDisplay {
             width,
             height,
         };
-        self.gpu.transfer_to_host(self.resource, rect, 0).is_ok()
-            && self.gpu.flush(self.resource, rect).is_ok()
+        self.gpu
+            .base_mut()
+            .transfer_to_host(self.resource, rect, 0)
+            .is_ok()
+            && self.gpu.base_mut().flush(self.resource, rect).is_ok()
     }
 }
 
@@ -389,12 +417,21 @@ pub fn is_ready() -> bool {
 
 pub fn backend_status() -> Option<BackendStatus> {
     let guard = VIRTIO_DISPLAY.lock();
-    guard.as_ref().map(|display| BackendStatus {
-        kind: BackendKind::VirtioGpu2d,
-        level: AccelerationLevel::Gpu2d,
-        initialized: true,
-        capabilities: display.capabilities(),
-        reason: "Virtio-GPU 2D resource scanout verified",
+    guard.as_ref().map(|display| match display.virgl {
+        Some(_) => BackendStatus {
+            kind: BackendKind::VirtioGpuVirgl,
+            level: AccelerationLevel::Gpu3d,
+            initialized: true,
+            capabilities: display.capabilities(),
+            reason: "Virgl 3D context verified by clear/readback",
+        },
+        None => BackendStatus {
+            kind: BackendKind::VirtioGpu2d,
+            level: AccelerationLevel::Gpu2d,
+            initialized: true,
+            capabilities: display.capabilities(),
+            reason: "Virtio-GPU 2D resource scanout verified",
+        },
     })
 }
 
@@ -403,6 +440,373 @@ pub fn present(pixels: &[u32], width: u32, height: u32) -> bool {
         .lock()
         .as_mut()
         .is_some_and(|display| display.present(pixels, width, height))
+}
+
+/// Whether a verified Virgl 3D context is active.
+pub fn virgl_active() -> bool {
+    VIRTIO_DISPLAY
+        .lock()
+        .as_ref()
+        .is_some_and(|display| display.virgl.is_some())
+}
+
+/// Expose a DMA-backed buffer as a 3D host resource attached to the boot
+/// context.  Returns the resource handle.
+pub fn create_virgl_resource(
+    dma_addr: u64,
+    size: u64,
+    target: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+) -> Option<u32> {
+    if dma_addr == 0 || size == 0 || size > u32::MAX as u64 {
+        return None;
+    }
+    let mut guard = VIRTIO_DISPLAY.lock();
+    let display = guard.as_mut()?;
+    let state = display.virgl?;
+    let resource = display
+        .gpu
+        .create_resource(
+            target,
+            pixel_format,
+            bind,
+            width,
+            height,
+            1,
+            1,
+            0,
+            0,
+            0,
+        )
+        .ok()?;
+    let entry = MemEntry {
+        addr: dma_addr,
+        length: size as u32,
+        padding: 0,
+    };
+    if display.gpu.attach_backing(resource, &[entry]).is_err()
+        || display.gpu.attach_resource(state.context, resource).is_err()
+    {
+        let _ = display.gpu.destroy_resource(resource);
+        return None;
+    }
+    Some(resource)
+}
+
+/// Detach and release a 3D resource created by [`create_virgl_resource`].
+pub fn destroy_virgl_resource(resource: u32) -> bool {
+    let mut guard = VIRTIO_DISPLAY.lock();
+    let Some(display) = guard.as_mut() else {
+        return false;
+    };
+    let Some(state) = display.virgl else {
+        return false;
+    };
+    let detach = display.gpu.detach_resource(state.context, resource);
+    let destroy = display.gpu.destroy_resource(resource);
+    detach.is_ok() && destroy.is_ok()
+}
+
+/// Submit a Virgl command stream to the boot context.
+pub fn submit_virgl_stream(stream: &[u32]) -> bool {
+    let mut guard = VIRTIO_DISPLAY.lock();
+    let Some(display) = guard.as_mut() else {
+        return false;
+    };
+    let Some(state) = display.virgl else {
+        return false;
+    };
+    display.gpu.submit_3d(state.context, stream).is_ok()
+}
+
+/// Transfer a rendered 3D resource back into its guest backing memory so the
+/// CPU compositor can read the pixels.
+pub fn readback_virgl_resource(resource: u32, width: u32, height: u32, stride: u32) -> bool {
+    let mut guard = VIRTIO_DISPLAY.lock();
+    let Some(display) = guard.as_mut() else {
+        return false;
+    };
+    if display.virgl.is_none() {
+        return false;
+    }
+    let box_ = Box3d {
+        x: 0,
+        y: 0,
+        z: 0,
+        w: width,
+        h: height,
+        d: 1,
+    };
+    display
+        .gpu
+        .transfer_from_host_3d(resource, box_, 0, 0, stride, stride.saturating_mul(height))
+        .is_ok()
+}
+
+fn paint_test_pattern(backing: DmaPage, width: u32, height: u32) {
+    // Unmistakable pattern: violet field, white border and three color bars.
+    // The compositor replaces this through `present`.
+    // SAFETY: backing holds at least width*height*4 bytes.
+    unsafe {
+        let pixels = core::slice::from_raw_parts_mut(backing.cpu as *mut u32, (width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let border = x < 4 || y < 4 || x + 4 >= width || y + 4 >= height;
+                let color = if border {
+                    0xFFFF_FFFF
+                } else if y < height / 3 {
+                    0xFF2A_1048
+                } else if y < (2 * height) / 3 {
+                    0xFF7B_2FBF
+                } else {
+                    0xFFC0_84FC
+                };
+                pixels[(y * width + x) as usize] = color;
+            }
+        }
+    }
+}
+
+/// Probe a Virgl clear on `resource` and return the first pixel.
+fn virgl_probe_clear(
+    gpu: &mut VirtioGpu3d<KernelControlQueue>,
+    context: u32,
+    resource: u32,
+    backing: DmaPage,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+) -> Option<u32> {
+    let mut stream = CommandStream::new();
+    let mut handles = HandleAllocator::new();
+    virgl::encode_clear(
+        &mut stream,
+        &mut handles,
+        resource,
+        pixel_format,
+        width,
+        height,
+        [1.0, 0.0, 0.0, 1.0],
+    )
+    .ok()?;
+    gpu.submit_3d(context, stream.words()).ok()?;
+    let stride = width.checked_mul(4)?;
+    gpu.transfer_from_host_3d(
+        resource,
+        Box3d {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: 4,
+            h: 4,
+            d: 1,
+        },
+        0,
+        0,
+        stride,
+        stride.checked_mul(height)?,
+    )
+    .ok()?;
+    Some(read_u32(backing.cpu))
+}
+
+/// One clear probe: resource kind and color format.
+struct ClearProbe {
+    label: &'static str,
+    format: u32,
+    resource_3d: bool,
+}
+
+const CLEAR_PROBES: [ClearProbe; 3] = [
+    ClearProbe {
+        label: "3d-bgra",
+        format: virgl::pipe::format::B8G8R8A8_UNORM,
+        resource_3d: true,
+    },
+    ClearProbe {
+        label: "3d-rgba",
+        format: virgl::pipe::format::R8G8B8A8_UNORM,
+        resource_3d: true,
+    },
+    ClearProbe {
+        label: "2d-bgra",
+        format: virgl::pipe::format::B8G8R8A8_UNORM,
+        resource_3d: false,
+    },
+];
+
+fn log_step(label: &str, result: bool) {
+    serial::print("Virtio-GPU: probe ");
+    serial::print(label);
+    serial::println(if result { " ok" } else { " FAILED" });
+}
+
+/// Bring up and verify a Virgl context.
+///
+/// The engine is only accepted when a submitted clear becomes visible in the
+/// resource content.  Because rendering into a resource created with
+/// `RESOURCE_CREATE_3D` and into a classic 2D resource are distinct host
+/// paths, and BGRA/RGBA surface formats take different swizzle paths, each
+/// combination is probed and reported rather than assumed.
+fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglState, &'static str> {
+    let mut capsets = [Capset {
+        id: 0,
+        max_version: 0,
+        max_size: 0,
+    }; 8];
+    let mut count = 0;
+    for index in 0..8u32 {
+        match gpu.query_capset(index) {
+            Ok(capset) => {
+                if count < capsets.len() {
+                    capsets[count] = capset;
+                    count += 1;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if count == 0 {
+        return Err("device reported no 3D capset");
+    }
+    let (capset_id, wants_context_init) =
+        choose_capset(&capsets[..count]).ok_or("no Virgl capset")?;
+    let context_init =
+        wants_context_init && gpu.features().0 & (1u64 << VIRTIO_GPU_F_CONTEXT_INIT) != 0;
+    if wants_context_init && !context_init {
+        return Err("VIRGL2 requires the CONTEXT_INIT feature");
+    }
+    let mut capset_data = [0u8; 1024];
+    let capset_bytes = gpu.get_capset(capset_id, 1, &mut capset_data).unwrap_or(0);
+    serial::print("Virtio-GPU: Virgl capset ");
+    serial::print_u64(capset_id as u64);
+    serial::print(" data ");
+    serial::print_u64(capset_bytes as u64);
+    serial::print(" bytes, max_version=");
+    serial::print_u64(read_u32_from(&capset_data, 0).unwrap_or(0) as u64);
+    serial::print(" glsl_level=");
+    serial::print_u64(read_u32_from(&capset_data, 0x60).unwrap_or(0) as u64);
+    serial::println("");
+
+    let context = 1;
+    gpu.create_context(context, capset_id, context_init, "aegis64")
+        .map_err(|_| "Virgl context creation failed")?;
+    let probe = match allocate_dma(64 * 64 * 4) {
+        Ok(page) => page,
+        Err(error) => {
+            let _ = gpu.destroy_context(context);
+            return Err(error);
+        }
+    };
+    let width = 64u32;
+    let height = 64u32;
+    let entry = MemEntry {
+        addr: probe.dma,
+        length: width * height * 4,
+        padding: 0,
+    };
+
+    let mut results = [0u32; CLEAR_PROBES.len()];
+    for (index, spec) in CLEAR_PROBES.iter().enumerate() {
+        let pixel = (|| -> Option<u32> {
+            if spec.resource_3d {
+                let resource = gpu
+                    .create_resource(
+                        ::aegis3d::virgl::pipe::TEXTURE_2D,
+                        spec.format,
+                        BIND_RENDER_TARGET_SCANOUT,
+                        width,
+                        height,
+                        1,
+                        1,
+                        0,
+                        0,
+                        0,
+                    )
+                    .ok()?;
+                let attached = gpu.attach_backing(resource, &[entry]).is_ok()
+                    && gpu.attach_resource(context, resource).is_ok();
+                log_step(spec.label, attached);
+                if !attached {
+                    let _ = gpu.destroy_resource(resource);
+                    return None;
+                }
+                let pixel = virgl_probe_clear(
+                    gpu,
+                    context,
+                    resource,
+                    probe,
+                    width,
+                    height,
+                    spec.format,
+                );
+                let detached = gpu.detach_resource(context, resource);
+                let destroyed = gpu.destroy_resource(resource);
+                serial::print("Virtio-GPU: probe teardown detach=");
+                serial::print(if detached.is_ok() { "ok" } else { "err" });
+                serial::print(" destroy=");
+                serial::print(if destroyed.is_ok() { "ok" } else { "err" });
+                serial::println("");
+                pixel
+            } else {
+                let resource = gpu
+                    .base_mut()
+                    .create_resource(width, height, format::B8G8R8A8_UNORM)
+                    .ok()?;
+                let attached = gpu.base_mut().attach_backing(resource, &[entry]).is_ok()
+                    && gpu.attach_external_resource(context, resource).is_ok();
+                log_step(spec.label, attached);
+                if !attached {
+                    let _ = gpu.base_mut().destroy_resource(resource);
+                    return None;
+                }
+                let pixel = virgl_probe_clear(
+                    gpu,
+                    context,
+                    resource,
+                    probe,
+                    width,
+                    height,
+                    spec.format,
+                );
+                let detached = gpu.detach_external_resource(context, resource);
+                let destroyed = gpu.base_mut().destroy_resource(resource);
+                serial::print("Virtio-GPU: probe teardown detach=");
+                serial::print(if detached.is_ok() { "ok" } else { "err" });
+                serial::print(" destroy=");
+                serial::print(if destroyed.is_ok() { "ok" } else { "err" });
+                serial::println("");
+                pixel
+            }
+        })()
+        .unwrap_or(0);
+        results[index] = pixel;
+    }
+    free_dma(probe, 64 * 64 * 4);
+
+    let red = |pixel: u32| {
+        // Saturated alpha and exactly one saturated color channel (R).
+        let rgb = pixel & 0x00ff_ffff;
+        pixel & 0xff00_0000 == 0xff00_0000 && (rgb == 0x00ff_0000 || rgb == 0x0000_00ff)
+    };
+    for (spec, pixel) in CLEAR_PROBES.iter().zip(results.iter()) {
+        serial::print("Virtio-GPU: Virgl clear ");
+        serial::print(spec.label);
+        serial::print("=0x");
+        serial::print_hex(*pixel as u64);
+        serial::println(if red(*pixel) { " (red)" } else { "" });
+    }
+    if !results.iter().any(|pixel| red(*pixel)) {
+        let _ = gpu.destroy_context(context);
+        return Err("Virgl clear did not reach the resource");
+    }
+    Ok(VirglState {
+        context,
+        capset_id,
+    })
 }
 
 fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
@@ -421,31 +825,24 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
         serial::print(" device=");
         serial::print_hex(layout.device.map(|c| c.offset as u64).unwrap_or(0));
         serial::println("");
-        let mut pointer = config[0x34] as usize;
-        let mut visited = [false; 256];
-        for _ in 0..12 {
-            if pointer == 0 || pointer + 2 >= config.len() || visited[pointer] {
-                break;
-            }
-            visited[pointer] = true;
-            serial::print("  cap 0x");
-            serial::print_hex(pointer as u64);
-            serial::print(" id=0x");
-            serial::print_hex(config[pointer] as u64);
-            serial::print(" next=0x");
-            serial::print_hex(config[pointer + 1] as u64);
-            serial::println("");
-            let next = config[pointer + 1] as usize;
-            if next == 0 {
-                break;
-            }
-            pointer = next;
-        }
         return Err("Virtio modern PCI capabilities incomplete");
     }
     let mmio = map_virtio_bars(device, layout)?;
     let mut transport =
         VirtioPciModern::new(mmio, layout).map_err(|_| "Virtio transport rejected")?;
+
+    // Negotiate Virgl (and CONTEXT_INIT, which a VIRGL2 context needs) only
+    // when the device actually offers it.
+    let device_features = transport
+        .device_features()
+        .map_err(|_| "Virtio feature read failed")?;
+    let mut wanted = 0u64;
+    if device_features & (1u64 << VIRTIO_GPU_F_VIRGL) != 0 {
+        wanted |= 1u64 << VIRTIO_GPU_F_VIRGL;
+        if device_features & (1u64 << VIRTIO_GPU_F_CONTEXT_INIT) != 0 {
+            wanted |= 1u64 << VIRTIO_GPU_F_CONTEXT_INIT;
+        }
+    }
 
     let desc = allocate_dma(QUEUE_PAGES_BYTES)?;
     let avail = match allocate_dma(QUEUE_PAGES_BYTES) {
@@ -474,13 +871,13 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
     };
 
     let queue = QueueRequest {
-        index: 0,
+        index: CONTROL_QUEUE,
         size: QUEUE_SIZE,
         desc_addr: desc.dma,
         avail_addr: avail.dma,
         used_addr: used.dma,
     };
-    let features = match transport.initialize(0, &[queue], 100_000) {
+    let features = match transport.initialize(wanted, &[queue], 100_000) {
         Ok(features) => features,
         Err(_) => {
             free_dma(desc, QUEUE_PAGES_BYTES);
@@ -491,9 +888,10 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
         }
     };
     let queue = KernelControlQueue::new(transport, desc, avail, used, control, QUEUE_SIZE);
-    let mut gpu = VirtioGpu2d::new(queue, features);
+    let mut gpu = VirtioGpu3d::new(queue, features);
 
     let display = gpu
+        .base_mut()
         .probe_display()
         .map_err(|_| "Virtio-GPU display information unavailable")?;
     let mode = display
@@ -504,46 +902,25 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
         .ok_or("Virtio-GPU has no enabled scanout mode")?;
     let width = mode.r.width;
     let height = mode.r.height;
-    let bytes = (width as u64)
-        .checked_mul(height as u64)
-        .and_then(|value| value.checked_mul(4))
-        .ok_or("Virtio-GPU scanout size overflow")?;
+    let bytes = bgra8_bytes(width, height).ok_or("Virtio-GPU scanout size overflow")?;
     if bytes == 0 || bytes > u32::MAX as u64 {
         return Err("Virtio-GPU scanout size unsupported");
     }
 
+    let backing = allocate_dma(bytes as usize)?;
+    paint_test_pattern(backing, width, height);
+
     let resource = gpu
+        .base_mut()
         .create_resource(width, height, format::B8G8R8A8_UNORM)
         .map_err(|_| "Virtio-GPU resource creation failed")?;
-    let backing = allocate_dma(bytes as usize)?;
-    // Paint an unmistakable test pattern: violet field, white border and
-    // three color bars. The compositor can replace this through `present`.
-    // SAFETY: backing is at least width*height*4 bytes.
-    unsafe {
-        let pixels =
-            core::slice::from_raw_parts_mut(backing.cpu as *mut u32, (width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                let border = x < 4 || y < 4 || x + 4 >= width || y + 4 >= height;
-                let color = if border {
-                    0xFFFF_FFFF
-                } else if y < height / 3 {
-                    0xFF2A_1048
-                } else if y < (2 * height) / 3 {
-                    0xFF7B_2FBF
-                } else {
-                    0xFFC0_84FC
-                };
-                pixels[(y * width + x) as usize] = color;
-            }
-        }
-    }
     let entry = MemEntry {
         addr: backing.dma,
         length: bytes as u32,
         padding: 0,
     };
-    gpu.attach_backing(resource, &[entry])
+    gpu.base_mut()
+        .attach_backing(resource, &[entry])
         .map_err(|_| "Virtio-GPU backing attachment failed")?;
     let rect = Rect {
         x: 0,
@@ -551,12 +928,38 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
         width,
         height,
     };
-    gpu.set_scanout(0, resource, rect)
+    gpu.base_mut()
+        .set_scanout(0, resource, rect)
         .map_err(|_| "Virtio-GPU scanout setup failed")?;
-    gpu.transfer_to_host(resource, rect, 0)
+    gpu.base_mut()
+        .transfer_to_host(resource, rect, 0)
         .map_err(|_| "Virtio-GPU resource transfer failed")?;
-    gpu.flush(resource, rect)
+    gpu.base_mut()
+        .flush(resource, rect)
         .map_err(|_| "Virtio-GPU resource flush failed")?;
+
+    // Probe Virgl after the scanout resource exists so the two resource
+    // id spaces can never collide, even if a probe resource leaks.
+    gpu.reserve_resource_ids(gpu.base().next_resource_id());
+    // A verified Virgl context provides the 3D engine for client draws; the
+    // scanout resource stays on the proven 2D display contract.
+    let virgl = if features.virgl() {
+        match virgl_bring_up(&mut gpu) {
+            Ok(state) => {
+                serial::print("Virtio-GPU: Virgl 3D context online, capset ");
+                serial::print_u64(state.capset_id as u64);
+                serial::println(" (clear/readback verified)");
+                Some(state)
+            }
+            Err(reason) => {
+                serial::print("Virtio-GPU: Virgl unavailable: ");
+                serial::println(reason);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     Ok(VirtioDisplay {
         gpu,
@@ -566,6 +969,7 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
         width,
         height,
         bytes,
+        virgl,
     })
 }
 
@@ -578,10 +982,15 @@ pub fn init() -> bool {
     };
     match bring_up(&device) {
         Ok(display) => {
-            serial::print("Virtio-GPU: 2D scanout online ");
+            serial::print("Virtio-GPU: display online ");
             serial::print_u64(display.width as u64);
             serial::print("x");
             serial::print_u64(display.height as u64);
+            serial::print(if display.virgl.is_some() {
+                ", 3D virgl"
+            } else {
+                ", 2D"
+            });
             serial::print(", resource backing DMA 0x");
             serial::print_hex(display.backing_dma);
             serial::println("");
@@ -619,9 +1028,12 @@ mod tests {
 
     #[test]
     fn feature_negotiation_keeps_2d_separate_from_virgl() {
+        use ::aegis3d::virtio_gpu::{negotiate, GpuFeatures};
         let device = (1u64 << 32) | 1;
         let negotiated = negotiate(device, 0, true).unwrap();
         assert_eq!(negotiated, GpuFeatures(1u64 << 32));
         assert!(!negotiated.supports_3d());
+        let negotiated = negotiate(device, 1, true).unwrap();
+        assert!(negotiated.supports_3d());
     }
 }

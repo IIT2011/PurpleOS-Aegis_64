@@ -87,7 +87,6 @@ impl CompositorEngine {
     pub(crate) fn create_client_window(
         &mut self,
         owner: Option<u32>,
-        _app_id: &str,
         title: &str,
         width: usize,
         height: usize,
@@ -154,6 +153,9 @@ impl CompositorEngine {
                     }
                     if let Some(old) = self.get_window_mut(prev) {
                         old.is_focused = true;
+                        // The new window's creation sent this client a
+                        // focus-lost event before focus was restored.
+                        old.client_event([EVENT_FOCUS, 1, 0, 0]);
                     }
                     self.focused_window_id = Some(prev);
                     take_focus = false;
@@ -196,13 +198,12 @@ impl CompositorEngine {
 
     pub(crate) fn client_pointer(&mut self, id: usize, x: i32, y: i32, detail: u32) {
         if let Some(window) = self.get_window_mut(id) {
-            let rect = window.client_rect();
-            window.client_event([
-                EVENT_POINTER,
-                (x - rect.x) as u32,
-                (y - rect.y) as u32,
-                detail,
-            ]);
+            let rect = window.animated_client_rect();
+            // Events can be forwarded while a button is held outside the
+            // client area; clamp so the offsets never wrap when cast.
+            let cx = (x - rect.x).clamp(0, window.client_w as i32) as u32;
+            let cy = (y - rect.y).clamp(0, window.client_h as i32) as u32;
+            window.client_event([EVENT_POINTER, cx, cy, detail]);
         }
     }
 }
@@ -362,19 +363,25 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
         compositor.mark_scene_dirty();
         return true;
     }
-    if byte == 27
-        && matches!(
-            compositor.panel,
+    if byte == 27 {
+        let target = match compositor.panel {
             Panel::DockWindows(_, _)
-                | Panel::Overview
-                | Panel::TaskManager
-                | Panel::Notifications
-                | Panel::Clipboard
-        )
-    {
-        compositor.panel = Panel::Closed;
-        compositor.mark_scene_dirty();
-        return true;
+            | Panel::Overview
+            | Panel::TaskManager
+            | Panel::Notifications
+            | Panel::Clipboard
+            | Panel::QuickSettings
+            | Panel::Detail(_)
+            | Panel::AppError(_)
+            | Panel::DockMenu(_, _) => Some(Panel::Closed),
+            Panel::Power | Panel::PowerError(_) => Some(Panel::QuickSettings),
+            _ => None,
+        };
+        if let Some(panel) = target {
+            compositor.panel = panel;
+            compositor.mark_scene_dirty();
+            return true;
+        }
     }
     if matches!(compositor.panel, Panel::Notifications) && matches!(byte, 8 | 127) {
         let mut notifications = [crate::kernel::desktop_services::Notification::EMPTY; 1];
@@ -433,7 +440,7 @@ pub fn create(
     let height = usize::try_from(height).map_err(|_| -posix::EINVAL)?;
     let mut engine = super::COMPOSITOR.lock();
     let id = engine
-        .create_client_window(Some(owner), app_id.as_str(), title, width, height, false)
+        .create_client_window(Some(owner), title, width, height, false)
         .ok_or(-posix::ENOSPC)?;
     if let Some(window) = engine.get_window_mut(id) {
         window.app_id = Some(app_id);

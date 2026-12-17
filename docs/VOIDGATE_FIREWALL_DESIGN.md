@@ -27,6 +27,33 @@
 > test passed (see journal).
 > The `voidgate`/`firewall` cmd.dtbase records exist in the generator;
 > the signed `cmd.dtbase` is regenerated at signed-build time.
+>
+> **Audit patch (2026-12-17):** an adversarial review of the shipped
+> Phase-1 tree was fixed in code (architecture unchanged): strict
+> `VOIDGATE1` decoding (duplicate keys, incomplete rule blocks, short
+> CIDRs and bad value grammars are rejected); the A/B hash chain is now
+> enforced (an unchained pair is rejected and falls back to the signed
+> desktop profile); profiles are actually read from `profiles/*.rules`
+> and AegisDetect-verified with the `VOIDGATE-PROFILE` domain (a file
+> that fails verification is poisoned by name, never replaced by the
+> built-in copy); policy slots live at the documented
+> `policy/voidgate.rules.{a,b}` paths; log drain is consume-after-copy
+> (D.7) with a ring-generation race guard; the ICMP-error limiter and
+> outbound martian check are applied; conntrack pre-allocates its table
+> and evicts expired/Closing flows first; the loader hash-checks every
+> manifest entry, rejects unlisted modules, validates manifest roles/
+> duplicates/load order, enforces the service ABI at registration and
+> halts when required services do not reach READY; raw
+> `SYS_PURPLE_NET_SEND_RAW` frames are evaluated at LOCAL_OUT (ARP via
+> the ARP hook); ICMP auto-replies and DHCP client sends pass LOCAL_OUT
+> (the emergency posture allows pre-bind DHCP only); non-IP ethertypes
+> are counted; the service ops table is canonicalized in
+> `voidgate-abi` with kernel-side size asserts; and IPv6 neighbour-cache
+> inserts require a pending solicitation with hop limit 255. **Still
+> open (recorded):** the single combined `voidgate.core` module (above),
+> per-rule log rates and hit counters, the RX raw-tap redesign
+> (§20/§32#11), and the Phase 4/5 services. Host tests: 42 passing;
+> kernel check and the bare-metal service build are green.
 
 | Field | Value |
 |---|---|

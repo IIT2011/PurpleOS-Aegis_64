@@ -563,9 +563,10 @@ Library = libcompositor.a
 
     if voidgate_services:
         # Voidgate engine tree (signed .apsvc modules + manifest + profiles).
-        # Mutable policy slots (policy-a/b.voidgate) are seeded empty-absent:
-        # the engine creates them on first persist; they are excluded from
-        # the components manifest below (self-verifying CRC + hash chain).
+        # Mutable policy slots (policy/voidgate.rules.a|b) are seeded
+        # empty-absent: the engine creates them on first persist; they are
+        # excluded from the components manifest below (self-verifying CRC
+        # + hash chain).
         vg_root = Path(voidgate_services)
         for src in sorted(vg_root.rglob("*")):
             if src.is_file():
@@ -603,7 +604,7 @@ Library = libcompositor.a
             and not name.startswith("System/Zyrix/")
             # Voidgate A/B policy slots are rewritten by `voidgate save`
             # and self-verify (CRC32 + SHA-256 hash chain in vg-persist).
-            and not (name.startswith("System/Services/Voidgate/") and Path(name).name.startswith("policy-"))
+            and not name.startswith("System/Services/Voidgate/policy/")
         )
         signature = sign_payload_rsa(b"PurpleOS/COMPONENTS/v1\0" + manifest, signing_key)
         files[manifest_path] = manifest

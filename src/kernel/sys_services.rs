@@ -22,6 +22,9 @@ pub const SVC_ABI_MAJOR: u32 = 1;
 pub const SVC_HEADER_SIZE: usize = 240;
 pub const SVC_MAX_FILE: usize = 1024 * 1024;
 pub const MANIFEST_MAX: usize = 16 * 1024;
+/// Engine implementation phase: manifest entries whose `phase` is higher
+/// are understood by a newer engine and are skipped, never loaded.
+const ENGINE_PHASE: u32 = 1;
 pub const MANIFEST_PATH: &str = "/System/Services/Voidgate/manifest.voidgate";
 pub const MANIFEST_DOMAIN: &[u8] = b"PurpleOS/VOIDGATE/v1\0";
 pub const SERVICE_DOMAIN: &[u8] = b"PurpleOS/VOIDGATE-SERVICE/v1\0";
@@ -194,6 +197,16 @@ pub type EvaluateFn = extern "C" fn(*const PacketCtx) -> u32;
 pub type ControlFn = extern "C" fn(u32, *mut u8) -> i64;
 pub type GetStatsFn = extern "C" fn(*mut u8) -> i64;
 
+// The packet context is a frozen ABI shared with the engine
+// (`voidgate-abi` asserts the same size/offsets). A layout drift is a
+// compile error here, not a silent misread at runtime.
+const _: () = assert!(core::mem::size_of::<PacketCtx>() == 80);
+const _: () = assert!(core::mem::offset_of!(PacketCtx, src_ip) == 8);
+const _: () = assert!(core::mem::offset_of!(PacketCtx, owner_app_hash) == 40);
+const _: () = assert!(core::mem::offset_of!(PacketCtx, tick) == 72);
+const _: () = assert!(core::mem::size_of::<VoidgateStats>() == 48);
+const _: () = assert!(core::mem::size_of::<VoidgateOps>() == 32);
+
 #[repr(C)]
 pub struct VoidgateOps {
     pub abi_major: u32,
@@ -233,6 +246,9 @@ pub const VG_OP_TEST_PACKET: u32 = 10;
 pub const VG_OP_SET_OP: u32 = 11;
 pub const VG_OP_GET_LOG: u32 = 12;
 pub const VG_OP_PROMPT_OP: u32 = 13;
+/// Engine-private: consume `n` log entries after the kernel copy-out
+/// succeeded (hardening D.7). Payload: u32 count at offset 8.
+pub const VG_OP_LOG_CONSUME: u32 = 14;
 /// Private engine op for shell text delegation (§26): buffer layout is
 /// [version u32=1][len u32][text bytes]; engine rewrites buffer[8..] with
 /// response text and returns byte count (>=0) or negative errno.
@@ -262,6 +278,12 @@ static ENGINE_ABSENT_DROP_OUT: AtomicU64 = AtomicU64::new(0);
 static NON_IP_DROP: AtomicU64 = AtomicU64::new(0);
 static ENGINE_REJECTS: AtomicU64 = AtomicU64::new(0);
 
+/// Count a frame dropped at LOCAL_IN because its ethertype is neither
+/// IPv4, IPv6 nor ARP (design D.4). Dispatch-only bookkeeping.
+pub fn note_non_ip_drop() {
+    NON_IP_DROP.fetch_add(1, Ordering::Relaxed);
+}
+
 fn slot_name_bytes(name: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     let n = name.len().min(31);
@@ -279,6 +301,9 @@ pub extern "C" fn svc_register(
 ) -> i64 {
     if name_ptr.is_null() || ops_ptr.is_null() || name_len == 0 || name_len > 31 {
         return -1;
+    }
+    if abi_major != SVC_ABI_MAJOR {
+        return -1; // unknown service ABI major (design §10.1)
     }
     let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len as usize) };
     if core::str::from_utf8(name).is_err() {
@@ -375,6 +400,9 @@ pub fn control(op: u32, arg: *mut u8) -> i64 {
         return -38;
     }
     let Some(ops) = core_ops() else { return -38 };
+    if ops.abi_major != SVC_ABI_MAJOR {
+        return -38;
+    }
     match ops.control {
         Some(f) => f(op, arg),
         None => -38,
@@ -455,6 +483,8 @@ fn emergency_verdict(ctx: &PacketCtx) -> u32 {
             VERDICT_DROP
         }
         HOOK_BOOTSTRAP => VERDICT_ALLOW, // dhcp.rs pending-txn validation still applies downstream
+        // The one outbound exception: pre-bind DHCP client traffic.
+        HOOK_LOCAL_OUT if ctx.service == SVC_DHCP && ctx.src_ip == [0, 0, 0, 0] => VERDICT_ALLOW,
         _ => {
             ENGINE_ABSENT_DROP_OUT.fetch_add(1, Ordering::Relaxed);
             VERDICT_DROP
@@ -925,6 +955,24 @@ fn parse_manifest(text: &str) -> Result<Vec<ManifestEntry>, &'static str> {
     }
     let mut out: Vec<ManifestEntry> = by_index.into_values().filter(|e| !e.path.is_empty()).collect();
     out.sort_by_key(|e| e.load_order);
+    let mut paths: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
+    let mut last_module_order: Option<u32> = None;
+    for e in &out {
+        if !paths.insert(e.path.as_str()) {
+            return Err("voidgate manifest duplicate path");
+        }
+        if !matches!(e.role.as_str(), "module" | "profile" | "schema" | "data" | "manager") {
+            return Err("voidgate manifest role invalid");
+        }
+        if e.role == "module" {
+            if let Some(prev) = last_module_order {
+                if e.load_order <= prev {
+                    return Err("voidgate manifest load order invalid");
+                }
+            }
+            last_module_order = Some(e.load_order);
+        }
+    }
     Ok(out)
 }
 
@@ -1199,21 +1247,59 @@ pub fn init() {
     let mut loaded = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut required_module_listed = false;
+    // Every executable module on disk must be listed in the signed
+    // manifest (§9.5): an unlisted `.apsvc` is a load failure, never
+    // silently ignored.
+    let modules_dir = alloc::format!("{dir}/modules");
+    let listed: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.role == "module")
+        .map(|e| e.path.as_str())
+        .collect();
+    let mut unlisted: Option<String> = None;
+    let _ = crate::fs::vfs::list_directory(&modules_dir, |name, _size, is_dir| {
+        if !is_dir && name.ends_with(".apsvc") && unlisted.is_none() {
+            let rel = alloc::format!("modules/{name}");
+            if !listed.iter().any(|p| *p == rel) {
+                unlisted = Some(rel);
+            }
+        }
+    });
+    if let Some(rel) = unlisted {
+        crate::drivers::serial::print("Voidgate: unlisted module ");
+        crate::drivers::serial::println(&rel);
+        crate::security::aegis_detect::halt_boot("voidgate unlisted module on disk");
+    }
     for entry in &entries {
-        if entry.role != "module" {
+        if entry.role == "module" && entry.phase > ENGINE_PHASE {
+            skipped += 1;
             continue;
+        }
+        if entry.role == "module" && entry.required {
+            required_module_listed = true;
         }
         let full_path = alloc::format!("{dir}/{}", entry.path);
         let result = (|| -> Result<(), &'static str> {
             let bytes = read_once(&full_path, SVC_MAX_FILE)?;
-            let payload_len = bytes.len().checked_sub(512).ok_or("service file too small")?;
-            if crate::crypto::sha256::hash(&bytes[..payload_len]) != entry.sha256 {
-                return Err("service hash mismatch");
+            if entry.role == "module" {
+                let payload_len = bytes.len().checked_sub(512).ok_or("service file too small")?;
+                if crate::crypto::sha256::hash(&bytes[..payload_len]) != entry.sha256 {
+                    return Err("service hash mismatch");
+                }
+                if !crate::security::aegis_detect::verify_service_module(&entry.path, &bytes) {
+                    return Err("service signature failed");
+                }
+                load_service(&bytes)
+            } else {
+                // Data files (profiles, schemas, VERSION, licence) are
+                // hash-checked against the signed manifest. Their own
+                // signatures are verified at use by vg-persist.
+                if crate::crypto::sha256::hash(&bytes) != entry.sha256 {
+                    return Err("file hash mismatch");
+                }
+                Ok(())
             }
-            if !crate::security::aegis_detect::verify_service_module(&entry.path, &bytes) {
-                return Err("service signature failed");
-            }
-            load_service(&bytes)
         })();
         match result {
             Ok(()) => loaded += 1,
@@ -1237,6 +1323,10 @@ pub fn init() {
     crate::drivers::serial::print(" skipped / ");
     crate::drivers::serial::print_u64(failed as u64);
     crate::drivers::serial::println(" failed");
+    if required_module_listed && !engine_ready() {
+        // Present-but-broken is never degraded silently (§6.3/§31).
+        crate::security::aegis_detect::halt_boot("voidgate engine failed to become READY");
+    }
     if !engine_ready() {
         crate::drivers::serial::println("Voidgate: engine not READY — emergency posture remains");
     }

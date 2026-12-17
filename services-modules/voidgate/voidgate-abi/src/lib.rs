@@ -41,6 +41,9 @@ pub const OP_TEST_PACKET: u32 = 10;
 pub const OP_SET_OP: u32 = 11;
 pub const OP_GET_LOG: u32 = 12;
 pub const OP_PROMPT_OP: u32 = 13;
+/// Engine-private: consume `n` log entries (u32 at payload offset 0)
+/// after the kernel copy-out succeeded (hardening D.7).
+pub const OP_LOG_CONSUME: u32 = 14;
 pub const OP_SHELL_TEXT: u32 = 0x1000;
 
 pub const SVC_ABI_MAJOR: u32 = 1;
@@ -123,6 +126,47 @@ impl PacketCtx {
     }
 }
 
+/// POSTROUTE sanitation shared by `vg-egress` and the composed engine
+/// (design §7.1): not policy, only last-moment shape checking. Returns
+/// true when the frame may be transmitted.
+pub fn postroute_sane(ctx: &PacketCtx) -> bool {
+    if ctx.pkt_len == 0 || ctx.pkt_len > 65535 {
+        return false;
+    }
+    if ctx.family == 6 {
+        // IPv6: addresses in ctx are the first 4 bytes (frozen ABI).
+        // Multicast destinations are legitimate (ND); there is no
+        // broadcast concept, and a multicast source is never valid.
+        return ctx.src_ip[0] != 0xFF;
+    }
+    let dhcp_broadcast = ctx.dst_ip == [255, 255, 255, 255]
+        && ctx.proto == 17 // UDP
+        && ctx.dst_port == 67
+        && ctx.src_ip == [0, 0, 0, 0];
+    if ctx.dst_ip[0] & 0xF0 == 0xE0 && !dhcp_broadcast {
+        return false;
+    }
+    if ctx.dst_ip == [255, 255, 255, 255] && !dhcp_broadcast {
+        return false;
+    }
+    if ctx.src_ip[0] & 0xF0 == 0xE0 || ctx.src_ip == [255, 255, 255, 255] {
+        return false;
+    }
+    true
+}
+
+/// Frozen service operations table (mirrors kernel
+/// `sys_services::VoidgateOps`). The kernel asserts the same size/layout;
+/// every `.apsvc` registers a pointer to this shape.
+#[repr(C)]
+pub struct VoidgateOps {
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub evaluate: Option<extern "C" fn(*const PacketCtx) -> u32>,
+    pub control: Option<extern "C" fn(u32, *mut u8) -> i64>,
+    pub get_stats: Option<extern "C" fn(*mut u8) -> i64>,
+}
+
 /// Stats struct shared with the kernel health path (design §28.3).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -178,6 +222,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(PacketCtx, owner_app_hash), 40);
         assert_eq!(core::mem::offset_of!(PacketCtx, tick), 72);
         assert_eq!(core::mem::size_of::<VoidgateStats>(), 48);
+        assert_eq!(core::mem::size_of::<VoidgateOps>(), 32);
     }
 
     #[test]

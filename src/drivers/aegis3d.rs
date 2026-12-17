@@ -179,6 +179,7 @@ pub fn with_service<R>(f: impl FnOnce(&mut GraphicsService) -> R) -> Option<R> {
 use ::aegis3d::abi::{opcode, Aegis3dSurfaceRequest, Handle, PixelFormat, StatusCode};
 use ::aegis3d::command::{Command, FenceState};
 use ::aegis3d::memory::{align_up, Backing, BufferDesc, MemoryClass, PAGE_SIZE};
+use ::aegis3d::service::{VirglBufferView, VirglSink};
 
 use crate::drivers::dma;
 use crate::drivers::pit;
@@ -350,8 +351,17 @@ fn execute_draw(
         )?;
         s.validate_command_buffer(context, cb)?;
         let fence = s.submit(context, cb, tick, DRAW_TIMEOUT_TICKS)?;
-        match s.execute_software(context, cb) {
-            Ok(_) => {
+        // A verified 3D backend executes through Virgl; otherwise the CPU
+        // reference rasterizer runs the batch.  Both paths consume the same
+        // validated command buffer.
+        let executed = if s.backend().level == ::aegis3d::driver::AccelerationLevel::Gpu3d {
+            let mut sink = KernelVirglSink::new(context);
+            s.execute_virgl(context, cb, &mut sink).map(|_| ())
+        } else {
+            s.execute_software(context, cb).map(|_| ())
+        };
+        match executed {
+            Ok(()) => {
                 s.complete(context, fence, tick)?;
                 Ok(fence)
             }
@@ -361,6 +371,151 @@ fn execute_draw(
             }
         }
     })
+}
+
+/// Service buffers exposed as Virtio-GPU 3D resources for one command batch.
+///
+/// Resources live for the duration of the batch: the final readback transfer
+/// completes before the sink is dropped, and teardown then detaches and
+/// releases each host resource.
+struct KernelVirglSink {
+    owner: Handle,
+    entries: [VirglResourceEntry; MAX_VIRGL_RESOURCES],
+    len: usize,
+}
+
+const MAX_VIRGL_RESOURCES: usize = 16;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct VirglResourceEntry {
+    buffer: u32,
+    resource: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl KernelVirglSink {
+    fn new(owner: Handle) -> Self {
+        Self {
+            owner,
+            entries: [VirglResourceEntry::default(); MAX_VIRGL_RESOURCES],
+            len: 0,
+        }
+    }
+
+    fn find(&self, buffer: u32) -> Option<VirglResourceEntry> {
+        self.entries[..self.len]
+            .iter()
+            .find(|entry| entry.buffer == buffer)
+            .copied()
+    }
+}
+
+fn virgl_surface_format(format: PixelFormat) -> Option<u32> {
+    use ::aegis3d::virgl::pipe::format as virgl;
+    Some(match format {
+        PixelFormat::Rgba8Unorm => virgl::R8G8B8A8_UNORM,
+        PixelFormat::Bgra8Unorm => virgl::B8G8R8A8_UNORM,
+        PixelFormat::R8Unorm => virgl::R8_UNORM,
+        PixelFormat::Rg8Unorm => virgl::R8G8_UNORM,
+        PixelFormat::Depth32Float | PixelFormat::Invalid => return None,
+    })
+}
+
+impl VirglSink for KernelVirglSink {
+    fn resource(
+        &mut self,
+        owner: Handle,
+        view: VirglBufferView,
+    ) -> Result<u32, StatusCode> {
+        if owner != self.owner {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if let Some(entry) = self.find(view.id.0) {
+            return Ok(entry.resource);
+        }
+        if self.len >= self.entries.len() || view.backing.bytes == 0 {
+            return Err(StatusCode::OutOfMemory);
+        }
+        let is_target = view.width != 0 && view.height != 0;
+        let (target, bind, pixel_format, width, height) = if is_target {
+            let pixel_format =
+                virgl_surface_format(view.format).ok_or(StatusCode::InvalidArgument)?;
+            (
+                ::aegis3d::virgl::pipe::TEXTURE_2D,
+                ::aegis3d::virgl::pipe::bind::RENDER_TARGET,
+                pixel_format,
+                view.width,
+                view.height,
+            )
+        } else {
+            // Raw byte buffer: R8 gives one byte per "pixel".
+            (
+                ::aegis3d::virgl::pipe::BUFFER,
+                ::aegis3d::virgl::pipe::bind::VERTEX_BUFFER,
+                ::aegis3d::virgl::pipe::format::R8_UNORM,
+                view.backing.bytes.min(u32::MAX as u64) as u32,
+                1,
+            )
+        };
+        let resource = crate::drivers::virtio_gpu::create_virgl_resource(
+            view.backing.dma_addr,
+            view.backing.bytes,
+            target,
+            bind,
+            width,
+            height,
+            pixel_format,
+        )
+        .ok_or(StatusCode::BackendUnavailable)?;
+        self.entries[self.len] = VirglResourceEntry {
+            buffer: view.id.0,
+            resource,
+            width: if is_target { view.width } else { 0 },
+            height: if is_target { view.height } else { 0 },
+            stride: if is_target { view.stride } else { 0 },
+        };
+        self.len += 1;
+        Ok(resource)
+    }
+
+    fn submit(
+        &mut self,
+        owner: Handle,
+        stream: &[u32],
+        readback: &[Handle],
+    ) -> Result<(), StatusCode> {
+        if owner != self.owner {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if !crate::drivers::virtio_gpu::submit_virgl_stream(stream) {
+            return Err(StatusCode::BackendUnavailable);
+        }
+        // Bring rendered pixels back to guest memory for the compositor.
+        for id in readback {
+            let entry = self.find(id.0).ok_or(StatusCode::InvalidHandle)?;
+            if entry.width == 0
+                || !crate::drivers::virtio_gpu::readback_virgl_resource(
+                    entry.resource,
+                    entry.width,
+                    entry.height,
+                    entry.stride,
+                )
+            {
+                return Err(StatusCode::DeviceLost);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for KernelVirglSink {
+    fn drop(&mut self) {
+        for entry in &self.entries[..self.len] {
+            crate::drivers::virtio_gpu::destroy_virgl_resource(entry.resource);
+        }
+    }
 }
 
 /// Dispatch a Ring-3 Aegis3D request. `pid`/`uid` are the authenticated

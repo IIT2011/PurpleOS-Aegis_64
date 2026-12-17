@@ -31,11 +31,15 @@ pub struct LogRing {
     entries: [Option<LogEntry>; MAX_LOG],
     head: usize,
     count: usize,
+    /// Bumped on every push: a peek→consume pair is only honoured when
+    /// nothing was pushed in between (otherwise entries are kept; a
+    /// duplicate on the next read is acceptable, loss is not).
+    seq: u64,
 }
 
 impl Default for LogRing {
     fn default() -> Self {
-        Self { entries: [None; MAX_LOG], head: 0, count: 0 }
+        Self { entries: [None; MAX_LOG], head: 0, count: 0, seq: 0 }
     }
 }
 
@@ -50,6 +54,12 @@ impl LogRing {
         if self.count < MAX_LOG {
             self.count += 1;
         }
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// Ring generation for the peek/consume race guard.
+    pub fn generation(&self) -> u64 {
+        self.seq
     }
 
     pub fn from_ctx(ctx: &PacketCtx, verdict: u32, rule_id: u64, classification: u8) -> LogEntry {
@@ -70,19 +80,35 @@ impl LogRing {
         }
     }
 
-    /// Drain up to `max` entries oldest-first (consume-on-copy is the
-    /// caller's contract at the syscall boundary, design D.7: entries
-    /// here are removed by `drain` only after the caller has copied).
-    pub fn drain(&mut self, max: usize) -> alloc::vec::Vec<LogEntry> {
+    /// Oldest-first view without removing entries (D.7 consume-on-copy:
+    /// entries leave the ring only after the kernel copy-out succeeded).
+    pub fn peek(&self, max: usize) -> alloc::vec::Vec<LogEntry> {
         let n = max.min(self.count);
         let mut out = alloc::vec::Vec::with_capacity(n);
-        for _ in 0..n {
-            let idx = (self.head + MAX_LOG - self.count) % MAX_LOG;
-            if let Some(e) = self.entries[idx].take() {
+        for i in 0..n {
+            let idx = (self.head + MAX_LOG - self.count + i) % MAX_LOG;
+            if let Some(e) = self.entries[idx] {
                 out.push(e);
             }
+        }
+        out
+    }
+
+    /// Remove the oldest `n` entries after a successful copy-out.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.count);
+        for _ in 0..n {
+            let idx = (self.head + MAX_LOG - self.count) % MAX_LOG;
+            self.entries[idx] = None;
             self.count -= 1;
         }
+    }
+
+    /// Drain up to `max` entries oldest-first. Used by host-side callers;
+    /// the syscall path uses `peek` + `consume` (D.7).
+    pub fn drain(&mut self, max: usize) -> alloc::vec::Vec<LogEntry> {
+        let out = self.peek(max);
+        self.consume(out.len());
         out
     }
 
