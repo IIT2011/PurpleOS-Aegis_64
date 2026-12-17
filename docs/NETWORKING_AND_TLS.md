@@ -1,10 +1,13 @@
 # Purple OS Networking and TLS — complete reference
 
-Status: current as of 2026-12-16. Code: `src/net/` (pure Rust, no_std),
+Status: current as of 2026-12-18. Code: `src/net/` (pure Rust, no_std),
 `src/crypto/` (RSA/SHA-256/SHA-512 primitives), `src/drivers/rtl8139.rs`
-(compiled-in NIC fallback) and the genuine APDRV NIC modules
-(`drivers-modules/e1000/`, `drivers-modules/rtl8139/`). Companion docs:
-`docs/DRIVER_ABI.md` (module NIC exports), `docs/SYSTEM_OVERVIEW.md` §7.
+(compiled-in NIC fallback), the genuine APDRV NIC modules
+(`drivers-modules/e1000/`, `drivers-modules/rtl8139/`,
+`drivers-modules/virtio-net/`), and the Voidgate service dispatch
+(`src/kernel/sys_services.rs`). Companion docs:
+`docs/USERSPACE_NETWORKING.md`, `docs/DRIVER_ABI.md`,
+`docs/VOIDGATE_FIREWALL_DESIGN.md`, `docs/SYSTEM_OVERVIEW.md` §7.
 
 ## 1. Stack layout
 
@@ -35,11 +38,11 @@ Configuration is static IPv4 plus optional DHCP lease (`set_config` /
 ## 2. NIC selection order
 
 1. A **bound APDRV network module** exporting all four net operations
-   (`net_send/net_recv/net_mac/net_ready`, ABI v2) — returned by
+   (`net_send/net_recv/net_mac/net_ready`, ABI v2+) — returned by
    `apdrv::net_ops()`. Requires `bound_devices > 0`, i.e. the module's
    `probe` returned 0 for a real PCI device. Intel e1000 (8086:100E/
-   100F/10D3) and RTL8139 are genuine modules today; both are preferred
-   over compiled-in code when bound.
+   100F/10D3), RTL8139 and virtio-net are genuine modules today; they
+   are preferred over compiled-in code when bound.
 2. The **compiled-in RTL8139** driver (`src/drivers/rtl8139.rs`) as fallback.
 3. No NIC: loopback-only internal tests still run; off-host traffic fails.
 
@@ -120,7 +123,19 @@ and must not be treated as a secure transport: it provides no peer
 authentication and no confidentiality. New code that moves package or
 user data must use the TLS client above.
 
-## 6. Known limitations
+## 6. Userspace networking engine (`purple-net`)
+
+Ring-3 apps get the full engine in
+`sdk/aegis-sdk/libraries/purple-net/`: TLS 1.2/1.3, HTTP/1.1, HTTP/2 +
+HPACK, HTTP/3 + QPACK, QUIC v1, WebSocket, and a `PNET` service core
+with framing, caller identity, session ownership and quotas. The
+`netd` example daemon (`sdk/aegis-sdk/examples/netd/`) runs on it over
+POSIX sockets and listens on `127.0.0.1:7777`; the shell
+`netget <https-url>` is its client. Ring-3 callers need the bundle
+`NETWORK` capability (0x08 → `PURPLE_CAP_RAW_NET`). Status, tests and
+remaining blockers: `docs/USERSPACE_NETWORKING.md`.
+
+## 7. Known limitations
 
 - Static IPv4 by default; DHCP is a client acquisition path, not a
   managed lease lifecycle (no renewal daemon).
@@ -137,4 +152,10 @@ user data must use the TLS client above.
 - TLS V1 profile is single-cipher/single-KEX by design (see §4);
   interoperability with servers requiring other suites will fail closed.
 - Genuine NIC module RX/TX end-to-end proof (Creator-signed QEMU run)
-  is still pending for e1000/RTL8139 — see `docs/DRIVER_ABI.md`.
+  is still pending for e1000/RTL8139/virtio-net. The QEMU e1000 module
+  path has historically received zero packets (RX=0), so in-guest HTTPS
+  from `netd` to a real peer is not yet demonstrated; host-side
+  `purple-net` TLS/QUIC tests cover the engine itself. `virtio-net`
+  probes, reads its MAC and takes an MSI-X vector in QEMU
+  (`scripts/test_qemu_virtio_drivers.py`) but its RX/TX data path is
+  unverified. See `docs/DRIVER_ABI.md` and `STATUS.md`.

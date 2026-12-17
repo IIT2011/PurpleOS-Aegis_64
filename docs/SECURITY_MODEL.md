@@ -10,13 +10,14 @@ subsystem (ZYRIX included) verifies signatures or grants capabilities.
 
 | Anchor | Location | Protects |
 |---|---|---|
-| Creator RSA-2048 key (modulus embedded in kernel `src/crypto/creator.rs`) | `keys/creator_private_key.pem` (encrypted, never committed) | kernel image, component manifest, `cmd.dtbase`, `account.conf`, trust policy, APDRV modules, ZYRIX repo indexes, shell scripts |
+| Creator RSA-2048 key (modulus embedded in kernel `src/crypto/creator.rs`) | `keys/creator_private_key.pem` (encrypted, never committed); after the 2026-12-17 rotation the current key is git-ignored at `.purpleos-keys/creator_private_key.pem` | kernel image, component manifest, `cmd.dtbase`, `account.conf`, trust policy, APDRV modules, Voidgate manifest/profiles, ZYRIX repo indexes, shell scripts, firmware payloads |
 | Publisher Ed25519 keys (one per system app) | `build/applications/*_publisher.pem` private keys stay off-image; public key hex in signed `trust.policy` | each `.apapplication` bundle |
 
 Signature domains are ASCII tags + NUL + payload bytes, e.g.
 `PurpleOS/UEFI-KERNEL/v1`, `PurpleOS/COMPONENTS/v1`,
 `PurpleOS/APP-TRUST/v1`, `PurpleOS/LOCAL-ACCOUNT/v1`,
-`PurpleOS/SHELL-SCRIPT/v1`, `PurpleOS/ZYRIX-REPO/v1`. Detached
+`PurpleOS/SHELL-SCRIPT/v1`, `PurpleOS/ZYRIX-REPO/v1`,
+`PurpleOS/HTTPS-ROOTS/v1`, `VOIDGATE-PROFILE`. Detached
 signatures are 512-char lowercase hex (256-byte RSA signature) unless
 stated otherwise.
 
@@ -101,6 +102,13 @@ byte-identically and the ephemeral key deleted afterwards
   bits. Shell-capability apps (`0x110a/0x110b`) resolve commands only
   through the signed `cmd.dtbase`; privileged `ring0:` targets are
   never resolved through the GUI path (see `AGENTS.md`).
+- Native `0x10C0..0x10CF` is the Voidgate control category (native ABI
+  maximum is now `SYS_PURPLE_MAX = 0x10CF`), gated by
+  `PURPLE_CAP_NET_ADMIN`.
+- Ring-3 networking (`purple-net`, `netd`) is granted the bundle
+  `NETWORK` capability (0x08 → `PURPLE_CAP_RAW_NET`) only through the
+  signed trust policy; the POSIX socket path is gated for Ring-3
+  callers the same way. See `docs/USERSPACE_NETWORKING.md`.
 - Task control (`0x111a`) is `purple.monitor`-only and same-uid-or-root;
   kill/suspend/resume are additionally identity-checked kernel-side.
 
@@ -109,12 +117,33 @@ byte-identically and the ephemeral key deleted afterwards
 - Every APDRV module and APDRVB bundle is RSA-2048-verified
   (`verify_driver` / bundle signature first, then per-member);
   CRC-32 is corruption detection only, never authenticity.
-- ABI major/capability negotiation is fail-closed (unknown major or
-  capability bits reject the module with a clear reason).
+- ABI negotiation is fail-closed: accepted majors are `0` (legacy
+  fixtures), `2` (capabilities + exports) and `3` (metadata descriptor,
+  device match tables/handles, IRQ/MSI-X, DMA mapping, signed firmware,
+  block vtables, lifecycle ops; built with `drivers-modules/sdk`).
+  Unknown majors or capability bits reject the module with a clear
+  reason. ABI v3 modules declare capabilities in metadata and are
+  additionally checked against the header mask.
 - Modules run in Ring 0 with W^X sections: **signing-key custody =
   kernel-code custody**. A signed-but-buggy module can panic the kernel.
+- Signed firmware loading verifies `/System/Firmware/<name>` payload +
+  Creator RSA signature before handing a heap copy to the module.
 - Runtime unload refuses bound modules and is otherwise still
   boot-time-loading-only in practice (no IRQ/DMA quiescing).
+
+## 6.5 Service trust (Voidgate)
+
+Voidgate is the first signed *service*: `/System/Services/Voidgate/`
+carries a Creator-signed `manifest.voidgate` (module list, roles, load
+order), signed `00-vg-engine.apsvc` modules and Creator-signed
+`profiles/*.rules` (domain `VOIDGATE-PROFILE`). The kernel loader
+hash-checks every manifest entry, rejects unlisted modules, validates
+roles/duplicates/order and enforces the service ABI at registration; a
+profile that fails verification is poisoned by name, never silently
+replaced. Control syscalls `0x10C0..0x10CD` require
+`PURPLE_CAP_NET_ADMIN`. A/B policy slots are hash-chained; an
+unchained pair fails closed to the signed desktop profile. Details and
+remaining gaps: `docs/VOIDGATE_FIREWALL_DESIGN.md`.
 
 ## 7. Network trust
 

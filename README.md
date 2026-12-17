@@ -87,7 +87,7 @@ See [Testing](TESTING.md) for the matching test.
 
 ### Display & Modesetting
 - **Bochs / QEMU DRM Video (`src/drivers/gpu.rs`):** VBE Dispi 1024x768 @ 32bpp modesetting via ports `0x1CE`/`0x1CF`, PCI BAR0 16 MiB VRAM binding (`0xFD000000`), hardware double-buffering page-flipping (`VBE_DISPI_INDEX_Y_OFFSET`), 2D solid rect fill, and linear framebuffer fallback.
-- **Virtio-GPU (`src/drivers/virtio_gpu.rs`, `drivers-modules/aegis3d/src/virtio_gpu.rs`):** Modern Virtio-PCI transport, control queue and 2D resource scanout. Live 1280x800 scanout and compositor desktop mirroring were verified with a locally built QEMU 11.1.4 that has the device; screenshots are under `screenshots/`.
+- **Virtio-GPU (`src/drivers/virtio_gpu.rs`, `drivers-modules/aegis3d/src/virtio_3d.rs`):** Modern Virtio-PCI transport, control queue and 2D resource scanout, plus the Virgl 3D path: capset query, 3D context, 3D resources and transfers, `SUBMIT_3D`, and the complete Virgl command encoder with TGSI shaders lowered from the Aegis3D IR. The kernel reports `gpu-3d` only after a submitted clear is read back with the expected pixel. Live 1280x800 2D scanout was verified with QEMU 11.1.4 (including a `virtio-gpu-gl-pci` boot on 2026-12-17); the Virgl clear probe did not reach the resource on the current headless host, so the 2D backend is reported. The Virgl stream itself is validated on the host against virglrenderer 1.3.0 (`scripts/test_virgl_vtest.py`).
 
 ### Graphics status
 
