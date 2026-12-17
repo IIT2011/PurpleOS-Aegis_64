@@ -1,0 +1,18 @@
+[package]
+name = "purple-glass"
+version = "0.1.0"
+edition = "2021"
+description = "Purple OS / Aegis64 adapter for the rust-glass kernel UI framework"
+license = "MPL-2.0"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+rust-glass = { path = "../rust-glass", default-features = false, features = ["kernel"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

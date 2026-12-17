@@ -1,0 +1,57 @@
+[package]
+name = "rust-glass"
+description = "Liquid Glass style UI framework with an immediate mode API, for GPU hosts and no_std kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/rust-glass"
+readme = "../../README.md"
+keywords = ["gui", "ui", "glass", "wgpu", "immediate-mode"]
+categories = ["gui", "graphics"]
+
+[features]
+default = ["std"]
+# Host build: winit window, wgpu renderer, system clipboard, screen readers.
+std = [
+    "dep:wgpu",
+    "dep:winit",
+    "dep:accesskit",
+    "dep:accesskit_winit",
+    "dep:cosmic-text",
+    "dep:arboard",
+    "dep:pollster",
+    "dep:zeno",
+    "dep:log",
+]
+# Kernel build: no_std + alloc, no window/renderer. The embedding OS supplies
+# a surface renderer and drives Context itself (see the `rust-glass-purple`
+# crate for the Purple OS / Aegis64 adapter).
+kernel = ["dep:ttf-parser", "dep:core_maths", "dep:harfrust", "dep:unicode-bidi"]
+
+[dependencies]
+wgpu = { version = "30", optional = true, default-features = false, features = [
+    "std", "parking_lot", "dx12", "metal", "vulkan", "wgsl",
+] }
+winit = { version = "0.30.13", optional = true }
+accesskit = { version = "0.25.2", optional = true }
+accesskit_winit = { version = "0.34.2", optional = true }
+cosmic-text = { version = "0.19", optional = true }
+zeno = { version = "0.3.3", optional = true }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = { version = "1", optional = true }
+arboard = { version = "3", optional = true, default-features = false }
+unicode-segmentation = { version = "1", default-features = false }
+log = { version = "0.4", optional = true }
+# Kernel text backend: parses the embedded interface font outlines.
+ttf-parser = { version = "0.25.1", optional = true, default-features = false, features = [
+    "no-std-float",
+] }
+# Float math in no_std (already in the graph through ttf-parser's no-std-float).
+core_maths = { version = "0.1.1", optional = true }
+# Real shaping (HarfBuzz algorithm) and bidi for the kernel text backend.
+harfrust = { version = "0.5.2", optional = true, default-features = false }
+unicode-bidi = { version = "0.3.18", optional = true, default-features = false, features = [
+    "hardcoded-data",
+] }
