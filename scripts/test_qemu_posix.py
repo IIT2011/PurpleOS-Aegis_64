@@ -89,20 +89,50 @@ def main():
         temp.cleanup()
         sys.exit(1)
 
-    commands = [
-        ("posix status\n", 0.6),
-        ("posix test\n", 2.0),
-        ("echo POSIX-SUITE-COMPLETED\n", 0.8)
-    ]
+    # Output-driven waits instead of fixed sleeps: the suite duration varies
+    # with machine load, so wait for actual markers rather than guessing.
+    def output_text():
+        return "".join(captured_chunks)
 
-    for c, delay in commands:
-        for ch in c:
+    def send(command):
+        for ch in command:
             proc.stdin.write(ch)
             proc.stdin.flush()
             time.sleep(0.01)
-        time.sleep(delay)
 
-    time.sleep(1.0)
+    def wait_for(predicate, timeout, what):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate(output_text()):
+                return True
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        print(f"=== timed out waiting for {what} ===")
+        return False
+
+    send("posix status\n")
+    wait_for(
+        lambda text: "Aegis64 POSIX 2024 / IEEE Std 1003.1 Subsystem:" in text,
+        60,
+        "posix status output",
+    )
+    send("posix test\n")
+    suite_done = wait_for(
+        lambda text: "POSIX self-test sequence complete" in text,
+        600,
+        "POSIX self-test completion",
+    )
+    send("echo POSIX-SUITE-COMPLETED\n")
+    if suite_done:
+        # The typed command is echoed back, so require the shell's own
+        # execution of it: a second occurrence after the echo.
+        wait_for(
+            lambda text: text.count("POSIX-SUITE-COMPLETED") >= 2,
+            60,
+            "echo round-trip",
+        )
+
     proc.terminate()
     try:
         proc.wait(timeout=2)

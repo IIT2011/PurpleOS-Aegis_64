@@ -13,6 +13,9 @@ pub const PCI_DEVICE_VIRTIO_GPU_LEGACY: u16 = 0x1010;
 /// Feature bit 0.  Additional bits are version-dependent and must be checked
 /// against the negotiated device feature word rather than assumed.
 pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
+/// `VIRTIO_GPU_F_CONTEXT_INIT` (feature bit 4): `CTX_CREATE.context_init`
+/// carries a capset id.
+pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
 pub const VIRTIO_F_VERSION_1: u32 = 32;
 
 pub const CONTROL_QUEUE: u16 = 0;
@@ -31,9 +34,15 @@ pub mod cmd {
     pub const GET_CAPSET_INFO: u32 = 0x0108;
     pub const GET_CAPSET: u32 = 0x0109;
     pub const GET_EDID: u32 = 0x010a;
-    pub const SUBMIT_3D: u32 = 0x0200;
-    pub const CTX_ATTACH_RESOURCE: u32 = 0x0201;
-    pub const CTX_DETACH_RESOURCE: u32 = 0x0202;
+    // 3D commands (Linux UAPI `enum virtio_gpu_ctrl_type`).
+    pub const CTX_CREATE: u32 = 0x0200;
+    pub const CTX_DESTROY: u32 = 0x0201;
+    pub const CTX_ATTACH_RESOURCE: u32 = 0x0202;
+    pub const CTX_DETACH_RESOURCE: u32 = 0x0203;
+    pub const RESOURCE_CREATE_3D: u32 = 0x0204;
+    pub const TRANSFER_TO_HOST_3D: u32 = 0x0205;
+    pub const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+    pub const SUBMIT_3D: u32 = 0x0207;
 }
 
 pub mod resp {
@@ -42,13 +51,24 @@ pub mod resp {
     pub const OK_CAPSET_INFO: u32 = 0x1102;
     pub const OK_CAPSET: u32 = 0x1103;
     pub const OK_EDID: u32 = 0x1104;
+    pub const OK_RESOURCE_UUID: u32 = 0x1105;
+    pub const OK_MAP_INFO: u32 = 0x1106;
     pub const ERR_UNSPEC: u32 = 0x1200;
-    pub const ERR_OUT_OF_RESOURCES: u32 = 0x1201;
-    pub const ERR_INVALID_PARAMS: u32 = 0x1202;
-    pub const ERR_BAD_COMMAND: u32 = 0x1203;
-    pub const ERR_BAD_CTX_ID: u32 = 0x1205;
-    pub const ERR_CTX_ATTACH_RESOURCE: u32 = 0x1206;
-    pub const ERR_CTX_DETACH_RESOURCE: u32 = 0x1207;
+    pub const ERR_OUT_OF_MEMORY: u32 = 0x1201;
+    pub const ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
+    pub const ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+    pub const ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
+    pub const ERR_INVALID_PARAMETER: u32 = 0x1205;
+}
+
+/// 3D context capsets (`VIRTIO_GPU_CAPSET_*`).
+pub mod capset {
+    pub const VIRGL: u32 = 1;
+    pub const VIRGL2: u32 = 2;
+    pub const GFXSTREAM_VULKAN: u32 = 3;
+    pub const VENUS: u32 = 4;
+    pub const CROSS_DOMAIN: u32 = 5;
+    pub const DRM: u32 = 6;
 }
 
 pub mod format {
@@ -148,12 +168,123 @@ pub struct RespDisplayInfo {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
-pub struct CapsetInfo {
+pub struct GetCapsetInfo {
     pub hdr: ControlHeader,
     pub capset_index: u32,
+    pub padding: u32,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RespCapsetInfo {
+    pub hdr: ControlHeader,
     pub capset_id: u32,
     pub capset_max_version: u32,
     pub capset_max_size: u32,
+    pub padding: u32,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct GetCapset {
+    pub hdr: ControlHeader,
+    pub capset_id: u32,
+    pub capset_version: u32,
+}
+
+/// 3D box used by transfers: origin plus extent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Box3d {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+/// `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D` / `..._FROM_HOST_3D`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Transfer3d {
+    pub hdr: ControlHeader,
+    pub box_: Box3d,
+    pub offset: u64,
+    pub resource_id: u32,
+    pub level: u32,
+    pub stride: u32,
+    pub layer_stride: u32,
+}
+
+/// `VIRTIO_GPU_CMD_RESOURCE_CREATE_3D`: a Gallium-style resource.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ResourceCreate3d {
+    pub hdr: ControlHeader,
+    pub resource_id: u32,
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+    pub padding: u32,
+}
+
+/// `VIRTIO_GPU_CMD_CTX_CREATE`.  `context_init` carries the capset id in its
+/// low byte when the device negotiated `VIRTIO_GPU_F_CONTEXT_INIT`.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct CtxCreate {
+    pub hdr: ControlHeader,
+    pub nlen: u32,
+    pub context_init: u32,
+    pub debug_name: [u8; 64],
+}
+
+impl Default for CtxCreate {
+    fn default() -> Self {
+        Self {
+            hdr: ControlHeader::default(),
+            nlen: 0,
+            context_init: 0,
+            debug_name: [0; 64],
+        }
+    }
+}
+
+impl core::fmt::Debug for CtxCreate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CtxCreate")
+            .field("hdr", &self.hdr)
+            .field("nlen", &self.nlen)
+            .field("context_init", &self.context_init)
+            .field("debug_name", &self.nlen)
+            .finish()
+    }
+}
+
+/// `VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE` / `..._DETACH_RESOURCE`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CtxResource {
+    pub hdr: ControlHeader,
+    pub resource_id: u32,
+    pub padding: u32,
+}
+
+/// `VIRTIO_GPU_CMD_SUBMIT_3D` header.  `size` is the byte length of the
+/// Virgl command stream that follows this structure in the request buffer.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Submit3d {
+    pub hdr: ControlHeader,
+    pub size: u32,
     pub padding: u32,
 }
 
@@ -532,6 +663,28 @@ mod tests {
         assert_eq!(size_of::<TransferToHost2d>(), 56);
         assert_eq!(size_of::<ResourceFlush>(), 48);
         assert_eq!(size_of::<RespDisplayInfo>(), 24 + 16 * 24);
+        assert_eq!(size_of::<GetCapsetInfo>(), 32);
+        assert_eq!(size_of::<RespCapsetInfo>(), 40);
+        assert_eq!(size_of::<GetCapset>(), 32);
+        assert_eq!(size_of::<Box3d>(), 24);
+        assert_eq!(size_of::<Transfer3d>(), 72);
+        assert_eq!(size_of::<ResourceCreate3d>(), 72);
+        assert_eq!(size_of::<CtxCreate>(), 96);
+        assert_eq!(size_of::<CtxResource>(), 32);
+        assert_eq!(size_of::<Submit3d>(), 32);
+    }
+
+    #[test]
+    fn three_d_command_numbers_follow_the_linux_uapi() {
+        // These were once mis-numbered; the UAPI order is authoritative.
+        assert_eq!(cmd::CTX_CREATE, 0x0200);
+        assert_eq!(cmd::CTX_DESTROY, 0x0201);
+        assert_eq!(cmd::CTX_ATTACH_RESOURCE, 0x0202);
+        assert_eq!(cmd::CTX_DETACH_RESOURCE, 0x0203);
+        assert_eq!(cmd::RESOURCE_CREATE_3D, 0x0204);
+        assert_eq!(cmd::TRANSFER_TO_HOST_3D, 0x0205);
+        assert_eq!(cmd::TRANSFER_FROM_HOST_3D, 0x0206);
+        assert_eq!(cmd::SUBMIT_3D, 0x0207);
     }
 
     #[test]

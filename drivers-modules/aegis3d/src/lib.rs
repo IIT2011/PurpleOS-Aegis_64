@@ -27,7 +27,10 @@ pub mod memory;
 pub mod raster;
 pub mod service;
 pub mod shader;
+pub mod tgsi;
+pub mod virgl;
 pub mod virtio_2d;
+pub mod virtio_3d;
 pub mod virtio_gpu;
 
 pub const VERSION_MAJOR: u16 = 0;

@@ -42,6 +42,42 @@ pub struct Submission {
     pub owner: ContextId,
 }
 
+/// One buffer exposed to the Virgl backend as a host resource.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VirglBufferView {
+    pub id: BufferId,
+    pub backing: crate::memory::Backing,
+    pub size: u64,
+    pub usage: u32,
+    /// Render-target geometry (zero for non-surface buffers).
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: crate::abi::PixelFormat,
+}
+
+/// Host-side Virgl resource manager and submitter, implemented by the kernel
+/// adapter.  The service only hands over buffers that the memory manager
+/// already validated for the owner.
+pub trait VirglSink {
+    /// Return (creating if necessary) the host resource for a buffer.
+    fn resource(&mut self, owner: ContextId, view: VirglBufferView) -> Result<u32, StatusCode>;
+    /// Submit a Virgl command stream; `readback` lists buffers whose host
+    /// contents must be transferred back to guest memory afterwards.
+    fn submit(
+        &mut self,
+        owner: ContextId,
+        stream: &[u32],
+        readback: &[BufferId],
+    ) -> Result<(), StatusCode>;
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VirglStats {
+    pub draws: u32,
+    pub submitted_dwords: u64,
+}
+
 pub struct GraphicsService {
     backend: BackendStatus,
     memory: GpuMemoryManager,
@@ -772,6 +808,217 @@ impl GraphicsService {
         }
     }
 
+    /* -----------------------------------------------------------------
+     * Virgl backend execution
+     * ----------------------------------------------------------------- */
+
+    /// Execute a submitted batch through a host Virgl backend.
+    ///
+    /// The service keeps ownership and validation authority: the sink only
+    /// receives buffers whose owner and range the memory manager already
+    /// validated, and it never sees raw Ring-3 pointers.  Draw commands are
+    /// translated to a Virgl command stream by the Aegis3D encoder; the sink
+    /// maps buffers to host resources and submits the stream.
+    pub fn execute_virgl(
+        &mut self,
+        owner: ContextId,
+        command_buffer: u32,
+        sink: &mut impl VirglSink,
+    ) -> Result<VirglStats, StatusCode> {
+        if !self.backend.capabilities.supports(feature::VIRTIO_VIRGL) {
+            return Err(StatusCode::Unsupported);
+        }
+        let slot = command_buffer as usize;
+        if slot >= MAX_COMMAND_BUFFERS {
+            return Err(StatusCode::InvalidHandle);
+        }
+        let mut cb = self.command_buffers[slot]
+            .take()
+            .ok_or(StatusCode::InvalidHandle)?;
+        if cb.owner() != owner {
+            self.command_buffers[slot] = Some(cb);
+            return Err(StatusCode::PermissionDenied);
+        }
+        if cb.state() != BufferState::Submitted {
+            self.command_buffers[slot] = Some(cb);
+            return Err(StatusCode::InvalidState);
+        }
+
+        let mut stats = VirglStats::default();
+        let mut pipeline: Option<Pipeline> = None;
+        let result = (|| -> Result<(), StatusCode> {
+            for command in cb.commands() {
+                let op = command.opcode().ok_or(StatusCode::CorruptCommand)?;
+                match op {
+                    crate::command::CommandOp::Nop
+                    | crate::command::CommandOp::BindVertexBuffer
+                    | crate::command::CommandOp::BindIndexBuffer
+                    | crate::command::CommandOp::BindUniformBuffer
+                    | crate::command::CommandOp::BindTexture
+                    | crate::command::CommandOp::Signal => {}
+                    crate::command::CommandOp::SetPipeline => {
+                        let id = Handle(command.resource);
+                        let found = self
+                            .pipelines
+                            .iter()
+                            .flatten()
+                            .find(|p| p.id == id)
+                            .copied()
+                            .ok_or(StatusCode::InvalidHandle)?;
+                        if found.owner != owner {
+                            return Err(StatusCode::PermissionDenied);
+                        }
+                        found.validate()?;
+                        pipeline = Some(found);
+                    }
+                    crate::command::CommandOp::Draw => {
+                        let active = pipeline.ok_or(StatusCode::InvalidState)?;
+                        let surface_id = Handle(command.aux);
+                        let surface = self
+                            .surfaces
+                            .iter()
+                            .flatten()
+                            .find(|s| s.id == surface_id)
+                            .copied()
+                            .ok_or(StatusCode::InvalidHandle)?;
+                        if surface.owner != owner {
+                            return Err(StatusCode::PermissionDenied);
+                        }
+                        surface.validate()?;
+                        if surface.state != SurfaceState::Ready {
+                            return Err(StatusCode::InvalidState);
+                        }
+                        if command.a == 0
+                            || command.d as u64 != SOFTWARE_VERTEX_STRIDE
+                            || command.offset > u32::MAX as u64
+                            || command.offset % 4 != 0
+                        {
+                            return Err(StatusCode::InvalidArgument);
+                        }
+                        let vertex_buffer = Handle(command.resource);
+                        if vertex_buffer == surface.buffer {
+                            return Err(StatusCode::InvalidArgument);
+                        }
+                        let target_bytes = (surface.stride as u64)
+                            .checked_mul(surface.height as u64)
+                            .ok_or(StatusCode::OutOfRange)?;
+                        self.memory.validate_access(
+                            owner,
+                            vertex_buffer,
+                            command.offset,
+                            command.length,
+                            false,
+                        )?;
+                        self.memory.validate_access(
+                            owner,
+                            surface.buffer,
+                            0,
+                            target_bytes,
+                            true,
+                        )?;
+                        let vertex_object = self.memory.get(owner, vertex_buffer)?;
+                        let target_object = self.memory.get(owner, surface.buffer)?;
+                        let vertex_backing = vertex_object.backing.ok_or(StatusCode::NotMapped)?;
+                        let target_backing = target_object.backing.ok_or(StatusCode::NotMapped)?;
+                        if vertex_backing.bytes < command.offset.saturating_add(command.length)
+                            || target_backing.bytes < target_bytes
+                        {
+                            return Err(StatusCode::OutOfRange);
+                        }
+                        let vertex_resource = sink.resource(
+                            owner,
+                            VirglBufferView {
+                                id: vertex_buffer,
+                                backing: vertex_backing,
+                                size: vertex_object.size,
+                                usage: vertex_object.usage,
+                                width: 0,
+                                height: 0,
+                                stride: 0,
+                                format: crate::abi::PixelFormat::Invalid,
+                            },
+                        )?;
+                        let target_resource = sink.resource(
+                            owner,
+                            VirglBufferView {
+                                id: surface.buffer,
+                                backing: target_backing,
+                                size: target_object.size,
+                                usage: target_object.usage,
+                                width: surface.width,
+                                height: surface.height,
+                                stride: surface.stride,
+                                format: surface.format,
+                            },
+                        )?;
+
+                        let vertex_shader =
+                            crate::tgsi::default_vertex().map_err(|_| StatusCode::BackendUnavailable)?;
+                        let fragment = fragment_for(&active)?;
+                        let fragment_shader =
+                            crate::tgsi::lower(&fragment).map_err(|_| StatusCode::BackendUnavailable)?;
+
+                        let target_format = virgl_format(surface.format)?;
+                        let mut stream = crate::virgl::CommandStream::new();
+                        let mut handles = crate::virgl::HandleAllocator::new();
+                        crate::virgl::encode_triangle_batch(
+                            &mut stream,
+                            &mut handles,
+                            &crate::virgl::TriangleBatch {
+                                target_resource,
+                                target_format,
+                                width: surface.width,
+                                height: surface.height,
+                                vertex_resource,
+                                vertex_stride: command.d,
+                                vertex_offset: command.offset as u32,
+                                vertex_count: command.a,
+                                vertex_format: crate::virgl::pipe::format::R32G32B32A32_SINT,
+                                vertex_shader: vertex_shader.bytes(),
+                                fragment_shader: fragment_shader.bytes(),
+                                clear_color: None,
+                                sampler: None,
+                            },
+                        )
+                        .map_err(|_| StatusCode::OutOfRange)?;
+                        sink.submit(owner, stream.words(), &[surface.buffer])?;
+                        stats.draws = stats.draws.saturating_add(1);
+                        stats.submitted_dwords =
+                            stats.submitted_dwords.saturating_add(stream.len() as u64);
+                    }
+                    crate::command::CommandOp::Present => {
+                        let surface_id = Handle(command.resource);
+                        let surface = self
+                            .surfaces
+                            .iter_mut()
+                            .flatten()
+                            .find(|s| s.id == surface_id)
+                            .ok_or(StatusCode::InvalidHandle)?;
+                        if surface.owner != owner {
+                            return Err(StatusCode::PermissionDenied);
+                        }
+                        surface.presented = surface.presented.saturating_add(1);
+                        surface.state = SurfaceState::Ready;
+                    }
+                    _ => return Err(StatusCode::Unsupported),
+                }
+            }
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                self.command_buffers[slot] = Some(cb);
+                Ok(stats)
+            }
+            Err(error) => {
+                let _ = cb.mark_failed(owner);
+                self.command_buffers[slot] = Some(cb);
+                Err(error)
+            }
+        }
+    }
+
     pub fn complete(
         &mut self,
         owner: ContextId,
@@ -918,6 +1165,86 @@ impl GraphicsService {
     pub fn backend_available(&self) -> bool {
         self.backend.initialized
     }
+}
+
+/// Fragment program for a pipeline: the rounded-rect SDF composite when the
+/// pipeline requested it, otherwise the interpolated vertex color.
+fn fragment_for(pipeline: &Pipeline) -> Result<crate::shader::ShaderProgram, StatusCode> {
+    use crate::shader::{
+        Fixed, Instruction, ShaderOp, ShaderProgram, ShaderStage, Source, Vec4, HALF, ONE,
+    };
+    if pipeline.features & feature::SDF_ROUNDED_RECT == 0 {
+        return Ok(library::solid_color(ShaderStage::Fragment));
+    }
+    let mut program = ShaderProgram::new(ShaderStage::Fragment);
+    program
+        .add_input(crate::shader::InputKind::Color, 4)
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    program
+        .add_input(crate::shader::InputKind::Uv, 4)
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    program
+        .push(Instruction::new(
+            ShaderOp::SdfRoundRect,
+            1,
+            Source::Input(1),
+            Source::Constant(Vec4::new(ONE / 2, ONE / 2, 0, 0)),
+            Source::Constant(Vec4::new(ONE / 8, 0, 0, 0)),
+        ))
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    // coverage = clamp(0.5 - distance, 0, 1)
+    program
+        .push(Instruction::new(
+            ShaderOp::Sub,
+            2,
+            Source::Constant(Vec4::splat(Fixed(HALF))),
+            Source::Register(1),
+            Source::Constant(Vec4::ZERO),
+        ))
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    program
+        .push(Instruction::new(
+            ShaderOp::Min,
+            3,
+            Source::Register(2),
+            Source::Constant(Vec4::splat(Fixed::ONE)),
+            Source::Constant(Vec4::ZERO),
+        ))
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    program
+        .push(Instruction::new(
+            ShaderOp::Max,
+            4,
+            Source::Register(3),
+            Source::Constant(Vec4::ZERO),
+            Source::Constant(Vec4::ZERO),
+        ))
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    program
+        .push(Instruction::new(
+            ShaderOp::Mul,
+            5,
+            Source::Register(4),
+            Source::Input(0),
+            Source::Constant(Vec4::ZERO),
+        ))
+        .map_err(|_| StatusCode::InvalidArgument)?;
+    program.set_output(5);
+    Ok(program)
+}
+
+/// Translate an Aegis3D pixel format to its Virgl/Gallium equivalent.
+fn virgl_format(format: crate::abi::PixelFormat) -> Result<u32, StatusCode> {
+    use crate::abi::PixelFormat;
+    use crate::virgl::pipe::format as virgl;
+    Ok(match format {
+        PixelFormat::Rgba8Unorm => virgl::R8G8B8A8_UNORM,
+        PixelFormat::Bgra8Unorm => virgl::B8G8R8A8_UNORM,
+        PixelFormat::R8Unorm => virgl::R8_UNORM,
+        PixelFormat::Rg8Unorm => virgl::R8G8_UNORM,
+        PixelFormat::Depth32Float => virgl::R32_FLOAT,
+        PixelFormat::Invalid => return Err(StatusCode::InvalidArgument),
+    })
 }
 
 struct ServiceValidator<'a> {
@@ -1380,5 +1707,191 @@ mod tests {
             s.device_info().backend,
             crate::driver::BackendKind::Software as u16
         );
+    }
+
+    /* -----------------------------------------------------------------
+     * Virgl backend
+     * ----------------------------------------------------------------- */
+
+    #[derive(Default)]
+    struct MockSink {
+        next: u32,
+        views: Vec<VirglBufferView>,
+        stream: Vec<u32>,
+        submits: u32,
+        readback: Vec<BufferId>,
+    }
+
+    impl VirglSink for MockSink {
+        fn resource(
+            &mut self,
+            _owner: ContextId,
+            view: VirglBufferView,
+        ) -> Result<u32, StatusCode> {
+            self.views.push(view);
+            self.next += 1;
+            Ok(self.next)
+        }
+
+        fn submit(
+            &mut self,
+            _owner: ContextId,
+            stream: &[u32],
+            readback: &[BufferId],
+        ) -> Result<(), StatusCode> {
+            self.submits += 1;
+            self.stream.extend_from_slice(stream);
+            self.readback.extend_from_slice(readback);
+            Ok(())
+        }
+    }
+
+    fn walk_virgl(words: &[u32]) {
+        let mut index = 0;
+        while index < words.len() {
+            let header = words[index];
+            let opcode = (header & 0xff) as u8;
+            assert!(opcode <= crate::virgl::cmd::GET_PIPE_RESOURCE_LAYOUT);
+            let length = (header >> 16) as usize;
+            assert!(index + length < words.len(), "command overruns the stream");
+            index += length + 1;
+        }
+        assert_eq!(index, words.len());
+    }
+
+    fn virgl_service() -> GraphicsService {
+        let mut caps = crate::capability::Capabilities::software();
+        caps.identity = crate::capability::DeviceIdentity::virtio(0x1050);
+        caps.features |= feature::VIRTIO_VIRGL | feature::PRESENT_3D;
+        GraphicsService::new(
+            MemoryConfig {
+                va_base: 0x1000_0000,
+                va_size: 64 * 1024 * 1024,
+                max_total_bytes: 32 * 1024 * 1024,
+                max_owner_bytes: 16 * 1024 * 1024,
+                max_owner_buffers: 64,
+            },
+            BackendStatus {
+                kind: crate::driver::BackendKind::VirtioGpuVirgl,
+                level: AccelerationLevel::Gpu3d,
+                initialized: true,
+                capabilities: caps,
+                reason: "virgl context verified",
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn virgl_draw_encodes_a_valid_stream_and_requests_readback() {
+        let mut s = virgl_service();
+        let features = s.capabilities().features;
+        let c = s.create_context(9, 1000, features, 8 * 1024 * 1024, 0).unwrap();
+        let mut vertex_memory = vertex_data(3);
+        let mut target_memory = Aligned::<16384>([0; 16384]);
+        let vertex_backing = crate::memory::Backing {
+            cpu_addr: vertex_memory.0.as_mut_ptr() as u64,
+            dma_addr: vertex_memory.0.as_mut_ptr() as u64,
+            bytes: 16384,
+        };
+        let target_backing = crate::memory::Backing {
+            cpu_addr: target_memory.0.as_mut_ptr() as u64,
+            dma_addr: target_memory.0.as_mut_ptr() as u64,
+            bytes: 16384,
+        };
+        let vertex = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(16384, usage::VERTEX, crate::memory::MemoryClass::Shared),
+            )
+            .unwrap();
+        let target = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(
+                    16384,
+                    usage::RENDER_TARGET | usage::TRANSFER_DST,
+                    crate::memory::MemoryClass::Shared,
+                ),
+            )
+            .unwrap();
+        s.bind_buffer_backing(c, vertex, vertex_backing).unwrap();
+        s.bind_buffer_backing(c, target, target_backing).unwrap();
+        let surface = s
+            .create_surface(c, target, 32, 32, 128, PixelFormat::Rgba8Unorm)
+            .unwrap();
+        let pipeline = s.create_pipeline(c, stage::DRAW, 0, 7).unwrap();
+        let cb = s.create_command_buffer(c).unwrap();
+        s.push_command(c, cb, Command::set_pipeline(pipeline))
+            .unwrap();
+        s.push_command(c, cb, Command::draw(vertex, 0, 3, 1, surface))
+            .unwrap();
+        s.push_command(c, cb, Command::present(surface, 0, 0))
+            .unwrap();
+        s.validate_command_buffer(c, cb).unwrap();
+        let _fence = s.submit(c, cb, 0, 100).unwrap();
+        let mut sink = MockSink::default();
+        let stats = s.execute_virgl(c, cb, &mut sink).unwrap();
+        assert_eq!(stats.draws, 1);
+        assert!(stats.submitted_dwords > 0);
+        assert_eq!(sink.submits, 1);
+        // Vertex buffer and render target were exposed, with geometry only
+        // for the surface.
+        assert_eq!(sink.views.len(), 2);
+        assert_eq!(sink.views[0].width, 0);
+        assert_eq!(sink.views[1].width, 32);
+        assert_eq!(sink.views[1].stride, 128);
+        assert_eq!(sink.readback, [target]);
+        walk_virgl(&sink.stream);
+        assert!(sink
+            .stream
+            .iter()
+            .any(|word| (word & 0xff) == crate::virgl::cmd::DRAW_VBO as u32));
+    }
+
+    #[test]
+    fn virgl_execution_requires_a_virgl_backend() {
+        let mut s = service();
+        let mut sink = MockSink::default();
+        assert_eq!(
+            s.execute_virgl(Handle(1), 0, &mut sink),
+            Err(StatusCode::Unsupported)
+        );
+    }
+
+    #[test]
+    fn virgl_execution_rejects_unsubmitted_batches() {
+        let mut s = virgl_service();
+        let features = s.capabilities().features;
+        let c = s.create_context(9, 1000, features, 8 * 1024 * 1024, 0).unwrap();
+        let cb = s.create_command_buffer(c).unwrap();
+        s.push_command(c, cb, Command::signal()).unwrap();
+        let mut sink = MockSink::default();
+        assert_eq!(
+            s.execute_virgl(c, cb, &mut sink),
+            Err(StatusCode::InvalidState)
+        );
+        s.validate_command_buffer(c, cb).unwrap();
+        let fence = s.submit(c, cb, 0, 10).unwrap();
+        s.execute_virgl(c, cb, &mut sink).unwrap();
+        s.complete(c, fence, 1).unwrap();
+        // A completed batch cannot be executed again.
+        assert_eq!(
+            s.execute_virgl(c, cb, &mut sink),
+            Err(StatusCode::InvalidState)
+        );
+    }
+
+    #[test]
+    fn sdf_pipeline_lowers_to_a_valid_fragment_program() {
+        let pipeline = Pipeline {
+            features: feature::SDF_ROUNDED_RECT,
+            ..Pipeline::default()
+        };
+        let program = fragment_for(&pipeline).unwrap();
+        let lowered = crate::tgsi::lower(&program).unwrap();
+        assert!(lowered.bytes().len() > 2);
+        assert!(lowered.as_str().contains("ABS TEMP[32]"));
+        assert!(lowered.as_str().trim_end_matches('\0').ends_with("END\n"));
     }
 }

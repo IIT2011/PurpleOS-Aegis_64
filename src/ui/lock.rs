@@ -321,15 +321,127 @@ fn status_line(
     (alloc::string::String::from(msg), muted, false)
 }
 
-/// Draws the lock screen. Falls back to the compositor's own renderer when
-/// the surface is too small for the card.
+/// Convert a rust-glass color back to the compositor's packed ARGB.
+fn color_u32(color: Color) -> u32 {
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    (channel(color.a) << 24)
+        | (channel(color.r) << 16)
+        | (channel(color.g) << 8)
+        | channel(color.b)
+}
+
+fn compact_centered(
+    target: &mut Surface,
+    y: usize,
+    label: &str,
+    color: u32,
+    weight: crate::drivers::font::FontWeight,
+) {
+    let width = crate::drivers::font::text_width(label, weight);
+    let x = target.width.saturating_sub(width) / 2;
+    target.draw_text_styled(x, y, label, color, 0, true, target.width, weight);
+}
+
+/// Minimal lock screen for displays too small for the authentication card.
+fn render_compact(
+    target: &mut Surface,
+    snap: &crate::kernel::desktop_lock::LockUiSnapshot,
+    high_contrast: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+) {
+    use crate::drivers::font::FontWeight;
+    lock_screen::draw_atmospheric_backdrop(target, 100);
+    let fg = if high_contrast { 0xFFFFFFFF } else { 0xFFF3ECFF };
+    let muted = if high_contrast { 0xFFFFFFFF } else { 0xFFA99BC4 };
+
+    target.draw_text_styled(
+        10,
+        8,
+        "PurpleOS",
+        fg,
+        0,
+        true,
+        target.width,
+        FontWeight::Regular,
+    );
+    let clock = crate::drivers::rtc::get_time();
+    let clock_text = format!("{:02}:{:02}", clock.hour, clock.minute);
+    let clock_y = (target.height / 4).max(24);
+    compact_centered(target, clock_y, &clock_text, fg, FontWeight::Bold);
+    let date = format!(
+        "{}, {} {}",
+        lock_screen::weekday_name(clock.year, clock.month, clock.day),
+        lock_screen::month_name(clock.month),
+        clock.day
+    );
+    compact_centered(target, clock_y + 24, &date, muted, FontWeight::Regular);
+
+    let (status, status_color, status_bold) = status_line(
+        snap.mode,
+        snap.failures,
+        snap.blocked_secs,
+        snap.error_tick,
+        argb(0xFFA99BC4),
+    );
+    compact_centered(
+        target,
+        clock_y + 52,
+        &status,
+        color_u32(status_color),
+        if status_bold {
+            FontWeight::Bold
+        } else {
+            FontWeight::Regular
+        },
+    );
+
+    let slots = snap.input_len.max(4).min(12);
+    let spacing = 14i32;
+    let cx = target.width as i32 / 2;
+    let dot_y = clock_y + 84;
+    for i in 0..slots {
+        let x = cx - ((slots as i32 - 1) * spacing) / 2 + i as i32 * spacing;
+        let color = if i < snap.input_len { fg } else { 0x60997EC4 };
+        target.fill_rect(
+            crate::compositor::surface::Rect::new(x - 3, dot_y as i32 - 3, 6, 6),
+            color,
+        );
+    }
+
+    let btn = lock_screen::unlock_button_rect(target.width, target.height);
+    let hovered = btn.contains(mouse_x, mouse_y);
+    crate::compositor::desktop::render_rounded_glass_rect(
+        target,
+        btn.x,
+        btn.y,
+        btn.w,
+        btn.h,
+        14,
+        if hovered { 0xFF7D50E8 } else { 0xFF6139BF },
+        0xFF9B72F2,
+    );
+    compact_centered(
+        target,
+        (btn.y + 6) as usize,
+        "Unlock",
+        0xFFFFFFFF,
+        FontWeight::Bold,
+    );
+}
+
+/// Draws the lock screen with the rust-glass toolkit, or a compact variant
+/// when the display is too small for the authentication card.
 pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
-    if !target.is_valid() || target.width < 480 || target.height < 360 {
-        lock_screen::render(target, mouse_x, mouse_y);
+    if !target.is_valid() {
         return;
     }
     let snap = ui_snapshot();
     let (reduce_motion, high_contrast) = crate::kernel::preferences::accessibility_flags();
+    if target.width < 480 || target.height < 360 {
+        render_compact(target, &snap, high_contrast, mouse_x, mouse_y);
+        return;
+    }
     let now = crate::drivers::pit::get_ticks();
 
     let (entrance_pct, slide_y) = if reduce_motion {

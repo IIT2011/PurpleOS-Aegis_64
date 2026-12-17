@@ -26,10 +26,13 @@ impl Bucket {
         }
         let elapsed = tick.wrapping_sub(self.last_tick);
         self.last_tick = tick;
-        // 100 ticks = 1 second.
-        let add = (elapsed as u64) * (self.rate_per_sec as u64) * 10;
+        // 100 ticks = 1 second; saturating so a wrap/huge elapsed can
+        // never overflow into a small token count.
+        let add = (elapsed as u64)
+            .saturating_mul(self.rate_per_sec as u64)
+            .saturating_mul(10);
         let cap = self.burst as u64 * 1000;
-        self.tokens_milli = (self.tokens_milli + add).min(cap);
+        self.tokens_milli = self.tokens_milli.saturating_add(add).min(cap);
     }
 
     /// Take one token if available.

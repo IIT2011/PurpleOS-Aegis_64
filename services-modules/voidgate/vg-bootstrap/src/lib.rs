@@ -4,7 +4,6 @@
 
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
-use alloc::vec::Vec;
 use vg_policy::{Action, AddrMatch, IfaceMatch, OwnerMatch, PortMatch, Rule, Snapshot, STATE_ANY, PROTO_ICMP};
 
 pub const NAME: &str = "voidgate.bootstrap";

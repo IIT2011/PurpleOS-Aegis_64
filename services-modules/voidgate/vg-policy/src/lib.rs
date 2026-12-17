@@ -281,6 +281,13 @@ pub fn validate_rule(rule: &Rule, snap: &Snapshot) -> Result<(), &'static str> {
     if rule.label.len() > MAX_LABEL {
         return Err("label too long");
     }
+    if !rule
+        .label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'.' | b'-'))
+    {
+        return Err("label charset invalid");
+    }
     if !matches!(rule.proto, PROTO_ANY | PROTO_ICMP | PROTO_TCP | PROTO_UDP) {
         return Err("invalid proto");
     }
@@ -313,6 +320,16 @@ pub fn validate_rule(rule: &Rule, snap: &Snapshot) -> Result<(), &'static str> {
     }
     if rule.proto != PROTO_TCP && rule.tcp_mask != 0 {
         return Err("tcp flags on non-tcp rule");
+    }
+    if rule.tcp_require & !rule.tcp_mask != 0 {
+        return Err("tcp required flags outside mask");
+    }
+    if rule.proto != PROTO_ICMP && (rule.icmp_type != 255 || rule.icmp_code != 255) {
+        return Err("icmp fields on non-icmp rule");
+    }
+    let known_states = STATE_NEW | STATE_ESTABLISHED | STATE_RELATED | STATE_INVALID;
+    if rule.state_mask != STATE_ANY && (rule.state_mask == 0 || rule.state_mask & !known_states != 0) {
+        return Err("invalid state mask");
     }
     if rule.len_max != 0 && rule.len_min > rule.len_max {
         return Err("length range inverted");
@@ -353,6 +370,12 @@ impl PolicyStore {
             }
             None => false,
         }
+    }
+
+    /// Clear the dirty flag in place (a successful persist must not bump
+    /// the generation or clone the snapshot).
+    pub fn mark_clean(&mut self) {
+        self.active.dirty = false;
     }
 
     pub fn add_rule(&mut self, mut rule: Rule) -> Result<u64, &'static str> {

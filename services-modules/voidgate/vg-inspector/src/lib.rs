@@ -36,6 +36,15 @@ pub fn test_packet(
     logging: &mut vg_logging::LogRing,
 ) -> (u32, u64) {
     let mut cloned = conntrack.clone();
+    let pkt_class = match conntrack.classify(ctx) {
+        vg_conntrack::Class::New => vg_policy::PktClass::New,
+        vg_conntrack::Class::Established => vg_policy::PktClass::Established,
+        vg_conntrack::Class::Related => vg_policy::PktClass::Related,
+        vg_conntrack::Class::Invalid => vg_policy::PktClass::Invalid,
+    };
+    // Rule id against the pre-evaluation state (a real packet's chain
+    // result); the dry-run evaluate below never feeds back into it.
+    let (_, rule_id) = snap.evaluate_chain(ctx, pkt_class);
     let mut state = vg_core::EngineState {
         conntrack: core::mem::take(&mut cloned),
         ratelimit: *ratelimit,
@@ -45,20 +54,12 @@ pub fn test_packet(
         implicit_allow: 0,
         bootstrap_allow: 0,
         icmp_ratelimited: 0,
+        icmp_err_ratelimited: 0,
     };
     // Snapshot counters via a probe evaluate on a copy is not exposed;
     // verdict + matched rule are derived from the chain directly after
     // implicit checks in vg-core evaluate (state clone discarded).
     let verdict = vg_core::evaluate(ctx, snap, &mut state);
-    // Rule id: recompute chain result for reporting (pure, no mutation).
-    let class = state.conntrack.classify(ctx);
-    let pkt_class = match class {
-        vg_conntrack::Class::New => vg_policy::PktClass::New,
-        vg_conntrack::Class::Established => vg_policy::PktClass::Established,
-        vg_conntrack::Class::Related => vg_policy::PktClass::Related,
-        vg_conntrack::Class::Invalid => vg_policy::PktClass::Invalid,
-    };
-    let (_, rule_id) = snap.evaluate_chain(ctx, pkt_class);
     (verdict, rule_id)
 }
 

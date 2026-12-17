@@ -108,7 +108,15 @@ pub struct Conntrack {
 
 impl Conntrack {
     pub fn new() -> Self {
-        Self::default()
+        // Pre-reserve the whole table so flow creation never allocates in
+        // the packet path (design §29.3); the table is bounded at
+        // MAX_FLOWS and eviction reuses capacity.
+        Self {
+            flows: Vec::with_capacity(MAX_FLOWS),
+            generation: 0,
+            evictions: 0,
+            table_full_events: 0,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -208,12 +216,21 @@ impl Conntrack {
                 self.table_full_events += 1;
                 return; // inbound-new never evicts (§15.6)
             }
-            // Evict earliest last_tick (prefer Closing/expired, else stalest).
+            // Evict per §15.6: expired first, then Closing, else stalest.
+            let rank = |f: &Flow| -> (u8, u64) {
+                if f.expired(tick) {
+                    (0, f.last_tick)
+                } else if matches!(f.state, FlowState::Tcp(TcpState::Closing)) {
+                    (1, f.last_tick)
+                } else {
+                    (2, f.last_tick)
+                }
+            };
             let victim = self
                 .flows
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, f)| (f.expired(tick), f.last_tick))
+                .min_by_key(|(_, f)| rank(f))
                 .map(|(i, _)| i);
             match victim {
                 Some(i) => {

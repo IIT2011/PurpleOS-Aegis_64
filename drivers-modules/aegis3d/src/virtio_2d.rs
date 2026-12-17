@@ -21,6 +21,7 @@ pub enum VirtioGpuError {
     UnexpectedResponse(u32),
     DeviceError(u32),
     InvalidResource,
+    InvalidContext,
     ResourceInUse,
     AlreadyAttached,
     NotAttached,
@@ -434,6 +435,28 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
     pub fn queue_mut(&mut self) -> &mut Q {
         &mut self.queue
     }
+
+    /// Next resource id this layer will allocate.
+    pub const fn next_resource_id(&self) -> u32 {
+        self.next_resource
+    }
+
+    /// Submit an arbitrary control request through this queue's transport.
+    /// Used by the 3D layer, which shares the same control queue.
+    pub(crate) fn submit_control_raw(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+        expected: u32,
+        fence: u64,
+    ) -> Result<usize, VirtioGpuError> {
+        self.submit(request, response, expected, fence)
+    }
+
+    /// Allocate the next control-queue fence.
+    pub(crate) fn next_fence(&mut self) -> u64 {
+        self.fence()
+    }
 }
 
 struct Encoder<'a> {
@@ -545,7 +568,7 @@ mod tests {
             let kind = read_u32(request, 0).ok_or(VirtioGpuError::MalformedResponse)?;
             let fence = read_u64(request, 8).ok_or(VirtioGpuError::MalformedResponse)?;
             let response_kind = match self.mode {
-                Mode::DeviceError => resp::ERR_INVALID_PARAMS,
+                Mode::DeviceError => resp::ERR_INVALID_PARAMETER,
                 Mode::BadKind => 0xdead,
                 _ => match kind {
                     cmd::GET_DISPLAY_INFO => resp::OK_DISPLAY_INFO,
@@ -708,7 +731,7 @@ mod tests {
         d.queue.mode = Mode::DeviceError;
         assert_eq!(
             d.create_resource(16, 16, format::B8G8R8A8_UNORM),
-            Err(VirtioGpuError::DeviceError(resp::ERR_INVALID_PARAMS))
+            Err(VirtioGpuError::DeviceError(resp::ERR_INVALID_PARAMETER))
         );
         assert_eq!(d.resource(1), None);
     }

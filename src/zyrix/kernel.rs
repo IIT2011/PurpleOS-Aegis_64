@@ -175,6 +175,71 @@ impl Caller {
     }
 }
 
+/// Records a denied ZYRIX operation in the kernel audit ring (visible via
+/// the audit syscall / `secaudit`). Detail strings stay under 32 bytes.
+fn audit_zyrix_denial(caller: &Caller, what: &str) {
+    crate::crypto::audit::record(
+        crate::crypto::audit::AuditKind::UserSepDenied,
+        crate::kernel::posix::posix_getpid() as u32,
+        caller.uid as u64,
+        what,
+    );
+}
+
+/// Authorization gate for system-mutating package operations: only the
+/// local console or a sudo-verified (Elevated) caller may proceed.
+fn require_privileged(caller: &Caller, what: &str) -> Result<(), String> {
+    if caller.is_privileged() {
+        Ok(())
+    } else {
+        audit_zyrix_denial(caller, what);
+        Err(format!("{what} requires local console or sudo"))
+    }
+}
+
+/// Removal authorization matrix: boot-critical never; system/exception
+/// classes need a privileged caller; user-scope packages may only be
+/// removed by the user owning every recorded path (no ownership rows =
+/// unproven = denied).
+fn authorize_remove(
+    caller: &Caller,
+    class: u8,
+    owned_paths: &[&str],
+) -> Result<(), String> {
+    match class {
+        0 => Err("boot-critical package cannot be removed through ZYRIX".to_string()),
+        1 => {
+            if caller.is_privileged() {
+                Ok(())
+            } else {
+                audit_zyrix_denial(caller, "zyrix:remove-system");
+                Err("system-scope removal requires local console".to_string())
+            }
+        }
+        2 => {
+            if caller.is_privileged() {
+                return Ok(());
+            }
+            if !owned_paths.is_empty()
+                && owned_paths.iter().all(|path| caller_home_child(caller, path))
+            {
+                Ok(())
+            } else {
+                audit_zyrix_denial(caller, "zyrix:remove-foreign-user");
+                Err("user-scope removal is limited to the owning user".to_string())
+            }
+        }
+        _ => {
+            if caller.is_privileged() {
+                Ok(())
+            } else {
+                audit_zyrix_denial(caller, "zyrix:remove-restricted");
+                Err("removal of this package class requires local console".to_string())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeIntent {
     User,
@@ -1926,22 +1991,23 @@ fn op_install_online(
     )
 }
 
+/// True when `path` is a strict descendant of the caller's home directory.
+/// The `Caller` identity is authoritative here (it is captured at entry from
+/// the calling task); this must not re-read ambient task state, so a request
+/// is authorized against exactly the identity it was submitted with.
 fn caller_home_child(caller: &Caller, path: &str) -> bool {
-    if caller.is_console() {
-        // The serial shell task carries no per-task home; authorize
-        // against the active account's home instead.
-        let home = caller.home.trim_end_matches('/');
-        path.strip_prefix(home)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| {
-                !rest.is_empty()
-                    && rest
-                        .split('/')
-                        .all(|part| !part.is_empty() && part != "." && part != "..")
-            })
-    } else {
-        crate::kernel::posix::normal_home_child(path)
+    let home = caller.home.trim_end_matches('/');
+    if home.is_empty() {
+        return false;
     }
+    path.strip_prefix(home)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
+        })
 }
 
 fn op_import(path: &str, caller: &Caller) -> Result<String, String> {
@@ -2012,12 +2078,14 @@ fn op_remove(id: &str, caller: &Caller) -> Result<String, String> {
         .row(&pid)
         .cloned()
         .ok_or("package not installed".to_string())?;
-    if row.class == 0 {
-        return Err("boot-critical package cannot be removed through ZYRIX".to_string());
-    }
-    let is_system = row.class == 1;
-    if is_system && !caller.is_privileged() {
-        return Err("system-scope removal requires local console".to_string());
+    {
+        let owned: alloc::vec::Vec<&str> = new_db
+            .ownership
+            .iter()
+            .filter(|o| o.owner_id == pid)
+            .map(|o| o.path.as_str())
+            .collect();
+        authorize_remove(caller, row.class, &owned)?;
     }
     new_db.rows.retain(|r| r.id != pid);
     new_db.ownership.retain(|o| o.owner_id != pid);
@@ -2496,6 +2564,9 @@ fn run_op(req: &AbiRequest, caller: &Caller) -> Result<String, String> {
         }
         abi::OP_REPO_REFRESH => {
             require_operational().map_err(|e| e.to_string())?;
+            // Refresh advances the replay-protection HWM baseline, so it is
+            // a system mutation, not a query.
+            require_privileged(caller, "zyrix:repo-refresh")?;
             repo_refresh_internal(None, false).map_err(|e| e.to_string())
         }
         abi::OP_REPO_LIST => {
@@ -2609,6 +2680,8 @@ fn run_op(req: &AbiRequest, caller: &Caller) -> Result<String, String> {
         }
         abi::OP_QUARANTINE_LIST => op_quarantine_list().map_err(|e| e.to_string()),
         abi::OP_ROLLBACK_GEN => {
+            // Rolling the database back mutates system state: privileged only.
+            require_privileged(caller, "zyrix:rollback")?;
             let _flight = FlightGuard::acquire().map_err(|e| e.to_string())?;
             op_rollback(&req.text)
         }
@@ -2651,6 +2724,90 @@ pub fn dispatch(req_ptr: u64, req_len: u64, resp_ptr: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
+/// In-kernel authorization matrix self-test (`zyrix auth-test`).
+/// Exercises the caller gates directly; denial entries are counted in the
+/// audit ring's denial stats.
+pub fn run_auth_tests() -> String {
+    let gui_a = Caller {
+        kind: CallerKind::Gui,
+        uid: 1000,
+        gid: 1000,
+        home: "/Users/UserA".to_string(),
+    };
+    let gui_b = Caller {
+        kind: CallerKind::Gui,
+        uid: 1001,
+        gid: 1001,
+        home: "/Users/UserB".to_string(),
+    };
+    let elevated = Caller {
+        kind: CallerKind::Elevated,
+        uid: 1000,
+        gid: 1000,
+        home: "/Users/UserA".to_string(),
+    };
+    let console = Caller {
+        kind: CallerKind::Console,
+        uid: 1000,
+        gid: 1000,
+        home: "/Users/UserA".to_string(),
+    };
+
+    let (_, denials_before) = crate::crypto::audit::stats();
+    let mut out = String::from("\n=== ZYRIX authorization matrix ===\n");
+    let mut pass = 0usize;
+    let mut total = 0usize;
+    let mut check = |name: &str, ok: bool| {
+        total += 1;
+        if ok {
+            pass += 1;
+        }
+        out.push_str(&format!(
+            "[ZYRIX AUTH {total}] {name}... [{}]\n",
+            if ok { "PASSED" } else { "FAILED" }
+        ));
+    };
+
+    check("GUI denied rollback gate", require_privileged(&gui_a, "zyrix:rollback").is_err());
+    check("elevated allowed rollback gate", require_privileged(&elevated, "zyrix:rollback").is_ok());
+    check("console allowed rollback gate", require_privileged(&console, "zyrix:rollback").is_ok());
+    check(
+        "GUI denied repo refresh gate",
+        require_privileged(&gui_a, "zyrix:repo-refresh").is_err(),
+    );
+    check("boot-critical never removable", authorize_remove(&elevated, 0, &[]).is_err());
+    check(
+        "GUI denied system removal",
+        authorize_remove(&gui_a, 1, &["System/Applications/x.apapplication"]).is_err(),
+    );
+    check(
+        "elevated allowed system removal",
+        authorize_remove(&elevated, 1, &[]).is_ok(),
+    );
+    check(
+        "owner allowed user removal",
+        authorize_remove(&gui_a, 2, &["/Users/UserA/A/00000001.apapplication"]).is_ok(),
+    );
+    check(
+        "foreign user denied removal",
+        authorize_remove(&gui_a, 2, &["/Users/UserB/A/00000001.apapplication"]).is_err(),
+    );
+    check(
+        "unproven ownership denied removal",
+        authorize_remove(&gui_b, 2, &[]).is_err(),
+    );
+
+    let (_, denials_after) = crate::crypto::audit::stats();
+    check(
+        "denials recorded in audit ring",
+        denials_after > denials_before,
+    );
+    out.push_str(&format!(
+        "ZYRIX authorization matrix complete ({pass}/{total} passed)\n"
+    ));
+    out
+}
+
 /// Local-console entry point (kernel shell). Never reachable via syscall:
 /// the shell task has no `NativeContext`.
 pub fn shell_command(args: &str) -> String {
@@ -2673,6 +2830,7 @@ pub fn shell_command_as(args: &str, caller: &Caller) -> String {
                 req.op = abi::OP_STATUS;
                 run_op(&req, &caller)
             }
+            "auth-test" => Ok(run_auth_tests()),
             "doctor" => {
                 req.op = abi::OP_DOCTOR;
                 req.text = rest.join(" ");

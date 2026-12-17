@@ -1568,11 +1568,25 @@ pub fn posix_collect_pass_fds(
 }
 
 pub fn posix_release_pass_refs(descs: &[usize]) {
-    let mut oft = OPEN_FILE_TABLE.lock();
     for &d in descs {
-        if d < MAX_OPEN_FILES && oft[d].ref_count > 0 {
-            oft[d].ref_count -= 1;
-        }
+        // On the final reference, release the underlying resource too
+        // (sockets close, epoll/timerfd slots clear) instead of leaking it.
+        let final_type = {
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if d < MAX_OPEN_FILES && oft[d].ref_count > 0 {
+                oft[d].ref_count -= 1;
+                if oft[d].ref_count == 0 {
+                    let ft = oft[d].fd_type;
+                    oft[d] = OpenFileDescription::unused();
+                    Some(ft)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        dispatch_fd_close(final_type);
     }
 }
 
@@ -5770,12 +5784,19 @@ pub fn run_posix_self_test() {
     let mut uts = PosixUtsname::default();
     let mut sinfo = PosixSysinfo::default();
     let mut cres = Timespec::default();
+    // CLOCK_MONOTONIC resolution is 10 ms on plain PIT ticks, but 1 ns once
+    // the TSC-interpolated clock has been calibrated at boot.
+    let expected_res = if crate::drivers::pit::tsc_clock_ready() {
+        1
+    } else {
+        10_000_000
+    };
     if posix_uname(&mut uts).is_ok()
         && uts.sysname.starts_with(b"PurpleOS")
         && posix_sysinfo(&mut sinfo).is_ok()
         && sinfo.totalram > 0
         && posix_clock_getres(CLOCK_MONOTONIC, &mut cres).is_ok()
-        && cres.tv_nsec == 10_000_000
+        && cres.tv_nsec == expected_res
     {
         crate::drivers::serial::println("[PASSED]");
     } else {

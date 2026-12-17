@@ -13,7 +13,7 @@ use vg_policy::{PktClass, Rule, Snapshot};
 use vg_ratelimit::RateLimiters;
 use voidgate_abi::{
     PacketCtx, HOOK_BOOTSTRAP, HOOK_LOCAL_IN, HOOK_LOCAL_OUT, SVC_DNS, VERDICT_ALLOW, VERDICT_DROP,
-    VERDICT_PROMPT, VERDICT_REJECT,
+    VERDICT_REJECT,
 };
 
 pub struct EngineState {
@@ -25,6 +25,7 @@ pub struct EngineState {
     pub implicit_allow: u64,
     pub bootstrap_allow: u64,
     pub icmp_ratelimited: u64,
+    pub icmp_err_ratelimited: u64,
 }
 
 impl EngineState {
@@ -38,7 +39,16 @@ impl EngineState {
             implicit_allow: 0,
             bootstrap_allow: 0,
             icmp_ratelimited: 0,
+            icmp_err_ratelimited: 0,
         }
+    }
+}
+
+fn log_implicit(ctx: &PacketCtx, state: &mut EngineState, verdict: u32) {
+    if state.ratelimit.global_log.allow(ctx.tick) {
+        state
+            .logging
+            .push(LogRing::from_ctx(ctx, verdict, vg_logging::RULE_IMPLICIT, 3));
     }
 }
 
@@ -63,7 +73,12 @@ fn is_martian(ctx: &PacketCtx) -> bool {
         // engine cannot know own IP from ctx alone (kernel pre-check).
         false
     } else {
-        // Outbound: broadcast only legitimate for DHCP-client shape.
+        // Outbound: src 0.0.0.0 only valid for a DHCP client send.
+        let dhcp_client = ctx.proto == 17 && ctx.dst_port == 67 && ctx.src_ip == [0, 0, 0, 0];
+        if !dhcp_client && src == [0, 0, 0, 0] {
+            return true;
+        }
+        // Broadcast/multicast destinations only legitimate for DHCP-client shape.
         let dhcp_broadcast = dst == [255, 255, 255, 255]
             && ctx.proto == 17
             && ctx.dst_port == 67
@@ -95,6 +110,7 @@ pub fn evaluate(ctx: &PacketCtx, snap: &Snapshot, state: &mut EngineState) -> u3
     // I2/I3 martians.
     if is_martian(ctx) {
         count_drop(ctx, state, vg_logging::RULE_IMPLICIT, 3);
+        log_implicit(ctx, state, VERDICT_DROP);
         return VERDICT_DROP;
     }
     // I6: ICMP echo-request to us token bucket (before classification).
@@ -102,6 +118,17 @@ pub fn evaluate(ctx: &PacketCtx, snap: &Snapshot, state: &mut EngineState) -> u3
         if !state.ratelimit.icmp_to_us.allow(ctx.tick) {
             state.icmp_ratelimited += 1;
             count_drop(ctx, state, vg_logging::RULE_IMPLICIT, 3);
+            log_implicit(ctx, state, VERDICT_DROP);
+            return VERDICT_DROP;
+        }
+    }
+    // ICMP errors to us (anything but echo request/reply) are separately
+    // rate-limited (design §17) so a spoofed error flood stays bounded.
+    if ctx.hook == HOOK_LOCAL_IN && ctx.proto == 1 && ctx.icmp_type != 8 && ctx.icmp_type != 0 {
+        if !state.ratelimit.icmp_errors.allow(ctx.tick) {
+            state.icmp_err_ratelimited += 1;
+            count_drop(ctx, state, vg_logging::RULE_IMPLICIT, 3);
+            log_implicit(ctx, state, VERDICT_DROP);
             return VERDICT_DROP;
         }
     }
@@ -110,6 +137,7 @@ pub fn evaluate(ctx: &PacketCtx, snap: &Snapshot, state: &mut EngineState) -> u3
     if ctx.hook == HOOK_LOCAL_IN && class == CtClass::New && ctx.proto != 1 {
         if !state.ratelimit.inbound_new.allow(ctx.tick) {
             count_drop(ctx, state, vg_logging::RULE_IMPLICIT, 0);
+            log_implicit(ctx, state, VERDICT_DROP);
             return VERDICT_DROP;
         }
     }

@@ -4,7 +4,7 @@
 //! 1. Root canvas background clear
 //! 2. Window Z-order sorted frame & client surface pass
 //! 3. Flicker-free hardware/software cursor overlay pass
-//! 4. Zero-copy hardware VBE page flip / LFB presentation pass
+//! 4. Damage-region blit of the composed frame to the linear framebuffer
 
 use super::cursor::Cursor;
 use super::surface::Surface;
@@ -29,6 +29,7 @@ impl CompositorPipeline {
             return;
         }
         let metric_start = crate::ui::metrics::SCENE.begin();
+        let started_ns = crate::drivers::pit::monotonic_nanos();
 
         // Pass 1: Background-only wallpaper fitted to the active display surface
         super::wallpaper::Wallpaper::render_to_surface(target);
@@ -58,6 +59,10 @@ impl CompositorPipeline {
         // Pass 4: Render Cursor Overlay on Top
         super::desktop::render_panel(target, panel, cursor, windows);
         cursor.draw(target);
+        let elapsed_us =
+            (crate::drivers::pit::monotonic_nanos().saturating_sub(started_ns) / 1_000)
+                .min(u32::MAX as u64) as u32;
+        super::motion::record_frame_time_us(elapsed_us);
         crate::ui::metrics::SCENE.end(metric_start);
     }
 

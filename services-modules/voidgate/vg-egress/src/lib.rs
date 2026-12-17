@@ -7,28 +7,10 @@ pub const NAME: &str = "voidgate.egress";
 
 /// Last-moment sanitation (not policy — policy ran at LOCAL_OUT):
 /// correct src binding, no broadcast/multicast dst except DHCP-client
-/// shape, sane length. Returns true = transmit allowed.
+/// shape, sane length. Returns true = transmit allowed. Shared with the
+/// composed engine via `voidgate-abi`.
 pub fn postroute_sane(ctx: &PacketCtx) -> bool {
-    if ctx.pkt_len == 0 || ctx.pkt_len > 65535 {
-        return false;
-    }
-    let dhcp_broadcast = ctx.dst_ip == [255, 255, 255, 255]
-        && ctx.proto == 17
-        && ctx.dst_port == 67
-        && ctx.src_ip == [0, 0, 0, 0];
-    if ctx.dst_ip[0] & 0xF0 == 0xE0 && !dhcp_broadcast {
-        return false; // multicast dst at egress
-    }
-    if ctx.dst_ip == [255, 255, 255, 255] && !dhcp_broadcast {
-        return false;
-    }
-    if ctx.src_ip[0] & 0xF0 == 0xE0 {
-        return false; // multicast source never legitimate
-    }
-    if ctx.src_ip == [255, 255, 255, 255] {
-        return false;
-    }
-    true
+    voidgate_abi::postroute_sane(ctx)
 }
 
 #[cfg(test)]

@@ -180,7 +180,7 @@ impl Window {
         client_w: usize,
         client_h: usize,
     ) -> Option<Self> {
-        let mut surface = Surface::new(client_w, client_h)?;
+        let mut surface = Surface::new_window(client_w, client_h)?;
         surface.clear(COLOR_CLIENT_BG);
 
         let mut win = Self {
@@ -231,7 +231,7 @@ impl Window {
         if width == self.client_w && height == self.client_h {
             return true;
         }
-        let Some(mut surface) = Surface::new(width, height) else {
+        let Some(mut surface) = Surface::new_window(width, height) else {
             return false;
         };
         surface.clear(if self.is_glass { 0 } else { COLOR_CLIENT_BG });
@@ -292,6 +292,21 @@ impl Window {
         )
     }
 
+    /// Total rect including the animation offset: what the user actually sees.
+    pub fn animated_total_rect(&self) -> Rect {
+        let mut rect = self.total_rect();
+        rect.x += self.anim_x_offset();
+        rect.y += self.anim_y_offset();
+        rect
+    }
+
+    pub fn animated_client_rect(&self) -> Rect {
+        let mut rect = self.client_rect();
+        rect.x += self.anim_x_offset();
+        rect.y += self.anim_y_offset();
+        rect
+    }
+
     /// Full invalidation rectangle including outer drop shadows
     pub fn damage_rect(&self) -> Rect {
         let m = SHADOW_MARGIN as i32;
@@ -321,10 +336,11 @@ impl Window {
         if !self.is_visible || self.is_minimized {
             return WindowHitArea::None;
         }
-        let total = self.total_rect();
+        let total = self.animated_total_rect();
         if !total.contains(mx, my) {
             return WindowHitArea::None;
         }
+        let (dx, dy) = (self.anim_x_offset(), self.anim_y_offset());
 
         let left = mx - total.x < RESIZE_GRAB;
         let right = total.right() - mx <= RESIZE_GRAB;
@@ -355,10 +371,11 @@ impl Window {
             return WindowHitArea::ResizeBorder(ResizeEdge::South);
         }
 
-        let title_bottom = self.y + (self.titlebar_height() + BORDER_WIDTH) as i32;
+        let title_bottom = self.y + dy + (self.titlebar_height() + BORDER_WIDTH) as i32;
         if !self.is_csd && my < title_bottom {
             for (index, (action, _)) in CONTROLS.iter().enumerate() {
                 let bounds = self.control_bounds(index);
+                let bounds = Rect::new(bounds.x + dx, bounds.y + dy, bounds.w, bounds.h);
                 if bounds.contains(mx, my) {
                     let dx = 2 * (mx - bounds.x) + 1 - CONTROL_DIAMETER as i32;
                     let dy = 2 * (my - bounds.y) + 1 - CONTROL_DIAMETER as i32;
@@ -370,7 +387,7 @@ impl Window {
             return WindowHitArea::Titlebar;
         }
 
-        let client = self.client_rect();
+        let client = self.animated_client_rect();
         if client.contains(mx, my) {
             let cx = (mx - client.x) as usize;
             let cy = (my - client.y) as usize;
@@ -390,7 +407,11 @@ impl Window {
                         return action;
                     }
                 }
-                if self.title_str() == "Purple Settings" || lx < 160 {
+                if self
+                    .app_id
+                    .is_some_and(|id| crate::compositor::app_catalog::title_strip(id.as_str()))
+                    || lx < 160
+                {
                     return WindowHitArea::Titlebar;
                 }
             }

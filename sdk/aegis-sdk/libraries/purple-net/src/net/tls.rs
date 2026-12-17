@@ -569,7 +569,10 @@ impl Client<'_> {
             match inner {
                 23 => self.plain_buf.extend_from_slice(&content),
                 21 => {
-                    if content.first() == Some(&0) {
+                    // RFC 8446 §6.1: alert payload is [level, description];
+                    // close_notify is description 0 (normally [1, 0]), so
+                    // check the description byte, not the level.
+                    if content.last() == Some(&0) {
                         self.peer_eof = true;
                         return Ok(0);
                     }

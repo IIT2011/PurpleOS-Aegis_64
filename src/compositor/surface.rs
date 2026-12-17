@@ -109,14 +109,96 @@ impl DamageTracker {
     }
 }
 
+/// Bounded list of screen regions changed in one frame, used to present only
+/// what actually changed. When the list fills up, new regions are folded into
+/// the last entry: the copy grows but stays correct.
+pub const MAX_DAMAGE_RECTS: usize = 128;
+
+#[derive(Copy, Clone)]
+pub struct DamageList {
+    rects: [Rect; MAX_DAMAGE_RECTS],
+    len: usize,
+}
+
+impl DamageList {
+    pub const fn new() -> Self {
+        Self {
+            rects: [Rect::new(0, 0, 0, 0); MAX_DAMAGE_RECTS],
+            len: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[Rect] {
+        &self.rects[..self.len]
+    }
+
+    pub fn push(&mut self, rect: Rect) {
+        if rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        if self.len < MAX_DAMAGE_RECTS {
+            self.rects[self.len] = rect;
+            self.len += 1;
+        } else {
+            let last = &mut self.rects[MAX_DAMAGE_RECTS - 1];
+            *last = last.union(&rect);
+        }
+    }
+
+    /// Push `rect` clipped to `screen`, if it intersects at all.
+    pub fn push_clipped(&mut self, rect: Rect, screen: Rect) {
+        if let Some(visible) = rect.intersection(&screen) {
+            self.push(visible);
+        }
+    }
+}
+
 /// ARGB8888 Pixel Surface (Off-Screen Framebuffer or Mapped Display)
 pub struct Surface {
     pub width: usize,
     pub height: usize,
     pub stride: usize, // Pixels per horizontal scanline
     pub pixels: *mut u32,
-    pub is_allocated: bool,
+    memory: SurfaceMemory,
     pub byte_size: usize,
+}
+
+/// Where a surface's pixels come from. Only buffers that may be handed to a
+/// device need physically contiguous frames; CPU-only surfaces can live in the
+/// general kernel heap.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SurfaceMemory {
+    /// Wraps memory owned by someone else (for example the linear framebuffer).
+    Unowned,
+    /// Physically contiguous PMM frames, identity mapped.
+    Frames,
+    /// General kernel heap allocation.
+    Heap,
+}
+
+const HEAP_ALIGN: usize = 16;
+/// Largest window surface placed on the general heap. Bigger surfaces stay on
+/// the frame allocator so one large window cannot exhaust the kernel heap.
+const WINDOW_HEAP_LIMIT: usize = 2 * 1024 * 1024;
+/// Free heap kept available for the rest of the kernel after a surface alloc.
+const HEAP_HEADROOM: usize = 1024 * 1024;
+
+fn heap_alloc_zeroed(byte_size: usize) -> Option<*mut u32> {
+    let (allocated, total) = crate::mm::heap::get_status();
+    if total == 0 || byte_size.saturating_add(HEAP_HEADROOM) > total.saturating_sub(allocated) {
+        return None;
+    }
+    let layout = core::alloc::Layout::from_size_align(byte_size, HEAP_ALIGN).ok()?;
+    let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    (!ptr.is_null()).then(|| ptr.cast())
 }
 
 unsafe impl Send for Surface {}
@@ -126,17 +208,19 @@ pub const MAX_SURFACE_DIM: usize = 4096;
 pub const MAX_SURFACE_BYTES: usize = 16 * 1024 * 1024;
 
 impl Surface {
-    /// Allocate a new offscreen surface using coherent physical memory
-    pub fn new(width: usize, height: usize) -> Option<Self> {
+    fn checked_bytes(width: usize, height: usize) -> Option<usize> {
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
             return None;
         }
         let byte_size = width
             .checked_mul(height)?
             .checked_mul(core::mem::size_of::<u32>())?;
-        if byte_size > MAX_SURFACE_BYTES {
-            return None;
-        }
+        (byte_size <= MAX_SURFACE_BYTES).then_some(byte_size)
+    }
+
+    /// Allocate a new offscreen surface using coherent physical memory
+    pub fn new(width: usize, height: usize) -> Option<Self> {
+        let byte_size = Self::checked_bytes(width, height)?;
         let (ptr, _) = unsafe { alloc_coherent(byte_size)? };
 
         Some(Self {
@@ -144,9 +228,30 @@ impl Surface {
             height,
             stride: width,
             pixels: ptr as *mut u32,
-            is_allocated: true,
+            memory: SurfaceMemory::Frames,
             byte_size,
         })
+    }
+
+    /// Allocate a window surface. Window pixels are only ever touched by the
+    /// CPU today (the display path copies them), so small surfaces come from
+    /// the general heap and fall back to the frame allocator when the heap is
+    /// tight or the surface is large.
+    pub fn new_window(width: usize, height: usize) -> Option<Self> {
+        let byte_size = Self::checked_bytes(width, height)?;
+        if byte_size <= WINDOW_HEAP_LIMIT {
+            if let Some(pixels) = heap_alloc_zeroed(byte_size) {
+                return Some(Self {
+                    width,
+                    height,
+                    stride: width,
+                    pixels,
+                    memory: SurfaceMemory::Heap,
+                    byte_size,
+                });
+            }
+        }
+        Self::new(width, height)
     }
 
     /// Wrap an existing unowned memory region (e.g., hardware linear framebuffer)
@@ -156,7 +261,7 @@ impl Surface {
             height,
             stride,
             pixels,
-            is_allocated: false,
+            memory: SurfaceMemory::Unowned,
             byte_size: 0,
         }
     }
@@ -168,24 +273,35 @@ impl Surface {
             height: 0,
             stride: 0,
             pixels: core::ptr::null_mut(),
-            is_allocated: false,
+            memory: SurfaceMemory::Unowned,
             byte_size: 0,
         }
     }
 
     /// Deallocate physical memory if this surface owns its buffer
     pub fn destroy(&mut self) {
-        if self.is_allocated && !self.pixels.is_null() && self.byte_size > 0 {
-            unsafe {
-                free_coherent(self.pixels as *mut u8, self.byte_size);
-            }
-            self.pixels = core::ptr::null_mut();
-            self.is_allocated = false;
-            self.byte_size = 0;
-            self.width = 0;
-            self.height = 0;
-            self.stride = 0;
+        if self.pixels.is_null() || self.byte_size == 0 {
+            return;
         }
+        match self.memory {
+            SurfaceMemory::Frames => unsafe {
+                free_coherent(self.pixels as *mut u8, self.byte_size);
+            },
+            SurfaceMemory::Heap => {
+                if let Ok(layout) =
+                    core::alloc::Layout::from_size_align(self.byte_size, HEAP_ALIGN)
+                {
+                    unsafe { alloc::alloc::dealloc(self.pixels.cast(), layout) };
+                }
+            }
+            SurfaceMemory::Unowned => return,
+        }
+        self.pixels = core::ptr::null_mut();
+        self.memory = SurfaceMemory::Unowned;
+        self.byte_size = 0;
+        self.width = 0;
+        self.height = 0;
+        self.stride = 0;
     }
 
     #[inline(always)]

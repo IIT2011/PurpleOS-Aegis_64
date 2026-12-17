@@ -33,13 +33,13 @@ use alloc::vec::Vec;
 use vg_core::EngineState as CoreState;
 use vg_policy::{
     Action, AddrMatch, IfaceMatch, OwnerMatch, PktClass, PolicyStore, PortMatch, Rule, Snapshot,
-    STATE_ANY, PROTO_ICMP, PROTO_TCP, PROTO_UDP,
+    STATE_ANY, PROTO_ICMP, PROTO_UDP,
 };
 use voidgate_abi::{
     PacketCtx, VoidgateStats, HOOK_ARP, HOOK_BOOTSTRAP, HOOK_LOCAL_IN, HOOK_LOCAL_OUT, HOOK_POSTROUTE,
     OP_ADD_RULE, OP_CONNTRACK, OP_DEL_RULE, OP_FLUSH, OP_GET_LOG, OP_GET_POLICY, OP_GET_STATS,
-    OP_LIST_RULES, OP_PERSIST, OP_PROMPT_OP, OP_SET_DEFAULTS, OP_SET_OP, OP_SET_PROFILE,
-    OP_SHELL_TEXT, OP_TEST_PACKET, SVC_DNS, SVC_DHCP, VERDICT_ALLOW, VERDICT_DROP,
+    OP_LIST_RULES, OP_LOG_CONSUME, OP_PERSIST, OP_PROMPT_OP, OP_SET_DEFAULTS, OP_SET_OP,
+    OP_SET_PROFILE, OP_SHELL_TEXT, OP_TEST_PACKET, SVC_DNS, SVC_DHCP, VERDICT_ALLOW, VERDICT_DROP,
 };
 
 pub const NAME: &str = "voidgate.core";
@@ -48,33 +48,8 @@ const EINVAL: i64 = -22;
 const ENOSYS: i64 = -38;
 const EIO: i64 = -5;
 
-/// POSTROUTE sanitation (mirrors `vg-egress` logic; policy ran at
-/// LOCAL_OUT, this is last-moment shape checking only).
-fn postroute_sane(ctx: &PacketCtx) -> bool {
-    if ctx.pkt_len == 0 || ctx.pkt_len > 65535 {
-        return false;
-    }
-    if ctx.family == 6 {
-        // IPv6: addresses in ctx are the first 4 bytes (frozen ABI).
-        // Multicast destinations are legitimate (ND); there is no
-        // broadcast concept, and a multicast source is never valid.
-        return ctx.src_ip[0] != 0xFF;
-    }
-    let dhcp_broadcast = ctx.dst_ip == [255, 255, 255, 255]
-        && ctx.proto == PROTO_UDP
-        && ctx.dst_port == 67
-        && ctx.src_ip == [0, 0, 0, 0];
-    if ctx.dst_ip[0] & 0xF0 == 0xE0 && !dhcp_broadcast {
-        return false;
-    }
-    if ctx.dst_ip == [255, 255, 255, 255] && !dhcp_broadcast {
-        return false;
-    }
-    if ctx.src_ip[0] & 0xF0 == 0xE0 || ctx.src_ip == [255, 255, 255, 255] {
-        return false;
-    }
-    true
-}
+/// Profile names the engine knows how to apply.
+pub const PROFILE_NAMES: [&str; 5] = ["desktop", "server", "lockdown", "developer", "off"];
 
 fn mk_rule(
     id: u64,
@@ -159,11 +134,22 @@ pub fn builtin_profile(name: &str) -> Option<Snapshot> {
 pub struct Engine {
     store: PolicyStore,
     core: CoreState,
+    /// Profiles loaded from the signed files under
+    /// `/System/Services/Voidgate/profiles/` (empty in host tests).
+    /// The staged files are authoritative; `builtin_profile` is only a
+    /// development fallback.
+    profiles: Vec<(String, Snapshot)>,
+    /// Profile names whose staged file failed verification/decoding:
+    /// applying them by name must error, never silently fall back.
+    profile_errors: Vec<String>,
     /// 0 = slot A active, 1 = slot B active, usize::MAX = none persisted.
     active_slot: usize,
     /// SHA-256 hex of the active slot's text (hash-chain `prev` for the
     /// next persist), or genesis zeros before first persist.
     active_text_sha: String,
+    /// (entries peeked, ring generation at peek) for the D.7
+    /// consume-after-copy step.
+    last_log_peek: Option<(usize, u64)>,
 }
 
 impl Engine {
@@ -184,8 +170,25 @@ impl Engine {
         Engine {
             store: PolicyStore::new(snapshot),
             core: CoreState::new(),
+            profiles: Vec::new(),
+            profile_errors: Vec::new(),
             active_slot,
             active_text_sha,
+            last_log_peek: None,
+        }
+    }
+
+    /// Install a profile decoded from a signed staged file.
+    pub fn install_profile(&mut self, name: &str, snap: Snapshot) {
+        self.profiles.retain(|(n, _)| n != name);
+        self.profile_errors.retain(|n| n != name);
+        self.profiles.push((name.to_string(), snap));
+    }
+
+    /// Record that a staged profile exists but failed verification.
+    pub fn mark_profile_error(&mut self, name: &str) {
+        if !self.profile_errors.iter().any(|n| n == name) {
+            self.profile_errors.push(name.to_string());
         }
     }
 
@@ -193,9 +196,17 @@ impl Engine {
         self.store.snapshot()
     }
 
+    /// True when neither persisted slot was loadable (the snapshot came
+    /// from the desktop fallback or the embedded seed).
+    pub fn policy_slots_missing(&self) -> bool {
+        self.active_slot == usize::MAX
+    }
+
     pub fn evaluate(&mut self, ctx: &PacketCtx) -> u32 {
         match ctx.hook {
             HOOK_BOOTSTRAP => {
+                // Kernel pending-DHCP-transaction validation (xid/MAC/ports)
+                // ran in dhcp.rs before this dispatch; the engine confirms.
                 self.core.bootstrap_allow += 1;
                 VERDICT_ALLOW
             }
@@ -208,7 +219,7 @@ impl Engine {
                 }
             }
             HOOK_POSTROUTE => {
-                if postroute_sane(ctx) {
+                if voidgate_abi::postroute_sane(ctx) {
                     VERDICT_ALLOW
                 } else {
                     self.core.dropped_out += 1;
@@ -235,7 +246,16 @@ impl Engine {
     }
 
     pub fn set_profile(&mut self, name: &str) -> Result<(), &'static str> {
-        let snap = builtin_profile(name).ok_or("unknown profile")?;
+        if self.profile_errors.iter().any(|n| n == name) {
+            return Err("profile failed verification");
+        }
+        let snap = self
+            .profiles
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, s)| s.clone())
+            .or_else(|| builtin_profile(name))
+            .ok_or("unknown profile")?;
         self.store.publish(snap);
         Ok(())
     }
@@ -268,28 +288,33 @@ impl Engine {
             return Ok(0);
         }
         let cur = self.store.snapshot();
-        let mut full = String::new();
-        full.push_str("VOIDGATE1\n");
-        full.push_str("generation=1\n");
-        full.push_str(&format!("prev_sha256={}\n", vg_persist::GENESIS_PREV_HEX));
-        full.push_str("profile=custom\n");
-        full.push_str(&format!("enabled={}\n", if cur.enabled { 1 } else { 0 }));
-        full.push_str(&format!(
+        // Header first (the decoder requires VOIDGATE1 as the first
+        // non-empty line), then carried-over sets, then the new rule text.
+        let mut with_sets = String::new();
+        with_sets.push_str("VOIDGATE1\n");
+        with_sets.push_str("generation=1\n");
+        with_sets.push_str(&format!("prev_sha256={}\n", vg_persist::GENESIS_PREV_HEX));
+        with_sets.push_str("profile=custom\n");
+        with_sets.push_str(&format!("enabled={}\n", if cur.enabled { 1 } else { 0 }));
+        with_sets.push_str(&format!(
             "default_in={}\n",
             if cur.default_in_drop { "drop" } else { "allow" }
         ));
-        full.push_str(&format!(
+        with_sets.push_str(&format!(
             "default_out={}\n",
             if cur.default_out_drop { "drop" } else { "allow" }
         ));
-        full.push_str(text);
-        if !full.ends_with('\n') {
-            full.push('\n');
-        }
         // Carry over sets so set: references validate.
-        let mut with_sets = String::new();
-        for line in full.lines() {
-            with_sets.push_str(line);
+        for (i, set) in cur.sets.iter().enumerate() {
+            for (addr, prefix) in set {
+                with_sets.push_str(&format!(
+                    "set.{}.cidr={}.{}.{}.{}/{}\n",
+                    i + 1, addr[0], addr[1], addr[2], addr[3], prefix
+                ));
+            }
+        }
+        with_sets.push_str(text);
+        if !with_sets.ends_with('\n') {
             with_sets.push('\n');
         }
         let crc = vg_persist::crc32_ieee(with_sets.as_bytes());
@@ -327,7 +352,13 @@ impl Engine {
             vg_conntrack::Class::Invalid => PktClass::Invalid,
         };
         let snap = self.store.snapshot();
-        let (_, rule_id) = snap.evaluate_chain(ctx, pkt_class);
+        // Chain result is computed against the *pre-evaluation* state so
+        // the reported rule is the one a real packet would have matched.
+        let (_, matched) = snap.evaluate_chain(ctx, pkt_class);
+        let rule_id = match class {
+            vg_conntrack::Class::Established | vg_conntrack::Class::Related => u64::MAX,
+            _ => matched,
+        };
         let mut temp = CoreState {
             conntrack: self.core.conntrack.clone(),
             ratelimit: self.core.ratelimit,
@@ -337,6 +368,7 @@ impl Engine {
             implicit_allow: 0,
             bootstrap_allow: 0,
             icmp_ratelimited: 0,
+            icmp_err_ratelimited: 0,
         };
         let verdict = match ctx.hook {
             HOOK_LOCAL_IN | HOOK_LOCAL_OUT => vg_core::evaluate(ctx, snap, &mut temp),
@@ -346,26 +378,36 @@ impl Engine {
     }
 
     /// Prepare the inactive slot's text for PERSIST (hash-chained).
-    pub fn persist_prepare(&self) -> (usize, String) {
+    /// Returns (inactive slot, canonical text, source generation): the
+    /// commit step only clears `dirty` if the generation is unchanged.
+    pub fn persist_prepare(&self) -> (usize, String, u64) {
         let inactive = if self.active_slot == 0 { 1 } else { 0 };
         let text = vg_persist::encode(self.store.snapshot(), &self.active_text_sha);
-        (inactive, text)
+        (inactive, text, self.store.snapshot().generation)
     }
 
-    /// Mark a slot write committed (target entrypoint after VFS write,
-    /// host tests directly).
-    pub fn persist_commit(&mut self, slot: usize, text: &str) {
+    /// Mark a slot write committed. `src_generation` is the generation
+    /// the text was encoded from; if policy changed while the (unlocked)
+    /// VFS write ran, `dirty` stays set so the newer changes are not
+    /// lost.
+    pub fn persist_commit(&mut self, slot: usize, text: &str, src_generation: u64) {
         self.active_slot = slot;
         self.active_text_sha = vg_persist::sha256_of(text);
-        let mut next = self.store.snapshot().clone();
-        next.dirty = false;
-        self.store.publish(next);
+        if self.store.snapshot().generation == src_generation {
+            self.store.mark_clean();
+        }
     }
 
-    /// Drain log entries serialized 48 bytes each (LE, see module docs
-    /// in `control_op` OP_GET_LOG / vg-logging entry fields).
-    pub fn drain_log_binary(&mut self, max_entries: usize, out: &mut [u8]) -> usize {
-        let entries = self.core.logging.drain(max_entries);
+    /// Serialize up to `max_entries` oldest log entries (48 bytes each,
+    /// LE, see OP_GET_LOG docs) WITHOUT consuming them. The kernel stub
+    /// calls `consume_log` only after its copy-out to user space
+    /// succeeded (hardening D.7, at-least-once delivery).
+    pub fn peek_log_binary(&mut self, max_entries: usize, out: &mut [u8]) -> usize {
+        // Only entries that fully fit are peeked, so the kernel's
+        // consume count always matches what was copied.
+        let max_entries = max_entries.min(out.len() / 48);
+        let entries = self.core.logging.peek(max_entries);
+        self.last_log_peek = Some((entries.len(), self.core.logging.generation()));
         let mut written = 0usize;
         for e in &entries {
             if written + 48 > out.len() {
@@ -391,6 +433,17 @@ impl Engine {
             written += 48;
         }
         written
+    }
+
+    /// Drop `n` oldest log entries after a successful copy-out, but only
+    /// if the ring is unchanged since the matching peek (no loss; a
+    /// duplicate read is acceptable per D.7).
+    pub fn consume_log(&mut self, n: usize) {
+        if let Some((peeked, seq)) = self.last_log_peek.take() {
+            if peeked == n && self.core.logging.generation() == seq {
+                self.core.logging.consume(n);
+            }
+        }
     }
 
     pub fn shell_text(&mut self, text: &str) -> String {
@@ -476,7 +529,7 @@ impl Engine {
                 "voidgate: conntrack + log flushed\n".to_string()
             }
             "save" | "persist" => {
-                let (_slot, text) = self.persist_prepare();
+                let (_slot, text, _gen) = self.persist_prepare();
                 // Target entrypoint performs the VFS write for OP_PERSIST;
                 // shell save goes through control_op path in the kernel
                 // glue below, which is intercepted identically. Here we
@@ -527,6 +580,11 @@ fn wr_u64(buf: &mut [u8], off: usize, v: u64) {
 /// 8-byte header described in module docs.
 pub fn control_op(eng: &mut Engine, op: u32, buf: &mut [u8]) -> i64 {
     if buf.len() < 8 {
+        return EINVAL;
+    }
+    // Structs start with [version u32=1][len u32]; a mismatched version
+    // is rejected, never interpreted (design §24.2).
+    if rd_u32(buf, 0) != 1 {
         return EINVAL;
     }
     let cap = (rd_u32(buf, 4) as usize).min(buf.len());
@@ -662,10 +720,15 @@ pub fn control_op(eng: &mut Engine, op: u32, buf: &mut [u8]) -> i64 {
         }
         OP_GET_LOG => {
             let out_len = cap.saturating_sub(8);
-            let (head, tail) = buf.split_at_mut(8);
-            let _ = head;
-            let n = eng.drain_log_binary(usize::MAX, &mut tail[..out_len]);
+            let n = eng.peek_log_binary(usize::MAX, &mut buf[8..8 + out_len]);
             (8 + n) as i64
+        }
+        OP_LOG_CONSUME => {
+            if cap < 12 {
+                return EINVAL;
+            }
+            eng.consume_log(rd_u32(buf, 8) as usize);
+            8
         }
         OP_PROMPT_OP => ENOSYS, // Phase 4, not enabled in this build
         OP_SHELL_TEXT => {
@@ -753,17 +816,27 @@ mod entrypoints {
         fn vg_vfs_read(path: *const u8, path_len: u32, out: *mut u8, out_cap: u32) -> i64;
         fn vg_vfs_write(path: *const u8, path_len: u32, data: *const u8, data_len: u32) -> i64;
         fn vg_vfs_file_size(path: *const u8, path_len: u32) -> i64;
+        fn vg_verify_control_file(
+            path: *const u8,
+            path_len: u32,
+            purpose: *const u8,
+            purpose_len: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn vg_audit_record(kind: u8, pid: u32, code: u64, detail: *const u8, detail_len: u32);
     }
 
+    const PROFILE_DOMAIN: &[u8] = b"PurpleOS/VOIDGATE-PROFILE/v1\0";
+    const POLICY_A: &[u8] = b"/System/Services/Voidgate/policy/voidgate.rules.a";
+    const POLICY_B: &[u8] = b"/System/Services/Voidgate/policy/voidgate.rules.b";
 
-    #[repr(C)]
-    struct CoreOps {
-        abi_major: u32,
-        abi_minor: u32,
-        evaluate: Option<extern "C" fn(*const PacketCtx) -> u32>,
-        control: Option<extern "C" fn(u32, *mut u8) -> i64>,
-        get_stats: Option<extern "C" fn(*mut u8) -> i64>,
+    fn audit(detail: &str) {
+        unsafe {
+            vg_audit_record(7, 0, 0, detail.as_ptr(), detail.len() as u32);
+        }
     }
+
 
     static mut ENGINE: Option<Engine> = None;
     static LOCK: AtomicBool = AtomicBool::new(false);
@@ -798,8 +871,48 @@ mod entrypoints {
         if arg.is_null() {
             return EINVAL;
         }
+        if op == OP_PERSIST {
+            return persist_op(arg);
+        }
         lock();
         let rc = engine_control_locked(op, arg);
+        unlock();
+        rc
+    }
+
+    /// Persistence performs VFS I/O, so it must not run under the engine
+    /// lock (the same lock the packet path takes): prepare under lock,
+    /// write unlocked, commit under lock.
+    fn persist_op(arg: *mut u8) -> i64 {
+        if rd_u32_from(arg, 0) != 1 || (rd_u32_from(arg, 4) as usize) < 16 {
+            return EINVAL;
+        }
+        lock();
+        let prepared = match unsafe { ENGINE.as_mut() } {
+            Some(e) => Some(e.persist_prepare()),
+            None => None,
+        };
+        unlock();
+        let Some((slot, text, src_gen)) = prepared else { return ENOSYS };
+        let path: &[u8] = if slot == 0 { POLICY_A } else { POLICY_B };
+        let n = unsafe {
+            vg_vfs_write(path.as_ptr(), path.len() as u32, text.as_ptr(), text.len() as u32)
+        };
+        if n != text.len() as i64 {
+            return EIO;
+        }
+        lock();
+        let rc = match unsafe { ENGINE.as_mut() } {
+            Some(e) => {
+                e.persist_commit(slot, &text, src_gen);
+                let gen = e.store.snapshot().generation;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(gen.to_le_bytes().as_ptr(), arg.add(8), 8);
+                }
+                16
+            }
+            None => ENOSYS,
+        };
         unlock();
         rc
     }
@@ -808,25 +921,8 @@ mod entrypoints {
         let Some(eng) = (unsafe { ENGINE.as_mut() }) else {
             return ENOSYS;
         };
-        if op == OP_PERSIST {
-            let (slot, text) = eng.persist_prepare();
-            let path: &[u8] = if slot == 0 {
-                b"/System/Services/Voidgate/policy-a.voidgate"
-            } else {
-                b"/System/Services/Voidgate/policy-b.voidgate"
-            };
-            let n = unsafe {
-                vg_vfs_write(path.as_ptr(), path.len() as u32, text.as_ptr(), text.len() as u32)
-            };
-            if n != text.len() as i64 {
-                return EIO;
-            }
-            eng.persist_commit(slot, &text);
-            let len = (rd_u32_from(arg, 4) as usize).min(4096);
-            let _ = len;
-            let gen = eng.store.snapshot().generation;
-            unsafe { core::ptr::copy_nonoverlapping(gen.to_le_bytes().as_ptr(), arg.add(8), 8) };
-            return 16;
+        if rd_u32_from(arg, 0) != 1 {
+            return EINVAL;
         }
         if op == OP_SHELL_TEXT {
             // Intercept `save` so it actually persists on target.
@@ -836,12 +932,8 @@ mod entrypoints {
                 let text = unsafe { core::slice::from_raw_parts(arg.add(12), tlen) };
                 if let Ok(s) = core::str::from_utf8(text) {
                     if s.trim() == "save" || s.trim() == "persist" {
-                        let (slot, ptext) = eng.persist_prepare();
-                        let path: &[u8] = if slot == 0 {
-                            b"/System/Services/Voidgate/policy-a.voidgate"
-                        } else {
-                            b"/System/Services/Voidgate/policy-b.voidgate"
-                        };
+                        let (slot, ptext, src_gen) = eng.persist_prepare();
+                        let path: &[u8] = if slot == 0 { POLICY_A } else { POLICY_B };
                         let n = unsafe {
                             vg_vfs_write(
                                 path.as_ptr(),
@@ -853,7 +945,7 @@ mod entrypoints {
                         if n != ptext.len() as i64 {
                             return EIO;
                         }
-                        eng.persist_commit(slot, &ptext);
+                        eng.persist_commit(slot, &ptext, src_gen);
                         let resp = b"voidgate: saved\n";
                         let out = unsafe { core::slice::from_raw_parts_mut(arg.add(12), cap - 12) };
                         let m = resp.len().min(out.len());
@@ -903,7 +995,7 @@ mod entrypoints {
         rc
     }
 
-    static OPS: CoreOps = CoreOps {
+    static OPS: voidgate_abi::VoidgateOps = voidgate_abi::VoidgateOps {
         abi_major: voidgate_abi::SVC_ABI_MAJOR,
         abi_minor: 0,
         evaluate: Some(engine_evaluate),
@@ -911,7 +1003,7 @@ mod entrypoints {
         get_stats: Some(engine_get_stats),
     };
 
-    fn read_slot(path: &[u8]) -> Option<String> {
+    fn read_file(path: &[u8]) -> Option<String> {
         let size = unsafe { vg_vfs_file_size(path.as_ptr(), path.len() as u32) };
         if size <= 0 || size > 16384 {
             return None;
@@ -930,9 +1022,50 @@ mod entrypoints {
         if !vg_core::self_test_battery() {
             return -1;
         }
-        let a = read_slot(b"/System/Services/Voidgate/policy-a.voidgate");
-        let b = read_slot(b"/System/Services/Voidgate/policy-b.voidgate");
-        let eng = Engine::load_slots(a.as_deref(), b.as_deref());
+        let a = read_file(POLICY_A);
+        let b = read_file(POLICY_B);
+        let mut eng = Engine::load_slots(a.as_deref(), b.as_deref());
+
+        // Profiles are signed data files: verify each with AegisDetect
+        // (domain-separated) before it can ever be applied. A file that
+        // exists but fails verification is poisoned by name, never
+        // silently replaced by the built-in copy.
+        for name in PROFILE_NAMES {
+            let path = alloc::format!("/System/Services/Voidgate/profiles/{name}.rules");
+            let Some(text) = read_file(path.as_bytes()) else { continue };
+            let verified = unsafe {
+                vg_verify_control_file(
+                    path.as_ptr(),
+                    path.len() as u32,
+                    PROFILE_DOMAIN.as_ptr(),
+                    PROFILE_DOMAIN.len() as u32,
+                    text.as_ptr(),
+                    text.len() as u32,
+                )
+            } == 1;
+            if !verified {
+                eng.mark_profile_error(name);
+                audit("voidgate:profile-verify-failed");
+                continue;
+            }
+            match vg_persist::decode(&text) {
+                Ok(d) => eng.install_profile(name, d.snapshot),
+                Err(_) => {
+                    eng.mark_profile_error(name);
+                    audit("voidgate:profile-decode-failed");
+                }
+            }
+        }
+        if eng.policy_slots_missing() {
+            audit("voidgate:policy-fallback");
+            // Fallback chain §23.4: signed desktop profile, then seed.
+            if eng.set_profile("desktop").is_ok() {
+                audit("voidgate:desktop-profile");
+            }
+        } else {
+            audit("voidgate:policy-loaded");
+        }
+
         unsafe { ENGINE = Some(eng) };
         let name = NAME.as_bytes();
         let rc = unsafe {
@@ -973,6 +1106,7 @@ mod entrypoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vg_policy::PROTO_TCP;
     use voidgate_abi::{HOOK_LOCAL_IN, HOOK_LOCAL_OUT, SVC_NONE, VERDICT_ALLOW, VERDICT_DROP};
 
     fn in_tcp(src_port: u16, dst_port: u16, flags: u8) -> PacketCtx {
@@ -1032,15 +1166,16 @@ mod tests {
     fn persist_roundtrip_via_slots() {
         let mut eng = Engine::load_slots(None, None);
         eng.set_profile("lockdown").unwrap();
-        let (slot, text) = eng.persist_prepare();
+        let (slot, text, gen) = eng.persist_prepare();
         assert_eq!(slot, 0);
-        eng.persist_commit(slot, &text);
-        let loaded = Engine::load_slots(Some(&text), None);
+        eng.persist_commit(slot, &text, gen);
+        let mut loaded = Engine::load_slots(Some(&text), None);
         assert_eq!(loaded.snapshot().profile, "lockdown");
         assert!(!loaded.snapshot().default_out_drop == false);
         // Second persist writes the other slot with chain link.
-        let (slot2, text2) = loaded.persist_prepare();
+        let (slot2, text2, gen2) = loaded.persist_prepare();
         assert_eq!(slot2, 1);
+        loaded.persist_commit(slot2, &text2, gen2);
         let again = Engine::load_slots(Some(&text), Some(&text2));
         assert_eq!(again.snapshot().profile, "lockdown");
     }

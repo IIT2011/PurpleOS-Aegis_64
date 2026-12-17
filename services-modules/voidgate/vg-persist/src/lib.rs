@@ -10,7 +10,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use vg_policy::{Action, AddrMatch, OwnerMatch, PortMatch, Rule, Snapshot, STATE_ANY};
-use voidgate_abi::SVC_DNS;
 
 pub const MAX_POLICY_BYTES: usize = 8192;
 pub const MAX_LINE: usize = 128;
@@ -121,11 +120,7 @@ fn parse_addr(s: &str) -> Result<AddrMatch, &'static str> {
     }
     if let Some(rest) = s.strip_prefix("cidr:") {
         let (ip, prefix) = rest.split_once('/').ok_or("bad cidr")?;
-        let mut addr = [0u8; 4];
-        for (i, part) in ip.split('.').enumerate() {
-            if i >= 4 { return Err("bad ip"); }
-            addr[i] = part.parse().map_err(|_| "bad ip")?;
-        }
+        let addr = parse_ipv4(ip)?; // strict: exactly four octets
         let prefix: u8 = prefix.parse().map_err(|_| "bad prefix")?;
         if prefix > 32 { return Err("bad prefix"); }
         return Ok(AddrMatch::Cidr { addr, prefix });
@@ -220,26 +215,68 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
     if text.len() > MAX_POLICY_BYTES {
         return Err("policy file too large");
     }
-    let (body, crc_line) = text.rsplit_once("crc32=") .ok_or("missing crc32")?;
-    let expected: u32 = u32::from_str_radix(crc_line.trim(), 16).map_err(|_| "bad crc32")?;
-    let crc_ok = crc32_ieee(body.as_bytes()) == expected;
-    if !crc_ok {
+    let (body, crc_line) = text.rsplit_once("crc32=").ok_or("missing crc32")?;
+    // The CRC trailer must be the final content: exactly 8 hex digits
+    // followed by at most whitespace.
+    let crc_str = crc_line.trim();
+    if crc_str.len() != 8 || !crc_str.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("bad crc32");
+    }
+    let expected = u32::from_str_radix(crc_str, 16).map_err(|_| "bad crc32")?;
+    if crc32_ieee(body.as_bytes()) != expected {
         return Err("crc32 mismatch");
     }
     let mut snap = Snapshot::empty();
     let mut generation = 0u64;
     let mut prev = GENESIS_PREV_HEX.to_string();
-    let mut rules: alloc::collections::BTreeMap<u64, Rule> = alloc::collections::BTreeMap::new();
+    // Every header key is required exactly once.
+    const H_GENERATION: u32 = 1 << 0;
+    const H_PREV: u32 = 1 << 1;
+    const H_PROFILE: u32 = 1 << 2;
+    const H_ENABLED: u32 = 1 << 3;
+    const H_DEFAULT_IN: u32 = 1 << 4;
+    const H_DEFAULT_OUT: u32 = 1 << 5;
+    const H_ALL: u32 = (1 << 6) - 1;
+    let mut header_seen = 0u32;
+    let mut saw_magic = false;
+    // Rule blocks must be complete: every field the encoder emits.
+    const R_CHAIN: u32 = 1 << 0;
+    const R_ENABLED: u32 = 1 << 1;
+    const R_ACTION: u32 = 1 << 2;
+    const R_LOG: u32 = 1 << 3;
+    const R_PROTO: u32 = 1 << 4;
+    const R_SRC: u32 = 1 << 5;
+    const R_DST: u32 = 1 << 6;
+    const R_SPORT: u32 = 1 << 7;
+    const R_DPORT: u32 = 1 << 8;
+    const R_TCPFLAGS: u32 = 1 << 9;
+    const R_ICMP: u32 = 1 << 10;
+    const R_STATE: u32 = 1 << 11;
+    const R_OWNER: u32 = 1 << 12;
+    const R_IFACE: u32 = 1 << 13;
+    const R_LEN: u32 = 1 << 14;
+    const R_LABEL: u32 = 1 << 15;
+    const R_ALL: u32 = (1 << 16) - 1;
+    let mut rules: alloc::collections::BTreeMap<u64, (Rule, u32)> = alloc::collections::BTreeMap::new();
     let blank = |id: u64| Rule {
-        id, enabled: true, output: false, label: String::new(), proto: 0,
+        id, enabled: false, output: false, label: String::new(), proto: 0,
         src: AddrMatch::Any, dst: AddrMatch::Any, sport: PortMatch::Any, dport: PortMatch::Any,
         tcp_require: 0, tcp_mask: 0, icmp_type: 255, icmp_code: 255, state_mask: STATE_ANY,
         owner: OwnerMatch::Any, iface: vg_policy::IfaceMatch::Any, len_min: 0, len_max: 0,
-        action: Action::Allow, log: false, hits: 0,
+        // Fail-safe placeholder: an incomplete block is rejected below,
+        // so this never becomes a live rule.
+        action: Action::Drop, log: false, hits: 0,
     };
     for line in body.lines() {
         let line = line.trim();
-        if line.is_empty() || line == "VOIDGATE1" {
+        if line.is_empty() {
+            continue;
+        }
+        if !saw_magic {
+            if line != "VOIDGATE1" {
+                return Err("missing VOIDGATE1 header");
+            }
+            saw_magic = true;
             continue;
         }
         if line.len() > MAX_LINE {
@@ -247,18 +284,57 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
         }
         let Some((key, value)) = line.split_once('=') else { return Err("malformed line") };
         match key {
-            "generation" => generation = value.parse().map_err(|_| "bad generation")?,
-            "prev_sha256" => prev = value.to_string(),
-            "profile" => snap.profile = value.to_string(),
-            "enabled" => snap.enabled = value == "1",
-            "default_in" => snap.default_in_drop = value == "drop",
-            "default_out" => snap.default_out_drop = value == "drop",
+            "generation" => {
+                mark_once(&mut header_seen, H_GENERATION)?;
+                generation = value.parse().map_err(|_| "bad generation")?;
+            }
+            "prev_sha256" => {
+                mark_once(&mut header_seen, H_PREV)?;
+                if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("bad prev_sha256");
+                }
+                prev = value.to_string();
+            }
+            "profile" => {
+                mark_once(&mut header_seen, H_PROFILE)?;
+                if !matches!(value, "desktop" | "server" | "lockdown" | "developer" | "off" | "custom") {
+                    return Err("bad profile");
+                }
+                snap.profile = value.to_string();
+            }
+            "enabled" => {
+                mark_once(&mut header_seen, H_ENABLED)?;
+                match value {
+                    "0" => snap.enabled = false,
+                    "1" => snap.enabled = true,
+                    _ => return Err("bad enabled"),
+                }
+            }
+            "default_in" => {
+                mark_once(&mut header_seen, H_DEFAULT_IN)?;
+                snap.default_in_drop = match value {
+                    "drop" => true,
+                    "allow" => false,
+                    _ => return Err("bad default_in"),
+                };
+            }
+            "default_out" => {
+                mark_once(&mut header_seen, H_DEFAULT_OUT)?;
+                snap.default_out_drop = match value {
+                    "drop" => true,
+                    "allow" => false,
+                    _ => return Err("bad default_out"),
+                };
+            }
             _ => {
                 if let Some(rest) = key.strip_prefix("set.") {
                     let mut parts = rest.split('.');
                     let id: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("bad set id")?;
                     if id == 0 || id as usize > vg_policy::MAX_SETS {
                         return Err("set id out of range");
+                    }
+                    if parts.next() != Some("cidr") || parts.next().is_some() {
+                        return Err("bad set key");
                     }
                     let Some((ip_s, prefix_s)) = value.rsplit_once('/') else { return Err("bad set cidr") };
                     let ip = parse_ipv4(ip_s)?;
@@ -268,16 +344,33 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
                     if set.len() >= vg_policy::MAX_SET_CIDRS {
                         return Err("set full");
                     }
-                    set.push((ip, prefix));
+                    if !set.contains(&(ip, prefix)) {
+                        set.push((ip, prefix));
+                    }
                 } else if let Some(rest) = key.strip_prefix("rule.") {
                     let mut parts = rest.split('.');
                     let id: u64 = parts.next().and_then(|s| s.parse().ok()).ok_or("bad rule id")?;
                     let field = parts.next().ok_or("bad rule key")?;
-                    let r = rules.entry(id).or_insert_with(|| blank(id));
+                    let (r, seen) = rules.entry(id).or_insert_with(|| (blank(id), 0));
                     match field {
-                        "chain" => r.output = value == "output",
-                        "enabled" => r.enabled = value == "1",
+                        "chain" => {
+                            mark_once(seen, R_CHAIN)?;
+                            r.output = match value {
+                                "input" => false,
+                                "output" => true,
+                                _ => return Err("bad chain"),
+                            };
+                        }
+                        "enabled" => {
+                            mark_once(seen, R_ENABLED)?;
+                            r.enabled = match value {
+                                "0" => false,
+                                "1" => true,
+                                _ => return Err("bad enabled"),
+                            };
+                        }
                         "action" => {
+                            mark_once(seen, R_ACTION)?;
                             r.action = match value {
                                 "allow" => Action::Allow,
                                 "drop" => Action::Drop,
@@ -285,28 +378,51 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
                                 _ => return Err("bad action"),
                             }
                         }
-                        "log" => r.log = value == "1",
+                        "log" => {
+                            mark_once(seen, R_LOG)?;
+                            r.log = match value {
+                                "0" => false,
+                                "1" => true,
+                                _ => return Err("bad log"),
+                            };
+                        }
                         "proto" => {
+                            mark_once(seen, R_PROTO)?;
                             r.proto = match value {
                                 "any" => 0, "icmp" => 1, "tcp" => 6, "udp" => 17,
                                 _ => return Err("bad proto"),
                             }
                         }
-                        "src" => r.src = parse_addr(value)?,
-                        "dst" => r.dst = parse_addr(value)?,
-                        "sport" => r.sport = parse_port(value)?,
-                        "dport" => r.dport = parse_port(value)?,
+                        "src" => {
+                            mark_once(seen, R_SRC)?;
+                            r.src = parse_addr(value)?;
+                        }
+                        "dst" => {
+                            mark_once(seen, R_DST)?;
+                            r.dst = parse_addr(value)?;
+                        }
+                        "sport" => {
+                            mark_once(seen, R_SPORT)?;
+                            r.sport = parse_port(value)?;
+                        }
+                        "dport" => {
+                            mark_once(seen, R_DPORT)?;
+                            r.dport = parse_port(value)?;
+                        }
                         "tcpflags" => {
+                            mark_once(seen, R_TCPFLAGS)?;
                             let (req, mask) = value.split_once('/').ok_or("bad tcpflags")?;
                             r.tcp_require = req.trim().parse().map_err(|_| "bad tcpflags")?;
                             r.tcp_mask = mask.trim().parse().map_err(|_| "bad tcpflags")?;
                         }
                         "icmp" => {
+                            mark_once(seen, R_ICMP)?;
                             let (ty, code) = value.split_once('/').ok_or("bad icmp")?;
                             r.icmp_type = ty.trim().parse().map_err(|_| "bad icmp")?;
                             r.icmp_code = code.trim().parse().map_err(|_| "bad icmp")?;
                         }
                         "state" => {
+                            mark_once(seen, R_STATE)?;
                             if value == "any" {
                                 r.state_mask = STATE_ANY;
                             } else {
@@ -324,6 +440,7 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
                             }
                         }
                         "owner" => {
+                            mark_once(seen, R_OWNER)?;
                             r.owner = if value == "any" {
                                 OwnerMatch::Any
                             } else if let Some(u) = value.strip_prefix("uid:") {
@@ -332,14 +449,26 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
                                 let mut it = rest.split(':');
                                 let h1 = u64::from_str_radix(it.next().ok_or("bad app hash")?, 16).map_err(|_| "bad app hash")?;
                                 let h2 = u64::from_str_radix(it.next().ok_or("bad app hash")?, 16).map_err(|_| "bad app hash")?;
+                                if it.next().is_some() { return Err("bad app hash"); }
                                 OwnerMatch::App(h1, h2)
                             } else if let Some(s) = value.strip_prefix("system:") {
-                                OwnerMatch::System(s.parse().map_err(|_| "bad system owner")?)
+                                let svc = match s {
+                                    "dns" => voidgate_abi::SVC_DNS,
+                                    "dhcp" => voidgate_abi::SVC_DHCP,
+                                    "http" => voidgate_abi::SVC_HTTP,
+                                    "https" => voidgate_abi::SVC_HTTPS,
+                                    "icmp-reply" => voidgate_abi::SVC_ICMP_REPLY,
+                                    "arp" => voidgate_abi::SVC_ARP,
+                                    "system" => voidgate_abi::SVC_SYSTEM,
+                                    other => other.parse().map_err(|_| "bad system owner")?,
+                                };
+                                OwnerMatch::System(svc)
                             } else {
                                 return Err("bad owner");
                             };
                         }
                         "iface" => {
+                            mark_once(seen, R_IFACE)?;
                             r.iface = match value {
                                 "any" => vg_policy::IfaceMatch::Any,
                                 "wire" => vg_policy::IfaceMatch::Wire,
@@ -348,11 +477,15 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
                             }
                         }
                         "len" => {
+                            mark_once(seen, R_LEN)?;
                             let (lo, hi) = value.split_once('-').ok_or("bad len")?;
                             r.len_min = lo.trim().parse().map_err(|_| "bad len")?;
                             r.len_max = hi.trim().parse().map_err(|_| "bad len")?;
                         }
-                        "label" => r.label = value.to_string(),
+                        "label" => {
+                            mark_once(seen, R_LABEL)?;
+                            r.label = value.to_string();
+                        }
                         _ => return Err("unknown rule field"),
                     }
                 } else {
@@ -361,7 +494,23 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
             }
         }
     }
-    snap.rules = rules.into_values().collect();
+    if !saw_magic {
+        return Err("missing VOIDGATE1 header");
+    }
+    if header_seen != H_ALL {
+        return Err("incomplete policy header");
+    }
+    let mut out_rules = Vec::with_capacity(rules.len());
+    for (id, (rule, seen)) in rules {
+        if id == 0 {
+            return Err("rule id 0 reserved");
+        }
+        if seen != R_ALL {
+            return Err("incomplete rule block");
+        }
+        out_rules.push(rule);
+    }
+    snap.rules = out_rules;
     for rule in &snap.rules {
         vg_policy::validate_rule(rule, &snap)?;
     }
@@ -369,25 +518,39 @@ pub fn decode(text: &str) -> Result<Decoded, &'static str> {
         return Err("too many rules");
     }
     snap.generation = generation;
-    Ok(Decoded { snapshot: snap, generation, prev_sha256: prev, crc_ok })
+    Ok(Decoded { snapshot: snap, generation, prev_sha256: prev, crc_ok: true })
 }
 
-/// Pick the active A/B slot: higher valid generation wins; chain link
-/// (slot.prev == sha256(other slot bytes)) preferred when both valid.
+fn mark_once(seen: &mut u32, bit: u32) -> Result<(), &'static str> {
+    if *seen & bit != 0 {
+        return Err("duplicate key");
+    }
+    *seen |= bit;
+    Ok(())
+}
+
+/// Pick the active A/B slot. When both slots decode, the hash chain is
+/// enforced: the active slot's `prev_sha256` must equal the SHA-256 of
+/// the other slot's bytes (after a normal save exactly the newer slot
+/// chains to the older one). If neither chains, the pair is suspect
+/// (copied/tampered slots) and is rejected entirely so the caller falls
+/// back to the signed desktop profile rather than trusting it.
 pub fn select_slot(a: Option<&str>, b: Option<&str>) -> Option<(usize, Decoded)> {
     let da = a.and_then(|t| decode(t).ok());
     let db = b.and_then(|t| decode(t).ok());
     match (da, db) {
         (Some(x), Some(y)) => {
-            let chain_ok = |d: &Decoded, other: &str| sha256_hex(other.as_bytes()) == d.prev_sha256;
-            let a_ok = chain_ok(&x, b.unwrap());
-            let b_ok = chain_ok(&y, a.unwrap());
-            let pick_a = if a_ok != b_ok {
-                a_ok
-            } else {
-                x.generation >= y.generation
-            };
-            Some(if pick_a { (0, x) } else { (1, y) })
+            let a_text = a?;
+            let b_text = b?;
+            let chain_a = x.prev_sha256 == sha256_hex(b_text.as_bytes());
+            let chain_b = y.prev_sha256 == sha256_hex(a_text.as_bytes());
+            match (chain_a, chain_b) {
+                (true, false) => Some((0, x)),
+                (false, true) => Some((1, y)),
+                (true, true) => Some(if x.generation >= y.generation { (0, x) } else { (1, y) }),
+                // Neither slot chains to the other: fail closed.
+                (false, false) => None,
+            }
         }
         (Some(x), None) => Some((0, x)),
         (None, Some(y)) => Some((1, y)),
@@ -458,11 +621,65 @@ mod tests {
             id: 5, enabled: true, output: true, label: "dns".into(), proto: 17,
             src: AddrMatch::Any, dst: AddrMatch::Any, sport: PortMatch::Any, dport: PortMatch::Single(53),
             tcp_require: 0, tcp_mask: 0, icmp_type: 255, icmp_code: 255, state_mask: STATE_ANY,
-            owner: OwnerMatch::System(SVC_DNS), iface: vg_policy::IfaceMatch::Any,
+            owner: OwnerMatch::System(voidgate_abi::SVC_DNS), iface: vg_policy::IfaceMatch::Any,
             len_min: 0, len_max: 0, action: Action::Allow, log: false, hits: 0,
         });
         let text = encode(&snap, GENESIS_PREV_HEX);
         let decoded = decode(&text).unwrap();
-        assert_eq!(decoded.snapshot.rules[0].owner, OwnerMatch::System(SVC_DNS));
+        assert_eq!(decoded.snapshot.rules[0].owner, OwnerMatch::System(voidgate_abi::SVC_DNS));
+    }
+
+    fn desktop_text() -> String {
+        encode(&Snapshot::desktop(), GENESIS_PREV_HEX)
+    }
+
+    #[test]
+    fn strict_rejects_duplicate_and_malformed() {
+        let text = desktop_text();
+        // Duplicate header key.
+        let dup = text.replace("enabled=1", "enabled=1\nenabled=1");
+        assert!(decode(&dup).is_err(), "duplicate header key must reject");
+        // Duplicate rule field.
+        let dup_rule = text.replace("rule.1.log=0", "rule.1.log=0\nrule.1.log=0");
+        assert!(decode(&dup_rule).is_err(), "duplicate rule field must reject");
+        // Bad prev_sha256.
+        let bad_prev = text.replace(GENESIS_PREV_HEX, "xyz");
+        assert!(decode(&bad_prev).is_err());
+        // Trailing garbage after the CRC trailer.
+        let trailing = format!("{text}garbage");
+        assert!(decode(&trailing).is_err());
+        // Short CIDR form must not silently become a /8 host.
+        let short = text.replace("rule.1.src=any", "rule.1.src=cidr:10/8");
+        assert!(decode(&short).is_err(), "cidr needs four octets");
+    }
+
+    #[test]
+    fn incomplete_rule_block_rejected() {
+        let text = desktop_text();
+        // Remove one required field from rule 1.
+        let missing = text
+            .lines()
+            .filter(|l| !l.starts_with("rule.1.action="))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        // Fix up the CRC by re-encoding the body.
+        let (body, _) = missing.rsplit_once("crc32=").unwrap();
+        let fixed = format!("{body}crc32={:08x}\n", crc32_ieee(body.as_bytes()));
+        assert!(decode(&fixed).is_err(), "incomplete rule block must reject");
+    }
+
+    #[test]
+    fn unchained_ab_pair_is_rejected() {
+        let a = desktop_text();
+        let mut other = Snapshot::desktop();
+        other.generation = 9;
+        // Neither slot's prev points at the other's bytes.
+        let b = encode(&other, GENESIS_PREV_HEX);
+        assert!(select_slot(Some(&a), Some(&b)).is_none(), "unchained pair must fail closed");
+        // A genuine chain is still accepted.
+        let chained = encode(&other, &sha256_of(&a));
+        let (slot, dec) = select_slot(Some(&a), Some(&chained)).unwrap();
+        assert_eq!(slot, 1);
+        assert_eq!(dec.generation, 9);
     }
 }

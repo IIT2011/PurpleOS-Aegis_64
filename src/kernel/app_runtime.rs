@@ -870,15 +870,11 @@ pub fn launch_with_parent(
     let (resources, resources_len) = map_section(bundle.resources)?;
     let (metadata, metadata_len) = map_section(bundle.metadata)?;
 
-    let is_csd = matches!(
-        bundle.id,
-        "purple.files" | "purple.settings" | "purple.monitor"
-    );
+    let is_csd = crate::compositor::app_catalog::is_csd(bundle.id);
     let mut compositor = COMPOSITOR.lock();
     let window = compositor
         .create_client_window(
             None,
-            bundle.id,
             bundle.name,
             bundle.width as usize,
             bundle.height as usize,
@@ -1090,8 +1086,20 @@ pub fn dispatch(
             task::sleep(a.clamp(1, 100));
             Ok(0)
         }
-        SYS_SPAWN_APP => spawn_app_sys(owner, a, b, c),
-        SYS_DNS_RESOLVE => dns_resolve_sys(a, b, c),
+        // Spawn policy: only the app owning the focused window (the one the
+        // user is interacting with) or a proven System-scope app may launch
+        // another application. Signed-bundle verification still decides
+        // what can actually run.
+        SYS_SPAWN_APP => {
+            if system_scope || crate::compositor::focused_owner_tid() == Some(owner) {
+                spawn_app_sys(owner, a, b, c)
+            } else {
+                Err(-posix::EPERM)
+            }
+        }
+        SYS_DNS_RESOLVE if native.capabilities & apapplication::NETWORK != 0 => {
+            dns_resolve_sys(a, b, c)
+        }
         SYS_HTTPS_ROOTS => https_roots_sys(a, b),
         SYS_ZYRIX_DISPATCH if native.app_id.as_str() == "zyrix" && system_scope => {
             crate::zyrix::kernel::dispatch(a, b, c)

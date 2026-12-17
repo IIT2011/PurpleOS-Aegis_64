@@ -43,6 +43,51 @@ static CONFIG: Spinlock<Ipv6Config> = Spinlock::new(Ipv6Config {
 static CACHE: Spinlock<[Option<Neighbor>; MAX_NEIGHBORS]> = Spinlock::new([None; MAX_NEIGHBORS]);
 static CACHE_TICK: Spinlock<u64> = Spinlock::new(0);
 
+/// Addresses we sent a neighbor solicitation for, with the tick of the
+/// request: an advertisement is only cached while its target is pending
+/// (IPv4 ARP discipline, design note in the module header). Bounded.
+static PENDING: Spinlock<[Option<([u8; 16], u64)>; 8]> = Spinlock::new([None; 8]);
+const PENDING_TTL_TICKS: u64 = 500; // 5 s at 100 Hz
+
+/// Record that a neighbor solicitation was just sent for `addr`.
+pub fn note_request(addr: [u8; 16]) {
+    let now = crate::drivers::pit::get_ticks();
+    let mut pending = PENDING.lock();
+    let mut free: Option<usize> = None;
+    for (i, slot) in pending.iter_mut().enumerate() {
+        match slot {
+            Some((a, t)) if *a == addr => {
+                *t = now;
+                return;
+            }
+            Some((_, t)) if now.wrapping_sub(*t) as i64 > PENDING_TTL_TICKS as i64 => {
+                free = Some(i);
+            }
+            None if free.is_none() => free = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(i) = free {
+        pending[i] = Some((addr, now));
+    }
+}
+
+/// True iff `addr` was solicited recently; consumes the pending entry so a
+/// single solicitation admits a single advertisement.
+pub fn consume_pending(addr: &[u8; 16]) -> bool {
+    let now = crate::drivers::pit::get_ticks();
+    let mut pending = PENDING.lock();
+    for slot in pending.iter_mut() {
+        if let Some((a, t)) = slot {
+            if a == addr && (now.wrapping_sub(*t) as i64) <= PENDING_TTL_TICKS as i64 {
+                *slot = None;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Ensure link-local is derived from the current MAC (idempotent).
 pub fn ensure_init() {
     let mut cfg = CONFIG.lock();
