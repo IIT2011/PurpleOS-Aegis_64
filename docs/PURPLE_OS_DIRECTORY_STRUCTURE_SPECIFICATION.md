@@ -135,13 +135,23 @@ assembly. Root of the PurpleFS system volume:
 │   ├── CLI/{cmd.dtbase, path.dtbase}        ← path.dtbase unsigned by design
 │   ├── Configuration/{desktop.cfg, account.conf(+sig, optional),
 │   │                  <pin verifier, mode 0600, runtime>}
-│   ├── Services/Compositor
+│   ├── Services/
+│   │   ├── Compositor
+│   │   └── Voidgate/                      ← signed service tree (only with
+│   │       ├── manifest.voidgate(+sig)      --voidgate-services):
+│   │       ├── modules/00-vg-engine.apsvc   signed engine + Creator-signed
+│   │       ├── profiles/*.rules(+sig)       profiles (VOIDGATE-PROFILE)
+│   │       └── policy/ (runtime A/B slots)
 │   ├── Frameworks/Compositor.framework/compositor.conf
 │   ├── Applications/{trust.policy(+sig),
-│   │   terminal,purple.files,purple.settings,purple.monitor .apapplication}
+│   │   terminal,purple.files,purple.settings,purple.monitor,
+│   │   netd .apapplication}
 │   ├── Drivers/{CPU,RAM,GPU,Storage,Network,Input,Audio,USB,
-│   │            Filesystems,ME}.apdrvb     ← bundles staged INSTEAD of
-│   │                                          standalone .apdrv (dev fallback)
+│   │            Filesystems,ME,WiFi,Bluetooth,Camera,Graphics}.apdrvb
+│   │         + standalone members {e1000,r8139,virtio-blk,
+│   │            virtio-net,...}.apdrv     ← bundles staged INSTEAD of
+│   │                                          standalone .apdrv where both
+│   │                                          exist (dev fallback)
 │   ├── Resources/{Fonts/Inter-*.ttf(+Inter.conf,LICENSE),
 │   │              Icons/*.svg}
 │   ├── Network/https-roots.pem(+sig)        ← only with --https-roots

@@ -351,6 +351,7 @@ with **no userspace ABI yet**; do not claim them as features.
 | Networking + TLS | `docs/NETWORKING_AND_TLS.md` |
 | Userspace networking (`purple-net`) | `docs/USERSPACE_NETWORKING.md` |
 | Aegis3D architecture / ABI / provenance | `docs/AEGIS3D_ARCHITECTURE.md`, `docs/AEGIS3D_ABI.md`, `docs/AEGIS3D_PROVENANCE.md` |
+| rust-glass kernel UI toolkit (vendored) | `third_party/rust-glass/KERNEL_UI_GUIDE.md`, `third_party/rust-glass/PURPLE_PORT.md` (Aegis64 integration in `src/ui/`; adapter crate `purple-glass`) |
 | Driver expansion plan | `docs/DRIVER_EXPANSION_PLAN.md`, `docs/DRIVER_ABI.md` |
 | ZYRIX formats + dispatch | `docs/ZYRIX_FORMATS.md`, `docs/ZYRIX_IMPLEMENTATION_PLAN.md`, `docs/ZYRIX_PHASE0_DISCOVERY.md` |
 | User/user separation | `docs/USER_SEPARATION.md` |
