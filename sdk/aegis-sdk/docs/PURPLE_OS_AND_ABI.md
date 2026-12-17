@@ -12,7 +12,7 @@ Canonical sources (kernel repo): `docs/AEGIS64_USERSPACE_ABI.md`,
 2. **Kernel syscalls** — the only way in: x86-64 `syscall`, number in
    `rax`, args `rdi/rsi/rdx/r10/r8/r9`, result in `rax` (negative =
    `-errno`), `rcx`/`r11` clobbered. Two families matter to apps:
-   - POSIX table (files/process/sockets…) — primarily for Linux-ABI
+   - POSIX table (files/process/sockets…) — the ABI for Ring-3
      (musl) guests via execve, not the GUI app path.
    - GUI/runtime range `0x1100..0x111E` — the native app interface.
 3. **Runtime libraries** — `purple-application-api` (this SDK) wraps the

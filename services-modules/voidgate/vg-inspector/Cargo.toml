@@ -1,0 +1,18 @@
+[package]
+name = "vg-inspector"
+version = "0.1.0"
+edition = "2021"
+description = "TEST_PACKET dry-run, stats aggregation, bypass inventory"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }
+vg-core = { path = "../vg-core" }
+vg-policy = { path = "../vg-policy" }
+vg-conntrack = { path = "../vg-conntrack" }
+vg-logging = { path = "../vg-logging" }
+vg-ratelimit = { path = "../vg-ratelimit" }

@@ -1,0 +1,8 @@
+VOIDGATE-MANIFEST 1 grammar (design §9.5)
+Line 1: VOIDGATE-MANIFEST 1
+       engine=<semver>  abi=<major.minor>  format=<persistence-format-ver>
+Per file (sorted by path): file.<n>.path=<relative path, no .., no leading />
+  file.<n>.sha256=<64hex over payload bytes before signature trailer>
+  file.<n>.role=module|profile|schema|data|manager
+  file.<n>.required=<0|1>  file.<n>.load_order=<int>  file.<n>.phase=<1..5>
+File <=16KiB, Creator-signed (sidecar .sig, domain PurpleOS/VOIDGATE/v1).

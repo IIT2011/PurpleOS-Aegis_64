@@ -1,0 +1,19 @@
+# Source-side manifest for the Ring 3 network service.
+id = "netd"
+name = "Purple Network Service"
+version = "0.1.0"
+author = "Purple OS"
+description = "Ring 3 TLS/HTTP/WS/QUIC networking daemon"
+capabilities = "0x0b"   # CONSOLE | GUI | NETWORK
+priority = 2
+width = 320
+height = 200
+stack = 262144
+binary = "netd"
+
+[zyrix]
+min_abi = 1
+min_kernel = 0
+caps_above_bundle = "0x0"
+license = "APPL-3.0"
+dependencies = []

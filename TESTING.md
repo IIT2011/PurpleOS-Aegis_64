@@ -4,7 +4,11 @@
 
 - `cargo build --locked --offline` and `cargo check --locked --offline --features signed-components` verify the kernel configurations.
 - PurpleFS regression evidence: the in-kernel `native test` suite (PurpleFS journal fault-injection is test 21/22, cases #1–#40 in `src/fs/purplefs_v4.rs`) passes on both v3 and v4 boot images; the only tolerated failure is the pre-existing network telemetry test (6/10). See `docs/PURPLEFS_V3_CONTRACT.md`.
-- Driver regression evidence: boot log must show APDRV bundles/members loaded with 0 failed on a Creator-signed image (data-driven discovery in `/System/Drivers/`); missing/corrupt modules fail closed with reasons and boot continues on compiled-in fallbacks. Genuine e1000/RTL8139 module binding + MAC/TX/RX proof on a signed QEMU image is still pending — see `docs/DRIVER_ABI.md`.
+- Driver regression evidence: boot log must show APDRV bundles/members loaded with 0 failed on a Creator-signed image (data-driven discovery in `/System/Drivers/`); missing/corrupt modules fail closed with reasons and boot continues on compiled-in fallbacks. Genuine e1000/RTL8139 module binding + MAC/TX/RX proof on a signed QEMU image is still pending — see `docs/DRIVER_ABI.md`. The ABI v3 foundation and `virtio-blk`/`virtio-net` modules are exercised by `python3 scripts/test_qemu_virtio_drivers.py --disk build/aegis64-uefi.img`.
+- Aegis3D host evidence: `cargo test` in `drivers-modules/aegis3d/` (160 unit + 3 adversarial integration tests per the journal). In the guest, `gpu3d diag` reports the backend; the boot self-test prints `software self-test PASS pixel=0xffff0000` when the software path works. No hardware 3D claim follows from these.
+- rust-glass kernel UI evidence: in `third_party/rust-glass/`, `cargo test -p rust-glass --lib`, `cargo test -p purple-glass`, and the kernel checks `RUSTC_BOOTSTRAP=1 cargo check -p rust-glass --no-default-features --features kernel --target x86_64-unknown-none -Z build-std=core,alloc` and the same for `-p purple-glass`. The ports' verification table is in `PURPLE_PORT.md`.
+- Userspace networking evidence: `cargo test` in `sdk/aegis-sdk/libraries/purple-net/` (84 tests per `STATUS.md`), including real TLS 1.3/1.2 handshakes against OpenSSL and QUIC/HTTP-3 interop when the host test environment is available. In the guest, `sock6` runs the dual-stack self-test and `netget <https-url>` exercises the `netd` daemon.
+- Voidgate engine evidence: `cargo test` in `services-modules/voidgate/` (39 workspace unit tests per the journal), then the signed-boot service checks (`ring0:voidgate` shell binding, policy persistence) described in `docs/VOIDGATE_FIREWALL_DESIGN.md`.
 - ZYRIX/TLS gaps: there is no dedicated guest suite for ZYRIX dispatch or the TLS 1.3 client yet; verify via in-guest `zyrix` shell verbs (read-only bridge) and do not claim network module service until the signed NIC run above exists.
 - VLC source lives in the applications repository: from the sibling checkout's `applications/vlc/`, run `cargo test --workspace --locked --offline --target x86_64-unknown-linux-gnu`. Run its `build.sh` (with `PURPLE_OS_ROOT` pointing at this repo) to produce a native ELF/bundle. See `docs/APP_REPOSITORY_SEPARATION.md`.
 - In QEMU with a system disk attached in snapshot mode, run `launch terminal`, `launch purple.files`, and `launch purple.settings` in the serial shell. Then run `window list` to confirm all three windows opened. The installed signed VLC package can also be tested separately with `launch vlc`.
@@ -41,11 +45,14 @@ then boots the disk in QEMU before running the POSIX guest checks.
 Once booted into AegisShell, the following automated kernel commands verify hardware subsystems:
 
 * `smptest`: Verifies atomic synchronization and concurrency across all 4 CPU cores simultaneously.
-* `gpu3d`: Reports the current graphics acceleration and queue status.
+* `gpu3d` / `gpu3d diag`: Reports the current graphics acceleration and queue status; `diag` exposes Aegis3D diagnostics.
 * `aegisdetect`: Reports the disk integrity checks for the configured component list.
 * `lsmod`: Confirms loaded APDRV v3 kernel modules with memory region access permissions.
 * `devices`: Inspects peripheral discovery via PurpleDetect.
 * `lspci`: Lists PCI function addresses, device names where known, and raw IDs.
+* `ipv6config` / `ping6` / `sock6`: Configures IPv6, sends ICMPv6 echo, and runs the dual-stack socket self-test.
+* `netget <https-url>`: Exercises the Ring-3 `netd` daemon (launch it first with `launch netd`).
+* `ring0:voidgate`: Inspects or controls the signed Voidgate service from the serial console.
 
 ## 3. Boot and device regression checks
 
@@ -70,3 +77,12 @@ python scripts/test_qemu_hardware_driver_matching.py \
 
 The test boots once with standard hardware and once with Intel HDA and xHCI
 attached. It checks APDRV package results and the running modules from `lsmod`.
+
+For the Virtio block/network modules:
+
+```sh
+python3 scripts/test_qemu_virtio_drivers.py --disk build/aegis64-uefi.img
+```
+
+It boots the signed image with the Virtio devices attached and checks the
+driver modules bind and complete their block/network operations.

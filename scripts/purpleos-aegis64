@@ -205,7 +205,8 @@ def main():
         # unlock above is reused by every signing step via env).
         roots_src = args.https_roots
         if roots_src is None:
-            for cand in (ROOT / "build/https-roots.pem",
+            for cand in (ROOT / "assets/tls/mozilla-ca.pem",
+                         ROOT / "build/https-roots.pem",
                          Path("/etc/ssl/certs/ca-certificates.crt")):
                 if cand.is_file():
                     roots_src = cand
@@ -229,6 +230,13 @@ def main():
         else:
             print("Warning: no HTTPS roots bundle found; TLS will be unavailable in the image.")
 
+        # Build + Creator-sign the Voidgate engine modules and stage the
+        # service tree (manifest hashes cover signed payloads).
+        run_step("Build and sign Voidgate services", [
+            python, ROOT / "scripts/build_voidgate_services.py",
+            "--all", "--signing-key", str(key),
+        ], env)
+
         mkpfs_cmd = [
             python, ROOT / "build/mkpfs2_disk", system_image,
             "--format", "v4",
@@ -239,6 +247,7 @@ def main():
         ]
         if staged_roots is not None:
             mkpfs_cmd += ["--https-roots", staged_roots]
+        mkpfs_cmd += ["--voidgate-services", ROOT / "build/services_voidgate"]
         run_step("Package verified kernel and applications", mkpfs_cmd, env)
         run_step("Build the multiboot development UEFI disk", [
             python, ROOT / "scripts/build_uefi_disk.py",

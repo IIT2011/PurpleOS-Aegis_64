@@ -71,7 +71,7 @@ pub fn elf_to_apexec_v1(elf: &[u8], stack_size: u32) -> Result<Vec<u8>, String> 
             return Err("dynamic linking and interpreters are unavailable".into());
         }
         if p_type == 7 {
-            return Err("ELF TLS is unavailable in ABI v1 images (use the kernel packer with a Linux-ABI image)".into());
+            return Err("ELF TLS is unavailable in native Aegis64 (ABI v1) images".into());
         }
         if p_type != 1 || mem == 0 {
             continue;

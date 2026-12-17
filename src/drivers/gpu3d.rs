@@ -1582,6 +1582,10 @@ impl Global3dRuntime {
 pub static GPU3D_RUNTIME: Spinlock<Option<Global3dRuntime>> = Spinlock::new(None);
 
 pub fn init() {
+    // Bring up the hardware-independent Aegis3D service after the low-level
+    // GPU probes have run.  It reports software fallback unless a backend has
+    // genuinely verified acceleration.
+    crate::drivers::aegis3d::init();
     let mut guard = GPU3D_RUNTIME.lock();
     if guard.is_none() {
         *guard = Some(Global3dRuntime::new());

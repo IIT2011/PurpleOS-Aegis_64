@@ -64,7 +64,13 @@ const CONTROLS: [(WindowHitArea, u32); 3] = [
     (WindowHitArea::MinimizeButton, COLOR_BTN_MIN),
 ];
 
-fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitArea, focused: bool) {
+fn draw_control(
+    target: &mut Surface,
+    bounds: Rect,
+    color: u32,
+    kind: WindowHitArea,
+    focused: bool,
+) {
     const SAMPLES: i32 = 4;
     let radius = CONTROL_DIAMETER as i32 * SAMPLES;
     for y in 0..CONTROL_DIAMETER as i32 {
@@ -82,7 +88,11 @@ fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitA
                 }
             }
             if hits > 0 {
-                let c = if focused { color } else { super::blend::interpolate_color(color, 0xFF443B52, 2, 3) };
+                let c = if focused {
+                    color
+                } else {
+                    super::blend::interpolate_color(color, 0xFF443B52, 2, 3)
+                };
                 target.blend_pixel(
                     px as usize,
                     py as usize,
@@ -98,8 +108,16 @@ fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitA
         match kind {
             WindowHitArea::CloseButton => {
                 for d in -2i32..=2 {
-                    target.blend_pixel((cx as i32 + d) as usize, (cy as i32 + d) as usize, glyph_col);
-                    target.blend_pixel((cx as i32 + d) as usize, (cy as i32 - d) as usize, glyph_col);
+                    target.blend_pixel(
+                        (cx as i32 + d) as usize,
+                        (cy as i32 + d) as usize,
+                        glyph_col,
+                    );
+                    target.blend_pixel(
+                        (cx as i32 + d) as usize,
+                        (cy as i32 - d) as usize,
+                        glyph_col,
+                    );
                 }
             }
             WindowHitArea::MaximizeButton => {
@@ -401,14 +419,18 @@ impl Window {
         (self.anim_dx * Self::ease_out_q8(self.anim_step)) / 256
     }
 
-    /// Smoothly interpolate Y offset (ease-out on open/move, ease-in on minimize).
+    /// Smoothly interpolate Y offset: liquid on both ends. Minimizing
+    /// anticipates (a few pixels the other way), then accelerates with a
+    /// soft landing; restoring overshoots slightly before settling.
     #[inline]
     pub fn anim_y_offset(&self) -> i32 {
+        let step = self.anim_step.min(8) as usize;
         if self.minimizing {
-            let p = 256 - Self::ease_out_q8(self.anim_step);
-            (self.anim_dy * p) / 256
+            const DROP_Q8: [i32; 9] = [0, -14, 8, 50, 114, 182, 242, 268, 256];
+            (self.anim_dy * DROP_Q8[step]) / 256
         } else {
-            (self.anim_dy * Self::ease_out_q8(self.anim_step)) / 256
+            const RISE_Q8: [i32; 9] = [256, 152, 92, 50, 22, 6, -6, -3, 0];
+            (self.anim_dy * RISE_Q8[step]) / 256
         }
     }
 
@@ -427,7 +449,10 @@ impl Window {
         // 1. Soft Alpha Drop Shadow (+ subtle Aero/Hyprland focus pulse halo)
         render_drop_shadow(dst, tot, SHADOW_MARGIN);
         if self.is_focused && self.focus_pulse > 0 {
-            let glow = scale_alpha(crate::kernel::preferences::desktop_accent(), self.focus_pulse * 22);
+            let glow = scale_alpha(
+                crate::kernel::preferences::desktop_accent(),
+                self.focus_pulse * 22,
+            );
             let ring = Rect::new(tot.x - 1, tot.y - 1, tot.w + 2, tot.h + 2);
             dst.fill_rect(Rect::new(ring.x, ring.y, ring.w, 1), glow);
             dst.fill_rect(Rect::new(ring.x, ring.bottom() - 1, ring.w, 1), glow);
@@ -480,9 +505,17 @@ impl Window {
         );
 
         let tint = if light {
-            if self.is_focused { 0xE6EFE8F8 } else { 0xDCE3DDEB }
+            if self.is_focused {
+                0xE6EFE8F8
+            } else {
+                0xDCE3DDEB
+            }
         } else if minimal {
-            if self.is_focused { 0xF215121A } else { 0xE6101014 }
+            if self.is_focused {
+                0xF215121A
+            } else {
+                0xE6101014
+            }
         } else if self.is_focused {
             0xCF261B38
         } else {
@@ -513,7 +546,11 @@ impl Window {
                             let edge = (ox.min(span - 1 - ox)).min(10);
                             let alpha = ((edge * 18) / 10) as u8;
                             if alpha > 0 {
-                                dst.blend_pixel(px as usize, py as usize, (alpha as u32) << 24 | 0x00FF_FFFF);
+                                dst.blend_pixel(
+                                    px as usize,
+                                    py as usize,
+                                    (alpha as u32) << 24 | 0x00FF_FFFF,
+                                );
                             }
                         }
                     }
@@ -522,7 +559,10 @@ impl Window {
         }
         // Subtle 1px specular sheen across top of titlebar
         if title_rect.w > 4 {
-            dst.fill_rect(Rect::new(title_rect.x + 1, title_rect.y, title_rect.w - 2, 1), 0x36FFFFFF);
+            dst.fill_rect(
+                Rect::new(title_rect.x + 1, title_rect.y, title_rect.w - 2, 1),
+                0x36FFFFFF,
+            );
         }
 
         // 4. Titlebar Text

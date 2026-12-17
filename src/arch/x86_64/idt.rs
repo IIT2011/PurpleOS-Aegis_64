@@ -164,6 +164,22 @@ const EXCEPTION_MESSAGES: [&str; 32] = [
 pub extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) {
     let int_no = frame.int_no as usize;
 
+    // K-05: a user task preempted at the #DB boundary with TF=1 (or
+    // AC=1 under SMAP) must not leak those flags into ring 0. The
+    // saved frame keeps the user's flags for iretq; only the live
+    // kernel flags are sanitized.
+    crate::arch::x86_64::cpu::sanitize_kernel_flags();
+    crate::arch::x86_64::cpu::clac();
+
+    // K-05: a ring-0 #DB can only come from a leaked TF (no ptrace/DR
+    // users exist). Clear TF in the saved frame and resume instead of
+    // panicking every CPU.
+    if int_no == 1 && (frame.cs & 3) == 0 {
+        frame.rflags &= !(1 << 8);
+        crate::drivers::serial::println("[SECURITY] Ring-0 #DB with leaked TF sanitized; resuming");
+        return;
+    }
+
     if int_no < 32 {
         // CPU Exception
         if (frame.cs & 3) == 3 {

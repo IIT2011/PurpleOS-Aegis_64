@@ -17,13 +17,16 @@ Status: current as of 2026-12-16. Code: `src/net/` (pure Rust, no_std),
 | ICMP | `src/net/icmp.rs` | echo request/reply; backs the shell `ping` (`net::ping`) |
 | UDP | `src/net/udp.rs` | datagrams; backs DNS/DHCP and the socket syscall path |
 | TCP | `src/net/tcp.rs` | datagram-style send/recv **plus** session streams (below) |
-| Sockets | `src/net/socket.rs` | in-kernel socket table behind POSIX socket syscalls (loopback IPC, `SCM_RIGHTS`) |
+| Sockets | `src/net/socket.rs` | in-kernel socket table behind POSIX socket syscalls; AF_INET and dual-stack AF_INET6 (v4-mapped), loopback IPC, `SCM_RIGHTS` |
 | DHCP | `src/net/dhcp.rs` | client: `discover_and_acquire() -> DhcpLease`, `last_lease()` |
+| IPv6 | `src/net/ipv6.rs`, `icmpv6.rs`, `ndp.rs`, `src/net/addr.rs` | header/extension parsing, ICMPv6 echo, ND (NS/NA), RA + SLAAC, `ping6`, DNS AAAA, UDP/TCP over IPv6, dual-stack sockets (`sock6` self-test) |
 | DNS | `src/net/dns.rs` | `resolve(host, server)`, `resolve_auto(host)` |
 | HTTP | `src/net/http.rs` | plaintext `http_get()` — kernel-internal tooling only (see §5) |
 | TLS 1.3 client | `src/net/tls.rs`, `src/net/tls_prim.rs`, `src/net/sha512.rs` | HTTPS client (§3) |
 | HTTPS roots | `src/net/https_roots.rs` | AegisDetect-authenticated root bundle accessor |
-| Firewall | `src/net/firewall.rs` | VOIDGATE rules engine (design: `docs/VOIDGATE_FIREWALL_DESIGN.md`) |
+| Internet time (SNTP) | `src/net/sntp.rs` | NTP client disciplining the wall clock (TLS validity); RTC fallback before first sync |
+| Voidgate dispatch | `src/kernel/sys_services.rs` | Hook dispatch into the signed engine module; emergency posture until READY (engine: `services-modules/voidgate/`) |
+| Firewall | signed `voidgate.core` service (`/System/Services/Voidgate/`) via `sys_services` dispatch | VOIDGATE engine (design: `docs/VOIDGATE_FIREWALL_DESIGN.md`); legacy compiled-in `firewall.rs` deleted 2026-12-16 |
 
 Configuration is static IPv4 plus optional DHCP lease (`set_config` /
 `configure`); the shell `ip`/`network` commands (registered only in
@@ -84,7 +87,16 @@ X25519). Public entry points: `https_get`, `https_get_accept`,
   `--https-roots`; accessor in `https_roots.rs`). There is no built-in
   public-CA fallback and no unauthenticated mode.
 - SAN hostname verification against the requested host, SNI sent,
-  validity window checked against the kernel RTC wall clock.
+  validity window checked against the kernel wall clock disciplined by
+  SNTP internet time (`src/net/sntp.rs`; servers time.google.com /
+  pool.ntp.org / time.cloudflare.com, hourly resync; offset sanity-capped
+  at 5 years; raw RTC until first reply — logged once).
+- The pinned public CA bundle is `assets/tls/mozilla-ca.pem`
+  (113 Mozilla roots via curl.se, SHA-256 in `assets/tls/SHA256SUMS`,
+  validated + staged to `build/https-roots.pem` by
+  `scripts/stage_https_roots.py`). The signed pipeline Creator-signs it
+  (domain `PurpleOS/HTTPS-ROOTS/v1\0`) and stages it with
+  `mkpfs2_disk --https-roots` automatically.
 - Record I/O bounded (`MAX_RECORD = 18432 + 2048`, 500 ms I/O timeout);
   oversized or malformed records abort the connection.
 - **No plaintext HTTP path exists in the TLS module.** Any handshake,
@@ -112,9 +124,16 @@ user data must use the TLS client above.
 
 - Static IPv4 by default; DHCP is a client acquisition path, not a
   managed lease lifecycle (no renewal daemon).
-- IPv6 is not implemented; EtherType handling is IPv4/ARP only.
+- IPv6: static/Router-Advertisement configuration, ICMPv6 and UDP/TCP
+  over v6 are implemented; neighbor discovery against QEMU slirp is
+  unverified (this slirp build answers neither NS nor RS), so runtime v6
+  proof is limited to configuration, self-ping and loopback sockets.
+  There is no IPv6 DHCP client.
 - TCP is a bounded in-kernel implementation (4 stream sessions);
   congestion control is intentionally minimal for the LAN/test profile.
+- The socket layer is dual-stack: an AF_INET6 socket accepts IPv4
+  destinations as v4-mapped addresses (`::ffff:a.b.c.d`); AF_INET
+  sockets reject IPv6 sockaddrs. `sock6` runs the in-guest self-test.
 - TLS V1 profile is single-cipher/single-KEX by design (see §4);
   interoperability with servers requiring other suites will fail closed.
 - Genuine NIC module RX/TX end-to-end proof (Creator-signed QEMU run)

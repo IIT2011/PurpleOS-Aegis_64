@@ -1,0 +1,5 @@
+# Host tests for engine logic build for the HOST target. The repo-root
+# kernel config defaults to x86_64-unknown-none (kernel builds only).
+# Override per machine with CARGO_BUILD_TARGET if your host differs.
+[build]
+target = "aarch64-unknown-linux-gnu"

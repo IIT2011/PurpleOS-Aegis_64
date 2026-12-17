@@ -1,0 +1,13 @@
+[package]
+name = "vg-dnsfilter"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 4 DNS suffix blocklist (ships as PASS-through no-op)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }

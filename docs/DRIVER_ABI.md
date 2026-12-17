@@ -59,12 +59,26 @@ imports resolved by name via the ksym table, unknown import rejects)
 
 | Major | Meaning |
 |---|---|
-| 0 | Legacy fixture ABI: init/probe/ioctl + ksym imports only. Accepted for the fixture modules in `build/drivers_apdrv/`. |
-| 2 | Current: capabilities + named exports (below). Unknown majors are rejected: `"Incompatible driver ABI version"`. |
+| 0 | Legacy fixture ABI: init/probe/ioctl + ksym imports only. Still accepted for the fixture modules in `build/drivers_apdrv/`; retirement is tracked residual work. |
+| 2 | Capabilities + named exports (below). |
+| 3 | Current: ABI v2 plus a mandatory `.rodata` metadata descriptor at offset 0, a device match table, device handles, IRQ/MSI, DMA mapping, signed firmware, block-device vtables, and lifecycle ops. Built with `drivers-modules/sdk`. Unknown majors are rejected: `"Incompatible driver ABI version"`. |
+
+ABI v3 metadata (`ApdrvMetaV3`, 64 bytes at `.rodata` offset 0,
+emitted by the SDK's `apdrv_module!` macro and completed by
+`scripts/build_driver_apdrv.py`): `magic` `APM3`, `version` 3,
+`size` 64, `caps_hi` (must be 0), `match_off`/`match_count`, the five
+lifecycle text offsets (`u32::MAX` = absent), and `flags`
+(bit0 hotplug, bit1 takeover). Match entries (`ApdrvMatchV3`, 24
+bytes) carry `bus` (1 = PCI), `flags` (`any`, `vendor`, `device`,
+`class`, `subclass`, `prog_if`, `acpi_hid`), IDs and class fields.
+The loader validates the descriptor, the match table bounds and every
+entry, and every lifecycle offset before allocating module memory.
 
 Capability bits (module-declared requirements): `1`=DMA_COHERENT,
-`2`=PCI, `4`=MMIO, `8`=NET_EXPORTS. Kernel rejects unknown bits:
-`"Unsupported driver capabilities"`.
+`2`=PCI, `4`=MMIO, `8`=NET_EXPORTS, `16`=IRQ, `32`=DMA_MAP,
+`64`=FIRMWARE, `128`=BLOCK; bits 8–15 are defined
+(FS/INPUT/AUDIO/DISPLAY/USB/POWER/WIRELESS/ACCEL) but not yet accepted.
+Kernel rejects unknown bits: `"Unsupported driver capabilities"`.
 
 ### Relocations
 
@@ -94,9 +108,36 @@ non-GOT (static relocation model, small code model).
 | `purplefs_sync` | storage sync | |
 | `memcpy` / `memset` / `memmove` | standard | compiler-rt surface |
 | `port_read_u8/u16/u32`, `port_write_u8/u16/u32` | `fn(u16) -> u{8,16,32}` / `fn(u16, u{8,16,32})` | ABI v2 PIO (RTL8139 module) |
+| `pci_read_config` / `pci_write_config` | `fn(u32, u32) -> u32` / `fn(u32, u32, u32)` | ABI v3; loc = bus<<16\|slot<<8\|func, dword-aligned offset (`CAP_PCI`) |
+| `dev_get_loc` | `fn(u32) -> u32` | ABI v3; device handle → packed PCI location (`CAP_PCI`) |
+| `dev_get_id` | `fn(u32, *mut u32) -> i32` | ABI v3; writes `[vendor\|device<<16, class<<16\|subclass<<8\|prog_if, irq, bus]` (`CAP_PCI`) |
+| `dev_get_bar` | `fn(u32, u32, *mut u64) -> i32` | ABI v3; 0 = MMIO BAR, 1 = I/O BAR, negative = error (`CAP_PCI`) |
+| `irq_alloc_msi` / `irq_alloc_msix` | `fn(u32, u32, *mut u16) -> i32` | ABI v3; device handle + vector count (1 supported) → vector 0x60..0x7F (`CAP_IRQ`) |
+| `irq_register` | `fn(u32, Option<extern "C" fn(*mut c_void)>, *mut c_void) -> i32` | ABI v3; attach a handler to an allocated vector (`CAP_IRQ`) |
+| `irq_unregister` / `irq_ack` | `fn(u32) -> i32` | ABI v3; detach / ack (EOI is issued by interrupt exit) (`CAP_IRQ`) |
+| `dma_map` / `dma_unmap` | `fn(u64, u64, u32) -> u64` / `fn(u64, u64, u32) -> i32` | ABI v3; identity map without an IOMMU, range-validated (`CAP_DMA_MAP`) |
+| `blk_register` / `blk_unregister` | `fn(*const BlockOpsV1, *mut c_void, *mut u32) -> i32` / `fn(u32) -> i32` | ABI v3; module block ops table → kernel block registry slot (`CAP_BLOCK`) |
+| `request_firmware` / `release_firmware` | `fn(*const u8, usize, *mut *const u8, *mut usize) -> i32` / `fn(*const u8, usize)` | ABI v3; verifies `/System/Firmware/<name>` (payload + 512-hex Creator RSA signature) before returning a heap copy (`CAP_FIRMWARE`) |
 
-The table holds 24 slots (including the above); this list is the
-contract — anything not named here does not exist for modules.
+The table holds 24 driver slots (including the above); this list is
+the contract for APDRV modules — anything not named here does not
+exist for modules. (The same ksym table also carries a separate
+service pool — `svc_*` / `vg_*` symbols for `.apsvc` Voidgate
+services, ~21 further populated slots. The APDRV loader rejects
+service-pool imports outright, and the service loader must not be
+used to satisfy APDRV imports either; the pools are distinct trust
+surfaces despite sharing the table.)
+
+Capability enforcement (K-04 hardening): declared `abi_caps` are now
+enforced in-kernel at import resolution for ABI major >= 1 —
+`dma_*` requires `CAP_DMA_COHERENT`, `pci_*` and `port_*` require
+`CAP_PCI`, `mmio_*` requires `CAP_MMIO` — and ABI v2 `net_*` exports
+are honored only under `CAP_NET_EXPORTS`. Major-0 legacy fixtures
+(predate negotiation, caps field unused) remain exempt; retiring
+them is tracked residual work. Declared major/caps are retained on
+the loaded-module record. `insmod`/`unload_module` additionally
+require a non-user (serial) or SYS_ADMIN caller, and `lsmod` masks
+module base addresses for user callers.
 
 Modules must not embed pointers to unstable kernel structures; the
 import signatures above are the contract. Adding a service requires
@@ -105,8 +146,17 @@ a new ksym entry (kernel change); removing/renaming is an ABI break.
 ## Entry points and exports
 
 Header entries (text offsets): `entry_init() -> i32` (0 = ok),
-`entry_fini() -> i32`, `entry_probe(vendor: u32, device: u32) -> i32`
-(0 = bind), `entry_ioctl(cmd: u32, buf: *mut u8) -> i32`.
+`entry_fini() -> i32`, `entry_probe(...) -> i32`, `entry_ioctl(cmd: u32,
+buf: *mut u8) -> i32`. `entry_probe` is `fn(vendor: u32, device: u32)
+-> i32` for ABI < 3 (0 = bind) and `fn(handle: u32) -> i32` for ABI v3
+(0 = bind, 1 = not mine, 2 = takeover request).
+
+ABI v3 lifecycle exports (text-relative export offsets, also written
+into the metadata descriptor): `apdrv_remove(handle) -> i32`,
+`apdrv_suspend(handle, state) -> i32`, `apdrv_resume(handle) -> i32`,
+`apdrv_shutdown(handle) -> i32`, `apdrv_handoff(handle) -> i32`. The
+kernel keeps them on the module record for the device model; unload
+is still refused while devices are bound.
 
 ABI v2 exports (export table, addresses are text-relative offsets):
 `net_send(*const u8, usize) -> i32`, `net_recv(*mut u8, usize) -> i32`
@@ -200,7 +250,12 @@ file, or empty bundle) / failed with reason).
   sandbox artifacts).
 - Modules execute in Ring 0 in the kernel address space with W^X
   sections. A malicious/buggy signed module can crash the kernel —
-  treat signing-key custody as kernel-code custody.
+  treat signing-key custody as kernel-code custody. **Signed Ring-0
+  drivers are trusted kernel code, not sandboxed processes**: there
+  is no fault isolation, memory protection, or syscall mediation
+  between a driver and the kernel (or user tasks). Capability/import
+  gating limits *accidental* surface; it is not a sandbox and must
+  never be represented as one.
 - No safe runtime unload yet: `unload_module` runs fini and frees
   pages, but outstanding interrupts/DMA/callbacks are not quiesced.
   Boot-time load is the supported lifecycle.
@@ -241,3 +296,15 @@ file, or empty bundle) / failed with reason).
    storage/input/gpu/network/audio/usb categories (synthetic
    entry stubs from `build_apdrv.py`); real hardware work for those
    classes is still done by compiled-in drivers in `src/drivers/`.
+6. **ABI v3 verified subset (2026-12-16):** the SDK
+   (`drivers-modules/sdk`), metadata/match-table packaging, device
+   handles, MSI/MSI-X allocation, module block devices and signed
+   firmware loading are implemented, and `virtio-blk` /
+   `virtio-net` (`drivers-modules/`) pass a QEMU runtime test
+   (`scripts/test_qemu_virtio_drivers.py`): both modules load and bind
+   by handle, `vblk0` registers with the backing image's capacity and
+   a verified sector-0 read, and virtio-net reads its MAC and takes an
+   MSI-X vector. Not yet verified: virtio-net RX/TX, virtio-blk writes,
+  boot-core handoff, IOMMU-backed DMA, hotplug, and SOF/power
+  lifecycle; the boot core is still compiled in. Full plan coverage
+  (Waves 2–8) remains open in `DRIVER_EXPANSION_PLAN.md`.

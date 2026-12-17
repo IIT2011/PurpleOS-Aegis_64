@@ -204,6 +204,11 @@ pub fn gray_level(color: u32) -> u32 {
 /// Blur the already composited pixels beneath a glass panel. The scratch grid
 /// is bounded independently of screen resolution and captured before drawing.
 pub fn frost_backdrop(target: &mut Surface, area: Rect, radius: usize) {
+    // Capability comes from the selected Aegis3D backend; a backend without
+    // blur-chain support must not pretend to frost.
+    if !super::aegis3d::blur_available() {
+        return;
+    }
     const GRID_W: usize = 80;
     const GRID_H: usize = 36;
     const MIN_STEP: usize = 6;

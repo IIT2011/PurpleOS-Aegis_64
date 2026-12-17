@@ -1,0 +1,13 @@
+[package]
+name = "vg-conntrack"
+version = "0.1.0"
+edition = "2021"
+description = "Connection tracking: TCP/UDP/ICMP state classification"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }

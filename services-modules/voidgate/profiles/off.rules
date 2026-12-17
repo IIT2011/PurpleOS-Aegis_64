@@ -1,0 +1,8 @@
+VOIDGATE1
+generation=1
+prev_sha256=0000000000000000000000000000000000000000000000000000000000000000
+profile=off
+enabled=0
+default_in=allow
+default_out=allow
+crc32=c182b8ff

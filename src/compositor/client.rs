@@ -50,6 +50,14 @@ impl ClientEvents {
         self.len += 1;
     }
 
+    /// Drop all queued events (lock-screen flush, U-03).
+    pub fn clear(&mut self) {
+        self.start = 0;
+        self.len = 0;
+        self.close = false;
+        self.dropped = false;
+    }
+
     fn pop(&mut self) -> Option<[u32; 4]> {
         if core::mem::take(&mut self.close) {
             return Some([EVENT_CLOSE, 0, 0, 0]);
@@ -124,11 +132,52 @@ impl CompositorEngine {
         let x = ((self.width - width - FRAME) / 2 + offset).min(self.width - width - FRAME);
         let y = (top + (available_h - height) / 2 + offset)
             .min(self.height - height - titlebar - FRAME - 24);
+        // U-03: a runtime-created window (owner = running app task)
+        // must not steal keyboard focus from the user's current
+        // window. Focus is restored to the previous window when one
+        // is still visible; launch-created windows (owner None here,
+        // user-gesture mediated) may still take focus.
+        let prev_focus = self.focused_window_id;
         let id = self.create_window_with_mode(title, x as i32, y as i32, width, height, is_csd)?;
+        let mut take_focus = true;
+        if owner.is_some() {
+            if let Some(prev) = prev_focus {
+                if prev != id
+                    && self
+                        .windows
+                        .iter()
+                        .flatten()
+                        .any(|w| w.id == prev && w.is_visible && !w.is_minimized)
+                {
+                    if let Some(new) = self.get_window_mut(id) {
+                        new.is_focused = false;
+                    }
+                    if let Some(old) = self.get_window_mut(prev) {
+                        old.is_focused = true;
+                    }
+                    self.focused_window_id = Some(prev);
+                    take_focus = false;
+                }
+            }
+        }
         let window = self.get_window_mut(id)?;
         window.owner = owner;
-        window.client_event([EVENT_FOCUS, 1, 0, 0]);
+        if take_focus {
+            window.client_event([EVENT_FOCUS, 1, 0, 0]);
+        }
         Some(id)
+    }
+
+    /// U-03: on lock, drop every client's queued events and cancel
+    /// in-progress drag/resize gestures so nothing stale is
+    /// deliverable during (or resumed after) the lock.
+    pub(crate) fn on_lock(&mut self) {
+        for window in self.windows.iter_mut().flatten() {
+            window.events.clear();
+        }
+        self.dragging_window_id = None;
+        self.drag_offset_x = 0;
+        self.drag_offset_y = 0;
     }
 
     pub(crate) fn reap_client_windows(&mut self) {
@@ -186,6 +235,7 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
     match shortcut {
         Some(crate::kernel::desktop_services::DesktopAction::LockSession) => {
             if crate::kernel::desktop_lock::lock() {
+                compositor.on_lock();
                 compositor.panel = Panel::Closed;
                 compositor.mark_scene_dirty();
                 compositor.render_frame();
@@ -222,6 +272,14 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
                 Panel::Closed
             } else {
                 Panel::Overview
+            };
+            compositor.mark_scene_dirty();
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::QuickSettings) => {
+            compositor.panel = match compositor.panel {
+                Panel::QuickSettings | Panel::Detail(_) => Panel::Closed,
+                _ => Panel::QuickSettings,
             };
             compositor.mark_scene_dirty();
             return true;
@@ -361,6 +419,10 @@ pub fn create(
     width: u64,
     height: u64,
 ) -> Result<i64, i64> {
+    // U-03: no window creation (hence no focus acquisition) while locked.
+    if crate::kernel::desktop_lock::is_locked() {
+        return Err(-posix::EPERM);
+    }
     let mut title = [0; 64];
     let size = uaccess::copy_str_from_user(name, &mut title)?;
     let title = core::str::from_utf8(&title[..size]).map_err(|_| -posix::EINVAL)?;
@@ -388,6 +450,11 @@ pub fn close(owner: u32, handle: u64) -> Result<i64, i64> {
 }
 
 pub fn poll(owner: u32, handle: u64, destination: u64) -> Result<i64, i64> {
+    // U-03: nothing is deliverable while locked (queues are also
+    // flushed at lock time; events queued later stay gated here).
+    if crate::kernel::desktop_lock::is_locked() {
+        return Err(-posix::EAGAIN);
+    }
     uaccess::validate_user_range(destination, 16, true)?;
     let bytes = {
         let mut engine = super::COMPOSITOR.lock();

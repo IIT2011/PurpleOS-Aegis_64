@@ -31,16 +31,9 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 fn wall_unix() -> i64 {
-    let t = crate::drivers::rtc::get_time();
-    let year = if (t.year as i64) < 100 {
-        t.year as i64 + 2000
-    } else {
-        t.year as i64
-    };
-    tls_prim::days_from_civil(year, t.month as u32, t.day as u32) * 86400
-        + t.hour as i64 * 3600
-        + t.minute as i64 * 60
-        + t.second as i64
+    // Accurate time: RTC disciplined by SNTP internet sync when available
+    // (falls back to raw RTC before first sync).
+    crate::net::sntp::unix_now()
 }
 
 fn ticks_ms(t0: u64) -> u64 {
@@ -1062,11 +1055,12 @@ fn https_get_inner(
     request.push_str("\r\nConnection: close\r\n\r\n");
     client.send_app(request.as_bytes())?;
 
-    // Read headers (cap 8 KiB) up to CRLFCRLF.
+    // Read headers (cap 64 KiB) up to CRLFCRLF. Modern edge sites
+    // (e.g. Wikimedia) send >8 KiB of headers (cookies, CSP, hints).
     let mut raw: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
     while !raw.ends_with(b"\r\n\r\n") {
-        if raw.len() > 8192 {
+        if raw.len() > 65536 {
             return Err("HTTPS response headers too large");
         }
         let n = client.recv_app(&mut byte)?;

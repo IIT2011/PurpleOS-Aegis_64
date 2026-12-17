@@ -6,9 +6,7 @@
 //! entrance and error-shake transitions using Purple OS native graphics primitives.
 
 use super::blend::{blend_pixels, frost_backdrop};
-use super::desktop::{
-    render_rounded_glass_rect, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY,
-};
+use super::desktop::{render_rounded_glass_rect, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY};
 use super::surface::{Rect, Surface};
 use super::Wallpaper;
 use crate::drivers::font::FontWeight;
@@ -60,16 +58,18 @@ pub fn unlock_button_rect(width: usize, height: usize) -> Rect {
     )
 }
 
-fn card_rect(width: usize, height: usize, dx: i32, dy: i32) -> Rect {
+pub(crate) fn card_rect(width: usize, height: usize, dx: i32, dy: i32) -> Rect {
     let w = CARD_BASE_W.min(width.saturating_sub(32));
-    let h = CARD_BASE_H.min(height.saturating_sub(140)).max(220.min(height.saturating_sub(32)));
+    let h = CARD_BASE_H
+        .min(height.saturating_sub(140))
+        .max(220.min(height.saturating_sub(32)));
     let x = ((width.saturating_sub(w)) / 2) as i32 + dx;
     let clock_reserve = (height / 4).clamp(96, 176);
     let y = (clock_reserve + (height.saturating_sub(clock_reserve + h)) / 3) as i32 + dy;
     Rect::new(x, y, w, h)
 }
 
-fn weekday_index(year: u16, month: u8, day: u8) -> usize {
+pub(crate) fn weekday_index(year: u16, month: u8, day: u8) -> usize {
     let mut y = year as i32;
     let mut m = month as i32;
     let d = day as i32;
@@ -144,8 +144,27 @@ fn draw_circle_ring(target: &mut Surface, cx: i32, cy: i32, r: i32, color: u32) 
     }
 }
 
+/// Full weekday name for the date line.
+pub(crate) fn weekday_name(year: u16, month: u8, day: u8) -> &'static str {
+    WEEKDAYS[weekday_index(year, month, day)]
+}
+
+/// Short month name for the date line.
+pub(crate) fn month_name(month: u8) -> &'static str {
+    MONTHS[(month.saturating_sub(1) as usize).min(11)]
+}
+
 /// Draws a sleek, clean 7-segment geometric hero digit (scaled cleanly to `scale` px thickness).
-fn draw_hero_digit(target: &mut Surface, x: i32, y: i32, digit: u8, w: i32, h: i32, t: i32, color: u32) {
+fn draw_hero_digit(
+    target: &mut Surface,
+    x: i32,
+    y: i32,
+    digit: u8,
+    w: i32,
+    h: i32,
+    t: i32,
+    color: u32,
+) {
     // Segments: a(top), b(tr), c(br), d(bot), e(bl), f(tl), g(mid)
     let mask: u8 = match digit {
         0 => 0b0111_111,
@@ -163,29 +182,92 @@ fn draw_hero_digit(target: &mut Surface, x: i32, y: i32, digit: u8, w: i32, h: i
     let half_h = h / 2;
     let r = (t / 2).max(1) as usize;
     if (mask & 0b0000_001) != 0 {
-        render_rounded_glass_rect(target, x + t, y, (w - 2 * t) as usize, t as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x + t,
+            y,
+            (w - 2 * t) as usize,
+            t as usize,
+            r,
+            color,
+            color,
+        );
     }
     if (mask & 0b0000_010) != 0 {
-        render_rounded_glass_rect(target, x + w - t, y + t, t as usize, (half_h - t) as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x + w - t,
+            y + t,
+            t as usize,
+            (half_h - t) as usize,
+            r,
+            color,
+            color,
+        );
     }
     if (mask & 0b0000_100) != 0 {
-        render_rounded_glass_rect(target, x + w - t, y + half_h, t as usize, (half_h - t) as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x + w - t,
+            y + half_h,
+            t as usize,
+            (half_h - t) as usize,
+            r,
+            color,
+            color,
+        );
     }
     if (mask & 0b0001_000) != 0 {
-        render_rounded_glass_rect(target, x + t, y + h - t, (w - 2 * t) as usize, t as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x + t,
+            y + h - t,
+            (w - 2 * t) as usize,
+            t as usize,
+            r,
+            color,
+            color,
+        );
     }
     if (mask & 0b0010_000) != 0 {
-        render_rounded_glass_rect(target, x, y + half_h, t as usize, (half_h - t) as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x,
+            y + half_h,
+            t as usize,
+            (half_h - t) as usize,
+            r,
+            color,
+            color,
+        );
     }
     if (mask & 0b0100_000) != 0 {
-        render_rounded_glass_rect(target, x, y + t, t as usize, (half_h - t) as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x,
+            y + t,
+            t as usize,
+            (half_h - t) as usize,
+            r,
+            color,
+            color,
+        );
     }
     if (mask & 0b1000_000) != 0 {
-        render_rounded_glass_rect(target, x + t, y + half_h - t / 2, (w - 2 * t) as usize, t as usize, r, color, color);
+        render_rounded_glass_rect(
+            target,
+            x + t,
+            y + half_h - t / 2,
+            (w - 2 * t) as usize,
+            t as usize,
+            r,
+            color,
+            color,
+        );
     }
 }
 
-fn draw_atmospheric_backdrop(target: &mut Surface, entrance_pct: u32) {
+pub(crate) fn draw_atmospheric_backdrop(target: &mut Surface, entrance_pct: u32) {
     let bounds = Rect::new(0, 0, target.width, target.height);
     Wallpaper::restore_regions(target, &[bounds]);
     if !target.is_valid() || target.height == 0 {
@@ -201,7 +283,8 @@ fn draw_atmospheric_backdrop(target: &mut Surface, entrance_pct: u32) {
         let r = 0x0A + (t * 0x0B) / 255;
         let g = 0x05 + (t * 0x05) / 255;
         let b = 0x18 + (t * 0x16) / 255;
-        let overlay = ((base_alpha as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        let overlay =
+            ((base_alpha as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
         unsafe {
             let line = target.pixels.add(row * target.stride);
             for col in 0..w {
@@ -212,10 +295,26 @@ fn draw_atmospheric_backdrop(target: &mut Surface, entrance_pct: u32) {
     }
 }
 
-fn draw_text_centered(target: &mut Surface, cx: i32, y: i32, label: &str, color: u32, weight: FontWeight) {
+fn draw_text_centered(
+    target: &mut Surface,
+    cx: i32,
+    y: i32,
+    label: &str,
+    color: u32,
+    weight: FontWeight,
+) {
     let tw = crate::drivers::font::text_width(label, weight) as i32;
     let x = (cx - tw / 2).max(0) as usize;
-    target.draw_text_styled(x, y.max(0) as usize, label, color, 0, true, target.width, weight);
+    target.draw_text_styled(
+        x,
+        y.max(0) as usize,
+        label,
+        color,
+        0,
+        true,
+        target.width,
+        weight,
+    );
 }
 
 pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
@@ -240,7 +339,11 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
         if e < 36 {
             let phase = (e / 4) as i32;
             let amp = (7 - (e as i32 / 5)).max(1);
-            if phase % 2 == 0 { amp } else { -amp }
+            if phase % 2 == 0 {
+                amp
+            } else {
+                -amp
+            }
         } else {
             0
         }
@@ -249,9 +352,26 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     draw_atmospheric_backdrop(target, entrance_pct);
 
     // Top status strip
-    let bar_fg = if high_contrast { 0xFFFFFFFF } else { 0xFFD9C9F8 };
-    let muted_fg = if high_contrast { 0xFFEDE6FF } else { COLOR_TEXT_MUTED };
-    target.draw_text_styled(24, 16, "PurpleOS / Aegis64", bar_fg, 0, true, target.width, FontWeight::Bold);
+    let bar_fg = if high_contrast {
+        0xFFFFFFFF
+    } else {
+        0xFFD9C9F8
+    };
+    let muted_fg = if high_contrast {
+        0xFFEDE6FF
+    } else {
+        COLOR_TEXT_MUTED
+    };
+    target.draw_text_styled(
+        24,
+        16,
+        "PurpleOS / Aegis64",
+        bar_fg,
+        0,
+        true,
+        target.width,
+        FontWeight::Bold,
+    );
     let hint = "Ctrl+Alt+L  Lock";
     let hw = crate::drivers::font::text_width(hint, FontWeight::Regular) as i32;
     target.draw_text_styled(
@@ -276,18 +396,46 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     let colon_w = 14i32;
     let total_clock_w = dw * 4 + gap * 3 + colon_w;
     let mut dx = cx - total_clock_w / 2;
-    let clock_color = if high_contrast { 0xFFFFFFFF } else { 0xFFF3ECFF };
+    let clock_color = if high_contrast {
+        0xFFFFFFFF
+    } else {
+        0xFFF3ECFF
+    };
 
     draw_hero_digit(target, dx, clock_y, rtc.hour / 10, dw, dh, dt, clock_color);
     dx += dw + gap;
     draw_hero_digit(target, dx, clock_y, rtc.hour % 10, dw, dh, dt, clock_color);
     dx += dw + gap / 2;
     draw_circle_filled(target, dx + colon_w / 2, clock_y + dh / 3, 3, 0xFFBA8CFF);
-    draw_circle_filled(target, dx + colon_w / 2, clock_y + (dh * 2) / 3, 3, 0xFFBA8CFF);
+    draw_circle_filled(
+        target,
+        dx + colon_w / 2,
+        clock_y + (dh * 2) / 3,
+        3,
+        0xFFBA8CFF,
+    );
     dx += colon_w + gap / 2;
-    draw_hero_digit(target, dx, clock_y, rtc.minute / 10, dw, dh, dt, clock_color);
+    draw_hero_digit(
+        target,
+        dx,
+        clock_y,
+        rtc.minute / 10,
+        dw,
+        dh,
+        dt,
+        clock_color,
+    );
     dx += dw + gap;
-    draw_hero_digit(target, dx, clock_y, rtc.minute % 10, dw, dh, dt, clock_color);
+    draw_hero_digit(
+        target,
+        dx,
+        clock_y,
+        rtc.minute % 10,
+        dw,
+        dh,
+        dt,
+        clock_color,
+    );
 
     // Formatted Date
     let wd = WEEKDAYS[weekday_index(rtc.year, rtc.month, rtc.day)];
@@ -315,21 +463,39 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     date_buf[pos..pos + 4].copy_from_slice(&ydigits);
     pos += 4;
     let date_str = core::str::from_utf8(&date_buf[..pos]).unwrap_or("");
-    draw_text_centered(target, cx, clock_y + dh + 16, date_str, bar_fg, FontWeight::Regular);
+    draw_text_centered(
+        target,
+        cx,
+        clock_y + dh + 16,
+        date_str,
+        bar_fg,
+        FontWeight::Regular,
+    );
 
     // Frosted Glass Authentication Card
     let card = card_rect(target.width, target.height, shake_x, slide_y);
     if !reduce_motion {
         frost_backdrop(target, card, 20);
     }
-    let border_color = if snap.blocked_secs > 0 || (snap.error_tick != 0 && now.saturating_sub(snap.error_tick) < 150) {
+    let border_color = if snap.blocked_secs > 0
+        || (snap.error_tick != 0 && now.saturating_sub(snap.error_tick) < 150)
+    {
         0xFFE86488
     } else if high_contrast {
         0xFFFFFFFF
     } else {
         0xC8A072FF
     };
-    render_rounded_glass_rect(target, card.x, card.y, card.w, card.h, 20, 0xDF1B112E, border_color);
+    render_rounded_glass_rect(
+        target,
+        card.x,
+        card.y,
+        card.w,
+        card.h,
+        20,
+        0xDF1B112E,
+        border_color,
+    );
 
     // User Avatar & Identity
     let card_cx = card.x + (card.w as i32) / 2;
@@ -339,25 +505,59 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
 
     let user = crate::kernel::accounts::local();
     let uname = user.name();
-    let initial = uname.as_bytes().first().copied().unwrap_or(b'U').to_ascii_uppercase();
+    let initial = uname
+        .as_bytes()
+        .first()
+        .copied()
+        .unwrap_or(b'U')
+        .to_ascii_uppercase();
     let init_buf = [initial];
     let init_str = core::str::from_utf8(&init_buf).unwrap_or("U");
-    draw_text_centered(target, card_cx, avatar_cy - 8, init_str, 0xFFFFFFFF, FontWeight::Bold);
-    draw_text_centered(target, card_cx, card.y + 72, uname, COLOR_TEXT_PRIMARY, FontWeight::Bold);
+    draw_text_centered(
+        target,
+        card_cx,
+        avatar_cy - 8,
+        init_str,
+        0xFFFFFFFF,
+        FontWeight::Bold,
+    );
+    draw_text_centered(
+        target,
+        card_cx,
+        card.y + 72,
+        uname,
+        COLOR_TEXT_PRIMARY,
+        FontWeight::Bold,
+    );
     let subtitle = match snap.mode {
-        crate::kernel::desktop_lock::AuthMode::EnrollingNew => "First-Run Setup - Create Session PIN",
-        crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => "First-Run Setup - Confirm Session PIN",
-        crate::kernel::desktop_lock::AuthMode::StorageRecovery => "Storage Read-Only - Enrollment Blocked",
+        crate::kernel::desktop_lock::AuthMode::EnrollingNew => {
+            "First-Run Setup - Create Session PIN"
+        }
+        crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => {
+            "First-Run Setup - Confirm Session PIN"
+        }
+        crate::kernel::desktop_lock::AuthMode::StorageRecovery => {
+            "Storage Read-Only - Enrollment Blocked"
+        }
         crate::kernel::desktop_lock::AuthMode::Enrolled => "Local Session - PIN Required",
     };
-    draw_text_centered(target, card_cx, card.y + 96, subtitle, muted_fg, FontWeight::Regular);
+    draw_text_centered(
+        target,
+        card_cx,
+        card.y + 96,
+        subtitle,
+        muted_fg,
+        FontWeight::Regular,
+    );
 
     // PIN Pill Track (masked dots only, never plaintext)
     let pill_w = 248usize.min(card.w.saturating_sub(48));
     let pill_h = 38usize;
     let pill_x = card_cx - (pill_w as i32) / 2;
     let pill_y = card.y + 126;
-    render_rounded_glass_rect(target, pill_x, pill_y, pill_w, pill_h, 19, 0xA8110A20, 0x888B68CC);
+    render_rounded_glass_rect(
+        target, pill_x, pill_y, pill_w, pill_h, 19, 0xA8110A20, 0x888B68CC,
+    );
 
     let slots = snap.input_len.max(4).min(12);
     let spacing = 18i32;
@@ -375,7 +575,14 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
 
     // Status / Error / Lockout Feedback
     if snap.mode == crate::kernel::desktop_lock::AuthMode::StorageRecovery {
-        draw_text_centered(target, card_cx, card.y + 178, "Mount writable storage and reboot to enroll", 0xFFFF9DB2, FontWeight::Bold);
+        draw_text_centered(
+            target,
+            card_cx,
+            card.y + 178,
+            "Mount writable storage and reboot to enroll",
+            0xFFFF9DB2,
+            FontWeight::Bold,
+        );
     } else if snap.blocked_secs > 0 {
         let mut msg = [0u8; 40];
         let prefix = b"Too many attempts - wait ";
@@ -391,21 +598,48 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
         msg[p] = b's';
         p += 1;
         let s = core::str::from_utf8(&msg[..p]).unwrap_or("Locked out");
-        draw_text_centered(target, card_cx, card.y + 178, s, 0xFFFF9DB2, FontWeight::Bold);
+        draw_text_centered(
+            target,
+            card_cx,
+            card.y + 178,
+            s,
+            0xFFFF9DB2,
+            FontWeight::Bold,
+        );
     } else if snap.failures > 0 && snap.error_tick != 0 {
         let err_msg = match snap.mode {
-            crate::kernel::desktop_lock::AuthMode::EnrollingNew => "PINs did not match or invalid (4-12 digits)",
+            crate::kernel::desktop_lock::AuthMode::EnrollingNew => {
+                "PINs did not match or invalid (4-12 digits)"
+            }
             _ => "Incorrect PIN - try again",
         };
-        draw_text_centered(target, card_cx, card.y + 178, err_msg, 0xFFFF9DB2, FontWeight::Bold);
+        draw_text_centered(
+            target,
+            card_cx,
+            card.y + 178,
+            err_msg,
+            0xFFFF9DB2,
+            FontWeight::Bold,
+        );
     } else {
         let prompt_msg = match snap.mode {
-            crate::kernel::desktop_lock::AuthMode::EnrollingNew => "Choose 4-12 digits, then press Enter",
-            crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => "Re-enter PIN and press Enter (Esc to reset)",
+            crate::kernel::desktop_lock::AuthMode::EnrollingNew => {
+                "Choose 4-12 digits, then press Enter"
+            }
+            crate::kernel::desktop_lock::AuthMode::EnrollingConfirm => {
+                "Re-enter PIN and press Enter (Esc to reset)"
+            }
             crate::kernel::desktop_lock::AuthMode::StorageRecovery => "Writable storage required",
             crate::kernel::desktop_lock::AuthMode::Enrolled => "Type PIN and press Enter",
         };
-        draw_text_centered(target, card_cx, card.y + 178, prompt_msg, muted_fg, FontWeight::Regular);
+        draw_text_centered(
+            target,
+            card_cx,
+            card.y + 178,
+            prompt_msg,
+            muted_fg,
+            FontWeight::Regular,
+        );
     }
 
     // Interactive Unlock / Enrollment Pill Button
@@ -432,5 +666,12 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
         crate::kernel::desktop_lock::AuthMode::Enrolled => "Unlock",
     };
     render_rounded_glass_rect(target, btn.x, btn.y, btn.w, btn.h, 17, btn_fill, btn_border);
-    draw_text_centered(target, card_cx, btn.y + 8, btn_label, 0xFFFFFFFF, FontWeight::Bold);
+    draw_text_centered(
+        target,
+        card_cx,
+        btn.y + 8,
+        btn_label,
+        0xFFFFFFFF,
+        FontWeight::Bold,
+    );
 }

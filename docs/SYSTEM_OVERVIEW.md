@@ -72,12 +72,13 @@ additionally requires a Secure Boot handoff flag; development images
 | Filesystem | `fs/purplefs_v4.rs`, `fs/vfs.rs`, `fs/{ext2,fat,iso9660,ramfs,gpt}.rs` | PurpleFS v2/v3/v4 driver (see §4), unified VFS over `/System`, `/Users`, `/dev`, `/proc`, `/tmp`, block devices |
 | Drivers | `drivers/` | PCI enumeration, serial, PS/2 keyboard/mouse, xHCI + USB HID keyboard, AHCI/ATA/NVMe storage, e1000/RTL8139 NICs (e1000 now external, see §6), Intel GPU bring-up, battery/EC, audio (AC97 fallback) |
 | Module loader | `kernel/apdrv.rs`, `kernel/ksym.rs` | APDRV v3 loader (see §6), kernel symbol import table |
-| Network | `net/` | Ethernet II, ARP, IPv4, ICMP, UDP, TCP (streams API), TLS client primitives + SHA-512, HTTPS roots verification |
-| GUI | `compositor/` | software window server: windows, dock, panels, lock screen (first-run PIN enrollment), virtual text console menus; GUI client ABI in `compositor/client.rs` + `sdk/gui/` |
+| Network | `net/` | Ethernet II, ARP, IPv4 + IPv6/NDP, ICMP/ICMPv6, UDP (dual-stack), TCP (streams API), DHCP, DNS (A/AAAA), SNTP, TLS client primitives + SHA-512, HTTPS roots verification; signed Voidgate dispatch hooks |
+| GUI | `compositor/`, `ui/`, `third_party/rust-glass` | software window server: windows, dock, panels, lock screen (first-run PIN enrollment), virtual text console menus; rust-glass-rendered top bar, desktop card, lock foreground and shared glass primitive; GUI client ABI in `compositor/client.rs` + `sdk/gui/` |
+| Graphics 3D | `drivers/aegis3d.rs`, `drivers-modules/aegis3d/` | Aegis3D resource/command/fence service, software rasterizer, shader IR, Virtio-GPU, Intel/Adreno bring-up primitives; native GPU syscall `0x1008` |
 | Shell | `kernel/shell.rs` | AegisShell 2.5 (MS-DOS + POSIX hybrid). **Every user-facing command comes from `/System/CLI/cmd.dtbase`** (generated from `scripts/generate_cmd_dtbase.py`, Creator-signed) — see `AGENTS.md`: never hardcode command lists |
 | Security | `security/aegis_detect.rs`, `crypto/` | RSA-2048/SHA-256 verification, boot policy, APDRV signature checks, app bundle verification, repository-index verification for ZYRIX |
 | ZYRIX | `zyrix/` | package-manager core (see §8) |
-| Apps runtime | `kernel/app_runtime.rs`, `apexec.rs`, `apapplication.rs` | bundle parsing/verification, launcher catalog, APEXEC image loader (ABI v1 startup record, ABI v2 Linux initial stack), user-app install into `/Users/<acct>/A/` |
+| Apps runtime | `kernel/app_runtime.rs`, `apexec.rs`, `apapplication.rs` | bundle parsing/verification, launcher catalog, APEXEC image loader (native ABI v1 startup record; the ABI v2 Linux startup was retired with ALCE), user-app install into `/Users/<acct>/A/` |
 
 Locking rule of thumb discovered the hard way: scheduler/compositor
 locks are spinlocks with interrupts disabled on acquire. Code that
@@ -130,7 +131,7 @@ Applications ship as **`.apapplication` bundles**: a signed container
   priority ceiling); AegisDetect is the only decision point.
 - The packer (`scripts/package_gui_app.py`) enforces the loader
   contract: high-base (≥ 2^39) ET_EXEC images, ≤16 PT_LOADs, stack
-  ≤ 1 MiB, optional `--linux-abi` (PT_TLS + phdr preservation →
+  ≤ 1 MiB, native ABI v1 only (the former ABI v2 Linux startup is retired →
   kernel builds argc/argv/envp/auxv with `AT_PHDR`).
 
 Current system set: Terminal, Purple Files, Purple Settings,
@@ -180,6 +181,15 @@ what remains pending is the Creator-signed QEMU proof that the genuine
 modules bind and pass MAC/TX/RX — do not claim module network service
 until that run exists. Full spec: `docs/DRIVER_ABI.md`.
 
+**Driver ABI v3 foundation (2026-12-16):** metadata/match tables, device
+handles, IRQ/MSI-X, DMA mapping, signed firmware loading, a block-operations
+vtable and a driver SDK (`drivers-modules/sdk/`). The first Wave 1 drivers
+are `virtio-blk` (`drivers-modules/virtio-blk/`) and `virtio-net`
+(`drivers-modules/virtio-net/`), runtime-tested with
+`scripts/test_qemu_virtio_drivers.py`. The remaining device classes,
+boot-core refactor and real-hardware HIL in `docs/DRIVER_EXPANSION_PLAN.md`
+are still planned.
+
 Missing, corrupt, unsigned, or ABI-incompatible modules fail closed
 at load (logged + counted) and boot continues on compiled-in
 fallbacks. Runtime unload exists but is **not yet safe** (no IRQ/DMA
@@ -199,6 +209,18 @@ only with `--https-roots`), SAN/SNI/validity checks, no plaintext
 fallback. NIC selection order: bound APDRV network module → compiled-in
 RTL8139 → none (loopback tests remain internal). MTU 1500. Full
 reference: `docs/NETWORKING_AND_TLS.md`.
+
+The stack also has **IPv6/NDP** (`ipv6.rs`, `icmpv6.rs`, `ndp.rs`,
+`addr.rs`; SLAAC, link-local EUI-64, echo, NS/NA/RA, AAAA DNS),
+**SNTP** internet time (`sntp.rs`, disciplining the clock TLS validity
+uses), **dual-stack sockets** (AF_INET6 accepts v4-mapped destinations),
+and the signed **Voidgate** service firewall dispatch
+(`sys_services.rs`; engine modules in `services-modules/voidgate/`).
+The Ring-3 **`purple-net`** engine in
+`sdk/aegis-sdk/libraries/purple-net/` carries TLS 1.2/1.3, HTTP/1.1,
+HTTP/2 + HPACK, HTTP/3 + QUIC v1 + QPACK, WebSocket and a service core;
+`netd` is the example daemon over POSIX sockets. Status and the
+kernel/userspace boundary: `docs/USERSPACE_NETWORKING.md`.
 
 ## 8. ZYRIX package manager
 
@@ -270,9 +292,11 @@ First boot on a fresh volume requires desktop PIN enrollment
 | `build/drivers_apdrv/`, APDRV bundles | signed driver modules staged to `/System/Drivers/` |
 | `build/applications/` | packaged system-app bundles + trust policy (artifacts, not source) |
 | `build/cmd.dtbase` | generated+Creator-signed command database (never hand-edit) |
-| `drivers-modules/` | independently built driver crates (e1000, rtl8139) |
-| `sdk/` | OS-owned interfaces: `gui/` ABI, `purple_crt/`, `rust_std_aegis64/`, `aegis-sdk/` (DevOS + Purple Studio + aegis CLI) |
-| `scripts/` | build/sign/test tooling (`build_apdrv.py` fixtures, `build_driver_apdrv.py` genuine-module packager, `purpleos-aegis64` full pipeline) |
+| `drivers-modules/` | independently built driver crates (e1000, rtl8139, aegis3d, virtio-blk, virtio-net, `sdk/`) |
+| `services-modules/` | signed `.apsvc` service sources (Voidgate policy/conntrack/ratelimit/logging/persistence engine) |
+| `third_party/rust-glass/` | vendored rust-glass kernel UI toolkit + `purple-glass` Aegis64 adapter (integration in `src/ui/`) |
+| `sdk/` | OS-owned interfaces: `gui/` ABI, `purple_crt/`, `rust_std_aegis64/`, `aegis-sdk/` (DevOS + Purple Studio + aegis CLI + `purple-net` + `purple-application-api`) |
+| `scripts/` | build/sign/test tooling (`build_apdrv.py` fixtures, `build_driver_apdrv.py` genuine-module packager, `build_voidgate_services.py`, `test_qemu_virtio_drivers.py`, `stage_https_roots.py`, `purpleos-aegis64` full pipeline) |
 | `docs/` | specs & contracts (this file is the map; `STATUS.md` is the changelog) |
 | `assets/` | fonts/icons/wallpapers staged into the image |
 
@@ -287,12 +311,19 @@ First boot on a fresh volume requires desktop PIN enrollment
   are synthetic entry stubs; real functionality is compiled-in.
 - **Signal delivery:** `rt_sigreturn` is `-ENOSYS` (no signal frames
   yet); `fork`/`execve` are real but single-process-oriented.
-- **Networking:** static IPv4 config; HTTPS roots only when staged;
-  raw-net syscall path exists for GUI-capable apps.
-- **GPU 3D:** bring-up (forcewake/GGTT verified on Iris Xe hardware;
-  command execution pending). USB mass-storage/SD paths exist but
-  are inactive. Filesystem ACL isolation between user homes is
-  unimplemented.
+- **Networking:** IPv4/IPv6 and dual-stack sockets are implemented;
+  the Ring-3 `netd` daemon is proven for local request/response, but
+  real HTTPS from the daemon inside QEMU is not yet proven (the QEMU
+  e1000 module receives no packets). Kernel TLS remains in use by the
+  shell and ZYRIX until that migration is proven. HTTPS roots are only
+  available when staged and AegisDetect-authenticated.
+- **GPU 3D:** Aegis3D's verified backend is the software rasterizer;
+  Virtio-GPU 2D scanout is verified in a local QEMU build. Intel
+  forcewake/GGTT readback is verified on Iris Xe hardware, but command
+  execution and hardware Shader/render submission remain pending;
+  Adreno needs firmware/SMMU bring-up. No hardware 3D claim is made.
+  USB mass-storage/SD paths exist but are inactive. Filesystem ACL
+  isolation between user homes is unimplemented.
 - **Verification depth:** durability evidence is RAM-disk fault
   injection + QEMU semantics, not hardware power-loss testing.
 
@@ -318,9 +349,12 @@ with **no userspace ABI yet**; do not claim them as features.
 | Driver ABI / modules / binding | `docs/DRIVER_ABI.md`, `docs/APDRV_FORMAT_SPECIFICATION.md` |
 | APDRVB bundles / categories | `docs/APDRVB_FORMAT_SPECIFICATION.md`, `docs/DRIVER_CATEGORIES.md` |
 | Networking + TLS | `docs/NETWORKING_AND_TLS.md` |
+| Userspace networking (`purple-net`) | `docs/USERSPACE_NETWORKING.md` |
+| Aegis3D architecture / ABI / provenance | `docs/AEGIS3D_ARCHITECTURE.md`, `docs/AEGIS3D_ABI.md`, `docs/AEGIS3D_PROVENANCE.md` |
+| Driver expansion plan | `docs/DRIVER_EXPANSION_PLAN.md`, `docs/DRIVER_ABI.md` |
 | ZYRIX formats + dispatch | `docs/ZYRIX_FORMATS.md`, `docs/ZYRIX_IMPLEMENTATION_PLAN.md`, `docs/ZYRIX_PHASE0_DISCOVERY.md` |
 | User/user separation | `docs/USER_SEPARATION.md` |
-| Firewall (VOIDGATE) | `docs/VOIDGATE_FIREWALL_DESIGN.md` (design; engine in `src/net/firewall.rs`) |
+| Firewall (VOIDGATE) | `docs/VOIDGATE_FIREWALL_DESIGN.md` (design; signed `voidgate.core` service dispatched by `src/kernel/sys_services.rs`) |
 | Desktop design history | `docs/DESKTOP_FEATURE_FOUNDATIONS.md`, `docs/DESKTOP_VISUAL_ARCHITECTURE.md`, `docs/PURPLE_DESKTOP_*.md` |
 | App repo split | `docs/APP_REPOSITORY_SEPARATION.md` |
 | Status / changelog / tests | `STATUS.md`, `TESTING.md`, `docs/CHANGES-2026-12-15.md` (snapshot) |

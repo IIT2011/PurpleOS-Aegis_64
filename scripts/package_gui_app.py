@@ -32,7 +32,7 @@ def app_id(value):
     return value
 
 
-def executable(path, stack_size, abi=1):
+def executable(path, stack_size):
     elf = path.read_bytes()
     if len(elf) < 64 or elf[:7] != b"\x7fELF\x02\x01\x01":
         raise ValueError("Expected a little-endian ELF64 executable")
@@ -45,18 +45,13 @@ def executable(path, stack_size, abi=1):
     loads = []
     executable_entry = False
     ranges = []
-    phdr_vaddr = 0
     for index in range(count):
         kind, flags, off, address, _, size, mem, _ = struct.unpack_from("<IIQQQQQQ", elf, offset + stride * index)
         if kind in (2, 3):
             raise ValueError("Dynamic linking and interpreters are unavailable")
         if kind == 7:
-            # PT_TLS: its template bytes live inside a PT_LOAD, so no
-            # segment is emitted; the phdr table itself (preserved in
-            # the first load) tells the guest libc about TLS. ABI v2.
-            if abi != 2:
-                raise ValueError("ELF TLS is unavailable in ABI v1 images")
-            continue
+            # PT_TLS: the native startup record carries no TLS info.
+            raise ValueError("ELF TLS is unavailable in native Aegis64 images")
         if kind != 1 or mem == 0:
             continue
         if flags not in (4, 5, 6) or (size == 0 and flags != 6):
@@ -71,10 +66,6 @@ def executable(path, stack_size, abi=1):
         ape_flags = 1 | (2 if flags == 6 else 4 if flags == 5 else 0)
         ape_kind = 4 if size == 0 else {4: 2, 5: 1, 6: 3}[flags]
         loads.append((ape_kind, ape_flags, address, mem, elf[off:off + size]))
-        if off <= offset < off + size:
-            phdr_vaddr = address + (offset - off)
-    if abi == 2 and not phdr_vaddr:
-        raise ValueError("ELF program headers are not inside a load segment")
     if not executable_entry or not 1 <= len(loads) <= 16:
         raise ValueError("ELF must contain up to 16 load segments and a file-backed entry point")
     if sum(end - begin for begin, end in ranges) > 64 * 1024 * 1024:
@@ -87,13 +78,9 @@ def executable(path, stack_size, abi=1):
         descriptors.extend(struct.pack("<IIQQQQ", kind, flags, start + len(payload) if data else 0,
                                        len(data), address, mem))
         payload.extend(data)
-    # ABI v2 reserved slots: program-header table address (lo, hi) and
-    # program-header count, used by the kernel to build AT_PHDR/AT_PHNUM
-    # for Linux-class (musl) guests. ABI v1 keeps them zero.
-    reserved = (phdr_vaddr & 0xFFFFFFFF, phdr_vaddr >> 32, count, 0) if abi == 2 else (0, 0, 0, 0)
-    header = struct.pack("<4sBBHIQQQHHII4I", b"\x7fAPE", 1, abi, 0x8664, 64, entry,
+    header = struct.pack("<4sBBHIQQQHHII4I", b"\x7fAPE", 1, 1, 0x8664, 64, entry,
                          min(begin for begin, _ in ranges), start + len(payload), len(loads),
-                         0, stack_size, zlib.crc32(payload), *reserved)
+                         0, stack_size, zlib.crc32(payload), 0, 0, 0, 0)
     return header + descriptors + payload
 
 
@@ -122,8 +109,7 @@ def pack(args):
         raise ValueError("Bundle filename must match the application ID")
     if args.stack < 0 or args.stack > 1024 * 1024 or not 80 <= args.width <= 16384 or not 1 <= args.height <= 16384:
         raise ValueError("Invalid window or stack dimensions")
-
-    image = executable(args.elf, args.stack, abi=2 if args.linux_abi else 1)
+    image = executable(args.elf, args.stack)
     resources = args.resources.read_bytes() if args.resources else b""
     metadata = args.metadata.read_bytes() if args.metadata else b""
     if len(image) + len(resources) + len(metadata) + MANIFEST_SIZE > MAX_BUNDLE:
@@ -135,7 +121,7 @@ def pack(args):
     if not public.startswith(ED25519_SPKI) or len(public) != len(ED25519_SPKI) + 32:
         raise ValueError("An Ed25519 private key is required")
     public = public[len(ED25519_SPKI):]
-    caps = 2 | int(args.console) | (4 if args.shell else 0)
+    caps = 2 | int(args.console) | (4 if args.shell else 0) | (8 if args.network else 0)
     header = bytearray(MANIFEST_SIZE)
     struct.pack_into("<8sII", header, 0, b"APAPP200", 2, MANIFEST_SIZE)
     field(header, 16, 32, identifier, True)
@@ -174,7 +160,15 @@ def sign_policy(args):
     entries = set()
     for line in lines[1:]:
         identifier, key, caps, priority = line.split()
-        if not re.fullmatch(r"[a-f0-9]{64}", key) or caps not in ("2", "3", "6", "7") or priority not in ("1", "2"):
+        # GUI is required; CONSOLE/SHELL/NETWORK are optional (0x1|0x4|0x8).
+        caps_value = int(caps, 16) if re.fullmatch(r"[0-9a-f]+", caps) else -1
+        if (
+            not re.fullmatch(r"[a-f0-9]{64}", key)
+            or caps_value < 0
+            or caps_value & 0x2 == 0
+            or caps_value & ~0xF != 0
+            or priority not in ("1", "2")
+        ):
             raise ValueError("Invalid signer policy entry")
         entry = (app_id(identifier), key)
         if entry in entries:
@@ -202,9 +196,8 @@ def main():
     package.add_argument("--stack", type=int, default=0)
     package.add_argument("--priority", type=int, choices=(1, 2), default=2)
     package.add_argument("--console", action="store_true")
-    package.add_argument("--linux-abi", action="store_true",
-                         help="Emit an ABI v2 image for Linux-class (musl CRT) guests: PT_TLS allowed, AT_PHDR preserved")
     package.add_argument("--shell", action="store_true")
+    package.add_argument("--network", action="store_true")
     package.add_argument("--resources", type=Path)
     package.add_argument("--metadata", type=Path)
     trust = commands.add_parser("sign-policy")

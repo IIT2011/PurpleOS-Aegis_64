@@ -28,6 +28,7 @@ impl CompositorPipeline {
         if !target.is_valid() {
             return;
         }
+        let metric_start = crate::ui::metrics::SCENE.begin();
 
         // Pass 1: Background-only wallpaper fitted to the active display surface
         super::wallpaper::Wallpaper::render_to_surface(target);
@@ -57,6 +58,7 @@ impl CompositorPipeline {
         // Pass 4: Render Cursor Overlay on Top
         super::desktop::render_panel(target, panel, cursor, windows);
         cursor.draw(target);
+        crate::ui::metrics::SCENE.end(metric_start);
     }
 
     /// Sort and render visible windows in ascending Z-order

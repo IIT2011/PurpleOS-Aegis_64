@@ -1,4 +1,6 @@
-//! Transmission Control Protocol (TCP)
+//! Transmission Control Protocol (TCP), dual-stack (IPv4 and IPv6).
+
+use super::addr::IpAddr;
 
 pub const TCP_HEADER_MIN_LEN: usize = 20;
 pub const TCP_FLAG_FIN: u16 = 0x01;
@@ -20,11 +22,42 @@ pub struct TcpHeader {
     pub urgent_ptr: u16,
 }
 
+/// Upper-layer checksum over the IPv4 or IPv6 pseudo-header.
+pub(crate) fn transport_checksum(
+    src: IpAddr,
+    dst: IpAddr,
+    proto: u8,
+    data: &[u8],
+) -> Option<u16> {
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => super::ipv4::transport_checksum(s, d, proto, data),
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            Some(super::ipv6::pseudo_header_checksum(&s, &d, proto, data))
+        }
+        _ => None,
+    }
+}
+
+/// True when two addresses denote the same endpoint (a v4 address and
+/// its v4-mapped v6 form are equal).
+pub(crate) fn same_addr(a: IpAddr, b: IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.as_v4(), b.as_v4()) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 impl TcpHeader {
     pub fn parse_ipv4(data: &[u8], source: [u8; 4], destination: [u8; 4]) -> Option<(Self, &[u8])> {
+        Self::parse_ip(data, IpAddr::V4(source), IpAddr::V4(destination))
+    }
+
+    pub fn parse_ip(data: &[u8], source: IpAddr, destination: IpAddr) -> Option<(Self, &[u8])> {
         let parsed = Self::parse(data)?;
-        (super::ipv4::transport_checksum(source, destination, super::ipv4::IP_PROTO_TCP, data)?
-            == 0)
+        (transport_checksum(source, destination, super::ipv4::IP_PROTO_TCP, data)? == 0)
             .then_some(parsed)
     }
 
@@ -85,6 +118,16 @@ impl TcpHeader {
         destination: [u8; 4],
         out: &mut [u8],
     ) -> usize {
+        self.write_ip(payload, IpAddr::V4(source), IpAddr::V4(destination), out)
+    }
+
+    pub fn write_ip(
+        &self,
+        payload: &[u8],
+        source: IpAddr,
+        destination: IpAddr,
+        out: &mut [u8],
+    ) -> usize {
         if out.len() < TCP_HEADER_MIN_LEN + payload.len() {
             return 0;
         }
@@ -95,12 +138,9 @@ impl TcpHeader {
         out[hlen..hlen + payload.len()].copy_from_slice(payload);
         let seg_len = hlen + payload.len();
         out[16..18].copy_from_slice(&[0, 0]);
-        if let Some(csum) = super::ipv4::transport_checksum(
-            source,
-            destination,
-            super::ipv4::IP_PROTO_TCP,
-            &out[..seg_len],
-        ) {
+        if let Some(csum) =
+            transport_checksum(source, destination, super::ipv4::IP_PROTO_TCP, &out[..seg_len])
+        {
             out[16..18].copy_from_slice(&csum.to_be_bytes());
         }
         seg_len
@@ -118,7 +158,7 @@ pub enum TcpState {
 #[derive(Copy, Clone, Default, Debug)]
 pub struct TcpStats {
     pub active_port: u16,
-    pub remote_ip: [u8; 4],
+    pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub bytes_sent: u64,
     pub bytes_received: u64,
@@ -128,9 +168,9 @@ pub struct TcpStats {
 struct ActiveTcpSession {
     id: u64,
     local_port: u16,
-    remote_ip: [u8; 4],
+    remote_ip: IpAddr,
     remote_port: u16,
-    src_ip: [u8; 4],
+    src_ip: IpAddr,
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
     snd_nxt: u32,
@@ -161,9 +201,9 @@ pub struct TcpStream {
 
 fn alloc_session(
     local_port: u16,
-    remote_ip: [u8; 4],
+    remote_ip: IpAddr,
     remote_port: u16,
-    src_ip: [u8; 4],
+    src_ip: IpAddr,
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
     isn: u32,
@@ -213,7 +253,7 @@ pub fn get_stats() -> TcpStats {
                 TcpState::FinWait => 3,
             },
         ),
-        None => (0, [0; 4], 0, 0),
+        None => (0, IpAddr::V4([0; 4]), 0, 0),
     };
     TcpStats {
         active_port,
@@ -226,8 +266,8 @@ pub fn get_stats() -> TcpStats {
 }
 
 fn send_tcp_segment(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
     src_port: u16,
@@ -237,15 +277,30 @@ fn send_tcp_segment(
     flags: u16,
     payload: &[u8],
 ) -> Result<(), &'static str> {
-    let mut frame = [0u8; super::eth::ETH_HEADER_LEN + super::ipv4::IPV4_DEFAULT_MTU_FRAME];
-    let eth_len = super::eth::EthHeader {
-        dst_mac,
-        src_mac,
-        ether_type: super::eth::ETHERTYPE_IPV4,
+    // Voidgate LOCAL_OUT with precise ports/flags. IPv6 uses the same
+    // frozen 4-byte address fields (first 4 bytes) plus family = 6.
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.family = if matches!(src_ip, IpAddr::V6(_)) { 6 } else { 4 };
+        ctx.proto = 6;
+        ctx.src_ip = src_ip.octets4();
+        ctx.dst_ip = dst_ip.octets4();
+        ctx.src_port = src_port;
+        ctx.dst_port = dst_port;
+        ctx.tcp_flags = (flags & 0xff) as u8;
+        ctx.pkt_len = (payload.len() + 40) as u32;
+        let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+        ctx.owner_uid = uid;
+        ctx.owner_pid = pid;
+        ctx.owner_app_hash = h1;
+        ctx.owner_app_hash2 = h2;
+        ctx.has_owner = 1;
+        ctx.has_app = has_app as u8;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return Err("blocked by voidgate");
+        }
     }
-    .write_to(&mut frame);
-
-    let ip_hdr_len = super::ipv4::IPV4_HEADER_MIN_LEN;
+    let mut segment = [0u8; 1500];
     let tcp_len = TcpHeader {
         src_port,
         dst_port,
@@ -256,37 +311,58 @@ fn send_tcp_segment(
         checksum: 0,
         urgent_ptr: 0,
     }
-    .write_ipv4(payload, src_ip, dst_ip, &mut frame[eth_len + ip_hdr_len..]);
+    .write_ip(payload, src_ip, dst_ip, &mut segment);
     if tcp_len == 0 {
         return Err("TCP segment serialization failed");
     }
-
-    super::ipv4::Ipv4Header {
-        version_ihl: super::ipv4::IPV4_VERSION_IHL_MIN,
-        dscp_ecn: 0,
-        total_len: (ip_hdr_len + tcp_len) as u16,
-        id: (seq_num & 0xFFFF) as u16,
-        flags_frag: 0x4000,
-        ttl: 64,
-        protocol: super::ipv4::IP_PROTO_TCP,
-        checksum: 0,
-        src_ip,
-        dst_ip,
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => {
+            let mut frame = [0u8; super::eth::ETH_HEADER_LEN + super::ipv4::IPV4_DEFAULT_MTU_FRAME];
+            let eth_len = super::eth::EthHeader {
+                dst_mac,
+                src_mac,
+                ether_type: super::eth::ETHERTYPE_IPV4,
+            }
+            .write_to(&mut frame);
+            let ip_hdr_len = super::ipv4::IPV4_HEADER_MIN_LEN;
+            frame[eth_len + ip_hdr_len..eth_len + ip_hdr_len + tcp_len]
+                .copy_from_slice(&segment[..tcp_len]);
+            super::ipv4::Ipv4Header {
+                version_ihl: super::ipv4::IPV4_VERSION_IHL_MIN,
+                dscp_ecn: 0,
+                total_len: (ip_hdr_len + tcp_len) as u16,
+                id: (seq_num & 0xFFFF) as u16,
+                flags_frag: 0x4000,
+                ttl: 64,
+                protocol: super::ipv4::IP_PROTO_TCP,
+                checksum: 0,
+                src_ip,
+                dst_ip,
+            }
+            .write_to(&mut frame[eth_len..eth_len + ip_hdr_len]);
+            let total = (eth_len + ip_hdr_len + tcp_len).max(60);
+            super::send_raw(&frame[..total])
+        }
+        (IpAddr::V6(_), IpAddr::V6(dst)) => super::send_ipv6_ports(
+            &dst,
+            super::ipv6::NEXT_HEADER_TCP,
+            &segment[..tcp_len],
+            crate::kernel::sys_services::SVC_SYSTEM,
+            src_port,
+            dst_port,
+        ),
+        _ => Err("TCP address family mismatch"),
     }
-    .write_to(&mut frame[eth_len..eth_len + ip_hdr_len]);
-
-    let total = (eth_len + ip_hdr_len + tcp_len).max(60);
-    super::send_raw(&frame[..total])
 }
 
-pub(super) fn receive(src_ip: [u8; 4], dst_ip: [u8; 4], segment: &[u8]) {
-    let Some((hdr, payload)) = TcpHeader::parse_ipv4(segment, src_ip, dst_ip) else {
+pub(super) fn receive(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
+    let Some((hdr, payload)) = TcpHeader::parse_ip(segment, src_ip, dst_ip) else {
         return;
     };
     let mut guard = TCP_SESSIONS.lock();
     let idx = guard.iter().position(|s| {
         matches!(s, Some(sess)
-            if sess.remote_ip == src_ip
+            if same_addr(sess.remote_ip, src_ip)
                 && sess.remote_port == hdr.src_port
                 && sess.local_port == hdr.dst_port)
     });
@@ -339,6 +415,32 @@ pub(super) fn receive(src_ip: [u8; 4], dst_ip: [u8; 4], segment: &[u8]) {
     }
 }
 
+/// Resolve the local source address and link-layer next hop for a TCP
+/// destination. IPv4 uses the configured address and ARP; IPv6 uses the
+/// NDP-configured source and lets the IPv6 transmit path resolve the
+/// neighbor.
+fn tcp_endpoint(
+    target: IpAddr,
+) -> Result<(IpAddr, [u8; 6], [u8; 6]), &'static str> {
+    match target {
+        IpAddr::V4(t) => {
+            let config = *super::NET_CONFIG.lock();
+            if config.ip == [0; 4] {
+                return Err("Configure IPv4 before opening TCP connections");
+            }
+            let my_mac = super::get_my_mac().ok_or("No active Ethernet NIC online")?;
+            let next_hop = super::resolve_next_hop(&config, t)?;
+            let dst_mac = super::resolve_mac_blocking(next_hop, 1500)?;
+            Ok((IpAddr::V4(config.ip), my_mac, dst_mac))
+        }
+        IpAddr::V6(t) => {
+            let src = super::ipv6_source_for(&t).ok_or("IPv6 not configured")?;
+            let my_mac = super::get_my_mac().ok_or("No active Ethernet NIC online")?;
+            Ok((IpAddr::V6(src), my_mac, [0u8; 6]))
+        }
+    }
+}
+
 pub fn tcp_exchange(
     target_ip: [u8; 4],
     target_port: u16,
@@ -346,13 +448,39 @@ pub fn tcp_exchange(
     rx_out: &mut [u8],
     timeout_ms: u64,
 ) -> Result<usize, &'static str> {
-    let config = *super::NET_CONFIG.lock();
-    if config.ip == [0; 4] {
-        return Err("Configure IPv4 before opening TCP connections");
-    }
-    let my_mac = super::get_my_mac().ok_or("No active Ethernet NIC online")?;
-    let next_hop = super::resolve_next_hop(&config, target_ip)?;
-    let dst_mac = super::resolve_mac_blocking(next_hop, 1500)?;
+    tcp_exchange_addr(
+        IpAddr::V4(target_ip),
+        target_port,
+        tx_payload,
+        rx_out,
+        timeout_ms,
+    )
+}
+
+pub fn tcp_exchange6(
+    target_ip: [u8; 16],
+    target_port: u16,
+    tx_payload: &[u8],
+    rx_out: &mut [u8],
+    timeout_ms: u64,
+) -> Result<usize, &'static str> {
+    tcp_exchange_addr(
+        IpAddr::V6(target_ip),
+        target_port,
+        tx_payload,
+        rx_out,
+        timeout_ms,
+    )
+}
+
+pub fn tcp_exchange_addr(
+    target_ip: IpAddr,
+    target_port: u16,
+    tx_payload: &[u8],
+    rx_out: &mut [u8],
+    timeout_ms: u64,
+) -> Result<usize, &'static str> {
+    let (src_ip, my_mac, dst_mac) = tcp_endpoint(target_ip)?;
 
     let mut rand_bytes = [0u8; 6];
     crate::crypto::fill_random(&mut rand_bytes);
@@ -363,7 +491,7 @@ pub fn tcp_exchange(
         local_port,
         target_ip,
         target_port,
-        config.ip,
+        src_ip,
         my_mac,
         dst_mac,
         isn,
@@ -388,7 +516,7 @@ pub fn tcp_exchange(
 
     // 1. Send SYN
     send_tcp_segment(
-        config.ip,
+        src_ip,
         target_ip,
         dst_mac,
         my_mac,
@@ -426,7 +554,7 @@ pub fn tcp_exchange(
     // 3. Send ACK completing 3-way handshake
     let mut seq_now = isn.wrapping_add(1);
     send_tcp_segment(
-        config.ip,
+        src_ip,
         target_ip,
         dst_mac,
         my_mac,
@@ -443,7 +571,7 @@ pub fn tcp_exchange(
     while sent < tx_payload.len() {
         let send_len = (tx_payload.len() - sent).min(1400);
         send_tcp_segment(
-            config.ip,
+            src_ip,
             target_ip,
             dst_mac,
             my_mac,
@@ -482,7 +610,7 @@ pub fn tcp_exchange(
         if cur_rcv != last_ack {
             last_ack = cur_rcv;
             let _ = send_tcp_segment(
-                config.ip,
+                src_ip,
                 target_ip,
                 dst_mac,
                 my_mac,
@@ -508,7 +636,7 @@ pub fn tcp_exchange(
 
     // 6. Close gracefully with FIN+ACK
     let _ = send_tcp_segment(
-        config.ip,
+        src_ip,
         target_ip,
         dst_mac,
         my_mac,
@@ -542,13 +670,23 @@ pub fn stream_connect(
     target_port: u16,
     timeout_ms: u64,
 ) -> Result<TcpStream, &'static str> {
-    let config = *super::NET_CONFIG.lock();
-    if config.ip == [0; 4] {
-        return Err("Configure IPv4 before opening TCP connections");
-    }
-    let my_mac = super::get_my_mac().ok_or("No active Ethernet NIC online")?;
-    let next_hop = super::resolve_next_hop(&config, target_ip)?;
-    let dst_mac = super::resolve_mac_blocking(next_hop, 1500)?;
+    stream_connect_addr(IpAddr::V4(target_ip), target_port, timeout_ms)
+}
+
+pub fn stream_connect6(
+    target_ip: [u8; 16],
+    target_port: u16,
+    timeout_ms: u64,
+) -> Result<TcpStream, &'static str> {
+    stream_connect_addr(IpAddr::V6(target_ip), target_port, timeout_ms)
+}
+
+pub fn stream_connect_addr(
+    target_ip: IpAddr,
+    target_port: u16,
+    timeout_ms: u64,
+) -> Result<TcpStream, &'static str> {
+    let (src_ip, my_mac, dst_mac) = tcp_endpoint(target_ip)?;
     // Retry with a fresh ephemeral port on timeout/RST: a just-closed
     // session's port can still be in TIME_WAIT at the peer/NAT, which
     // silently drops the new SYN.
@@ -573,7 +711,7 @@ pub fn stream_connect(
             local_port,
             target_ip,
             target_port,
-            config.ip,
+            src_ip,
             my_mac,
             dst_mac,
             isn,
@@ -586,7 +724,7 @@ pub fn stream_connect(
             }
         };
         if let Err(e) = send_tcp_segment(
-            config.ip,
+            src_ip,
             target_ip,
             dst_mac,
             my_mac,
@@ -640,7 +778,7 @@ pub fn stream_connect(
             continue;
         }
         let _ = send_tcp_segment(
-            config.ip,
+            src_ip,
             target_ip,
             dst_mac,
             my_mac,
@@ -658,7 +796,7 @@ pub fn stream_connect(
 
 fn stream_tuple(
     h: TcpStream,
-) -> Result<([u8; 4], [u8; 6], [u8; 6], u16, [u8; 4], u16, u32, u32), &'static str> {
+) -> Result<(IpAddr, [u8; 6], [u8; 6], u16, IpAddr, u16, u32, u32), &'static str> {
     let guard = TCP_SESSIONS.lock();
     let s = guard
         .get(h.slot)

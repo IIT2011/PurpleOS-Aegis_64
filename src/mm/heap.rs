@@ -274,15 +274,22 @@ unsafe impl GlobalAlloc for LockedHeap {
 #[global_allocator]
 pub static GLOBAL_ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// Initializes 8 MiB Kernel Dynamic Heap (with 2 MiB fallback) from PMM
+/// Initializes the Kernel Dynamic Heap from PMM.
+///
+/// Tries 32 MiB first (the desktop UI, driver modules and filesystem caches
+/// all allocate here), then falls back to 16, 8 and 2 MiB on machines with
+/// less free memory. The heap never shrinks, so a large image is not wasted:
+/// it is only the upper bound of kernel heap allocations.
 pub fn init() {
-    let (frames, label) = if let Some(phys) = crate::mm::pmm::alloc_frames(2048) {
-        (Some((phys, 2048)), "8 MiB")
-    } else if let Some(phys) = crate::mm::pmm::alloc_frames(512) {
-        (Some((phys, 512)), "2 MiB")
-    } else {
-        (None, "0 MiB")
-    };
+    let mut frames = None;
+    let mut label = "0 MiB";
+    for (count, name) in [(8192, "32 MiB"), (4096, "16 MiB"), (2048, "8 MiB"), (512, "2 MiB")] {
+        if let Some(phys) = crate::mm::pmm::alloc_frames(count) {
+            frames = Some((phys, count));
+            label = name;
+            break;
+        }
+    }
     if let Some((heap_phys, count)) = frames {
         let heap_size = count * 4096;
         unsafe {

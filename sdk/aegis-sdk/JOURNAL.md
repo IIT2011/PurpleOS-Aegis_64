@@ -341,3 +341,26 @@ Windows exe rebuilt. Still uncommitted (owner rule).
   Layout/workflows unchanged. AppImage icon replaced with logo.
 - Still uncommitted (owner rule).
 
+
+## Checkpoint: QUIC/HTTP-3, TLS 1.2 AES-GCM, dual-stack IPv6 (2026-12-16)
+
+- `purple-net`: QUIC v1 client (`net/quic.rs`), TLS 1.3 for QUIC
+  (`net/quic_tls.rs`, transport-parameters extension, `h3` ALPN, no
+  record layer), HTTP/3 + QPACK (`http3/`, static table generated from
+  RFC 9204). AES-128/256 + CTR + GCM (`crypto/aes.rs`) and HMAC-SHA384
+  (`net/sha512.rs`) back the TLS 1.2 AES-GCM suites.
+- Verified: 84 tests green; TLS 1.2 with six AEAD suites against real
+  OpenSSL; QUIC/H3 against a local quinn/h3 server (200 KB echo) and
+  against cloudflare-quic.com over the internet.
+- SDK: `purple-application-api::net` socket bindings (IPv4/IPv6,
+  dual-stack) + `CAP_NETWORK` (0x08); kernel maps it to
+  `PURPLE_CAP_RAW_NET` and gates Ring 3 `socket(2)`.
+- Ring 3 network service `netd` (`examples/netd`) built, packaged with
+  a minted publisher key + Creator-signed trust policy, and launched in
+  QEMU: it binds 127.0.0.1:7777 and answers `netget` requests from the
+  shell (round trip verified with the local status endpoint). Real
+  in-guest HTTPS is blocked by the QEMU NIC receiving nothing (RX=0).
+- Kernel SMP scheduler race fixed (`src/kernel/task.rs`): a sleeping
+  task could be resumed on another CPU while still executing. No panics
+  in 11 runs after the fix; one intermittent stall remains open.
+- Still uncommitted (owner rule).

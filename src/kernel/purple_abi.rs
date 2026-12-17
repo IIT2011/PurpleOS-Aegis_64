@@ -42,7 +42,24 @@ use crate::sync::Spinlock;
  * 1. NATIVE SYSTEM CALL NUMBERS (PurpleOS Custom Native ABI: 0x1000 - 0x10AF)
  * ========================================================================= */
 pub const SYS_PURPLE_BASE: u64 = 0x1000;
-pub const SYS_PURPLE_MAX: u64 = 0x10B4;
+pub const SYS_PURPLE_MAX: u64 = 0x10CF; // extended for Voidgate Category 12 (0x10C0..0x10CF)
+
+// Category 12: Voidgate control (0x10C0..0x10CF) — thin delegation stubs
+// into the registered engine ops (design §24). No policy logic here.
+pub const SYS_PURPLE_VOIDGATE_GET_POLICY: u64 = 0x10C0;
+pub const SYS_PURPLE_VOIDGATE_SET_PROFILE: u64 = 0x10C1;
+pub const SYS_PURPLE_VOIDGATE_ADD_RULE: u64 = 0x10C2;
+pub const SYS_PURPLE_VOIDGATE_DEL_RULE: u64 = 0x10C3;
+pub const SYS_PURPLE_VOIDGATE_LIST_RULES: u64 = 0x10C4;
+pub const SYS_PURPLE_VOIDGATE_SET_DEFAULTS: u64 = 0x10C5;
+pub const SYS_PURPLE_VOIDGATE_FLUSH: u64 = 0x10C6;
+pub const SYS_PURPLE_VOIDGATE_GET_STATS: u64 = 0x10C7;
+pub const SYS_PURPLE_VOIDGATE_CONNTRACK: u64 = 0x10C8;
+pub const SYS_PURPLE_VOIDGATE_PERSIST_OP: u64 = 0x10C9;
+pub const SYS_PURPLE_VOIDGATE_TEST_PACKET: u64 = 0x10CA;
+pub const SYS_PURPLE_VOIDGATE_SET_OP: u64 = 0x10CB;
+pub const SYS_PURPLE_VOIDGATE_GET_LOG: u64 = 0x10CC;
+pub const SYS_PURPLE_VOIDGATE_PROMPT_OP: u64 = 0x10CD;
 
 // Category 1: Linear Framebuffer & 2D/3D GPU Acceleration (0x1000..0x101F)
 pub const SYS_PURPLE_FB_GET_INFO: u64 = 0x1000;
@@ -159,6 +176,9 @@ pub const PURPLE_CAP_DIRECT_GPU: u64 = 1 << 3;
 pub const PURPLE_CAP_DIRECT_AUDIO: u64 = 1 << 4;
 pub const PURPLE_CAP_MULTI_CORE: u64 = 1 << 5;
 pub const PURPLE_CAP_SYS_ADMIN: u64 = 1 << 6;
+/// Voidgate network-admin (design §25): gates every Category-12 op.
+/// Distinct from SYS_ADMIN by design — firewall admin is its own principal.
+pub const PURPLE_CAP_NET_ADMIN: u64 = 1 << 7;
 pub const PURPLE_CAP_ALL: u64 = !0;
 const MAX_STORAGE_BLOCKS_PER_SYSCALL: u64 = 32;
 const MAX_FRAMEBUFFER_RETRACE_POLLS: u32 = 100_000;
@@ -235,6 +255,9 @@ pub struct PurpleAudioCaps {
 pub const PURPLE_CHAN_MAX_MSG_LEN: usize = 256;
 pub const PURPLE_CHAN_QUEUE_CAP: usize = 16;
 pub const PURPLE_MAX_CHANNELS: usize = 16;
+/// K-07 per-owner quotas for the small global purple registries.
+pub const MAX_CHANNELS_PER_OWNER: usize = 8;
+pub const MAX_TIMERS_PER_OWNER: usize = 8;
 pub const PURPLE_MAX_SHM_REGIONS: usize = 16;
 pub const PURPLE_SHM_MAX_PAGES: usize = 256;
 pub const ETH_MIN_FRAME_LEN: usize = 14;
@@ -523,11 +546,32 @@ pub fn on_timer_tick() {
     if fired == 0 {
         return;
     }
-    let mut s = SCHED.lock();
-    for owner in owners[..fired].iter() {
-        for t in s.tasks.iter_mut() {
-            if t.id == *owner && t.state != TaskState::Unused {
-                t.sig_pending |= 1u64 << (crate::kernel::posix::SIGALRM - 1);
+    let mut dead_owners = [0u32; PURPLE_MAX_TIMERS];
+    let mut dead_count = 0usize;
+    {
+        let mut s = SCHED.lock();
+        for owner in owners[..fired].iter() {
+            let mut alive = false;
+            for t in s.tasks.iter_mut() {
+                if t.id == *owner
+                    && !matches!(t.state, TaskState::Unused | TaskState::Terminated)
+                {
+                    t.sig_pending |= 1u64 << (crate::kernel::posix::SIGALRM - 1);
+                    alive = true;
+                }
+            }
+            // K-07: never signal a zombie; reclaim its timer instead.
+            if !alive && !dead_owners.contains(owner) {
+                dead_owners[dead_count] = *owner;
+                dead_count += 1;
+            }
+        }
+    }
+    if dead_count > 0 {
+        let mut timers = PURPLE_TIMERS.lock();
+        for timer in timers.iter_mut() {
+            if timer.active && dead_owners[..dead_count].contains(&timer.owner_pid) {
+                *timer = PurpleTimer::EMPTY;
             }
         }
     }
@@ -549,6 +593,54 @@ static FB_ACQUIRED_BY: Spinlock<Option<u32>> = Spinlock::new(None);
 /* =========================================================================
  * 5. SAFE MEMORY TRANSFER UTILITIES (USER / KERNEL DUAL MODE)
  * ========================================================================= */
+
+/// Raw global input (key/mouse queues) is single-seat physical input:
+/// only the focused window's owner task or a SYS_ADMIN caller may
+/// read it; non-admin callers are denied while the desktop is locked
+/// (U-03: the
+/// previously-focused app must not harvest PIN digits typed at the
+/// lock screen; same-uid sibling tasks get nothing either).
+/// Kernel-internal input paths do not use dispatch.
+fn input_focus_ok() -> bool {
+    let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
+    if is_admin {
+        return true;
+    }
+    if crate::kernel::desktop_lock::is_locked() {
+        return false;
+    }
+    let Some(owner_tid) = crate::compositor::focused_owner_tid() else {
+        return false;
+    };
+    owner_tid == current_task_id()
+}
+
+/// U-03 atomic variant for consuming handlers: caller holds the
+/// returned COMPOSITOR guard across check + keyboard pop so focus
+/// (set only under that lock) and lock state cannot change between
+/// authorization and consumption. SYS_ADMIN is precomputed by the
+/// caller to keep lock order COMPOSITOR-only here.
+fn input_focus_ok_with_engine(
+    engine: &crate::compositor::CompositorEngine,
+    is_admin: bool,
+) -> bool {
+    if is_admin {
+        return true;
+    }
+    if crate::kernel::desktop_lock::is_locked() {
+        return false;
+    }
+    let Some(fid) = engine.focused_window_id else {
+        return false;
+    };
+    engine
+        .windows
+        .iter()
+        .flatten()
+        .find(|w| w.id == fid)
+        .and_then(|w| w.owner)
+        .is_some_and(|owner| owner == current_task_id())
+}
 
 fn is_caller_user() -> bool {
     let cpu_id = task::get_current_cpu();
@@ -586,6 +678,12 @@ fn current_task_has_cap_quiet(cap: u64) -> (bool, u32) {
 
 fn current_task_uid() -> u16 {
     current_task_uid_opt().unwrap_or(0)
+}
+
+/// K-03 administrative caller: SYS_ADMIN capability or uid 0 (root).
+/// Kernel tasks carry PURPLE_CAP_ALL, so kernel-internal callers pass.
+fn caller_is_admin() -> bool {
+    current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN).0 || current_task_uid_opt() == Some(0)
 }
 
 /// Fail-closed identity: `None` when no task is current on this CPU.
@@ -666,6 +764,12 @@ pub(crate) fn task_has_cap(cap: u64) -> bool {
     current_task_has_cap_quiet(cap).0
 }
 
+/// Syscall-gate check for capability-guarded kernel entry points: Ring 3
+/// callers must hold `cap`; kernel tasks carry `PURPLE_CAP_ALL` and pass.
+pub fn caller_may_use(cap: u64) -> bool {
+    !is_caller_user() || current_task_has_cap_quiet(cap).0
+}
+
 fn current_task_has_cap(cap: u64) -> bool {
     let (allowed, tid) = current_task_has_cap_quiet(cap);
     if !allowed {
@@ -686,6 +790,112 @@ pub fn release_fb_for_task(tid: u32) {
     }
 }
 
+/* =========================================================================
+ * K-07 shared-resource cleanup on task death
+ * ========================================================================= */
+
+/// Deferred releases queued while SCHED is held (reclaim_task_at);
+/// drained from exit/epilogue/wait4 paths that hold no SCHED lock,
+/// which keeps lock order SCHED -> CHANNELS impossible.
+static PENDING_RELEASES: Spinlock<([u32; MAX_TASKS], usize)> =
+    Spinlock::new(([0; MAX_TASKS], 0));
+
+pub fn queue_task_release(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut q = PENDING_RELEASES.lock();
+    let len = q.1;
+    if len < MAX_TASKS && !q.0[..len].contains(&tid) {
+        q.0[len] = tid;
+        q.1 = len + 1;
+    }
+}
+
+pub fn drain_pending_releases() {
+    loop {
+        let tid = {
+            let mut q = PENDING_RELEASES.lock();
+            if q.1 == 0 {
+                return;
+            }
+            q.1 -= 1;
+            q.0[q.1]
+        };
+        release_task_resources(tid);
+    }
+}
+
+/// Free every purple-registry resource owned by a dead task:
+/// channels, timers, SHM attachments/regions, futex wait slots.
+/// Idempotent. Callers must NOT hold SCHED (channel/timer locks).
+pub fn release_task_resources(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    {
+        let mut channels = CHANNELS.lock();
+        for ch in channels.iter_mut() {
+            if ch.active && ch.owner_pid == tid {
+                *ch = PurpleChannel::empty();
+            }
+        }
+    }
+    {
+        let mut timers = PURPLE_TIMERS.lock();
+        for timer in timers.iter_mut() {
+            if timer.active && timer.owner_pid == tid {
+                *timer = PurpleTimer::EMPTY;
+            }
+        }
+    }
+    crate::kernel::ipc::release_shm_for_task(tid);
+    crate::kernel::posix::release_futex_for_task(tid);
+}
+
+/// K-01/SMAP: classify a pointer by its active mapping, not the
+/// caller's privilege. A kernel caller passing a user VA must go
+/// through validated uaccess (STAC/CLAC); a kernel caller passing a
+/// supervisor buffer (identity-mapped heap/stack) takes the raw path
+/// only after a present, supervisor-only mapping check. Anything
+/// unmapped fails closed instead of dereferencing blindly.
+fn addr_mapped_as(addr: u64, len: usize, write: bool, want_user: bool) -> bool {
+    use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let end = match addr.checked_add(len as u64) {
+        Some(e) => e,
+        None => return false,
+    };
+    if want_user && (addr < uaccess::USER_SPACE_MIN || end > uaccess::USER_SPACE_MAX) {
+        return false;
+    }
+    let pml4 = uaccess::get_active_pml4();
+    if pml4.is_null() {
+        return false;
+    }
+    let mut page = addr & !0xFFF;
+    let last = (end.saturating_sub(1)) & !0xFFF;
+    loop {
+        match crate::mm::vmm::get_mapping(pml4, page) {
+            Some((_p, flags)) => {
+                if (flags & PAGE_PRESENT) == 0
+                    || ((flags & PAGE_USER) != 0) != want_user
+                    || (write && want_user && (flags & PAGE_WRITABLE) == 0)
+                {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        if page == last {
+            return true;
+        }
+        page += 4096;
+    }
+}
+
 pub fn safe_copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
     if kernel_src.is_empty() {
         return Ok(());
@@ -693,9 +903,9 @@ pub fn safe_copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
     if user_dst == 0 {
         return Err(-EFAULT);
     }
-    if is_caller_user() {
+    if is_caller_user() || addr_mapped_as(user_dst, kernel_src.len(), true, true) {
         uaccess::copy_to_user(kernel_src, user_dst)
-    } else {
+    } else if addr_mapped_as(user_dst, kernel_src.len(), true, false) {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 kernel_src.as_ptr(),
@@ -704,6 +914,8 @@ pub fn safe_copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
             );
         }
         Ok(())
+    } else {
+        Err(-EFAULT)
     }
 }
 
@@ -714,9 +926,9 @@ pub fn safe_copy_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<(), i
     if user_src == 0 {
         return Err(-EFAULT);
     }
-    if is_caller_user() {
+    if is_caller_user() || addr_mapped_as(user_src, kernel_dst.len(), false, true) {
         uaccess::copy_from_user(user_src, kernel_dst)
-    } else {
+    } else if addr_mapped_as(user_src, kernel_dst.len(), false, false) {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 user_src as *const u8,
@@ -725,6 +937,8 @@ pub fn safe_copy_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<(), i
             );
         }
         Ok(())
+    } else {
+        Err(-EFAULT)
     }
 }
 
@@ -765,7 +979,12 @@ pub fn dispatch_native_syscall(
                     height: h as u32,
                     pitch: pitch as u32,
                     bpp: bpp as u32,
-                    fb_phys,
+                    // K-02: geometry is public; the physical framebuffer
+                    // address (== kernel VA, identity mapped) is only
+                    // disclosed to admin callers (uid 0 / SYS_ADMIN,
+                    // incl. kernel tasks). User rendering goes through
+                    // FB_ACQUIRE/compositor.
+                    fb_phys: if caller_is_admin() { fb_phys } else { 0 },
                     flags: 0x01, // LFB active
                     _reserved: [0; 2],
                 };
@@ -1114,6 +1333,21 @@ pub fn dispatch_native_syscall(
                             Err(e) => e,
                         }
                     }
+                    // Opcodes 0x20..0x2c: Aegis3D Ring-3 service ABI.
+                    // Context ownership still comes from the authenticated
+                    // task identity, never from the request arguments.
+                    0x20..=0x2d => {
+                        return crate::drivers::aegis3d::dispatch_syscall(
+                            a1,
+                            a2,
+                            a3,
+                            a4,
+                            a5,
+                            a6,
+                            current_task_id(),
+                            current_task_uid(),
+                        );
+                    }
                     _ => -EINVAL,
                 }
             } else {
@@ -1356,6 +1590,15 @@ pub fn dispatch_native_syscall(
          * ===================================================================== */
         SYS_PURPLE_CHAN_CREATE => {
             let mut channels = CHANNELS.lock();
+            // K-07: per-owner channel quota (live exhaustion guard).
+            let caller = current_task_id();
+            let owned = channels
+                .iter()
+                .filter(|c| c.active && c.owner_pid == caller)
+                .count();
+            if owned >= MAX_CHANNELS_PER_OWNER {
+                return -ENOMEM;
+            }
             for (i, ch) in channels.iter_mut().enumerate() {
                 if !ch.active {
                     ch.active = true;
@@ -1557,7 +1800,7 @@ pub fn dispatch_native_syscall(
                 }
                 a2
             };
-            match crate::kernel::ipc::shm_map(slot, pml4, vaddr, a3 != 0) {
+            match crate::kernel::ipc::shm_map(slot, pml4, vaddr, a3 != 0, current_task_id()) {
                 Ok(_) => vaddr as i64,
                 Err("Invalid SHM region") => -EBADF,
                 Err("Unaligned SHM virtual address") => -EINVAL,
@@ -1582,7 +1825,7 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let pml4 = cr3 as *mut crate::mm::vmm::PageTable;
-            match crate::kernel::ipc::shm_unmap(slot, pml4, a2) {
+            match crate::kernel::ipc::shm_unmap(slot, pml4, a2, current_task_id()) {
                 Ok(()) => 0,
                 Err("Invalid SHM region") => -EBADF,
                 Err(_) => -ENOMEM,
@@ -1642,6 +1885,9 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let target_tid = a1 as u32;
+            let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
+            let caller_uid =
+                crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
             let s = SCHED.lock();
             let cpu_id = task::get_current_cpu();
             let cur_tid = s.current[cpu_id].map(|idx| s.tasks[idx].id).unwrap_or(0);
@@ -1649,6 +1895,13 @@ pub fn dispatch_native_syscall(
 
             for t in s.tasks.iter() {
                 if t.id == tid && t.state != TaskState::Unused {
+                    // Cross-user reads denied (same-uid or admin only),
+                    // mirroring CPU_SET_AFFINITY.
+                    if tid != cur_tid && t.uid != caller_uid && !is_admin {
+                        drop(s);
+                        let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+                        return -EPERM;
+                    }
                     return t.cpu_affinity as i64;
                 }
             }
@@ -1690,6 +1943,9 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let target_tid = a1 as u32;
+            let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
+            let caller_uid =
+                crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
             let s = SCHED.lock();
             let cpu_id = task::get_current_cpu();
             let cur_tid = s.current[cpu_id].map(|idx| s.tasks[idx].id).unwrap_or(0);
@@ -1697,6 +1953,13 @@ pub fn dispatch_native_syscall(
 
             for t in s.tasks.iter() {
                 if t.id == tid && t.state != TaskState::Unused {
+                    // Cross-user reads denied (same-uid or admin only),
+                    // mirroring TASK_SET_PRIORITY.
+                    if tid != cur_tid && t.uid != caller_uid && !is_admin {
+                        drop(s);
+                        let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+                        return -EPERM;
+                    }
                     return t.priority.as_u32() as i64;
                 }
             }
@@ -1789,6 +2052,14 @@ pub fn dispatch_native_syscall(
             let owner = current_task_id();
             let now = pit::get_ticks();
             let mut timers = PURPLE_TIMERS.lock();
+            // K-07: per-owner timer quota.
+            let owned = timers
+                .iter()
+                .filter(|t| t.active && t.owner_pid == owner)
+                .count();
+            if owned >= MAX_TIMERS_PER_OWNER {
+                return -ENOMEM;
+            }
             let Some(slot) = timers.iter().position(|t| !t.active) else {
                 return -ENOMEM;
             };
@@ -1908,6 +2179,45 @@ pub fn dispatch_native_syscall(
 
             if read_bytes == 0 {
                 return -EAGAIN;
+            }
+            // Voidgate interim (§20): raw-received frames are LOCAL_IN
+            // evaluated with caller owner before delivery; deny ⇒ -EAGAIN
+            // (nothing leaks). Non-IPv4 frames are not delivered in v1.
+            {
+                let allow = if read_bytes >= 14
+                    && u16::from_be_bytes([frame[12], frame[13]])
+                        == crate::net::eth::ETHERTYPE_IPV4
+                {
+                    match crate::net::ipv4::Ipv4Header::parse(&frame[14..read_bytes]) {
+                        Some((ip, payload)) => {
+                            let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                                crate::kernel::sys_services::HOOK_LOCAL_IN,
+                            );
+                            ctx.proto = ip.protocol;
+                            ctx.src_ip = ip.src_ip;
+                            ctx.dst_ip = ip.dst_ip;
+                            let (sp, dp) = crate::kernel::sys_services::ports_of(ip.protocol, payload);
+                            ctx.src_port = sp;
+                            ctx.dst_port = dp;
+                            ctx.pkt_len = ip.total_len as u32;
+                            let (uid, h1, h2, pid, has_app) =
+                                crate::kernel::sys_services::current_identity();
+                            ctx.owner_uid = uid;
+                            ctx.owner_pid = pid;
+                            ctx.owner_app_hash = h1;
+                            ctx.owner_app_hash2 = h2;
+                            ctx.has_owner = 1;
+                            ctx.has_app = has_app as u8;
+                            crate::kernel::sys_services::dispatch_local_in(&ctx)
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if !allow {
+                    return -EAGAIN;
+                }
             }
             if let Err(e) = safe_copy_to_user(&frame[..read_bytes], a1) {
                 return e;
@@ -2042,6 +2352,10 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_MEM_METRICS => {
+            // K-03: exact global frame/heap accounting is admin-only.
+            if !caller_is_admin() {
+                return -EPERM;
+            }
             let (heap_alloc, heap_tot) = heap::get_status();
             let metrics = PurpleMemMetrics {
                 total_frames: pmm::total_frames_count() as u64,
@@ -2066,10 +2380,16 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_SYS_TELEMETRY => {
+            // K-03: non-admin callers get their own uid's task count
+            // and no global context-switch total.
+            let admin = caller_is_admin();
+            let caller_uid = current_task_uid_opt();
             let s = SCHED.lock();
             let mut active = 0u32;
             for t in s.tasks.iter() {
-                if t.state != TaskState::Unused {
+                if t.state != TaskState::Unused
+                    && (admin || caller_uid == Some(t.uid))
+                {
                     active += 1;
                 }
             }
@@ -2077,7 +2397,7 @@ pub fn dispatch_native_syscall(
                 uptime_ticks: pit::get_ticks(),
                 online_cpus: smp::get_online_count(),
                 active_tasks: active,
-                total_context_switches: s.ticks,
+                total_context_switches: if admin { s.ticks } else { 0 },
                 kernel_version_major: KERNEL_VERSION_MAJOR,
                 kernel_version_minor: KERNEL_VERSION_MINOR,
                 kernel_version_patch: KERNEL_VERSION_PATCH,
@@ -2101,10 +2421,13 @@ pub fn dispatch_native_syscall(
             let (verified, total, unverified, missing) =
                 crate::security::aegis_detect::verify_storage();
             let wt = rtc::get_time();
+            // K-03: component counts are admin-only; the trusted
+            // verdict itself stays available to any caller.
+            let admin = caller_is_admin();
             let rep = PurpleIntegrityReport {
-                verified_components: verified as u32,
-                total_components: total as u32,
-                tampered_components: unverified as u32,
+                verified_components: if admin { verified as u32 } else { 0 },
+                total_components: if admin { total as u32 } else { 0 },
+                tampered_components: if admin { unverified as u32 } else { 0 },
                 is_trusted: if total > 0 && verified == total && unverified == 0 && missing == 0 {
                     1
                 } else {
@@ -2136,6 +2459,10 @@ pub fn dispatch_native_syscall(
             });
 
             if let Some(dev) = found_dev {
+                // K-03: BDF/IDs/class are lspci-class public info; raw
+                // BAR apertures (incl. the GPU framebuffer BAR) are
+                // physical MMIO addresses and admin-only.
+                let admin = caller_is_admin();
                 let info = PurplePciDeviceInfo {
                     bus: dev.bus,
                     slot: dev.slot,
@@ -2147,12 +2474,12 @@ pub fn dispatch_native_syscall(
                     subclass_id: dev.subclass_id,
                     prog_if: dev.prog_if,
                     _pad: 0,
-                    bar0: dev.bar0,
-                    bar1: dev.bar1,
-                    bar2: dev.bar2,
-                    bar3: dev.bar3,
-                    bar4: dev.bar4,
-                    bar5: dev.bar5,
+                    bar0: if admin { dev.bar0 } else { 0 },
+                    bar1: if admin { dev.bar1 } else { 0 },
+                    bar2: if admin { dev.bar2 } else { 0 },
+                    bar3: if admin { dev.bar3 } else { 0 },
+                    bar4: if admin { dev.bar4 } else { 0 },
+                    bar5: if admin { dev.bar5 } else { 0 },
                 };
                 let slice = unsafe {
                     core::slice::from_raw_parts(
@@ -2311,6 +2638,10 @@ pub fn dispatch_native_syscall(
          * Category 9: Real-Time Input Subsystem & Raw Event Streaming
          * ===================================================================== */
         SYS_PURPLE_INPUT_MOUSE_STATE => {
+            if !input_focus_ok() {
+                let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+                return -EPERM;
+            }
             let m = mouse::MOUSE.lock();
             let state = PurpleMouseState {
                 x: m.x,
@@ -2333,8 +2664,21 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_INPUT_KEY_EVENT => {
-            if keyboard::has_char() {
-                let c = keyboard::try_getchar().unwrap_or(0);
+            // U-03: authorize + pop atomically under the compositor lock.
+            let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
+            let engine = crate::compositor::COMPOSITOR.lock();
+            if !input_focus_ok_with_engine(&engine, is_admin) {
+                drop(engine);
+                let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+                return -EPERM;
+            }
+            let popped = if keyboard::has_char() {
+                keyboard::try_getchar()
+            } else {
+                None
+            };
+            drop(engine);
+            if let Some(c) = popped {
                 let ev = PurpleInputEvent {
                     event_type: 1, // KeyPress
                     keycode: c,
@@ -2360,8 +2704,17 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_INPUT_POLL_EVENTS => {
+            // U-03: authorize + drain atomically under the compositor lock.
+            let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
+            let engine = crate::compositor::COMPOSITOR.lock();
+            if !input_focus_ok_with_engine(&engine, is_admin) {
+                drop(engine);
+                let _ = current_task_has_cap(PURPLE_CAP_SYS_ADMIN);
+                return -EPERM;
+            }
             let max_ev = (a2 as usize).min(16);
             if max_ev == 0 {
+                drop(engine);
                 return 0;
             }
             let mut ev_count = 0usize;
@@ -2381,6 +2734,7 @@ pub fn dispatch_native_syscall(
                     ev_count += 1;
                 }
             }
+            drop(engine);
 
             if ev_count > 0 {
                 let byte_len = ev_count * core::mem::size_of::<PurpleInputEvent>();
@@ -2417,9 +2771,17 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let tid = a1 as u32;
+            // K-03: cross-user task introspection denied (same rule as
+            // CPU_GET_AFFINITY); cap_mask only for self/admin.
+            let caller_uid = current_task_uid_opt();
+            let admin = caller_is_admin();
+            let self_tid = current_task_id();
             let s = SCHED.lock();
             for t in s.tasks.iter() {
                 if t.id == tid && t.state != TaskState::Unused {
+                    if !admin && caller_uid != Some(t.uid) {
+                        return -EPERM;
+                    }
                     let info = PurpleTaskInfo {
                         id: t.id,
                         state: t.state as u32,
@@ -2430,7 +2792,11 @@ pub fn dispatch_native_syscall(
                         cpu_affinity: t.cpu_affinity,
                         is_user: if t.is_user { 1 } else { 0 },
                         name: t.name,
-                        cap_mask: t.cap_mask,
+                        cap_mask: if admin || t.id == self_tid {
+                            t.cap_mask
+                        } else {
+                            0
+                        },
                     };
                     drop(s);
                     let slice = unsafe {
@@ -2452,9 +2818,15 @@ pub fn dispatch_native_syscall(
             let max_count = (a2 as usize).min(MAX_TASKS);
             let mut list = [0u32; MAX_TASKS];
             let mut count = 0usize;
+            // K-03: non-admin callers list only their own user's tasks.
+            let admin = caller_is_admin();
+            let caller_uid = current_task_uid_opt();
             let s = SCHED.lock();
             for t in s.tasks.iter() {
-                if t.state != TaskState::Unused && count < max_count {
+                if t.state != TaskState::Unused
+                    && (admin || caller_uid == Some(t.uid))
+                    && count < max_count
+                {
                     list[count] = t.id;
                     count += 1;
                 }
@@ -2581,6 +2953,10 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_HEALTH_CHECK => {
+            // K-03: exact heap/PMM/audit telemetry is admin-only.
+            if !caller_is_admin() {
+                return -EPERM;
+            }
             if a1 == 0 {
                 return -EINVAL;
             }
@@ -2629,6 +3005,57 @@ pub fn dispatch_native_syscall(
                 Ok(()) => 0,
                 Err(e) => e,
             }
+        }
+
+        // Category 12: Voidgate control — thin delegation stubs (§24).
+        // Cap check first (fail-closed, audited), engine-absent = -ENOSYS.
+        // Struct args carry [version u32=1][struct_len u32] at offset 0;
+        // the stub copies a bounded kernel buffer in/out and delegates.
+        s if (0x10C0..=0x10CF).contains(&s) => {
+            if !current_task_has_cap(PURPLE_CAP_NET_ADMIN) {
+                return -EPERM;
+            }
+            if !crate::kernel::sys_services::engine_ready() {
+                crate::crypto::audit::record(
+                    crate::crypto::audit::AuditKind::CapDenied,
+                    current_task_id(),
+                    s,
+                    "voidgate:engine-absent",
+                );
+                return -38; // ENOSYS
+            }
+            const MAX_ARG: usize = 4096;
+            let mut len = a2 as usize;
+            if len == 0 || len > MAX_ARG {
+                // Peek struct_len from the user buffer header.
+                let mut hdr = [0u8; 8];
+                if safe_copy_from_user(a1, &mut hdr).is_err() {
+                    return -EINVAL;
+                }
+                let version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let struct_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                if version != 1 || !(8..=MAX_ARG).contains(&struct_len) {
+                    return -EINVAL;
+                }
+                len = struct_len;
+            }
+            let mut buf = alloc::vec![0u8; len];
+            if let Err(e) = safe_copy_from_user(a1, &mut buf) {
+                return e;
+            }
+            // Engine contract: header word1 := actual buffer length
+            // (payload capacity = len-8), regardless of caller struct_len.
+            buf[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+            let rc = crate::kernel::sys_services::control((s - 0x10C0) as u32, buf.as_mut_ptr());
+            if rc >= 0 {
+                // Copy back the (possibly updated) struct. Consume-on-copy
+                // (D.7) is engine-internal for drain-style ops; a copy-out
+                // fault after a successful op returns the copy error.
+                if let Err(e) = safe_copy_to_user(&buf, a1) {
+                    return e;
+                }
+            }
+            rc
         }
 
         _ => -ENOSYS,

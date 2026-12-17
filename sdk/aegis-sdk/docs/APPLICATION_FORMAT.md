@@ -13,8 +13,9 @@ the developer-facing view.
 0x00C  manifest size = 336       0x0C8  width/height u32
 0x010  app id (32 B)             0x0D0  executable off/size
 0x030  display name (32 B)       0x0D8  resources off/size
-0x050  version label (16 B)      0x0E0  reserved (zero in v2)
-0x060  author label (32 B)       0x0E8  metadata off/size
+0x050  version label (16 B)      0x0E0  exec type u32 (0 native / 1 linux)
+0x060  author label (32 B)       0x0E4  compat word u32 (see below)
+                                 0x0E8  metadata off/size
 0x080  description (64 B)        0x0F0  key id (32 B) = SHA256(pubkey)
                                   0x110  Ed25519 signature (64 B)
 336    executable ‖ resources‖ ‖ metadata‖   (contiguous, no trailing bytes)
@@ -23,6 +24,16 @@ the developer-facing view.
 Text fields: UTF-8 + NUL + zero padding, no control chars. App id: ≤21
 bytes in practice (PurpleFS path limit), lowercase dotted segments.
 Filename must be `<id>.apapplication`.
+
+`0x0E0`/`0x0E4` are reserved and must be zero; nonzero values are rejected
+by the parser (the former Linux execution declaration is retired).
+
+Packaging:
+
+```sh
+python3 scripts/package_gui_app.py pack app.elf out/<id>.apapplication \
+  --id <id> --name Name --version 1.0.0 --key key.pem --width 800 --height 600
+```
 
 ## Signing (exactly what the kernel verifies)
 

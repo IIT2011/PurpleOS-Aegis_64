@@ -1,0 +1,212 @@
+//! Per-application graphics contexts and their lightweight resource tables.
+
+use crate::abi::{BufferId, ContextId, Handle, PixelFormat, StatusCode, SurfaceId};
+
+pub const MAX_CONTEXTS: usize = 16;
+pub const MAX_SURFACES: usize = 64;
+pub const MAX_PIPELINES: usize = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ContextState {
+    Active = 0,
+    Lost = 1,
+    Closing = 2,
+    Closed = 3,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Context {
+    pub id: ContextId,
+    pub pid: u32,
+    pub uid: u32,
+    pub features: u64,
+    pub quota_bytes: u64,
+    pub buffers: u32,
+    pub command_buffers: u32,
+    pub submissions: u64,
+    pub completed: u64,
+    pub state: ContextState,
+    pub created_tick: u64,
+}
+
+impl Context {
+    pub const fn new(
+        id: ContextId,
+        pid: u32,
+        uid: u32,
+        features: u64,
+        quota_bytes: u64,
+        tick: u64,
+    ) -> Self {
+        Self {
+            id,
+            pid,
+            uid,
+            features,
+            quota_bytes,
+            buffers: 0,
+            command_buffers: 0,
+            submissions: 0,
+            completed: 0,
+            state: ContextState::Active,
+            created_tick: tick,
+        }
+    }
+
+    pub const fn can_use(&self, feature: u64) -> bool {
+        matches!(self.state, ContextState::Active) && self.features & feature == feature
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Surface {
+    pub id: SurfaceId,
+    pub owner: ContextId,
+    pub buffer: BufferId,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+    pub presented: u64,
+    pub state: SurfaceState,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SurfaceState {
+    #[default]
+    Invalid = 0,
+    Ready = 1,
+    PresentPending = 2,
+    Lost = 3,
+}
+
+impl Surface {
+    pub fn validate(&self) -> Result<(), StatusCode> {
+        if !self.id.is_valid()
+            || !self.owner.is_valid()
+            || !self.buffer.is_valid()
+            || self.width == 0
+            || self.height == 0
+            || self.format == PixelFormat::Invalid
+        {
+            return Err(StatusCode::InvalidArgument);
+        }
+        let min_stride = self
+            .width
+            .checked_mul(self.format.bytes_per_pixel())
+            .ok_or(StatusCode::OutOfRange)?;
+        if self.stride < min_stride {
+            return Err(StatusCode::OutOfRange);
+        }
+        self.height
+            .checked_mul(self.stride)
+            .ok_or(StatusCode::OutOfRange)?;
+        Ok(())
+    }
+
+    pub const fn bytes(&self) -> Option<u64> {
+        match (self.height as u64).checked_mul(self.stride as u64) {
+            Some(v) => Some(v),
+            None => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Pipeline {
+    pub id: Handle,
+    pub owner: ContextId,
+    pub stages: u32,
+    pub features: u64,
+    pub shader_checksum: u64,
+    pub state: PipelineState,
+}
+
+pub mod stage {
+    pub const VERTEX: u32 = 1 << 0;
+    pub const FRAGMENT: u32 = 1 << 1;
+    pub const COMPUTE: u32 = 1 << 2;
+    pub const DRAW: u32 = VERTEX | FRAGMENT;
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PipelineState {
+    #[default]
+    Invalid = 0,
+    Ready = 1,
+    Failed = 2,
+}
+
+impl Pipeline {
+    pub fn validate(&self) -> Result<(), StatusCode> {
+        if !self.id.is_valid() || !self.owner.is_valid() {
+            return Err(StatusCode::InvalidArgument);
+        }
+        if self.state != PipelineState::Ready {
+            return Err(StatusCode::InvalidState);
+        }
+        if self.stages & !(stage::DRAW | stage::COMPUTE) != 0 || self.stages == 0 {
+            return Err(StatusCode::InvalidArgument);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_stride_must_cover_the_row() {
+        let s = Surface {
+            id: Handle(1),
+            owner: Handle(2),
+            buffer: Handle(3),
+            width: 100,
+            height: 100,
+            stride: 399,
+            format: PixelFormat::Rgba8Unorm,
+            presented: 0,
+            state: SurfaceState::Ready,
+        };
+        assert_eq!(s.validate(), Err(StatusCode::OutOfRange));
+        let s = Surface { stride: 400, ..s };
+        assert_eq!(s.validate(), Ok(()));
+        assert_eq!(s.bytes(), Some(40_000));
+    }
+
+    #[test]
+    fn zero_sized_surface_is_invalid() {
+        let s = Surface::default();
+        assert_eq!(s.validate(), Err(StatusCode::InvalidArgument));
+    }
+
+    #[test]
+    fn pipeline_requires_a_ready_stage() {
+        let mut p = Pipeline {
+            id: Handle(1),
+            owner: Handle(2),
+            stages: stage::DRAW,
+            ..Pipeline::default()
+        };
+        assert_eq!(p.validate(), Err(StatusCode::InvalidState));
+        p.state = PipelineState::Ready;
+        assert_eq!(p.validate(), Ok(()));
+        p.stages = 0;
+        assert_eq!(p.validate(), Err(StatusCode::InvalidArgument));
+    }
+
+    #[test]
+    fn closed_context_cannot_use_features() {
+        let mut c = Context::new(Handle(1), 7, 1000, 3, 1024, 0);
+        assert!(c.can_use(1));
+        c.state = ContextState::Closed;
+        assert!(!c.can_use(1));
+    }
+}

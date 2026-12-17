@@ -1,0 +1,4 @@
+voidgate-engine 0.1.0
+service-abi 1.0
+persistence VOIDGATE1
+build: build_voidgate_services.py --all

@@ -1,0 +1,14 @@
+[package]
+name = "vg-persist"
+version = "0.1.0"
+edition = "2021"
+description = "VOIDGATE1 policy encode/decode, CRC + hash-chain, A/B slots"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }
+vg-policy = { path = "../vg-policy" }

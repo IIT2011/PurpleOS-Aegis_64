@@ -10,6 +10,7 @@
 //! - Seeded desktop configuration at `/System/Configuration/desktop.cfg`
 //! - Pure Rust `#![no_std]` implementation with zero external crates
 
+pub mod aegis3d;
 pub mod blend;
 pub mod client;
 pub mod cursor;
@@ -94,6 +95,7 @@ pub struct CompositorEngine {
     dock_lift: [u8; desktop::DOCK_CAPACITY],
     dock_bounce: [u8; desktop::DOCK_CAPACITY],
     panel_anim_step: u8,
+    panel_closing: bool,
     last_titlebar_click: (usize, u64),
     pub(crate) alt_tab_until: u64,
 }
@@ -146,6 +148,7 @@ impl CompositorEngine {
             dock_lift: [0; desktop::DOCK_CAPACITY],
             dock_bounce: [0; desktop::DOCK_CAPACITY],
             panel_anim_step: 8,
+            panel_closing: false,
             last_titlebar_click: (0, 0),
             alt_tab_until: 0,
         }
@@ -714,7 +717,9 @@ impl CompositorEngine {
         if crate::kernel::desktop_lock::is_locked() {
             let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
             self.last_mouse_buttons = buttons;
-            if left_clicked && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
+            if left_clicked
+                && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y)
+            {
                 self.pending_lock_enter = true;
                 self.mark_scene_dirty();
             } else if lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
@@ -802,7 +807,8 @@ impl CompositorEngine {
                     .find(|w| w.id == g.id)
                     .map_or(window::TITLEBAR_HEIGHT, Window::titlebar_height);
                 let maxw = (self.width as i32).max(minw);
-                let maxh = (self.height as i32 - desktop::BAR_HEIGHT as i32 - titlebar as i32).max(minh);
+                let maxh =
+                    (self.height as i32 - desktop::BAR_HEIGHT as i32 - titlebar as i32).max(minh);
                 if nw < minw {
                     if nx != g.wx {
                         nx = g.wx + g.ww as i32 - minw
@@ -880,9 +886,10 @@ impl CompositorEngine {
                 return;
             }
             let panel_rect = desktop::panel_region(self.width, self.height, self.painted_panel);
-            let action = if panel_rect.w != 0 && panel_rect.contains(x, y) {
+            let panel_live = self.panel != Panel::Closed;
+            let action = if panel_live && panel_rect.w != 0 && panel_rect.contains(x, y) {
                 desktop::panel_action(self.painted_panel, panel_rect, x, y, &self.windows)
-            } else if self.painted_panel.is_power() {
+            } else if panel_live && self.painted_panel.is_power() {
                 DesktopAction::ShowPanel(Panel::QuickSettings)
             } else {
                 desktop::hit_test(
@@ -937,8 +944,9 @@ impl CompositorEngine {
                                 self.focus_window(win_id);
                                 return;
                             }
-                            if let Some(pos) =
-                                self.dock.items[..self.dock.len].iter().position(|&d| d == item)
+                            if let Some(pos) = self.dock.items[..self.dock.len]
+                                .iter()
+                                .position(|&d| d == item)
                             {
                                 self.dock_bounce[pos] = 14;
                             }
@@ -963,7 +971,10 @@ impl CompositorEngine {
                         .app_id()
                         .and_then(crate::kernel::app_runtime::launcher_for_id)
                     {
-                        if let Some(pos) = self.dock.items[..self.dock.len].iter().position(|&d| d == item) {
+                        if let Some(pos) = self.dock.items[..self.dock.len]
+                            .iter()
+                            .position(|&d| d == item)
+                        {
                             self.dock_bounce[pos] = 14;
                         }
                         self.pending_launch = Some(id);
@@ -1252,19 +1263,49 @@ impl CompositorEngine {
             let b = self.dock_bounce[i];
             if b > 0 {
                 self.dock_bounce[i] = b - 1;
-                let wave = match b % 8 { 0 => 0, 1 | 7 => 4, 2 | 6 => 8, _ => 11 };
-                effective_lift[i] = effective_lift[i].saturating_add(wave).min(desktop::DOCK_LIFT + 6);
+                let wave = match b % 8 {
+                    0 => 0,
+                    1 | 7 => 4,
+                    2 | 6 => 8,
+                    _ => 11,
+                };
+                effective_lift[i] = effective_lift[i]
+                    .saturating_add(wave)
+                    .min(desktop::DOCK_LIFT + 6);
                 dock_bouncing = true;
             }
         }
+        // Panel spring: opening slides up with a slight overshoot; closing
+        // slides back down before the panel is retired. Reopening mid-close
+        // reverses the same spring instead of restarting it.
         let panel_changed = self.panel != self.painted_panel;
-        if panel_changed && self.panel != desktop::Panel::Closed {
-            self.panel_anim_step = 0;
-        } else if self.panel_anim_step < 6 {
-            self.panel_anim_step += 1;
-            window_animating = true;
+        if panel_changed || self.panel_closing {
+            if self.panel == desktop::Panel::Closed {
+                if !self.panel_closing {
+                    self.panel_closing = true;
+                    self.panel_anim_step = 0;
+                }
+                if self.panel_anim_step < desktop::PANEL_CLOSE_STEPS {
+                    self.panel_anim_step += 1;
+                    window_animating = true;
+                } else {
+                    self.panel_closing = false;
+                    self.painted_panel = desktop::Panel::Closed;
+                    self.panel_anim_step = desktop::PANEL_OPEN_STEPS;
+                }
+            } else {
+                if panel_changed && !self.panel_closing {
+                    self.panel_anim_step = 0;
+                }
+                self.panel_closing = false;
+                self.painted_panel = self.panel;
+                if self.panel_anim_step < desktop::PANEL_OPEN_STEPS {
+                    self.panel_anim_step += 1;
+                    window_animating = true;
+                }
+            }
         }
-        desktop::set_panel_anim_step(self.panel_anim_step);
+        desktop::set_panel_anim(self.panel_anim_step, self.panel_closing);
         let force_scene = !desktop_only
             || self.scene_dirty
             || window_animating
@@ -1422,11 +1463,7 @@ impl CompositorEngine {
                 .flatten()
                 .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
                 .map(|w| w.title_str());
-            desktop::render_top_bar(
-                &mut self.back_buffer,
-                tick,
-                active_title,
-            );
+            desktop::render_top_bar(&mut self.back_buffer, tick, active_title);
             self.cursor.draw(&mut self.back_buffer);
             self.present_frame(&[bar, previous_pointer, self.cursor.bounds()]);
         } else if desktop_only
@@ -1458,7 +1495,7 @@ impl CompositorEngine {
             );
             desktop::render_panel(
                 &mut self.back_buffer,
-                self.panel,
+                self.painted_panel,
                 &self.cursor,
                 &self.windows,
             );
@@ -1479,10 +1516,10 @@ impl CompositorEngine {
                 tick,
                 &self.dock,
                 &effective_lift,
-                self.panel,
+                self.painted_panel,
             );
             if crate::kernel::desktop_lock::is_locked() {
-                lock_screen::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
+                crate::ui::lock::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
                 self.cursor.draw(&mut self.back_buffer);
             } else {
                 let now_pit = crate::drivers::pit::get_ticks();
@@ -1507,7 +1544,9 @@ impl CompositorEngine {
         }
         self.present_damage = None;
         self.scene_dirty = false;
-        self.painted_panel = self.panel;
+        if !self.panel_closing {
+            self.painted_panel = self.panel;
+        }
     }
 
     fn animation_tick_with_hz(&self, hz: u64) -> u64 {
@@ -1526,7 +1565,10 @@ impl CompositorEngine {
             return;
         }
 
-        if regions.iter().any(|r| r.w >= self.width / 2 || r.h >= self.height / 2) {
+        if regions
+            .iter()
+            .any(|r| r.w >= self.width / 2 || r.h >= self.height / 2)
+        {
             crate::drivers::video::wait_for_vblank_bounded();
         }
 
@@ -1559,6 +1601,26 @@ impl CompositorEngine {
         let v = VIDEO.lock();
         if v.available && !v.fb_ptr.is_null() {
             copy(v.fb_ptr, v.width, v.height, v.pitch);
+        }
+        drop(v);
+
+        // Mirror the completed frame through the Virtio-GPU 2D backend when
+        // one has verified scanout. This is a real presentation path, not a
+        // capability claim: `present` re-checks dimensions and device state.
+        if crate::drivers::virtio_gpu::is_ready() {
+            let stride = self.back_buffer.stride;
+            let height = self.back_buffer.height;
+            if let Some(length) = stride.checked_mul(height) {
+                // SAFETY: the surface is valid and its allocation covers
+                // stride*height u32 pixels.
+                let pixels =
+                    unsafe { core::slice::from_raw_parts(self.back_buffer.pixels, length) };
+                let _ = crate::drivers::virtio_gpu::present(
+                    pixels,
+                    self.back_buffer.width as u32,
+                    self.back_buffer.height as u32,
+                );
+            }
         }
     }
 
@@ -1652,6 +1714,11 @@ impl CompositorEngine {
             &mut pos,
             "\nDoubleBuffer: RAM back buffer and linear framebuffer\n",
         );
+        append_str(&mut temp, &mut pos, "Graphics:     ");
+        append_str(&mut temp, &mut pos, aegis3d::backend_label());
+        append_str(&mut temp, &mut pos, " (");
+        append_str(&mut temp, &mut pos, aegis3d::acceleration_label());
+        append_str(&mut temp, &mut pos, ")\n");
         append_str(&mut temp, &mut pos, "Cursor:       Software overlay\n");
         append_str(
             &mut temp,
@@ -1671,6 +1738,20 @@ impl CompositorEngine {
 }
 
 pub static COMPOSITOR: Spinlock<CompositorEngine> = Spinlock::new(CompositorEngine::new());
+
+/// Owner task id of the currently focused window, if any. Used to gate
+/// the raw global input syscalls to the focused window's owner (or a
+/// same-uid task / SYS_ADMIN), so apps cannot snoop or steal keystrokes
+/// addressed to another user's window.
+pub fn focused_owner_tid() -> Option<u32> {
+    let comp = COMPOSITOR.lock();
+    let fid = comp.focused_window_id?;
+    comp.windows
+        .iter()
+        .flatten()
+        .find(|w| w.id == fid)
+        .and_then(|w| w.owner)
+}
 
 pub fn init() {
     COMPOSITOR.lock().init();

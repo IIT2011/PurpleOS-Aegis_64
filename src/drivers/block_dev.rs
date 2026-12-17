@@ -448,3 +448,172 @@ pub fn unregister_by_name(name: &str) -> bool {
         false
     }
 }
+
+// ---- ABI v3 module block devices ---------------------------------------
+
+/// C-compatible block-device operations table exported by driver modules
+/// (ABI v3, `CAP_BLOCK`). The kernel wraps this in a `BlockDevice` and
+/// registers it in the normal registry, so filesystems see no difference.
+#[repr(C)]
+pub struct BlockOpsV1 {
+    /// Set to `size_of::<BlockOpsV1>()` (88) to pin the layout.
+    pub size: u32,
+    pub version: u32,
+    pub read: Option<extern "C" fn(*mut core::ffi::c_void, u64, u32, *mut u8, usize) -> i32>,
+    pub write: Option<extern "C" fn(*mut core::ffi::c_void, u64, u32, *const u8, usize) -> i32>,
+    pub flush: Option<extern "C" fn(*mut core::ffi::c_void) -> i32>,
+    pub block_size: Option<extern "C" fn(*mut core::ffi::c_void) -> u32>,
+    pub total_blocks: Option<extern "C" fn(*mut core::ffi::c_void) -> u64>,
+    pub quiesce: Option<extern "C" fn(*mut core::ffi::c_void) -> i32>,
+    pub release: Option<extern "C" fn(*mut core::ffi::c_void) -> i32>,
+    pub name: *const u8,
+    pub name_len: u32,
+    /// 0=Ssd 1=Hdd 2=Usb 3=Sdxc 4=Sdhc.
+    pub category: u32,
+    pub reserved: u32,
+}
+
+struct ModuleBlock {
+    ops: *const BlockOpsV1,
+    ctx: *mut core::ffi::c_void,
+    name: [u8; 32],
+    name_len: usize,
+    category: StorageCategory,
+}
+
+// Modules are trusted Ring-0 kernel code (see SECURITY_MODEL); the
+// kernel serializes calls through the block registry lock and the
+// module's own internal locking.
+unsafe impl Send for ModuleBlock {}
+unsafe impl Sync for ModuleBlock {}
+
+impl ModuleBlock {
+    fn ops(&self) -> &BlockOpsV1 {
+        unsafe { &*self.ops }
+    }
+}
+
+impl BlockDevice for ModuleBlock {
+    fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("moduleblk")
+    }
+    fn block_size(&self) -> u32 {
+        match self.ops().block_size {
+            Some(f) => f(self.ctx),
+            None => 0,
+        }
+    }
+    fn total_blocks(&self) -> u64 {
+        match self.ops().total_blocks {
+            Some(f) => f(self.ctx),
+            None => 0,
+        }
+    }
+    fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        match self.ops().read {
+            Some(f) => {
+                let rc = f(self.ctx, lba, count, buf.as_mut_ptr(), buf.len());
+                if rc == 0 { BLOCK_DEV_OK } else { rc }
+            }
+            None => BLOCK_DEV_ERR_IO,
+        }
+    }
+    fn write_blocks(&mut self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        match self.ops().write {
+            Some(f) => {
+                let rc = f(self.ctx, lba, count, buf.as_ptr(), buf.len());
+                if rc == 0 { BLOCK_DEV_OK } else { rc }
+            }
+            None => BLOCK_DEV_ERR_IO,
+        }
+    }
+    fn flush(&mut self) -> i32 {
+        match self.ops().flush {
+            Some(f) => {
+                let rc = f(self.ctx);
+                if rc == 0 { BLOCK_DEV_OK } else { rc }
+            }
+            None => BLOCK_DEV_OK,
+        }
+    }
+    fn flush_is_durable(&self) -> bool {
+        self.ops().flush.is_some()
+    }
+    fn category(&self) -> StorageCategory {
+        self.category
+    }
+}
+
+/// `blk_register(ops, ctx, out_slot: *mut u32) -> i32` (ABI v3, CAP_BLOCK).
+pub extern "C" fn driver_blk_register(
+    ops: *const BlockOpsV1,
+    ctx: *mut core::ffi::c_void,
+    out_slot: *mut u32,
+) -> i32 {
+    if ops.is_null() || out_slot.is_null() {
+        return BLOCK_DEV_ERR_BOUNDS;
+    }
+    let table = unsafe { &*ops };
+    if table.version != 1 || table.size as usize != core::mem::size_of::<BlockOpsV1>() {
+        return BLOCK_DEV_ERR_BOUNDS;
+    }
+    if table.read.is_none()
+        || table.block_size.is_none()
+        || table.total_blocks.is_none()
+        || table.name.is_null()
+        || table.name_len == 0
+        || table.name_len > 31
+    {
+        return BLOCK_DEV_ERR_BOUNDS;
+    }
+    if !has_capacity() {
+        return BLOCK_DEV_ERR_IO;
+    }
+    let mut name = [0u8; 32];
+    unsafe {
+        core::ptr::copy_nonoverlapping(table.name, name.as_mut_ptr(), table.name_len as usize);
+    }
+    let dev = ModuleBlock {
+        ops,
+        ctx,
+        name,
+        name_len: table.name_len as usize,
+        category: match table.category {
+            0 => StorageCategory::Ssd,
+            2 => StorageCategory::Usb,
+            3 => StorageCategory::Sdxc,
+            4 => StorageCategory::Sdhc,
+            _ => StorageCategory::Hdd,
+        },
+    };
+    register(alloc::boxed::Box::leak(alloc::boxed::Box::new(dev)));
+    let slot = count().saturating_sub(1) as u32;
+    unsafe { out_slot.write(slot) };
+    BLOCK_DEV_OK
+}
+
+/// `blk_unregister(slot: u32) -> i32`: detach a module block device.
+pub extern "C" fn driver_blk_unregister(slot: u32) -> i32 {
+    let idx = slot as usize;
+    let mut removed = false;
+    {
+        let mut reg = REGISTRY.lock();
+        if idx < reg.count && reg.devices[idx].is_some() {
+            reg.devices[idx] = None;
+            reg.canonical_lens[idx] = 0;
+            reg.canonical_paths[idx].fill(0);
+            removed = true;
+        }
+    }
+    if removed {
+        let mut cache = BLOCK_CACHE.lock();
+        for entry in cache.slots.iter_mut() {
+            if entry.valid && entry.dev_idx == idx {
+                entry.valid = false;
+            }
+        }
+        BLOCK_DEV_OK
+    } else {
+        BLOCK_DEV_ERR_BOUNDS
+    }
+}

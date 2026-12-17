@@ -378,7 +378,7 @@ def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
     return free_blocks
 
 def build_gpt_disk(disk_path, total_disk_sectors=2097152, signing_key=None, applications_dir=None,
-                   https_roots=None, account_profile=None, kernel=None, kernel_signature=None,
+                   https_roots=None, account_profile=None, kernel=None, kernel_signature=None, voidgate_services=None,
                    fs_format="v3", v4_total_blocks=32768): # 1024 MiB
     os.makedirs(os.path.dirname(os.path.abspath(disk_path)), exist_ok=True)
     
@@ -502,6 +502,13 @@ Library = libcompositor.a
         if e1000_data:
             files["System/Drivers/e1000.apdrv"] = e1000_data
 
+    # ABI v3 virtio drivers ride alongside the category bundles; they bind
+    # only when matching virtio hardware is present.
+    for v3_name in ("virtio-blk.apdrv", "virtio-net.apdrv"):
+        v3_path = os.path.join("build/drivers_apdrv", v3_name)
+        if os.path.exists(v3_path):
+            files[f"System/Drivers/{v3_name}"] = open(v3_path, "rb").read()
+
     # Seed System Fonts from assets/fonts/Inter
     font_files = [
         "Inter-Regular.ttf",
@@ -554,6 +561,17 @@ Library = libcompositor.a
         files[system_path] = bundle.read_bytes()
         files[system_path + ".sig"] = bundle.with_name(bundle.name + ".sig").read_bytes()
 
+    if voidgate_services:
+        # Voidgate engine tree (signed .apsvc modules + manifest + profiles).
+        # Mutable policy slots (policy-a/b.voidgate) are seeded empty-absent:
+        # the engine creates them on first persist; they are excluded from
+        # the components manifest below (self-verifying CRC + hash chain).
+        vg_root = Path(voidgate_services)
+        for src in sorted(vg_root.rglob("*")):
+            if src.is_file():
+                rel = src.relative_to(vg_root).as_posix()
+                files[f"System/Services/Voidgate/{rel}"] = src.read_bytes()
+
     if account_profile and not signing_key:
         raise ValueError("An account profile requires a Creator signing key")
 
@@ -583,6 +601,9 @@ Library = libcompositor.a
             # ZYRIX state is likewise mutable at runtime (generations,
             # blobs, repo config) and self-verifying; never manifest-list it.
             and not name.startswith("System/Zyrix/")
+            # Voidgate A/B policy slots are rewritten by `voidgate save`
+            # and self-verify (CRC32 + SHA-256 hash chain in vg-persist).
+            and not (name.startswith("System/Services/Voidgate/") and Path(name).name.startswith("policy-"))
         )
         signature = sign_payload_rsa(b"PurpleOS/COMPONENTS/v1\0" + manifest, signing_key)
         files[manifest_path] = manifest
@@ -694,6 +715,7 @@ if __name__ == "__main__":
     parser.add_argument("--signing-key")
     parser.add_argument("--applications-dir", help="stage an existing signed application policy and bundles")
     parser.add_argument("--https-roots", help="stage an approved CA bundle and its AegisDetect .sig sidecar")
+    parser.add_argument("--voidgate-services", help="stage the signed Voidgate service tree at /System/Services/Voidgate")
     parser.add_argument("--account-profile", help="configure and sign a local account profile")
     parser.add_argument("--kernel", help="stage the kernel ELF at /System/Kernel/kernel.elf")
     parser.add_argument("--kernel-signature", help="stage the metadata produced by build_aegis_efi.py")
@@ -707,6 +729,6 @@ if __name__ == "__main__":
     build_gpt_disk(args.output_image, total_disk_sectors=args.disk_sectors,
                    signing_key=args.signing_key, applications_dir=args.applications_dir,
                    https_roots=args.https_roots, account_profile=args.account_profile,
-                   kernel=args.kernel, kernel_signature=args.kernel_signature,
+                   kernel=args.kernel, kernel_signature=args.kernel_signature, voidgate_services=args.voidgate_services,
                    fs_format=args.fs_format,
                    v4_total_blocks=args.v4_total_blocks)

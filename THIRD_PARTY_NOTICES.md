@@ -60,6 +60,22 @@ PurpleOS-authored work.
 - **License:** SIL Open Font License 1.1. The corresponding license text is
   `assets/fonts/OFL_LICENSE.txt`.
 
+## Desktop UI toolkit
+
+### rust-glass (vendored)
+
+- **Source:** [MasterKPG/rust-glass](https://github.com/MasterKPG/rust-glass), by
+  Mohammad (MasterKPG).
+- **Files:** `third_party/rust-glass/` (the compositor integration is in
+  `src/ui/`).
+- **License:** MIT or Apache-2.0 for the `rust-glass` framework; the
+  `purple-glass` Aegis64 adapter crate is MPL-2.0. The embedded Inter faces are
+  under the SIL Open Font License, with the notice in
+  `third_party/rust-glass/crates/rust-glass/assets/Inter-LICENSE.txt`.
+- **Modifications:** the kernel/`no_std` port, software renderer, kernel text
+  and icon backends, and the Aegis64 adapter were added in this repository. See
+  `third_party/rust-glass/PURPLE_PORT.md`.
+
 ## Cursor artwork
 
 - **Source:** [zenwheel/zen-cursors](https://github.com/zenwheel/zen-cursors),
@@ -82,6 +98,11 @@ The visual design, desktop and kernel code, Purple Shell icon masks, generated
 Purple app tiles (except the official VLC logo above), and other project assets
 are original PurpleOS work. Project-authored conversion scripts do not change
 the licenses of the source artwork they process.
+
+Aegis3D (`drivers-modules/aegis3d/`) is original PurpleOS work under the
+repository license. Its hardware-interface references and no-third-party-source
+review are documented in
+[docs/AEGIS3D_PROVENANCE.md](docs/AEGIS3D_PROVENANCE.md).
 
 ## Design reference, not included material
 

@@ -11,6 +11,11 @@ opt-level = 2
 debug = true
 overflow-checks = false
 
+# Dependencies are built without debug info: it keeps the kernel ELF small
+# enough for the system image while the kernel itself stays debuggable.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 panic = "abort"
 opt-level = 3
@@ -26,5 +31,9 @@ signed-components = []
 development-sudo = []
 
 [dependencies]
+aegis3d = { path = "drivers-modules/aegis3d" }
 ed25519-dalek = { version = "2.2.0", default-features = false }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }
+# Kernel desktop UI toolkit (vendored, no_std build) and its Aegis64 adapter.
+rust-glass = { path = "third_party/rust-glass/crates/rust-glass", default-features = false, features = ["kernel"] }
+purple-glass = { path = "third_party/rust-glass/crates/rust-glass-purple" }

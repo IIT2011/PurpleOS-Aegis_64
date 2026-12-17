@@ -1,11 +1,11 @@
 # APEXEC — PURPLE OS NATIVE EXECUTABLE FORMAT SPECIFICATION (v1.0)
 
-> **2026-12-16:** loader contract additions — the packer
+> **2026-12-16:** loader contract — the packer
 > (`scripts/package_gui_app.py`) enforces high-base ET_EXEC images
-> (≥ 2^39), ≤16 PT_LOADs, stack ≤ 1 MiB, and optional `--linux-abi`
-> (PT_TLS + phdr preservation; kernel builds argc/argv/envp/auxv with
-> `AT_PHDR`). APEX images also load via `execve` (ABI v1 startup
-> record / ABI v2 Linux stack — `docs/AEGIS64_USERSPACE_ABI.md`).
+> (≥ 2^39), ≤16 PT_LOADs and stack ≤ 1 MiB. Only APEXEC ABI v1 (native
+> startup record) is supported: the former ABI v2 Linux-class stack was
+> retired with the ALCE purge, and APEX images load via `execve` with the
+> ABI v1 startup record (`docs/AEGIS64_USERSPACE_ABI.md`).
 
 The 64 KiB default in the executable header describes the user stack. The kernel allocates a separate 64 KiB task kernel stack for syscall and interrupt work.
 
@@ -15,6 +15,15 @@ The 64 KiB default in the executable header describes the user stack. The kernel
 **Status:** Canonical Native Application Binary Specification  
 
 ---
+
+## 0. File extension and naming
+
+The canonical on-disk extension for a native Aegis64 executable is
+`.apexe`. A `.apexe` file is exactly one APEXEC binary (`\x7fAPE` magic);
+`.apex` is not used. Inside a `.apapplication` bundle the executable
+section carries the same bytes without an extension. APEXEC ABI v1 is the
+native startup-record environment; the former ABI v2 Linux-class stack is
+no longer accepted by the kernel loader.
 
 ## 1. Overview & Objectives
 
