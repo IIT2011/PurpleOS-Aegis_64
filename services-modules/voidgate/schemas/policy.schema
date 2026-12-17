@@ -1,0 +1,13 @@
+VOIDGATE1 policy grammar (staged human copy; normative decoder is vg-persist)
+Lines: key=value, <=128 chars, printable ASCII, LF endings, file <=8192 bytes.
+Header (exact order): VOIDGATE1 / generation=<u64> / prev_sha256=<64hex> /
+  profile=<name> / enabled=<0|1> / default_in=<allow|drop> / default_out=<allow|drop>
+Sets: set.<1..8>.cidr=<ipv4>/<prefix>          (<=32 per set)
+Rules: rule.<id>.chain=input|output, .enabled, .action=allow|drop|reject,
+  .log, .proto=any|icmp|tcp|udp, .src/.dst=any|cidr:<ip>/<p>|set:<id>,
+  .sport/.dport=any|<port>|<lo>-<hi>, .tcpflags=<req>/<mask> (decimal),
+  .icmp=<type>/<code> (255=any), .state=any|new|established|related|invalid[,...],
+  .owner=any|uid:<n>|app:<hex64>:<hex64>|system:<service-id>,
+  .iface=any|wire|lo, .len=<min>-<max>, .label=<<=24 [A-Za-z0-9 _.-]>
+Trailer: crc32=<8hex over all preceding bytes>.
+Canonical encode order: header, sets sorted by id, rules sorted by id.

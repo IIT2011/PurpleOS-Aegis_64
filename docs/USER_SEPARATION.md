@@ -106,5 +106,42 @@ An adversarial audit of this feature found and this change fixes:
 
 Verified in QEMU (2026-12-15): `usersep test` 12/12 (incl. raw-device
 cap denial and audit-record checks) and POSIX core suite 12/12 pass. One pre-existing unrelated failure remains:
+
+## Post-audit corrections (2026-12-16 isolation hardening)
+
+- **Shared-resource lifecycle (K-07):** task death (self-exit, wait4,
+  orphan reap, slot reclaim) now sweeps the dead task's purple
+  channels, timers, SHM attachments/regions and futex wait slots.
+  SHM attachments are recorded (pid/CR3/vaddr); owner death destroys
+  unattached regions and transfers ownership to a surviving attacher
+  (fork-inherited unrecorded mappings orphan the region rather than
+  freeing live frames). SHM key collisions across uids no longer
+  return the foreign slot. Per-owner quotas: 8 channels, 8 timers,
+  8 SHM regions. Deferred kills wake Stopped tasks; `poll`/futex
+  waits return `-EINTR` on force-exit; `posix_kill` no longer
+  terminates a running/in-syscall victim in place.
+- **Per-user quotas (U-02):** max 16 live tasks per uid (root/kernel
+  exempt) enforced at app launch, clone and fork; charged user
+  memory (mmap/brk/native heap/fork copy/exec image) summed over a
+  uid's live tasks capped at 256 MiB. Threads sharing a CR3 are
+  charged once (to the space owner).
+- **Username enumeration (U-04):** `/Users` listings (synthetic,
+  VFS-dir and on-disk passes) show non-root callers only their own
+  profile; `/System/Configuration/account.conf(.sig)` is root-only
+  in the VFS access check. `0x1116/0x1117` remain Settings-gated.
+- **GUI input (U-03):** raw Purple input requires the exact focused
+  owner (no same-uid allowance) and is denied while locked, with
+  authorization + pop atomic under the compositor lock; POSIX stdin
+  reads/poll are denied to user tasks while locked; client poll and
+  window creation are gated while locked and client queues flush on
+  lock; runtime window creation restores the previous focus.
+- **Privileged identity (U-01):** reserved IDs require proven System
+  placement at launch/install/ZYRIX-verify; dispatch arms for
+  Settings/Files/Monitor/ZYRIX also require System scope (carried on
+  `NativeContext`); `execve` drops native identity with cap_mask.
+
+`usersep test` now runs 22 checks (17-22 cover enumeration,
+telemetry/fb gating, quota+sweep, per-user task quota, reserved-ID +
+locked-poll gates, and CR0.WP/SMEP/SMAP presence).
 POSIX EXT 1/10 (uname/sysinfo/clock_getres) — untouched by this
 change.

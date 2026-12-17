@@ -79,6 +79,10 @@ COMMANDS = [
     # Network
     ("ifconfig", "Network", "ring0:ifconfig", "Network interface configuration and stats", "ifconfig"),
     ("ping", "Network", "ring0:ping", "Send ICMP ECHO_REQUEST to network hosts", "ping <ip>"),
+    ("ping6", "Network", "ring0:ping6", "Send ICMPv6 ECHO_REQUEST over IPv6", "ping6 <ipv6|host>"),
+    ("ipv6config", "Network", "ring0:ipv6config", "Show or set IPv6 address/prefix/gateway", "ipv6config [addr/prefix [gateway]]"),
+    ("sock6", "Network", "ring0:sock6", "Dual-stack socket self-test (IPv6 loopback)", "sock6"),
+    ("netget", "Network", "ring0:netget", "HTTPS fetch through the Ring 3 netd service", "netget <https-url>"),
     ("arp", "Network", "ring0:arp", "Display Address Resolution Protocol cache", "arp"),
     ("dhcp", "Network", "ring0:dhcp", "Acquire IPv4 lease dynamically via DHCPv4", "dhcp"),
     ("netstat", "Network", "ring0:netstat", "Display network telemetry, TCP stats, and ARP cache", "netstat"),
@@ -87,6 +91,7 @@ COMMANDS = [
     ("dig", "Network", "ring0:nslookup", "DNS lookup utility", "dig <host> [dns]"),
     ("httpget", "Network", "ring0:httpget", "Fetch HTTP/1.1 URL over TCP/IP", "httpget <url>"),
     ("curl", "Network", "ring0:httpget", "HTTP client transfer utility", "curl <url>"),
+    ("httpsget", "Network", "ring0:httpsget", "Fetch HTTPS URL over validated TLS 1.3 (Mozilla roots, SNTP-disciplined clock)", "httpsget <url>"),
 
     # Extended System & Text Utilities
     ("dmesg", "System", "ring0:dmesg", "Print kernel ring buffer diagnostic messages", "dmesg"),
@@ -129,6 +134,21 @@ COMMANDS = [
     ("ps", "System", "ring0:tasks", "List active tasks and CPU affinity", "ps"),
     ("posix", "System", "ring0:posix", "POSIX subsystem status and test suite", "posix [status|test]"),
     ("native", "System", "ring0:native", "Native PurpleOS 68-syscall catalog and test", "native [status|test|list]"),
+    ("?", "System", "ring0:help", "Alias for help", "? [command]"),
+    ("hexdump", "FileOps", "ring0:dump", "Hex dump alias", "hexdump <file>"),
+    ("show", "System", "ring0:show", "Show system information sections", "show <disks|filesystem|memory|system|...>"),
+    ("get", "System", "ring0:show", "Alias for show", "get <topic>"),
+    ("ren", "FileOps", "ring0:move", "Rename/move alias", "ren <src> <dst>"),
+    ("rename", "FileOps", "ring0:move", "Rename/move alias", "rename <src> <dst>"),
+    ("remove", "FileOps", "ring0:del", "Delete alias", "remove <path>"),
+    ("erase", "FileOps", "ring0:del", "Delete alias", "erase <path>"),
+    ("load", "System", "ring0:load", "Load an APDRV driver module", "load [module] <name>"),
+    ("task", "System", "ring0:tasks", "List tasks alias", "task"),
+    ("usersep", "Security", "ring0:usersep", "User/user separation status and test", "usersep [test]"),
+    ("posixtest", "System", "ring0:posix", "POSIX test suite alias", "posixtest"),
+    ("nativetest", "System", "ring0:native", "Native subsystem test alias", "nativetest"),
+    ("purple", "System", "ring0:native", "Native subsystem status alias", "purple"),
+    ("purpletest", "System", "ring0:native", "Native subsystem test alias", "purpletest"),
     ("mem", "System", "ring0:mem", "Physical memory frame allocator and heap status", "mem"),
     ("memory", "System", "ring0:mem", "System memory statistics", "memory"),
     ("free", "System", "ring0:mem", "Free physical and heap memory", "free"),
@@ -151,6 +171,8 @@ COMMANDS = [
 
     # Security
     ("aegisdetect", "Security", "ring0:aegisdetect", "Verify system components against SHA-256 baseline", "aegisdetect"),
+    ("voidgate", "Security", "ring0:voidgate", "Voidgate firewall / network manager control", "voidgate status|rules|profile|save"),
+    ("firewall", "Security", "ring0:voidgate", "Voidgate firewall (alias)", "firewall status|rules|profile|save"),
     ("verify", "Security", "ring0:aegisdetect", "Cryptographic integrity verification", "verify security"),
     ("verify security", "Security", "ring0:aegisdetect", "Full SHA-256 baseline integrity verification", "verify security"),
 

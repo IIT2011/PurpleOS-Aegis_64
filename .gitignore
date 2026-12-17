@@ -19,7 +19,8 @@ build/*.exe
 build/*.img
 
 # Local OVMF firmware images (binary UEFI firmware and mutable NVRAM template)
-/firmware/uefi/*.fd
+# Also covers duplicate download folders such as "firmware (2)/".
+/firmware*/uefi/*.fd
 
 # VLC source repository exception (per user directive)
 /vlc/

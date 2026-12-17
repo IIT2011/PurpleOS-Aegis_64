@@ -16,6 +16,8 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 
 **Current status:** PurpleFS v4 — Locked In (see [PurpleFS contract](docs/PURPLEFS_V3_CONTRACT.md)). Application sources live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall — it does not build end-to-end yet. **ZYRIX** (the package manager) kernel implementation has landed (`src/zyrix/`, behind the default-on `zyrix-kernel` feature; AegisDetect remains sole trust authority). The network stack gained TCP streams and a TLS client implementation (`src/net/tcp.rs`, `tls*.rs`, `sha512.rs`). APDRV drivers now stage as category bundles (`.apdrvb`) when present, with individual `.apdrv` fallback.
 
+The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics substrate with a verified software backend, Virtio-GPU 2D, and Intel/Adreno bring-up primitives), the **rust-glass** kernel desktop toolkit (the top bar, desktop card, lock-screen foreground and shared glass primitive render through it), the **`purple-net` userspace networking engine** (TLS 1.2/1.3, HTTP/1.1, HTTP/2, HTTP/3/QUIC, WebSocket), kernel **IPv6/NDP**, the **Voidgate** service firewall, and the first **Virtio block/network** APDRV modules. See [STATUS.md](STATUS.md) for the dated record and the new documents linked below.
+
 ---
 
 
@@ -34,7 +36,7 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 |   APDRV v3 Dynamic Kernel Modules (W^X Enforced, Hardware PCI Matching)   |
 |  [e1000] [r8139] [xhci] [hdaudio] [bochs_gpu] [gpu-intel/amd/nvidia]     |
 +--------------------------------------------------------------------------+
-|         Software Compositor | Experimental Hardware 3D      |
+|      rust-glass Desktop UI | Aegis3D graphics substrate    |
 +--------------------------------------------------------------------------+
 |   AegisSched_64 (Preemptive Multi-Core Scheduler, 4 Priority Tiers)       |
 +--------------------------------------------------------------------------+
@@ -54,6 +56,11 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 - **Symmetric Multiprocessing (SMP):** ACPI MADT topology discovery, real-mode AP trampoline bootstrap (`smp_trampoline.s`), INIT/SIPI inter-processor interrupts, cache-affine work-stealing across online cores, and `hlt()` idle power management (`AegisShell::run` sleeps via `task::sleep(1)` when idle).
 - **Topology-Aware Multi-Core Scheduler (AegisSched_64 & `topology_sched`):** Four priority tiers (`IDLE`, `LOW`, `NORMAL`, `HIGH`), `CPUID.1AH` hybrid P-core/E-core and `CPUID.0BH` SMT/LLC topology discovery (`src/kernel/topology_sched.rs`), and live-swappable `sched-ext`-style policies (`Balanced`, `GamingLowLatency`, `ThroughputBatch`, `PowerSave`).
 - **Advanced Kernel Subsystems:** Lockless Read-Copy-Update (`src/sync/rcu.rs`), `io_uring`-style async SQ/CQ ring & registered DMA buffers (`src/kernel/io_ring.rs`), verified sandboxed in-kernel eBPF bytecode VM (`src/kernel/ebpf.rs`), VMX/SVM hypervisor & ACPI `DMAR` VT-d IOMMU isolation (`src/kernel/hypervisor.rs`, `src/drivers/iommu.rs`), cgroup/namespace container limits (`src/kernel/containers.rs`), and live kernel patching + watchdog + `kdump` panic snapshots (`src/kernel/livepatch.rs`).
+- **Aegis3D Graphics Substrate:** Hardware-independent GPU resource/command/fence model (`drivers-modules/aegis3d`, kernel adapter `src/drivers/aegis3d.rs`), deterministic software rasterizer, shader IR + validator, Vulkan-free native ABI (`docs/AEGIS3D_ABI.md`), compositor contract, and Intel GGTT/Adreno PM4/Virtio-GPU transport primitives. Ring-3 clients use the native GPU syscall `0x1008` (Aegis3D opcodes `0x20..0x2d`). See [Aegis3D Architecture](docs/AEGIS3D_ARCHITECTURE.md).
+- **Kernel Desktop UI (rust-glass):** The vendored `third_party/rust-glass` toolkit and `purple-glass` Aegis64 adapter render the top bar, desktop information card, lock-screen foreground and shared rounded-glass primitive into the compositor back buffer (`src/ui/`). It is `no_std` + `alloc`, uses a software ARGB8888 renderer with damage tracking, and embeds Inter for text. See `KERNEL_UI_GUIDE.md` in that tree.
+- **Userspace Networking (`purple-net`):** Ring-3-ready networking engine in `sdk/aegis-sdk/libraries/purple-net/` with TLS 1.2/1.3, HTTP/1.1, HTTP/2 + HPACK, HTTP/3 + QUIC v1 + QPACK, WebSocket and a service core with caller identity, session ownership and quotas. The `netd` example exposes it over POSIX sockets. See [Userspace networking](docs/USERSPACE_NETWORKING.md).
+- **Voidgate Service Firewall:** Policy/conntrack/ratelimit/logging/persistence engine built as signed `.apsvc` service modules (`services-modules/voidgate/`), dispatched by the kernel service registry (`src/kernel/sys_services.rs`), with Category-12 control syscalls under `PURPLE_CAP_NET_ADMIN`. The legacy compiled-in `src/net/firewall.rs` is gone. See [Voidgate design](docs/VOIDGATE_FIREWALL_DESIGN.md).
+- **Driver Model v3:** ABI v3 metadata/match tables, device handles, IRQ/MSI-X, DMA mapping, signed firmware, block operations vtable and a driver SDK (`drivers-modules/sdk/`), plus the first Wave 1 drivers `virtio-blk` and `virtio-net`. See [Driver expansion plan](docs/DRIVER_EXPANSION_PLAN.md) and [Driver ABI](docs/DRIVER_ABI.md).
 - **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. After boot verification passes, `src/main.rs` promotes PurpleFS to writable mode for persistent PIN enrollment and user preferences.
 - **UEFI Loader (`boot/uefi/main.rs`):** Verifies the signed kernel on PurpleFS and loads ELF segments at `0x101000`, with automatic high-memory staging and post-`ExitBootServices` relocation if Boot Services occupy `0x800000+`.
 - **Native Filesystem (PurpleFS, unified driver `src/fs/purplefs_v4.rs`):** GPT-backed volumes with 4096-byte blocks, journaled durability, snapshots and LZSS compression (v3), and 64-bit block addressing supporting 64 TiB volumes / 8 TiB files (v4, builder `--format v4`). The boot loader reads v2/v3/v4. See [PurpleFS contract](docs/PURPLEFS_V3_CONTRACT.md).
@@ -70,8 +77,9 @@ raw PCI IDs. The APDRV boot log shows which package provided each loaded module.
 See [Testing](TESTING.md) for the matching test.
 
 ### Network Controllers
-- **Intel 82540EM Gigabit Ethernet (`src/drivers/e1000.rs`):** Full MMIO register map (`CTRL`, `STATUS`, `EERD`, `RCTL`, `TCTL`, `TIPG`), EEPROM MAC address reading via `EERD`, and coherent DMA ring buffers (32 RX / 32 TX descriptors).
-- **Realtek RTL8139 Fast Ethernet (`src/drivers/rtl8139.rs`):** Port I/O register architecture (`CR`, `CAPR`, `CBA`, `TSD`), 8 KiB continuous RX DMA ring buffer, 4 TX descriptor ring, and CAPR erratum compensation.
+- **Intel 82540EM Gigabit Ethernet (`drivers-modules/e1000/`):** APDRV module (the compiled-in copy is gone) with the MMIO register map (`CTRL`, `STATUS`, `EERD`, `RCTL`, `TCTL`, `TIPG`), EEPROM MAC address reading via `EERD`, and coherent DMA ring buffers (32 RX / 32 TX descriptors).
+- **Realtek RTL8139 Fast Ethernet (`src/drivers/rtl8139.rs`, `drivers-modules/rtl8139/`):** Port I/O register architecture (`CR`, `CAPR`, `CBA`, `TSD`), 8 KiB continuous RX DMA ring buffer, 4 TX descriptor ring, and CAPR erratum compensation. The compiled-in driver remains as fallback; the APDRV module is the genuine migration.
+- **Virtio-Net (`drivers-modules/virtio-net/`):** Modern Virtio-PCI network driver packaged as an APDRV module and exercised by `scripts/test_qemu_virtio_drivers.py`.
 
 ### Audio & USB Subsystems
 - **Intel High Definition Audio (`src/drivers/audio.rs`):** Full controller state machine (`CRST` reset sequencing), 256-entry CORB and RIRB DMA rings, codec verb dispatch engine (`send_verb`), and 44.1 kHz 16-bit stereo PCM stream descriptors.
@@ -79,10 +87,12 @@ See [Testing](TESTING.md) for the matching test.
 
 ### Display & Modesetting
 - **Bochs / QEMU DRM Video (`src/drivers/gpu.rs`):** VBE Dispi 1024x768 @ 32bpp modesetting via ports `0x1CE`/`0x1CF`, PCI BAR0 16 MiB VRAM binding (`0xFD000000`), hardware double-buffering page-flipping (`VBE_DISPI_INDEX_Y_OFFSET`), 2D solid rect fill, and linear framebuffer fallback.
+- **Virtio-GPU (`src/drivers/virtio_gpu.rs`, `drivers-modules/aegis3d/src/virtio_gpu.rs`):** Modern Virtio-PCI transport, control queue and 2D resource scanout. Live 1280x800 scanout and compositor desktop mirroring were verified with a locally built QEMU 11.1.4 that has the device; screenshots are under `screenshots/`.
 
 ### Graphics status
 
-- **Desktop:** The software compositor supports damage-based redraws, cursor and window movement, and Bochs VBE mode changes. Terminal, Purple Files, and Purple Settings (sources in the applications repository, see Repository layout below) opened together in QEMU with hardware 3D unavailable.
+- **Aegis3D (`drivers-modules/aegis3d`, `src/drivers/aegis3d.rs`):** An independent graphics substrate: capability/device identity, bounded GPU virtual memory and buffer manager, typed command buffers with validation and fences, per-context surfaces/pipelines/recovery, shader IR + validator + reference executor, deterministic software rasterizer, Intel GGTT/forcewake, Adreno PM4 bring-up gating, Virtio-GPU, and a compositor contract. The verified backend today is the software rasterizer; no hardware 3D claim is made without a measured render. See [Aegis3D Architecture](docs/AEGIS3D_ARCHITECTURE.md), [Aegis3D ABI](docs/AEGIS3D_ABI.md) and [provenance](docs/AEGIS3D_PROVENANCE.md).
+- **Desktop:** The software compositor supports damage-based redraws, cursor and window movement, and Bochs VBE mode changes. Terminal, Purple Files, and Purple Settings (sources in the applications repository, see Repository layout below) opened together in QEMU with hardware 3D unavailable. The top bar, desktop information card, lock-screen foreground and shared rounded-glass primitive now render through the vendored rust-glass toolkit (`src/ui/`, `third_party/rust-glass`).
 - **Intel Iris Xe (`8086:46a6`):** PCI passthrough, render forcewake, and a reversible GGTT entry readback were verified on a physical Alder Lake-P iGPU. The graphics-aperture memory test is implemented and awaiting a hardware result. Render-context submission, GPU completion, and hardware drawing are pending.
 - **AMD Radeon:** PCI detection and initial PM4 packet and ring staging code exist. Generation-specific initialization and verified hardware submission are pending.
 - **NVIDIA:** Experimental submission code exists. Hardware rendering has not been verified.
@@ -108,6 +118,7 @@ The native driver package format (**APDRV v3**) packages kernel extensions into 
 - **Example package names:**
   - `e1000.apdrv`, `r8139.apdrv`, `xhci.apdrv`, `hdaudio.apdrv`, `bochs_gpu.apdrv`
   - `Storage.apdrv`, `Network.apdrv`, `WiFi.apdrv`, `USB.apdrv`, `Audio.apdrv`, `Graphics.apdrv`, `Input.apdrv`, `Bluetooth.apdrv`, `Camera.apdrv`
+- **Driver ABI v3 foundation (2026-12-16):** APDRV metadata/match tables, device handles, IRQ/MSI-X plumbing, DMA mapping, signed firmware loading, a block-operations vtable and a driver SDK (`drivers-modules/sdk/`). The first Wave 1 drivers are `virtio-blk` and `virtio-net`, runtime-tested with `scripts/test_qemu_virtio_drivers.py`. See [Driver expansion plan](docs/DRIVER_EXPANSION_PLAN.md) and [Driver ABI](docs/DRIVER_ABI.md).
 
 ---
 
@@ -147,6 +158,8 @@ Regenerate the coverage with `python scripts/generate_inter_font.py`.
 
 Supported layout is two sibling checkouts. Build/sign/stage scripts resolve application sources from `$PURPLE_APPS_DIR` (default `../Aegis_Purple-Applications/applications`). Full policy, classification, and contributor workflow: [APP_REPOSITORY_SEPARATION.md](docs/APP_REPOSITORY_SEPARATION.md). Never reintroduce application source trees into this repository.
 
+The kernel desktop UI toolkit is vendored at `third_party/rust-glass` (the upstream rust-glass framework by Mohammad/MasterKPG plus the `purple-glass` Aegis64 adapter and kernel backends). The compositor integration is in `src/ui/`; usage and port details are in that tree's `KERNEL_UI_GUIDE.md` and `PURPLE_PORT.md`.
+
 ### Desktop capabilities and current limits
 
 The native desktop includes four named workspaces, a searchable app menu, a
@@ -175,7 +188,10 @@ drivers remain in bring-up, and the OS remains under active development.
 
 Third-party source trees and assets are acknowledged in
 [Third-party notices](THIRD_PARTY_NOTICES.md), including Tabler, Lucide, Inter,
-Noto Sans, the Zen cursor artwork, and the official VLC icon. PurpleOS code,
+Noto Sans, the Zen cursor artwork, the vendored rust-glass toolkit and the
+official VLC icon. rust-glass is MIT/Apache-2.0 (its `purple-glass` adapter is
+MPL-2.0); Aegis3D's source provenance and license review is in
+[docs/AEGIS3D_PROVENANCE.md](docs/AEGIS3D_PROVENANCE.md). PurpleOS code,
 desktop design, shell icon masks, and generated app artwork are project-authored
 except where a notice identifies otherwise.
 

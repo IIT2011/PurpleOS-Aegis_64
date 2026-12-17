@@ -1,3 +1,4 @@
+pub mod aegis3d;
 pub mod apic;
 pub mod audio;
 pub mod battery;
@@ -26,3 +27,4 @@ pub mod serial;
 pub mod storage;
 pub mod usb;
 pub mod video;
+pub mod virtio_gpu;

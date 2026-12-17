@@ -1,0 +1,19 @@
+[package]
+name = "vg-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Voidgate combined engine module (voidgate.core): evaluator + control ops + persistence wiring"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }
+vg-policy = { path = "../vg-policy" }
+vg-conntrack = { path = "../vg-conntrack" }
+vg-ratelimit = { path = "../vg-ratelimit" }
+vg-logging = { path = "../vg-logging" }
+vg-persist = { path = "../vg-persist" }
+vg-core = { path = "../vg-core" }

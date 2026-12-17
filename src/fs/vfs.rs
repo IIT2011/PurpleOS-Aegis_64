@@ -353,6 +353,25 @@ pub fn purplefs_metadata(path: &str) -> Option<crate::fs::purplefs_v4::PurpleFsM
     crate::kernel::storage::with_fs(|fs| fs.metadata(sub)).flatten()
 }
 
+/// U-04: the calling task's own profile component under /Users, or
+/// None for root (sees all) / unknown identity.
+fn own_profile_name() -> Option<alloc::string::String> {
+    let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
+    if uid == 0 {
+        return None;
+    }
+    let (home_buf, home_len) = crate::kernel::task::current_home();
+    let home = core::str::from_utf8(&home_buf[..home_len]).ok()?.trim_start_matches('/');
+    let rest = home.strip_prefix("Users/")?;
+    let first = rest.split('/').next()?;
+    if first.is_empty() {
+        return None;
+    }
+    let mut s = alloc::string::String::new();
+    s.push_str(first);
+    Some(s)
+}
+
 fn user_path_belongs_to_current(clean: &str) -> bool {
     if !clean.starts_with("Users/") {
         return true;
@@ -398,6 +417,16 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
     }
     let uid = crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     if uid == 0 { return Ok(()); }
+
+    // U-04: the signed account registry (all usernames + uid/gid) is
+    // root-only; it is read at boot by the uid-0 kernel task.
+    if matches!(
+        clean,
+        "System/Configuration/account.conf"
+            | "System/Configuration/account.conf.sig"
+    ) {
+        return Err("Filesystem permission denied");
+    }
 
     if clean == "Users" {
         return if needed & 2 == 0 { Ok(()) } else { Err("Users directory is read-only") };
@@ -471,6 +500,7 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
         };
     }
     let metadata = purplefs_metadata(clean);
+    let target_exists = metadata.is_some();
     let mode = if let Some(metadata) = metadata {
         let mode = metadata.mode;
         let owner = metadata.uid == uid;
@@ -483,6 +513,47 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
     } else {
         0o755
     };
+    // Creation semantics: a not-yet-existing target also needs write
+    // permission on its nearest existing ancestor directory. Without
+    // this, the synthetic default mode above grants create rights
+    // inside any root-owned tree (e.g. System/... path squatting).
+    // Users/ homes are already namespace-guarded above; /tmp has its
+    // own branch. No ancestor metadata at all (incl. top-level paths)
+    // fails closed for non-root callers.
+    if !target_exists && needed & 2 != 0 {
+        let mut ancestor = clean;
+        let mut ancestor_found = false;
+        while let Some(idx) = ancestor.rfind('/') {
+            ancestor = &ancestor[..idx];
+            if ancestor.is_empty() {
+                break;
+            }
+            if let Some(md) = purplefs_metadata(ancestor) {
+                ancestor_found = true;
+                let owner = md.uid == uid;
+                let group = md.gid
+                    == crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
+                let bits = if owner {
+                    (md.mode >> 6) & 7
+                } else if group {
+                    (md.mode >> 3) & 7
+                } else {
+                    md.mode & 7
+                };
+                if bits & 2 != 2 {
+                    return Err("Filesystem permission denied");
+                }
+                break;
+            }
+        }
+        // Fail closed: creation with no existing ancestor directory
+        // metadata (including top-level paths) is denied for non-root.
+        // Root (uid 0) returned early above; provisioned trees always
+        // have ancestor dirents.
+        if !ancestor_found {
+            return Err("Filesystem permission denied");
+        }
+    }
     if ((mode >> 6) & 7) & needed != needed { return Err("Filesystem permission denied"); }
     Ok(())
 }
@@ -1326,7 +1397,9 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
             Ok(written)
         }
         "tasks" => {
-            write_str("PID   NAME             STATUS      CPU  CR3\n");
+            // K-03: no CR3 column — physical PML4 addresses are not
+            // disclosed, even to same-uid readers.
+            write_str("PID   NAME             STATUS      CPU\n");
             write_str("----------------------------------------------------\n");
             let caller_uid =
                 crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
@@ -1374,12 +1447,6 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
                         for _ in cs.len()..5 {
                             write_str(" ");
                         }
-                    }
-                    write_str("0x");
-                    let mut hex_buf = [0u8; 16];
-                    let hlen = format_hex(t.cr3, &mut hex_buf);
-                    if let Ok(hs) = core::str::from_utf8(&hex_buf[..hlen]) {
-                        write_str(hs);
                     }
                     write_str("\n");
                 }
@@ -1684,8 +1751,19 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                         cb("Wallpapers", 0, true);
                     }
                     "Users" => {
+                        // U-04: non-root callers learn only their own
+                        // profile name, never the full account roster.
+                        let uid = crate::kernel::posix::posix_geteuid()
+                            .clamp(0, u16::MAX as i64)
+                            as u16;
+                        let own = own_profile_name();
                         for index in 0..crate::kernel::accounts::profile_count() {
                             if let Some(profile) = crate::kernel::accounts::profile(index) {
+                                if uid != 0
+                                    && own.as_deref() != Some(profile.name())
+                                {
+                                    continue;
+                                }
                                 cb(profile.name(), 0, true);
                             }
                         }
@@ -1709,7 +1787,11 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                                     && s.as_bytes().get(clean_sub.len()) == Some(&b'/')
                                 {
                                     let rel = &s[clean_sub.len() + 1..];
-                                    if !rel.is_empty() && !rel.contains('/') {
+                                    // U-04: hide other profiles' dirs.
+                                    let users_own_ok = clean_sub != "Users"
+                                        || crate::kernel::posix::posix_geteuid() == 0
+                                        || own_profile_name().as_deref() == Some(rel);
+                                    if !rel.is_empty() && !rel.contains('/') && users_own_ok {
                                         let on_disk = crate::kernel::storage::with_fs(|fs| {
                                             fs.lookup(s).is_some()
                                         })
@@ -1736,6 +1818,14 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                             let rel = &name[clean_sub.len() + 1..];
                             if let Some(slash_idx) = rel.find('/') {
                                 let sub_dir = &rel[..slash_idx];
+                                // U-04: non-root /Users listing shows
+                                // only the caller's own profile dir.
+                                if clean_sub == "Users"
+                                    && crate::kernel::posix::posix_geteuid() != 0
+                                    && own_profile_name().as_deref() != Some(sub_dir)
+                                {
+                                    return;
+                                }
                                 if clean_sub == "System"
                                     && matches!(
                                         sub_dir,
@@ -1771,6 +1861,14 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
                                 }
                                 cb(sub_dir, 0, true);
                             } else {
+                                // U-04: direct-child entries under
+                                // /Users are profile dirs too — same filter.
+                                if clean_sub == "Users"
+                                    && crate::kernel::posix::posix_geteuid() != 0
+                                    && own_profile_name().as_deref() != Some(rel)
+                                {
+                                    return;
+                                }
                                 cb(rel, fsize as usize, ftype == 2);
                             }
                         }

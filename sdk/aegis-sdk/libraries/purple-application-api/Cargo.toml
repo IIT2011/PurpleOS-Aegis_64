@@ -6,3 +6,4 @@ description = "Typed Rust bindings for the Purple OS GUI runtime ABI (ABI v1) an
 publish = false
 
 [dependencies]
+aegis3d = { path = "../../../../drivers-modules/aegis3d" }

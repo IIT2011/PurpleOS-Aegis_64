@@ -1049,11 +1049,11 @@ fn syscall_dispatch_inner(
 
         // POSIX 42: sys_connect(fd, addr, addrlen)
         SYS_CONNECT => {
-            let len = (a3 as usize).min(16);
+            let len = (a3 as usize).min(28);
             if len < 8 {
                 return -posix::EINVAL;
             }
-            let mut kaddr = [0u8; 16];
+            let mut kaddr = [0u8; 28];
             if let Err(e) = uaccess::copy_from_user(a2, &mut kaddr[..len]) {
                 return e;
             }
@@ -1065,11 +1065,11 @@ fn syscall_dispatch_inner(
 
         // POSIX 49: sys_bind(fd, addr, addrlen)
         SYS_BIND => {
-            let len = (a3 as usize).min(16);
+            let len = (a3 as usize).min(28);
             if len < 8 {
                 return -posix::EINVAL;
             }
-            let mut kaddr = [0u8; 16];
+            let mut kaddr = [0u8; 28];
             if let Err(e) = uaccess::copy_from_user(a2, &mut kaddr[..len]) {
                 return e;
             }
@@ -1081,11 +1081,11 @@ fn syscall_dispatch_inner(
 
         // POSIX 43: sys_accept(fd, addr, addrlen)
         SYS_ACCEPT => match posix::posix_accept(a1 as usize) {
-            Ok((new_fd, sa)) => {
+            Ok((new_fd, sa, sa_len)) => {
                 if a2 != 0 {
-                    let _ = uaccess::copy_to_user(&sa, a2);
+                    let _ = uaccess::copy_to_user(&sa[..sa_len as usize], a2);
                     if a3 != 0 {
-                        let _ = uaccess::copy_to_user(&(sa.len() as u32).to_le_bytes(), a3);
+                        let _ = uaccess::copy_to_user(&sa_len.to_le_bytes(), a3);
                     }
                 }
                 new_fd as i64
@@ -1101,12 +1101,12 @@ fn syscall_dispatch_inner(
 
         // POSIX 51: sys_getsockname(fd, addr, addrlen)
         SYS_GETSOCKNAME => match posix::posix_getsockname(a1 as usize) {
-            Ok(sa) => {
-                if let Err(e) = uaccess::copy_to_user(&sa, a2) {
+            Ok((sa, sa_len)) => {
+                if let Err(e) = uaccess::copy_to_user(&sa[..sa_len as usize], a2) {
                     return e;
                 }
                 if a3 != 0 {
-                    let _ = uaccess::copy_to_user(&(sa.len() as u32).to_le_bytes(), a3);
+                    let _ = uaccess::copy_to_user(&sa_len.to_le_bytes(), a3);
                 }
                 0
             }
@@ -1115,12 +1115,12 @@ fn syscall_dispatch_inner(
 
         // POSIX 52: sys_getpeername(fd, addr, addrlen)
         SYS_GETPEERNAME => match posix::posix_getpeername(a1 as usize) {
-            Ok(sa) => {
-                if let Err(e) = uaccess::copy_to_user(&sa, a2) {
+            Ok((sa, sa_len)) => {
+                if let Err(e) = uaccess::copy_to_user(&sa[..sa_len as usize], a2) {
                     return e;
                 }
                 if a3 != 0 {
-                    let _ = uaccess::copy_to_user(&(sa.len() as u32).to_le_bytes(), a3);
+                    let _ = uaccess::copy_to_user(&sa_len.to_le_bytes(), a3);
                 }
                 0
             }
@@ -1129,10 +1129,10 @@ fn syscall_dispatch_inner(
 
         // POSIX 44: sys_sendto(fd, buf, len, flags, dest, addrlen)
         SYS_SENDTO => {
-            let mut addr_buf = [0u8; 16];
+            let mut addr_buf = [0u8; 28];
             let mut addr_len = 0usize;
             if a5 != 0 {
-                addr_len = (a6 as usize).min(16);
+                addr_len = (a6 as usize).min(28);
                 if addr_len > 0 && addr_len < 8 {
                     return -posix::EINVAL;
                 }
@@ -1158,13 +1158,15 @@ fn syscall_dispatch_inner(
         SYS_RECVFROM => {
             let fd = a1 as usize;
             let dontwait = a4 & MSG_DONTWAIT as u64 != 0;
-            let mut captured = [0u8; 8];
+            let mut captured = [0u8; 28];
+            let mut captured_len = 0u32;
             let mut have_addr = false;
             let total = copy_to_user_chunks(a2, a3 as usize, |buf| {
                 match posix::posix_recvfrom(fd, buf, dontwait) {
-                    Ok((n, sa)) => {
+                    Ok((n, sa, sa_len)) => {
                         if !have_addr {
                             captured = sa;
+                            captured_len = sa_len;
                             have_addr = true;
                         }
                         Ok(n)
@@ -1176,12 +1178,11 @@ fn syscall_dispatch_inner(
                 return total;
             }
             if a5 != 0 && have_addr {
-                if let Err(e) = uaccess::copy_to_user(&captured, a5) {
+                if let Err(e) = uaccess::copy_to_user(&captured[..captured_len as usize], a5) {
                     return e;
                 }
                 if a6 != 0 {
-                    let len8 = (captured.len() as u32).to_le_bytes();
-                    if let Err(e) = uaccess::copy_to_user(&len8, a6) {
+                    if let Err(e) = uaccess::copy_to_user(&captured_len.to_le_bytes(), a6) {
                         return e;
                     }
                 }
@@ -1337,7 +1338,8 @@ fn syscall_dispatch_inner(
             }
             let fd = a1 as usize;
             let dontwait = a3 & MSG_DONTWAIT as u64 != 0;
-            let mut captured = [0u8; 8];
+            let mut captured = [0u8; 28];
+            let mut captured_len = 0u32;
             let mut have_addr = false;
             let mut total: i64 = 0;
             for iov in iovs[..iovcnt].iter() {
@@ -1346,9 +1348,10 @@ fn syscall_dispatch_inner(
                 }
                 let n = copy_to_user_chunks(iov.base, iov.len as usize, |buf| {
                     match posix::posix_recvfrom(fd, buf, dontwait) {
-                        Ok((n, sa)) => {
+                        Ok((n, sa, sa_len)) => {
                             if !have_addr {
                                 captured = sa;
+                                captured_len = sa_len;
                                 have_addr = true;
                             }
                             Ok(n)
@@ -1414,11 +1417,12 @@ fn syscall_dispatch_inner(
                 }
             }
             if hdr.name != 0 && have_addr {
-                if let Err(e) = uaccess::copy_to_user(&captured, hdr.name) {
+                if let Err(e) =
+                    uaccess::copy_to_user(&captured[..captured_len as usize], hdr.name)
+                {
                     return e;
                 }
-                let len8 = (captured.len() as u32).to_le_bytes();
-                if let Err(e) = uaccess::copy_to_user(&len8, a2 + 8) {
+                if let Err(e) = uaccess::copy_to_user(&captured_len.to_le_bytes(), a2 + 8) {
                     return e;
                 }
             }

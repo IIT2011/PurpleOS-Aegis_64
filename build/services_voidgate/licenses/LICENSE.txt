@@ -1,0 +1,5 @@
+Voidgate engine modules and staged data files in /System/Services/Voidgate/
+are Native Project Components under the Aegis64/PurpleOS License
+(see repository root LICENSE). Third-party components incorporated into
+service modules retain their original licenses. Signing keys are never
+staged. Copyright (c) 2026 Saptanshu Ganguly.

@@ -38,13 +38,10 @@ impl Segment<'_> {
 pub struct Image<'a> {
     pub entry: u64,
     pub stack_size: u64,
-    /// APEX ABI version: 1 = Purple CRT startup record, 2 = Linux-class
-    /// (musl) initial stack with argc/argv/envp/auxv.
+    /// APEX ABI version. Only 1 (native Purple CRT startup record) is
+    /// accepted; the former ABI v2 Linux-class stack was removed with
+    /// the ALCE purge.
     pub abi: u32,
-    /// Guest address of the preserved ELF program-header table (ABI v2).
-    pub phdr: u64,
-    /// Number of ELF program headers (ABI v2).
-    pub phnum: u64,
     pub segments: [Option<Segment<'a>>; 16],
 }
 
@@ -74,22 +71,15 @@ impl<'a> Image<'a> {
             return Err(Error::Unsupported);
         }
         let abi = u32::from(header[5]);
-        if abi != 1 && abi != 2 {
+        if abi != 1 {
             return Err(Error::Unsupported);
         }
-        // ABI v2 reserved slots carry the ELF phdr table address/count.
-        let (phdr, phnum) = if abi == 2 {
-            (wide(header, 48), u64::from(word(header, 56)))
-        } else {
-            (0, 0)
-        };
         let count = u16::from_le_bytes([header[36], header[37]]) as usize;
         if word(header, 8) as usize != HEADER_SIZE
             || wide(header, 28) != bytes.len() as u64
             || !(1..=16).contains(&count)
             || header[38..40] != [0; 2]
-            || (abi == 1 && header[48..64] != [0; 16])
-            || (abi == 2 && (phdr == 0 || phnum == 0 || word(header, 60) != 0))
+            || header[48..64] != [0; 16]
         {
             return Err(Error::Format);
         }
@@ -182,8 +172,6 @@ impl<'a> Image<'a> {
             entry,
             stack_size,
             abi,
-            phdr,
-            phnum,
             segments,
         })
     }

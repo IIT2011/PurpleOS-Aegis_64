@@ -647,7 +647,13 @@ fn inspect_bundle(
     let trust = if class == PackageClass::UnsignedException {
         TrustResult::UnsignedException
     } else {
-        crate::kernel::app_runtime::verify_bundle_for_zyrix(bytes, expected_id, &digest, limits)
+        crate::kernel::app_runtime::verify_bundle_for_zyrix(
+            bytes,
+            expected_id,
+            &digest,
+            limits,
+            user_placement,
+        )
     };
     Ok(Inspected {
         meta,

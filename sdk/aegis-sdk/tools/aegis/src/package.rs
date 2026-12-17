@@ -197,6 +197,9 @@ fn package_via_kernel_packer(
     if caps & apapplication::CAP_SHELL_OR_STORAGE != 0 {
         cmd.arg("--shell");
     }
+    if caps & apapplication::CAP_NETWORK != 0 {
+        cmd.arg("--network");
+    }
     if let Some(resources) = args.get("resources") {
         cmd.args(["--resources", resources]);
     }

@@ -126,6 +126,54 @@ byte-identically and the ephemeral key deleted afterwards
   repo indexes are Creator-signed metadata, packages still need
   per-bundle verification.
 
+## 7b. Isolation hardening (2026-12-16 audit)
+
+- **CPU protections (K-01/K-05):** CR0.WP + CR4.SMEP/SMAP are enabled
+  per-CPU when CPUID leaf 7 reports them (BSP at VMM init, every AP in
+  `smp_ap_entry` before `sti`). All user copies funnel through
+  `uaccess` STAC/CLAC guards; the Purple dual-mode copy helpers now
+  classify by mapping (user-mapped → validated uaccess, supervisor →
+  checked raw, unmapped → `-EFAULT`). Interrupt entry sanitizes live
+  TF/AC; a ring-0 `#DB` from a leaked TF is resumed, not a panic.
+  Kernel text is still identity-mapped RWX huge pages, so WP/SMEP are
+  defense-in-depth until text splitting lands (tracked residual).
+- **Disclosure (K-02/K-03):** `fb_phys`, PCI BAR apertures, exact
+  MEM_METRICS/HEALTH_CHECK, integrity component counts, cross-user
+  task info/cap_mask, and global TASK_LIST/SYS_TELEMETRY counts are
+  admin-gated or scoped (admin = SYS_ADMIN cap or uid 0; geometry,
+  BDF/IDs, trusted verdict, and Linux-parity `sysinfo` RAM/uptime
+  stay public). `/proc/tasks` no longer prints CR3. The GUI shell's
+  `dmesg` requires SYS_ADMIN/root and `tasks` is same-uid filtered.
+  `SYS_MONITOR_SNAPSHOT` requires proven System scope.
+- **Serial console (K-06):** the serial shell is the trusted
+  physical-console operator model: whoever reaches it is ring-0
+  trusted (uid 0 kernel task). It is not reachable from ring 3 except
+  through the capability-gated GUI shell path, whose sensitive verbs
+  re-check SYS_ADMIN/uid internally. Physical access = full control;
+  this is a documented assumption, not a boundary.
+- **Drivers (K-04):** see `docs/DRIVER_ABI.md` — declared caps are
+  now enforced at import/export resolution (major ≥ 1), service-pool
+  (`svc_*`/`vg_*`) imports are rejected for APDRV, and insmod/unload
+  require a privileged caller. Signed Ring-0 drivers remain fully
+  trusted kernel code (§6).
+- **Apps/users:** reserved IDs (`purple.settings`, `purple.files`,
+  `purple.monitor`, `zyrix`) require proven System placement in the
+  kernel verification path — user-scope copies cannot launch, install,
+  or exercise privileged dispatch, and the SYSADMIN manifest bit is
+  honored only at System scope (U-01). `execve` of a bare image drops
+  both cap_mask and native identity. Per-uid quotas cap live tasks
+  (16) and charged user memory (256 MiB summed over the uid's tasks)
+  across fork/clone/spawn/mmap/brk/native-heap (U-02). `/Users`
+  listings show non-root callers only their own profile and
+  `account.conf` is root-only (U-04). Raw-input and POSIX-stdin reads
+  are denied while locked; client poll/create are gated while locked,
+  queues flush on lock, and runtime window creation restores prior
+  focus instead of stealing it (U-03). Task death reclaims owned
+  channels/timers/SHM/futex slots (quotas 8/owner on the purple
+  registries), blocked tasks honor deferred kills with `-EINTR`, and
+  terminated orphans are reaped (K-07). Regression coverage:
+  `usersep test` checks 17–22 in addition to 1–16.
+
 ## 8. Explicit non-claims
 
 - No disk encryption, no filesystem ACLs beyond per-user home/mode

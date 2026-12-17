@@ -128,11 +128,7 @@ pub const MAX_SURFACE_BYTES: usize = 16 * 1024 * 1024;
 impl Surface {
     /// Allocate a new offscreen surface using coherent physical memory
     pub fn new(width: usize, height: usize) -> Option<Self> {
-        if width == 0
-            || height == 0
-            || width > MAX_SURFACE_DIM
-            || height > MAX_SURFACE_DIM
-        {
+        if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
             return None;
         }
         let byte_size = width

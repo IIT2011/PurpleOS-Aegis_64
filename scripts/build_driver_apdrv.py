@@ -55,7 +55,20 @@ ALLOWED_IMPORTS = {
     "memcpy", "memset", "memmove",
     "port_read_u8", "port_read_u16", "port_read_u32",
     "port_write_u8", "port_write_u16", "port_write_u32",
+    # ABI v3 driver surface
+    "pci_read_config", "pci_write_config",
+    "dev_get_loc", "dev_get_id", "dev_get_bar",
+    "irq_alloc_msi", "irq_alloc_msix", "irq_register", "irq_unregister", "irq_ack",
+    "dma_map", "dma_unmap",
+    "blk_register", "blk_unregister",
+    "request_firmware", "release_firmware",
 }
+
+META_MAGIC = 0x334D5041
+META_SIZE = 64
+MATCH_SIZE = 24
+APDRV_META_SECTION = ".apdrv_meta"
+APDRV_MATCH_SECTION = ".apdrv_match"
 
 SHT_SYMTAB = 2
 SHT_RELA = 4
@@ -128,6 +141,8 @@ class ElfObject:
 
 
 def classify(sec_name):
+    if sec_name in (APDRV_META_SECTION, APDRV_MATCH_SECTION):
+        return "rodata"
     if sec_name.startswith(".text"):
         return "text"
     if sec_name.startswith(".rodata"):
@@ -193,17 +208,37 @@ def main():
         print(f"[build] merging {len(objects)} object file(s) from {rlib.name}")
 
         # --- merge sections per class ---
+        # ABI v3 metadata and match table must lead the rodata section so
+        # the loader finds ApdrvMetaV3 at rodata offset 0.
         merged = {"text": bytearray(), "rodata": bytearray(), "data": bytearray()}
         bss_size = 0
         # (obj_idx, sec_idx) -> (class, within_class_offset)
         sec_place = {}
+        entries = {"text": [], "rodata": [], "data": [], "bss": []}
         for oi, obj in enumerate(objects):
             for sec in obj.sections:
                 cls = classify(sec["name"])
                 if cls is None:
                     continue
+                entries[cls].append((oi, obj, sec))
+        def ro_priority(entry):
+            name = entry[2]["name"]
+            if name == APDRV_META_SECTION:
+                return 0
+            if name == APDRV_MATCH_SECTION:
+                return 1
+            return 2
+        entries["rodata"].sort(key=ro_priority)
+        seen_special = set()
+        for oi, obj, sec in entries["rodata"]:
+            if sec["name"] in (APDRV_META_SECTION, APDRV_MATCH_SECTION):
+                if sec["name"] in seen_special:
+                    sys.exit(f"error: duplicate {sec['name']} section")
+                seen_special.add(sec["name"])
+        for cls in ("text", "rodata", "data", "bss"):
+            for oi, obj, sec in entries[cls]:
                 if cls == "bss":
-                    aligned = align_up(len(merged["bss"]) if False else bss_size, sec["align"])
+                    aligned = align_up(bss_size, sec["align"])
                     sec_place[(oi, sec["index"])] = (cls, aligned)
                     bss_size = aligned + sec["size"]
                     continue
@@ -213,8 +248,13 @@ def main():
                     buf.extend(b"\0" * (aligned - len(buf)))
                 sec_place[(oi, sec["index"])] = (cls, len(buf))
                 buf.extend(obj.section_data(sec))
-        for cls in merged:
-            merged[cls] = bytes(merged[cls])
+
+        # Final in-rodata offsets of the ABI v3 descriptor sections.
+        special = {}
+        for oi, obj, sec in entries["rodata"]:
+            if sec["name"] in (APDRV_META_SECTION, APDRV_MATCH_SECTION):
+                cls, within = sec_place[(oi, sec["index"])]
+                special[sec["name"]] = (within, sec["size"])
 
         # --- symbol tables: defined globals (for exports/entries/cross-object refs) ---
         defined = {}  # name -> (class, within_class_offset)
@@ -228,6 +268,35 @@ def main():
                         continue
                     cls, within = place
                     defined[sym["name"]] = (cls, within + sym["value"])
+
+        # --- ABI v3: validate and complete the metadata descriptor ---
+        if args.abi_major >= 3:
+            if APDRV_META_SECTION not in special:
+                sys.exit(f"error: ABI v3 module has no {APDRV_META_SECTION} descriptor (use apdrv_module!)")
+            meta_off, meta_len = special[APDRV_META_SECTION]
+            if meta_off != 0 or meta_len != META_SIZE:
+                sys.exit(f"error: {APDRV_META_SECTION} must be 64 bytes at rodata offset 0 "
+                         f"(got off={meta_off} len={meta_len})")
+            ro = merged["rodata"]
+            magic, version, size = struct.unpack_from("<IHH", ro, 0)
+            if magic != META_MAGIC or version != 3 or size != META_SIZE:
+                sys.exit("error: invalid ABI v3 metadata header emitted by driver")
+            match_off, match_len = special.get(APDRV_MATCH_SECTION, (0, 0))
+            if match_len % MATCH_SIZE != 0:
+                sys.exit(f"error: match table size {match_len} is not a multiple of {MATCH_SIZE}")
+            match_count = match_len // MATCH_SIZE
+            if match_count > 64:
+                sys.exit("error: match table exceeds 64 entries")
+            struct.pack_into("<II", ro, 12, match_off, match_count)
+            lifecycle = ["apdrv_remove", "apdrv_suspend", "apdrv_resume",
+                         "apdrv_shutdown", "apdrv_handoff"]
+            for i, sym_name in enumerate(lifecycle):
+                hit = defined.get(sym_name)
+                val = hit[1] if hit and hit[0] == "text" else 0xFFFFFFFF
+                struct.pack_into("<I", ro, 20 + i * 4, val)
+
+        for cls in merged:
+            merged[cls] = bytes(merged[cls])
 
         # --- imports + GOT slots + relocations ---
         imports = []          # ordered import names

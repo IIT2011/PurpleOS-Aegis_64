@@ -1,0 +1,17 @@
+[package]
+name = "vg-core"
+version = "0.1.0"
+edition = "2021"
+description = "Evaluator composition (implicit chain, conntrack, policy) + READY self-test"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }
+vg-policy = { path = "../vg-policy" }
+vg-conntrack = { path = "../vg-conntrack" }
+vg-ratelimit = { path = "../vg-ratelimit" }
+vg-logging = { path = "../vg-logging" }

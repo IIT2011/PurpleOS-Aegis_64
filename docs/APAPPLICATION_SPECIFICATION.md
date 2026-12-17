@@ -26,7 +26,7 @@ A bundle contains a fixed 336-byte manifest followed by the mandatory executable
 | 0x0CC | 4 | Initial client height in pixels |
 | 0x0D0 | 8 | Executable offset and size, two u32 fields |
 | 0x0D8 | 8 | Resource offset and size, two u32 fields |
-| 0x0E0 | 8 | Reserved library offset and size, both zero in version 2 |
+| 0x0E0 | 8 | Reserved, both words zero in version 2 (nonzero is rejected) |
 | 0x0E8 | 8 | Metadata offset and size, two u32 fields |
 | 0x0F0 | 32 | Signer key ID |
 | 0x110 | 64 | Ed25519 signature |
@@ -37,7 +37,9 @@ Priority must be in the listed range. GUI apps must specify nonzero width and he
 
 The executable starts at byte 336 and must have nonzero size. Present optional sections follow in table order, immediately after the previous present section. An absent section has offset and size both zero. Reject mixed-zero pairs, gaps, overlaps, trailing bytes, arithmetic overflow and ranges outside the file. Apply a system bundle size limit before allocating a snapshot. Version 2 has no standalone CRC field.
 
-The executable is a complete [APEXEC binary](APEXEC_FORMAT_SPECIFICATION.md). Resources and metadata are optional, opaque data sections. Applications may define their own encoding for these bytes. Their contents confer no capabilities or executable mappings. Shared library loading requires a future format revision.
+The executable is a complete [APEXEC binary](APEXEC_FORMAT_SPECIFICATION.md) (the `.apexe` native executable payload). Resources and metadata are optional, opaque data sections. Applications may define their own encoding for these bytes. Their contents confer no capabilities or executable mappings. Shared library loading requires a future format revision.
+
+Only native Aegis64 execution (APEXEC ABI v1) is supported. The manifest execution-declaration words at `0x0E0`/`0x0E4` are retired: a package carrying nonzero values (a previously generated Linux-compatible package) is rejected as malformed and is never silently treated as native. Such packages must be rebuilt as native Aegis64 applications.
 
 ## 2. AegisDetect verification
 

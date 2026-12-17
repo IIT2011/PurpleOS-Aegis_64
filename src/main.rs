@@ -26,6 +26,7 @@ pub mod mm;
 pub mod net;
 pub mod security;
 pub mod sync;
+pub mod ui;
 pub mod zyrix;
 
 extern "C" {
@@ -132,6 +133,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 11. PCI Bus Enumeration
     drivers::pci::init();
+    kernel::driver_model::init();
 
     // 12. Storage Subsystem & PurpleFS Auto-Mount
     kernel::storage::init();
@@ -163,6 +165,9 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 15. Dynamic Linker, Symbols & Drivers
     kernel::ksym::init();
+    // Voidgate system services load here (after trust policy + ksym,
+    // before network use; emergency posture covers frames until READY).
+    kernel::sys_services::init();
     drivers::netdev::init();
     net::init();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::NetworkInit);

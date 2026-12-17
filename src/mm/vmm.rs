@@ -31,6 +31,13 @@ impl PageTable {
 }
 
 static VMM_LOCK: Spinlock<()> = Spinlock::new(());
+
+/// Acquires the VM lock. User-access copies hold this across
+/// validate+copy so page-table mutations (map/unmap/destroy, all under
+/// VMM_LOCK) cannot swap a validated user page mid-copy (SMP TOCTOU).
+pub fn vm_lock() -> crate::sync::SpinlockGuard<'static, ()> {
+    VMM_LOCK.lock()
+}
 static mut KERNEL_PML4: *mut PageTable = core::ptr::null_mut();
 
 const MAX_PT_REFS: usize = 1024;
@@ -186,14 +193,19 @@ pub fn init() {
         pin_kernel_tables(KERNEL_PML4);
     }
 
-    // Enforce Write Protect (CR0.WP, bit 16)
-    let cr0 = read_cr0();
-    write_cr0(cr0 | (1 << 16));
+    // K-01: CR0.WP plus CR4.SMEP/SMAP when CPUID reports them.
+    // uaccess copies lift AC via STAC/CLAC only around the copy itself.
+    crate::arch::x86_64::cpu::init_cpu_protections();
     init_pat();
 
     crate::drivers::serial::print("VMM Initialized: Kernel PML4 at 0x");
     crate::drivers::serial::print_hex(cr3 & ENTRY_ADDR_MASK);
-    crate::drivers::serial::println(", CR0.WP + PAT WC enforced");
+    let (smep, smap) = crate::arch::x86_64::cpu::local_smep_smap();
+    crate::drivers::serial::println(if smep && smap {
+        ", CR0.WP + CR4.SMEP/SMAP + PAT WC enforced"
+    } else {
+        ", CR0.WP + PAT WC enforced (SMEP/SMAP not detected)"
+    });
 }
 
 pub fn get_kernel_pml4() -> *mut PageTable {
@@ -661,6 +673,18 @@ pub fn get_mapping(pml4: *mut PageTable, vaddr: u64) -> Option<(u64, u64)> {
     }
 
     let _guard = VMM_LOCK.lock();
+    unsafe { get_mapping_locked(pml4, vaddr) }
+}
+
+/// Mapping lookup for callers already holding vm_lock() (uaccess
+/// validate+copy); avoids self-deadlock on the non-reentrant VMM_LOCK.
+pub fn get_mapping_assume_locked(
+    pml4: *mut PageTable,
+    vaddr: u64,
+) -> Option<(u64, u64)> {
+    if !is_canonical(vaddr) || pml4.is_null() {
+        return None;
+    }
     unsafe { get_mapping_locked(pml4, vaddr) }
 }
 

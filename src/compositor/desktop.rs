@@ -217,7 +217,11 @@ fn global_app_menu_items(app_name: &str) -> &'static [&'static str] {
 fn global_menu_entries(idx: u8) -> &'static [(&'static str, &'static str, DesktopAction)] {
     match idx {
         0 => &[
-            ("Open /tmp Media...", "O", DesktopAction::SendActiveKey(b'o')),
+            (
+                "Open /tmp Media...",
+                "O",
+                DesktopAction::SendActiveKey(b'o'),
+            ),
             ("Play / Pause", "Space", DesktopAction::SendActiveKey(b' ')),
             ("Close Window", "Esc", DesktopAction::CloseFocusedWindow),
         ],
@@ -228,7 +232,11 @@ fn global_menu_entries(idx: u8) -> &'static [(&'static str, &'static str, Deskto
         ],
         2 => &[
             ("Mute Audio", "M", DesktopAction::SendActiveKey(b'm')),
-            ("Aegis3D Visualizer", "L", DesktopAction::SendActiveKey(b'l')),
+            (
+                "Aegis3D Visualizer",
+                "L",
+                DesktopAction::SendActiveKey(b'l'),
+            ),
         ],
         3 => &[
             ("Toggle 3D Stage", "L", DesktopAction::SendActiveKey(b'l')),
@@ -236,16 +244,40 @@ fn global_menu_entries(idx: u8) -> &'static [(&'static str, &'static str, Deskto
         ],
         5 | 6 => &[
             ("Play Queue", "P", DesktopAction::SendActiveKey(b'p')),
-            ("Control Center", "", DesktopAction::ShowPanel(Panel::QuickSettings)),
-            ("Applications", "", DesktopAction::ShowPanel(Panel::Applications(Launcher::NEW))),
+            (
+                "Control Center",
+                "",
+                DesktopAction::ShowPanel(Panel::QuickSettings),
+            ),
+            (
+                "Applications",
+                "",
+                DesktopAction::ShowPanel(Panel::Applications(Launcher::NEW)),
+            ),
         ],
         7 => &[
-            ("System Overview", "", DesktopAction::ShowPanel(Panel::Overview)),
-            ("Task Manager", "", DesktopAction::ShowPanel(Panel::TaskManager)),
+            (
+                "System Overview",
+                "",
+                DesktopAction::ShowPanel(Panel::Overview),
+            ),
+            (
+                "Task Manager",
+                "",
+                DesktopAction::ShowPanel(Panel::TaskManager),
+            ),
         ],
         _ => &[
-            ("Control Center", "", DesktopAction::ShowPanel(Panel::QuickSettings)),
-            ("Notifications", "", DesktopAction::ShowPanel(Panel::Notifications)),
+            (
+                "Control Center",
+                "",
+                DesktopAction::ShowPanel(Panel::QuickSettings),
+            ),
+            (
+                "Notifications",
+                "",
+                DesktopAction::ShowPanel(Panel::Notifications),
+            ),
         ],
     }
 }
@@ -368,56 +400,9 @@ pub fn render_rounded_glass_rect(
     fill_color: u32,
     border_color: u32,
 ) {
-    if !target.is_valid() || w == 0 || h == 0 {
-        return;
-    }
-
-    let r = radius.min(w / 2).min(h / 2);
-    let r_sq = r * r;
-    let top_fill = interpolate_color(fill_color, 0xB8AD85D2, 1, 3);
-    let bottom_fill = interpolate_color(fill_color, 0xDC080413, 1, 3);
-    let cut_at = |edge_d: usize| -> usize {
-        if r == 0 || edge_d >= r {
-            0
-        } else {
-            let dy = r.saturating_sub(edge_d + 1);
-            r.saturating_sub(isqrt(r_sq - dy * dy))
-        }
-    };
-
-    for row in 0..h {
-        let py = y + row as i32;
-        if py < 0 || py as usize >= target.height {
-            continue;
-        }
-
-        let edge_distance = row.min(h - 1 - row);
-        let dy = r.saturating_sub(edge_distance + 1);
-        let cut = cut_at(edge_distance);
-        let prev_cut = if edge_distance == 0 {
-            w
-        } else {
-            cut_at(edge_distance - 1)
-        };
-        let fill = interpolate_color(top_fill, bottom_fill, row, h - 1);
-        let rim = interpolate_color(COLOR_GLASS_HIGHLIGHT, border_color, row, h - 1);
-        let start = cut.max(x.saturating_neg().max(0) as usize);
-        let end = (w - cut).min((target.width as i32 - x).max(0) as usize);
-        for col in start..end {
-            let px = (x + col as i32) as usize;
-            let on_side = col == cut || col + 1 == w - cut;
-            let on_rim = on_side || edge_distance == 0 || col < prev_cut || col >= w - prev_cut;
-            let body = if on_side && dy != 0 {
-                scale_alpha(fill, 156)
-            } else {
-                fill
-            };
-            target.blend_pixel(px, py as usize, body);
-            if on_rim {
-                target.blend_pixel(px, py as usize, rim);
-            }
-        }
-    }
+    // Every glass surface in the compositor runs through rust-glass, so the
+    // whole UI shares one glass shading and its liquid motion.
+    crate::ui::glass::rounded_glass(target, x, y, w, h, radius, fill_color, border_color);
 }
 
 /// Inverted alpha-decaying reflection of the dock onto the wallpaper floor (Looking Glass heritage)
@@ -465,11 +450,8 @@ fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
 }
 
 /// Render the macOS-style Global Application Bar across the top of the display
-fn render_purple_bar(
-    target: &mut Surface,
-    anim_tick: u64,
-    active_app: Option<&str>,
-) {
+#[allow(dead_code)]
+fn render_purple_bar(target: &mut Surface, anim_tick: u64, active_app: Option<&str>) {
     if !target.is_valid()
         || target.width < LOGO_SIZE + EDGE_MARGIN * 2
         || target.height < BAR_HEIGHT
@@ -576,7 +558,11 @@ fn render_purple_bar(
         clock_x as usize,
         text_y,
         full_text,
-        if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
+        if light {
+            0xFF21182B
+        } else {
+            COLOR_TEXT_PRIMARY
+        },
         0,
         true,
     );
@@ -590,7 +576,11 @@ fn render_purple_bar(
         for bx in 0..20 {
             let is_border = by == 0 || by == 9 || bx == 0 || bx == 19;
             if is_border {
-                let border_col = if power.present { 0xA0E2E8F0 } else { 0x709CA3AF };
+                let border_col = if power.present {
+                    0xA0E2E8F0
+                } else {
+                    0x709CA3AF
+                };
                 target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, border_col);
             } else if power.present && by >= 2 && by <= 7 && bx >= 2 {
                 let fill_cols = ((power.percent as i32).clamp(0, 100) * 15 / 100).max(1);
@@ -614,7 +604,11 @@ fn render_purple_bar(
         target.blend_pixel(
             (right_x + 20) as usize,
             (bat_y + ny) as usize,
-            if power.present { 0xA0E2E8F0 } else { 0x709CA3AF },
+            if power.present {
+                0xA0E2E8F0
+            } else {
+                0x709CA3AF
+            },
         );
     }
     right_x -= 24;
@@ -645,7 +639,11 @@ fn render_purple_bar(
         wifi_col,
     );
 
-    let top_text = if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY };
+    let top_text = if light {
+        0xFF21182B
+    } else {
+        COLOR_TEXT_PRIMARY
+    };
     target.draw_text_styled(
         42,
         text_y,
@@ -658,7 +656,10 @@ fn render_purple_bar(
     );
     let menu_x = 56 + font::text_width(app_name, FontWeight::Bold) as i32;
     if menu_x + 4 < right_x - 8 {
-        target.fill_rect(Rect::new(menu_x, 7, 1, 14), if light { 0x30000000 } else { 0x35FFFFFF });
+        target.fill_rect(
+            Rect::new(menu_x, 7, 1, 14),
+            if light { 0x30000000 } else { 0x35FFFFFF },
+        );
     }
     let mut item_x = menu_x + 8;
     if item_x < right_x - 8 {
@@ -738,11 +739,26 @@ fn render_purple_dock(
         dock.w,
         dock.h,
         22,
-        if light { 0xEAF5F0FC } else if minimal { 0xF0111117 } else { 0xD2150E22 },
-        if light { 0x806D51A2 } else if minimal { 0x685A36A8 } else { 0x58B48CFF },
+        if light {
+            0xEAF5F0FC
+        } else if minimal {
+            0xF0111117
+        } else {
+            0xD2150E22
+        },
+        if light {
+            0x806D51A2
+        } else if minimal {
+            0x685A36A8
+        } else {
+            0x58B48CFF
+        },
     );
     if !minimal && dock.w > 48 {
-        target.fill_rect(Rect::new(dock.x + 22, dock.y + 1, dock.w - 44, 1), 0x38FFFFFF);
+        target.fill_rect(
+            Rect::new(dock.x + 22, dock.y + 1, dock.w - 44, 1),
+            0x38FFFFFF,
+        );
     }
     for (i, offset) in lift[..layout.len].iter().copied().enumerate() {
         let icon = dock_icon(dock, i, offset);
@@ -837,17 +853,14 @@ fn render_purple_dock(
     }
 }
 
-pub fn render_top_bar(
-    target: &mut Surface,
-    tick: u64,
-    active_app: Option<&str>,
-) {
-    render_purple_bar(target, tick, active_app);
+pub fn render_top_bar(target: &mut Surface, tick: u64, active_app: Option<&str>) {
+    // The top bar is drawn by the rust-glass UI toolkit (src/ui/bar.rs).
+    crate::ui::bar::render(target, active_app, false);
 }
 
 pub fn render_desktop_shell(
     target: &mut Surface,
-    tick: u64,
+    _tick: u64,
     layout: &Dock,
     lift: &[u8; DOCK_CAPACITY],
     windows: &[Option<Window>],
@@ -855,7 +868,8 @@ pub fn render_desktop_shell(
     active_app: Option<&str>,
     panel: Panel,
 ) {
-    render_purple_bar(target, tick, active_app);
+    // The top bar is drawn by the rust-glass UI toolkit (src/ui/bar.rs).
+    crate::ui::bar::render(target, active_app, matches!(panel, Panel::QuickSettings));
     render_purple_dock(
         target,
         layout,
@@ -875,15 +889,33 @@ pub fn render_live_aurora_stars(target: &mut Surface, anim_tick: u64) {
         return;
     }
     const STARS: [(u16, u16, u8, u32); 28] = [
-        (84, 62, 0, 0xFFE8DDFF), (164, 118, 3, 0xFFD0B8FF), (242, 48, 7, 0xFFFFFFFF),
-        (318, 174, 2, 0xFFB8E6FF), (412, 82, 5, 0xFFF3D9FF), (496, 134, 9, 0xFFFFFFFF),
-        (588, 54, 1, 0xFFD9C2FF), (674, 108, 6, 0xFFC8E4FF), (768, 66, 4, 0xFFFFFFFF),
-        (852, 146, 8, 0xFFEAD4FF), (944, 72, 11, 0xFFFFFFFF), (1038, 128, 2, 0xFFC5DCFF),
-        (1126, 68, 5, 0xFFF0D0FF), (1214, 142, 10, 0xFFFFFFFF), (92, 310, 4, 0xFFD7C6FF),
-        (148, 490, 8, 0xFFFFFFFF), (78, 628, 1, 0xFFC6DFFF), (188, 684, 6, 0xFFEBD2FF),
-        (1112, 340, 3, 0xFFFFFFFF), (1188, 464, 7, 0xFFDCC8FF), (1142, 592, 9, 0xFFC6E2FF),
-        (1224, 664, 2, 0xFFFFFFFF), (320, 690, 5, 0xFFE6D4FF), (960, 680, 11, 0xFFFFFFFF),
-        (54, 198, 7, 0xFFE2C9FF), (1232, 240, 4, 0xFFD2E8FF), (268, 560, 10, 0xFFFFFFFF),
+        (84, 62, 0, 0xFFE8DDFF),
+        (164, 118, 3, 0xFFD0B8FF),
+        (242, 48, 7, 0xFFFFFFFF),
+        (318, 174, 2, 0xFFB8E6FF),
+        (412, 82, 5, 0xFFF3D9FF),
+        (496, 134, 9, 0xFFFFFFFF),
+        (588, 54, 1, 0xFFD9C2FF),
+        (674, 108, 6, 0xFFC8E4FF),
+        (768, 66, 4, 0xFFFFFFFF),
+        (852, 146, 8, 0xFFEAD4FF),
+        (944, 72, 11, 0xFFFFFFFF),
+        (1038, 128, 2, 0xFFC5DCFF),
+        (1126, 68, 5, 0xFFF0D0FF),
+        (1214, 142, 10, 0xFFFFFFFF),
+        (92, 310, 4, 0xFFD7C6FF),
+        (148, 490, 8, 0xFFFFFFFF),
+        (78, 628, 1, 0xFFC6DFFF),
+        (188, 684, 6, 0xFFEBD2FF),
+        (1112, 340, 3, 0xFFFFFFFF),
+        (1188, 464, 7, 0xFFDCC8FF),
+        (1142, 592, 9, 0xFFC6E2FF),
+        (1224, 664, 2, 0xFFFFFFFF),
+        (320, 690, 5, 0xFFE6D4FF),
+        (960, 680, 11, 0xFFFFFFFF),
+        (54, 198, 7, 0xFFE2C9FF),
+        (1232, 240, 4, 0xFFD2E8FF),
+        (268, 560, 10, 0xFFFFFFFF),
         (1042, 512, 6, 0xFFF0D4FF),
     ];
     let w = target.width as i32;
@@ -912,18 +944,34 @@ pub fn render_live_aurora_stars(target: &mut Surface, anim_tick: u64) {
 /// Optional compact desktop information card, drawn under windows so it never
 /// steals focus or obscures application content.
 pub fn render_desktop_widgets(target: &mut Surface) {
-    if !crate::kernel::preferences::desktop_widgets_enabled() || target.width < 240 || target.height < 150 {
+    // The card is drawn by the rust-glass UI toolkit (src/ui/card.rs).
+    if crate::ui::card::render(target) {
+        return;
+    }
+    if !crate::kernel::preferences::desktop_widgets_enabled()
+        || target.width < 240
+        || target.height < 150
+    {
         return;
     }
     let rect = Rect::new(18, BAR_HEIGHT as i32 + 16, 224, 92);
     frost_backdrop(target, rect, 14);
     let light = crate::kernel::preferences::desktop_light_theme();
     render_rounded_glass_rect(
-        target, rect.x, rect.y, rect.w, rect.h, 14,
+        target,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        14,
         if light { 0xDDF7F2FF } else { 0xC9191127 },
         if light { 0x806D51A2 } else { 0x568C67C8 },
     );
-    let primary = if light { 0xFF231A31 } else { COLOR_TEXT_PRIMARY };
+    let primary = if light {
+        0xFF231A31
+    } else {
+        COLOR_TEXT_PRIMARY
+    };
     let secondary = if light { 0xFF645A70 } else { COLOR_TEXT_MUTED };
     text(target, rect.x + 12, rect.y + 8, "PurpleOS", secondary, true);
     let time = crate::drivers::rtc::get_time();
@@ -969,7 +1017,14 @@ pub fn render_desktop_widgets(target: &mut Surface) {
     gpu_line[glen..glen + gcopy].copy_from_slice(&gsuffix[..gcopy]);
     glen += gcopy;
     if let Ok(gtext) = core::str::from_utf8(&gpu_line[..glen]) {
-        text(target, rect.x + 12, rect.y + 71, gtext, COLOR_NEON_VIOLET, false);
+        text(
+            target,
+            rect.x + 12,
+            rect.y + 71,
+            gtext,
+            COLOR_NEON_VIOLET,
+            false,
+        );
     }
 }
 
@@ -1233,16 +1288,33 @@ fn tray_rect(bar: Rect) -> Rect {
     Rect::new(bar.right() - TRAY_WIDTH as i32, 0, TRAY_WIDTH, BAR_HEIGHT)
 }
 
-static PANEL_ANIM_STEP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(6);
+static PANEL_ANIM_STEP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(12);
+static PANEL_ANIM_CLOSING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
-pub fn set_panel_anim_step(step: u8) {
-    PANEL_ANIM_STEP.store(step.min(6), core::sync::atomic::Ordering::Relaxed);
+/// Frames the panel spring takes to settle after opening.
+pub const PANEL_OPEN_STEPS: u8 = 12;
+/// Frames the panel takes to slide away after closing.
+pub const PANEL_CLOSE_STEPS: u8 = 6;
+
+pub fn set_panel_anim(step: u8, closing: bool) {
+    PANEL_ANIM_STEP.store(step, core::sync::atomic::Ordering::Relaxed);
+    PANEL_ANIM_CLOSING.store(closing, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
 fn panel_glide_offset() -> i32 {
-    const EASE: [i32; 7] = [14, 9, 5, 3, 1, 0, 0];
-    EASE[PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed).min(6) as usize]
+    // A damped spring sampled at frame rate: the panel starts 14 px below
+    // its place, overshoots a pixel past it, and settles. Closing is a
+    // short accelerating slide away.
+    const OPEN: [i32; 13] = [14, 10, 6, 3, 1, 0, -1, -1, 0, 0, 0, 0, 0];
+    const CLOSE: [i32; 7] = [0, 2, 5, 8, 12, 16, 20];
+    let step = PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    if PANEL_ANIM_CLOSING.load(core::sync::atomic::Ordering::Relaxed) {
+        CLOSE[step.min(CLOSE.len() - 1)]
+    } else {
+        OPEN[step.min(OPEN.len() - 1)]
+    }
 }
 
 pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
@@ -1254,7 +1326,8 @@ pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
     if w < 180 || target.height < BAR_HEIGHT + h + 24 {
         return;
     }
-    let elapsed_ms = crate::drivers::pit::ticks_to_millis(now_ticks.saturating_sub(toast.tick)) as i32;
+    let elapsed_ms =
+        crate::drivers::pit::ticks_to_millis(now_ticks.saturating_sub(toast.tick)) as i32;
     let progress = ((elapsed_ms * 1000) / 220).clamp(0, 1000);
     let eased = super::motion::EaseCurve::EaseOutCubic.evaluate_permille(progress);
     let slide = if super::motion::duration_scale_pct() == 0 {
@@ -1275,11 +1348,29 @@ pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
         crate::kernel::desktop_services::NotificationLevel::Info => COLOR_AMETHYST_ACCENT,
     };
     render_rounded_glass_rect(target, x, y, w, h, 14, 0xDB19102A, accent);
-    text(target, x + 14, y + 12, toast.title(), COLOR_TEXT_PRIMARY, true);
-    text(target, x + 14, y + 36, toast.body(), COLOR_TEXT_MUTED, false);
+    text(
+        target,
+        x + 14,
+        y + 12,
+        toast.title(),
+        COLOR_TEXT_PRIMARY,
+        true,
+    );
+    text(
+        target,
+        x + 14,
+        y + 36,
+        toast.body(),
+        COLOR_TEXT_MUTED,
+        false,
+    );
 }
 
-pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], focused_id: Option<usize>) {
+pub fn render_alt_tab_strip(
+    target: &mut Surface,
+    windows: &[Option<Window>],
+    focused_id: Option<usize>,
+) {
     let mut visible_ids = [0usize; 6];
     let mut count = 0usize;
     for w in windows.iter().flatten() {
@@ -1294,7 +1385,8 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
     let card_w = 148usize;
     let card_h = 74usize;
     let gap = 12usize;
-    let total_w = (count * card_w + count.saturating_sub(1) * gap + 28).min(target.width.saturating_sub(32));
+    let total_w =
+        (count * card_w + count.saturating_sub(1) * gap + 28).min(target.width.saturating_sub(32));
     let total_h = card_h + 44;
     if target.height < total_h + 32 || total_w < 160 {
         return;
@@ -1306,7 +1398,14 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
         frost_backdrop(target, strip, 18);
     }
     render_rounded_glass_rect(target, sx, sy, total_w, total_h, 18, 0xDF180E29, 0xB89B6CFF);
-    text(target, sx + 16, sy + 10, "Window Switcher (Alt+Tab)", COLOR_TEXT_MUTED, false);
+    text(
+        target,
+        sx + 16,
+        sy + 10,
+        "Window Switcher (Alt+Tab)",
+        COLOR_TEXT_MUTED,
+        false,
+    );
     let mut cx = sx + 14;
     let cy = sy + 32;
     for &wid in &visible_ids[..count] {
@@ -1316,7 +1415,11 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
         if let Some(win) = windows.iter().flatten().find(|w| w.id == wid) {
             let is_active = Some(wid) == focused_id;
             let fill = if is_active { 0xFF39235C } else { 0xCC221636 };
-            let border = if is_active { COLOR_NEON_VIOLET } else { 0x667C5AA8 };
+            let border = if is_active {
+                COLOR_NEON_VIOLET
+            } else {
+                0x667C5AA8
+            };
             render_rounded_glass_rect(target, cx, cy, card_w, card_h, 12, fill, border);
             let label = win.title_str();
             target.draw_text_styled(
@@ -1333,7 +1436,13 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
                     crate::drivers::font::FontWeight::Regular
                 },
             );
-            let sub = if win.is_minimized { "Minimized" } else if is_active { "Focused" } else { "Open" };
+            let sub = if win.is_minimized {
+                "Minimized"
+            } else if is_active {
+                "Focused"
+            } else {
+                "Open"
+            };
             text(target, cx + 10, cy + 42, sub, COLOR_TEXT_MUTED, false);
         }
         cx += (card_w + gap) as i32;
@@ -1385,7 +1494,12 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
             if height < y as usize + bottom {
                 return Rect::new(0, 0, 0, 0);
             }
-            Rect::new(((width - w) / 2) as i32, (height - bottom) as i32 + glide, w, h)
+            Rect::new(
+                ((width - w) / 2) as i32,
+                (height - bottom) as i32 + glide,
+                w,
+                h,
+            )
         }
         _ => Rect::new(bar.right() - w as i32 - 4, y, w, h),
     }
@@ -1614,7 +1728,10 @@ pub fn render_panel(
         0xA88264AA,
     );
     if area.w > 44 {
-        target.fill_rect(Rect::new(area.x + 20, area.y + 1, area.w - 40, 1), 0x34FFFFFF);
+        target.fill_rect(
+            Rect::new(area.x + 20, area.y + 1, area.w - 40, 1),
+            0x34FFFFFF,
+        );
     }
     let x = area.x + 16;
     let y = area.y + 14;
@@ -1653,7 +1770,14 @@ pub fn render_panel(
                 };
                 text(target, x, y + 92, message, COLOR_TEXT_MUTED, false);
             }
-            text(target, x, y + 62, "System & productivity", COLOR_TEXT_MUTED, true);
+            text(
+                target,
+                x,
+                y + 62,
+                "System & productivity",
+                COLOR_TEXT_MUTED,
+                true,
+            );
             text(target, x + 218, y + 62, "Media", 0xFF9E88C5, true);
             for (index, entry) in entries.iter().enumerate() {
                 if let Some(entry) = entry {
@@ -1912,12 +2036,28 @@ pub fn render_panel(
                     );
                 }
                 QuickItem::PowerProfile => {
-                    text(target, x, y + 34, if crate::kernel::cpu_power::available() { "CPU energy/performance policy" } else { "CPU power policy unavailable" }, COLOR_TEXT_MUTED, false);
+                    text(
+                        target,
+                        x,
+                        y + 34,
+                        if crate::kernel::cpu_power::available() {
+                            "CPU energy/performance policy"
+                        } else {
+                            "CPU power policy unavailable"
+                        },
+                        COLOR_TEXT_MUTED,
+                        false,
+                    );
                     let labels = ["Saver", "Balanced", "Performance"];
                     for (index, label) in labels.iter().enumerate() {
                         let button = power_profile_button(area, index);
                         let active = crate::kernel::preferences::power_profile() as usize == index;
-                        tile(target, button, hovered(button), if active { accent } else { 0xFF312342 });
+                        tile(
+                            target,
+                            button,
+                            hovered(button),
+                            if active { accent } else { 0xFF312342 },
+                        );
                         let weight = if active {
                             crate::drivers::font::FontWeight::Bold
                         } else {
@@ -2175,7 +2315,12 @@ pub fn render_panel(
         Panel::GlobalMenu(idx, _) => {
             let entries = global_menu_entries(idx);
             for (row_idx, (label, shortcut, _)) in entries.iter().enumerate() {
-                let row = Rect::new(area.x + 8, area.y + 8 + row_idx as i32 * 34, area.w - 16, 30);
+                let row = Rect::new(
+                    area.x + 8,
+                    area.y + 8 + row_idx as i32 * 34,
+                    area.w - 16,
+                    30,
+                );
                 tile(target, row, hovered(row), 0xFF281C38);
                 clipped_text(
                     target,
@@ -2233,14 +2378,7 @@ pub fn render_power_transition(
     );
     frost_backdrop(target, area, 20);
     render_rounded_glass_rect(
-        target,
-        area.x,
-        area.y,
-        area.w,
-        area.h,
-        20,
-        0xEA1B1028,
-        0xC09366DC,
+        target, area.x, area.y, area.w, area.h, 20, 0xEA1B1028, 0xC09366DC,
     );
 
     let (title, subtitle, icon, icon_col) = match action {
@@ -2509,7 +2647,12 @@ pub fn panel_action(
         Panel::GlobalMenu(idx, _) => {
             let entries = global_menu_entries(idx);
             for (row_idx, (_, _, action)) in entries.iter().enumerate() {
-                let row = Rect::new(area.x + 8, area.y + 8 + row_idx as i32 * 34, area.w - 16, 30);
+                let row = Rect::new(
+                    area.x + 8,
+                    area.y + 8 + row_idx as i32 * 34,
+                    area.w - 16,
+                    30,
+                );
                 if row.contains(x, y) {
                     return *action;
                 }

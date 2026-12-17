@@ -214,6 +214,31 @@ pub fn active_pipe_count() -> usize {
 pub const MAX_SHM_REGIONS: usize = 16;
 pub const MAX_SHM_PAGES: usize = 64;
 
+/// One recorded SHM attachment (K-07). Fork-inherited mappings have
+/// no record (documented residual): their existence keeps ref_count
+/// above the recorded count, so the death sweep never frees frames
+/// out from under them (attach_overflow also blocks freeing).
+#[derive(Copy, Clone)]
+pub struct ShmAttach {
+    pub pid: u32,
+    pub cr3: u64,
+    pub vaddr: u64,
+    pub valid: bool,
+}
+
+impl ShmAttach {
+    const EMPTY: Self = Self {
+        pid: 0,
+        cr3: 0,
+        vaddr: 0,
+        valid: false,
+    };
+}
+
+pub const MAX_SHM_ATTACH: usize = 8;
+/// K-07 per-owner quota: one pid may own at most this many regions.
+pub const MAX_SHM_PER_OWNER: usize = 8;
+
 #[derive(Copy, Clone)]
 pub struct ShmRegion {
     pub in_use: bool,
@@ -223,6 +248,8 @@ pub struct ShmRegion {
     pub owner_pid: u32,
     pub owner_uid: u16,
     pub ref_count: u32,
+    pub attaches: [ShmAttach; MAX_SHM_ATTACH],
+    pub attach_overflow: bool,
 }
 
 impl ShmRegion {
@@ -234,6 +261,8 @@ impl ShmRegion {
         owner_pid: 0,
         owner_uid: 0,
         ref_count: 0,
+        attaches: [ShmAttach::EMPTY; MAX_SHM_ATTACH],
+        attach_overflow: false,
     };
 }
 
@@ -253,9 +282,22 @@ pub fn shm_create(
     if key != 0 {
         for (idx, r) in reg.iter().enumerate() {
             if r.in_use && r.key == key {
+                // K-07: key collision with another user's region is
+                // not a success — never hand back a foreign slot id.
+                if r.owner_uid != owner_uid {
+                    return Err("SHM key in use");
+                }
                 return Ok(idx);
             }
         }
+    }
+    // K-07: per-owner quota stops one task exhausting the table.
+    let owned = reg
+        .iter()
+        .filter(|r| r.in_use && r.owner_pid == owner_pid)
+        .count();
+    if owned >= MAX_SHM_PER_OWNER {
+        return Err("SHM owner quota exceeded");
     }
     let slot = reg
         .iter()
@@ -273,6 +315,8 @@ pub fn shm_create(
         owner_pid,
         owner_uid,
         ref_count: 0,
+        attaches: [ShmAttach::EMPTY; MAX_SHM_ATTACH],
+        attach_overflow: false,
     };
     Ok(slot)
 }
@@ -301,6 +345,7 @@ pub fn shm_map(
     pml4: *mut crate::mm::vmm::PageTable,
     vaddr: u64,
     writable: bool,
+    pid: u32,
 ) -> Result<usize, &'static str> {
     if (vaddr & 0xFFF) != 0 {
         return Err("Unaligned SHM virtual address");
@@ -311,6 +356,18 @@ pub fn shm_map(
             return Err("Invalid SHM region");
         }
         reg[id].ref_count = reg[id].ref_count.saturating_add(1);
+        // K-07: record the attacher so owner death can detach safely.
+        match reg[id].attaches.iter_mut().find(|a| !a.valid) {
+            Some(slot) => {
+                *slot = ShmAttach {
+                    pid,
+                    cr3: pml4 as u64,
+                    vaddr,
+                    valid: true,
+                }
+            }
+            None => reg[id].attach_overflow = true,
+        }
         (reg[id].phys_base, reg[id].pages)
     };
     // Intentionally omit PAGE_SW_OWNED so process teardown never frees shared backing frames.
@@ -330,6 +387,13 @@ pub fn shm_map(
             let mut reg = SHM_REGISTRY.lock();
             if id < MAX_SHM_REGIONS && reg[id].in_use {
                 reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+                if let Some(rec) = reg[id]
+                    .attaches
+                    .iter_mut()
+                    .find(|a| a.valid && a.pid == pid && a.cr3 == pml4 as u64 && a.vaddr == vaddr)
+                {
+                    *rec = ShmAttach::EMPTY;
+                }
             }
             return Err(e);
         }
@@ -344,6 +408,7 @@ pub fn shm_unmap(
     id: usize,
     pml4: *mut crate::mm::vmm::PageTable,
     vaddr: u64,
+    pid: u32,
 ) -> Result<(), &'static str> {
     if (vaddr & 0xFFF) != 0 {
         return Err("Unaligned SHM virtual address");
@@ -361,8 +426,91 @@ pub fn shm_unmap(
     let mut reg = SHM_REGISTRY.lock();
     if id < MAX_SHM_REGIONS && reg[id].in_use {
         reg[id].ref_count = reg[id].ref_count.saturating_sub(1);
+        if let Some(rec) = reg[id]
+            .attaches
+            .iter_mut()
+            .find(|a| a.valid && a.pid == pid && a.cr3 == pml4 as u64 && a.vaddr == vaddr)
+        {
+            *rec = ShmAttach::EMPTY;
+        }
     }
     Ok(())
+}
+
+/// K-07 death sweep: detach every attachment of `tid`; destroy
+/// regions it owned once no recorded attacher remains and the
+/// refcount reaches 0; otherwise transfer ownership to a surviving
+/// attacher. Regions with unrecorded (fork-inherited) attachments
+/// are orphaned (owner_pid = 0), never freed under a live mapping.
+pub fn release_shm_for_task(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut to_free: [(usize, usize); MAX_SHM_REGIONS] = [(0, 0); MAX_SHM_REGIONS];
+    let mut free_count = 0usize;
+    {
+        let mut reg = SHM_REGISTRY.lock();
+        for r in reg.iter_mut() {
+            if !r.in_use {
+                continue;
+            }
+            let mut removed = 0u32;
+            for a in r.attaches.iter_mut() {
+                if a.valid && a.pid == tid {
+                    *a = ShmAttach::EMPTY;
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                r.ref_count = r.ref_count.saturating_sub(removed);
+            }
+            if r.owner_pid == tid {
+                match r.attaches.iter().find(|a| a.valid) {
+                    Some(survivor) => {
+                        r.owner_pid = survivor.pid;
+                    }
+                    None => {
+                        if r.ref_count == 0 && !r.attach_overflow {
+                            to_free[free_count] = (r.phys_base, r.pages);
+                            free_count += 1;
+                            *r = ShmRegion::EMPTY;
+                        } else {
+                            r.owner_pid = 0; // orphaned; uid-gated map still applies
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &(phys, pages) in &to_free[..free_count] {
+        if phys != 0 && pages > 0 {
+            let _ = crate::mm::pmm::free_frames(phys, pages);
+        }
+    }
+}
+
+/// K-07 exec sweep: detach attachments belonging to a destroyed
+/// address space (owner unchanged — same pid continues).
+pub fn release_shm_for_cr3(cr3: u64) {
+    if cr3 == 0 {
+        return;
+    }
+    let mut reg = SHM_REGISTRY.lock();
+    for r in reg.iter_mut() {
+        if !r.in_use {
+            continue;
+        }
+        let mut removed = 0u32;
+        for a in r.attaches.iter_mut() {
+            if a.valid && a.cr3 == cr3 {
+                *a = ShmAttach::EMPTY;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            r.ref_count = r.ref_count.saturating_sub(removed);
+        }
+    }
 }
 
 /// Finds a free user virtual range of `pages` pages in `pml4`, scanning from

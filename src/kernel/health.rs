@@ -123,7 +123,7 @@ pub struct ExtendedDiagnostics {
 
 pub fn extended_diagnostics() -> ExtendedDiagnostics {
     let (hits, misses, used, total) = crate::drivers::block_dev::cache_stats();
-    let (fw_enabled, fw_rules, fw_dropped_in, fw_dropped_out) = crate::net::firewall::stats();
+    let (fw_enabled, fw_rules, fw_dropped_in, fw_dropped_out) = crate::kernel::sys_services::stats();
     ExtendedDiagnostics {
         block_cache_hits: hits,
         block_cache_misses: misses,

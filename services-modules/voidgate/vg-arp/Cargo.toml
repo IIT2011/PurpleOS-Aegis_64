@@ -1,0 +1,12 @@
+[package]
+name = "vg-arp"
+version = "0.1.0"
+edition = "2021"
+description = "ARP hook callback (rate limit + pending discipline)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]

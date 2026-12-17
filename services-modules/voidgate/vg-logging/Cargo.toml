@@ -1,0 +1,13 @@
+[package]
+name = "vg-logging"
+version = "0.1.0"
+edition = "2021"
+description = "Sampled drop/allow log ring (64 entries, RAM-only)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]
+voidgate-abi = { path = "../voidgate-abi" }

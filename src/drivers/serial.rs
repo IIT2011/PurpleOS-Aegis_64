@@ -148,6 +148,15 @@ pub fn println(s: &str) {
     serial.write(b"\r\n");
 }
 
+pub fn print_i64(n: i64) {
+    if n < 0 {
+        print("-");
+        print_u64(n.unsigned_abs());
+    } else {
+        print_u64(n as u64);
+    }
+}
+
 pub fn print_u64(n: u64) {
     print_number(n, 10, 1);
 }

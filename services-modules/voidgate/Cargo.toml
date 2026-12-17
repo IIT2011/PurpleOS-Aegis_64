@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "voidgate-abi",
+    "vg-bootstrap",
+    "vg-conntrack",
+    "vg-ratelimit",
+    "vg-logging",
+    "vg-policy",
+    "vg-core",
+    "vg-egress",
+    "vg-arp",
+    "vg-persist",
+    "vg-inspector",
+    "vg-dnsfilter",
+    "vg-appolicy",
+    "vg-ebpf",
+    "vg-engine",
+]

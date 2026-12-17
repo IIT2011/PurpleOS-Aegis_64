@@ -1,0 +1,12 @@
+[package]
+name = "voidgate-abi"
+version = "0.1.0"
+edition = "2021"
+description = "Voidgate frozen kernel<->engine ABI types (PacketCtx, verdicts, hashes)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]

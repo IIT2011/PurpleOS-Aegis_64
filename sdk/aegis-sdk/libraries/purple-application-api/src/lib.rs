@@ -12,6 +12,10 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod aegis3d;
+pub mod heap;
+pub mod net;
+
 /// GUI runtime ABI version returned by syscall `0x1100`.
 pub const GUI_ABI_VERSION: u64 = 1;
 
@@ -22,6 +26,9 @@ pub const GUI_ABI_VERSION: u64 = 1;
 pub const CAP_CONSOLE: u32 = 0x01;
 pub const CAP_GUI: u32 = 0x02;
 pub const CAP_SHELL: u32 = 0x04;
+/// Network access (maps to the kernel RAW_NET capability; Voidgate
+/// still policy-checks every packet).
+pub const CAP_NETWORK: u32 = 0x08;
 
 /// GUI & app-runtime syscall numbers (0x1100..=0x111E range).
 pub mod sys {
@@ -139,6 +146,41 @@ fn raw_syscall3(_number: u64, _a: u64, _b: u64, _c: u64) -> Result<i64, AbiError
     Err(AbiError::UnsupportedHost)
 }
 
+/// Six-argument syscall (`sendto`, `recvfrom`, `accept`, ...).
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub(crate) fn raw_syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let result: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            in("r9") f,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+pub(crate) fn raw_syscall6(
+    _number: u64,
+    _a: u64,
+    _b: u64,
+    _c: u64,
+    _d: u64,
+    _e: u64,
+    _f: u64,
+) -> Result<i64, AbiError> {
+    Err(AbiError::UnsupportedHost)
+}
+
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 fn call3(number: u64, a: u64, b: u64, c: u64) -> Result<i64, AbiError> {
     Ok(raw_syscall3(number, a, b, c))
@@ -149,7 +191,7 @@ fn call3(number: u64, a: u64, b: u64, c: u64) -> Result<i64, AbiError> {
     raw_syscall3(number, a, b, c)
 }
 
-fn checked(result: Result<i64, AbiError>) -> Result<i64, AbiError> {
+pub(crate) fn checked(result: Result<i64, AbiError>) -> Result<i64, AbiError> {
     match result? {
         value if value < 0 => Err(AbiError::Kernel(value)),
         value => Ok(value),
@@ -275,6 +317,32 @@ pub fn console_write(bytes: &[u8]) -> Result<(), AbiError> {
 /// does not require the NETWORK capability bit (outside today's grantable
 /// envelope); it requires running as a native app task. On host targets
 /// this returns `UnsupportedHost` — resolution is never simulated.
+/// Fill `buf` with kernel entropy (POSIX `getrandom`, syscall 318).
+pub fn getrandom(buf: &mut [u8]) -> Result<usize, AbiError> {
+    let n = checked(call3(318, buf.as_mut_ptr() as u64, buf.len() as u64, 0))?;
+    Ok(n as usize)
+}
+
+/// Read a POSIX clock (`CLOCK_REALTIME` = 0, `CLOCK_MONOTONIC` = 1) as
+/// (seconds, nanoseconds).
+pub fn clock_gettime(clock_id: i32) -> Result<(i64, i64), AbiError> {
+    let mut ts = [0i64; 2];
+    checked(call3(228, clock_id as u64, ts.as_mut_ptr() as u64, 0))?;
+    Ok((ts[0], ts[1]))
+}
+
+/// Copy the AegisDetect-authenticated HTTPS CA bundle (syscall `0x111e`).
+/// With `None` the required size is returned; otherwise the number of
+/// bytes copied.
+pub fn https_roots(buf: Option<&mut [u8]>) -> Result<usize, AbiError> {
+    let (ptr, len) = match buf {
+        Some(b) => (b.as_mut_ptr() as u64, b.len() as u64),
+        None => (0, 0),
+    };
+    let n = checked(call3(0x111e, ptr, len, 0))?;
+    Ok(n as usize)
+}
+
 pub fn dns_resolve(host: &str, out_ipv4: &mut [u8; 4]) -> Result<(), AbiError> {
     let raw = host.as_bytes();
     if raw.is_empty() || raw.len() > 253 {

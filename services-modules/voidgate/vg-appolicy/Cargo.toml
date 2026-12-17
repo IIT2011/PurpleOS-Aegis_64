@@ -1,0 +1,12 @@
+[package]
+name = "vg-appolicy"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 4 per-app prompt cache (ships as no-op until enabled)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+test = true
+
+[dependencies]

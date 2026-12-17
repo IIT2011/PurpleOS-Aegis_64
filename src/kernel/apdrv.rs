@@ -46,15 +46,96 @@ pub const APDRV_CHECKSUM_OFFSET: usize = 232;
  * (init/probe/ioctl + ksym imports only). Major 2 adds capability
  * negotiation and named exports (net_send/net_recv/net_mac/net_ready).
  * The kernel rejects unknown majors and unsupported capability bits. */
-pub const APDRV_ABI_MAJOR: u32 = 2;
+pub const APDRV_ABI_MAJOR: u32 = 3;
 pub const APDRV_CAP_DMA_COHERENT: u32 = 1 << 0;
 pub const APDRV_CAP_PCI: u32 = 1 << 1;
 pub const APDRV_CAP_MMIO: u32 = 1 << 2;
 pub const APDRV_CAP_NET_EXPORTS: u32 = 1 << 3;
+pub const APDRV_CAP_IRQ: u32 = 1 << 4;
+pub const APDRV_CAP_DMA_MAP: u32 = 1 << 5;
+pub const APDRV_CAP_FIRMWARE: u32 = 1 << 6;
+pub const APDRV_CAP_BLOCK: u32 = 1 << 7;
+pub const APDRV_CAP_FS: u32 = 1 << 8;
+pub const APDRV_CAP_INPUT: u32 = 1 << 9;
+pub const APDRV_CAP_AUDIO: u32 = 1 << 10;
+pub const APDRV_CAP_DISPLAY: u32 = 1 << 11;
+pub const APDRV_CAP_USB: u32 = 1 << 12;
+pub const APDRV_CAP_POWER: u32 = 1 << 13;
+pub const APDRV_CAP_WIRELESS: u32 = 1 << 14;
+pub const APDRV_CAP_ACCEL: u32 = 1 << 15;
+/// Capabilities with kernel import enforcement wired today.
 pub const APDRV_CAPS_SUPPORTED: u32 = APDRV_CAP_DMA_COHERENT
     | APDRV_CAP_PCI
     | APDRV_CAP_MMIO
-    | APDRV_CAP_NET_EXPORTS;
+    | APDRV_CAP_NET_EXPORTS
+    | APDRV_CAP_IRQ
+    | APDRV_CAP_DMA_MAP
+    | APDRV_CAP_FIRMWARE
+    | APDRV_CAP_BLOCK;
+
+/// ABI v3 metadata descriptor, placed at `.rodata` offset 0 by the driver
+/// SDK and the module packager (`drivers-modules/sdk`).
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+pub struct ApdrvMetaV3 {
+    pub magic: u32,
+    pub version: u16,
+    pub size: u16,
+    pub caps_hi: u32,
+    pub match_off: u32,
+    pub match_count: u32,
+    pub ops_remove: u32,
+    pub ops_suspend: u32,
+    pub ops_resume: u32,
+    pub ops_shutdown: u32,
+    pub ops_handoff: u32,
+    pub flags: u32,
+    pub reserved: [u32; 5],
+}
+
+pub const APDRV_META_MAGIC: u32 = 0x334D_5041; // "APM3" little-endian
+pub const APDRV_META_VERSION: u16 = 3;
+pub const APDRV_META_SIZE: usize = 64;
+pub const APDRV_MATCH_SIZE: usize = 24;
+
+pub const APDRV_MATCH_ANY: u32 = 1 << 0;
+pub const APDRV_MATCH_VENDOR: u32 = 1 << 1;
+pub const APDRV_MATCH_DEVICE: u32 = 1 << 2;
+pub const APDRV_MATCH_CLASS: u32 = 1 << 3;
+pub const APDRV_MATCH_SUBCLASS: u32 = 1 << 4;
+pub const APDRV_MATCH_PROG_IF: u32 = 1 << 5;
+pub const APDRV_MATCH_ACPI_HID: u32 = 1 << 6;
+pub const APDRV_MATCH_FLAGS_ALL: u32 = APDRV_MATCH_ANY
+    | APDRV_MATCH_VENDOR
+    | APDRV_MATCH_DEVICE
+    | APDRV_MATCH_CLASS
+    | APDRV_MATCH_SUBCLASS
+    | APDRV_MATCH_PROG_IF
+    | APDRV_MATCH_ACPI_HID;
+
+pub const APDRV_MATCH_BUS_PCI: u32 = 1;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ApdrvMatchV3 {
+    pub bus: u32,
+    pub flags: u32,
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub pad: u8,
+    pub acpi_hid: u32,
+    pub reserved: u32,
+}
+
+pub const APDRV_META_FLAG_HOTPLUG: u32 = 1 << 0;
+pub const APDRV_META_FLAG_TAKEOVER: u32 = 1 << 1;
+
+pub const APDRV_PROBE_OK: i32 = 0;
+pub const APDRV_PROBE_NOMATCH: i32 = 1;
+pub const APDRV_PROBE_TAKEOVER: i32 = 2;
 
 fn apdrv_crc32_at(image: &[u8], crc_off: usize) -> u32 {
     let mut crc = u32::MAX;
@@ -164,6 +245,19 @@ pub struct LoadedModule {
     pub target_device: u16,
     pub bound_devices: u32,
     pub wx_enforced: bool,
+    /// K-04: declared ABI major/caps from the signed header, retained
+    /// for import/export gating and audit (`lsmod`).
+    pub abi_major: u32,
+    pub abi_caps: u32,
+    // ABI v3 metadata and lifecycle entry points (ABI v3 modules only).
+    pub meta_addr: usize,
+    pub match_count: u32,
+    pub meta_flags: u32,
+    pub fn_remove: Option<extern "C" fn(u32) -> i32>,
+    pub fn_suspend: Option<extern "C" fn(u32, u32) -> i32>,
+    pub fn_resume: Option<extern "C" fn(u32) -> i32>,
+    pub fn_shutdown: Option<extern "C" fn(u32) -> i32>,
+    pub fn_handoff: Option<extern "C" fn(u32) -> i32>,
 }
 
 impl LoadedModule {
@@ -189,6 +283,16 @@ impl LoadedModule {
             target_device: 0,
             bound_devices: 0,
             wx_enforced: false,
+            abi_major: 0,
+            abi_caps: 0,
+            meta_addr: 0,
+            match_count: 0,
+            meta_flags: 0,
+            fn_remove: None,
+            fn_suspend: None,
+            fn_resume: None,
+            fn_shutdown: None,
+            fn_handoff: None,
         }
     }
 }
@@ -271,10 +375,10 @@ pub fn load_matching_drivers() -> (usize, usize) {
         }
     }
 
-    // Hardware Auto-Binding: probe discovered PCI devices against loaded modules
-    crate::drivers::pci::for_each_device(|dev| {
-        probe_pci_device(dev.vendor_id, dev.device_id);
-    });
+    // Hardware Auto-Binding: ensure the device model has enumerated PCI
+    // devices, then probe every unbound device against running modules.
+    crate::kernel::driver_model::init();
+    probe_all_devices();
 
     crate::kprintln!(
         "APDRV: boot packages: {} loaded, {} skipped, {} failed",
@@ -530,7 +634,7 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
     // high 16 = required capability mask). Major 0 is the legacy fixture
     // ABI and remains accepted; anything else must match exactly.
     let abi_major = hdr.reserved & 0xFFFF;
-    if abi_major != 0 && abi_major != APDRV_ABI_MAJOR {
+    if !matches!(abi_major, 0 | 2 | 3) {
         return Err("Incompatible driver ABI version");
     }
     let abi_caps = hdr.reserved >> 16;
@@ -605,6 +709,85 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
 
     if (hdr.flags & APDRV_FLAG_ENFORCE_WX) == 0 {
         return Err("APDRV package does not require W^X protection");
+    }
+
+    // ABI v3: validate the `.rodata` metadata descriptor and match table
+    // before any module memory is allocated. The metadata lives at
+    // rodata offset 0 (the packager places `.apdrv_meta` first).
+    let mut v3_meta: Option<ApdrvMetaV3> = None;
+    if abi_major >= 3 {
+        if (hdr.rodata_size as usize) < APDRV_META_SIZE {
+            return Err("APDRV v3 module is missing its metadata descriptor");
+        }
+        let meta = unsafe {
+            core::ptr::read_unaligned(
+                image.as_ptr().add(hdr.rodata_offset as usize) as *const ApdrvMetaV3,
+            )
+        };
+        let (magic, version, size, caps_hi, flags) = (
+            meta.magic,
+            meta.version,
+            meta.size,
+            meta.caps_hi,
+            meta.flags,
+        );
+        if magic != APDRV_META_MAGIC
+            || version != APDRV_META_VERSION
+            || size as usize != APDRV_META_SIZE
+        {
+            return Err("Invalid APDRV v3 metadata descriptor");
+        }
+        if caps_hi != 0 {
+            return Err("Unsupported extended driver capabilities");
+        }
+        if flags & !(APDRV_META_FLAG_HOTPLUG | APDRV_META_FLAG_TAKEOVER) != 0 {
+            return Err("Unsupported APDRV v3 metadata flags");
+        }
+        for op in [
+            meta.ops_remove,
+            meta.ops_suspend,
+            meta.ops_resume,
+            meta.ops_shutdown,
+            meta.ops_handoff,
+        ] {
+            if op != u32::MAX && op >= hdr.text_size {
+                return Err("APDRV v3 lifecycle op lies outside text section");
+            }
+        }
+        let match_count = meta.match_count;
+        let match_off = meta.match_off;
+        let match_bytes = (match_count as usize)
+            .checked_mul(APDRV_MATCH_SIZE)
+            .ok_or("APDRV match table size overflow")?;
+        if match_count as usize > 64 {
+            return Err("APDRV match table exceeds limit");
+        }
+        if match_bytes > 0 {
+            let start = match_off as usize;
+            if start < APDRV_META_SIZE
+                || start
+                    .checked_add(match_bytes)
+                    .is_none_or(|end| end > hdr.rodata_size as usize)
+            {
+                return Err("APDRV match table lies outside rodata");
+            }
+            let rodata = unsafe { image.as_ptr().add(hdr.rodata_offset as usize) };
+            for i in 0..match_count as usize {
+                let entry = unsafe {
+                    core::ptr::read_unaligned(
+                        rodata.add(start + i * APDRV_MATCH_SIZE) as *const ApdrvMatchV3,
+                    )
+                };
+                let (bus, eflags) = (entry.bus, entry.flags);
+                if bus != APDRV_MATCH_BUS_PCI
+                    || eflags == 0
+                    || eflags & !APDRV_MATCH_FLAGS_ALL != 0
+                {
+                    return Err("Invalid APDRV v3 match table entry");
+                }
+            }
+        }
+        v3_meta = Some(meta);
     }
     let pml4 = crate::mm::vmm::get_kernel_pml4();
     if pml4.is_null() {
@@ -748,6 +931,41 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                                 return Err("APDRV import name is not valid UTF-8");
                             }
                         };
+                        // K-04: kernel-side import gating. Service-pool
+                        // symbols (svc_*/vg_*) are never APDRV imports;
+                        // hardware classes require the matching declared
+                        // capability (major >= 1; legacy major-0 fixtures
+                        // predate negotiation and remain exempt).
+                        if name.starts_with("svc_") || name.starts_with("vg_") {
+                            let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+                            return Err("APDRV import crosses into service symbol pool");
+                        }
+                        let required_cap = if name == "dma_alloc_coherent"
+                            || name == "dma_free_coherent"
+                        {
+                            APDRV_CAP_DMA_COHERENT
+                        } else if name == "dma_map" || name == "dma_unmap" {
+                            APDRV_CAP_DMA_MAP
+                        } else if name == "request_firmware" || name == "release_firmware" {
+                            APDRV_CAP_FIRMWARE
+                        } else if name.starts_with("irq_") {
+                            APDRV_CAP_IRQ
+                        } else if name.starts_with("blk_") {
+                            APDRV_CAP_BLOCK
+                        } else if name.starts_with("pci_")
+                            || name.starts_with("dev_")
+                            || name.starts_with("port_")
+                        {
+                            APDRV_CAP_PCI // PIO and device handles ride the PCI bit
+                        } else if name.starts_with("mmio_") {
+                            APDRV_CAP_MMIO
+                        } else {
+                            0
+                        };
+                        if abi_major >= 1 && required_cap != 0 && (abi_caps & required_cap) == 0 {
+                            let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+                            return Err("APDRV import exceeds declared driver capabilities");
+                        }
                         match crate::kernel::ksym::lookup(name) {
                             Some(address) => address,
                             None => {
@@ -849,9 +1067,16 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
             None
         };
 
-    // Resolve optional network exports (ABI v2): addresses in the
-    // export table are offsets within the text section.
+    // Resolve optional exports: addresses in the export table are offsets
+    // within the text section. K-04: net exports are honored only under
+    // APDRV_CAP_NET_EXPORTS; ABI v3 lifecycle exports are resolved for the
+    // driver model (remove/suspend/resume/shutdown/handoff).
     let (mut net_send, mut net_recv, mut net_mac, mut net_ready) = (None, None, None, None);
+    let mut fn_remove: Option<extern "C" fn(u32) -> i32> = None;
+    let mut fn_suspend: Option<extern "C" fn(u32, u32) -> i32> = None;
+    let mut fn_resume: Option<extern "C" fn(u32) -> i32> = None;
+    let mut fn_shutdown: Option<extern "C" fn(u32) -> i32> = None;
+    let mut fn_handoff: Option<extern "C" fn(u32) -> i32> = None;
     if hdr.export_count > 0 && hdr.text_size > 0 {
         let exp_ptr =
             unsafe { image.as_ptr().add(hdr.export_offset as usize) } as *const ApdrvSymbol;
@@ -863,31 +1088,109 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
             let nlen = sym.name.iter().position(|&c| c == 0).unwrap_or(sym.name.len());
             let name = core::str::from_utf8(&sym.name[..nlen]).unwrap_or("");
             let addr = text_addr + sym.address as usize;
-            match name {
-                "net_send" => {
-                    net_send = Some(unsafe {
-                        core::mem::transmute::<usize, extern "C" fn(*const u8, usize) -> i32>(addr)
-                    })
+            if (abi_caps & APDRV_CAP_NET_EXPORTS) != 0 {
+                match name {
+                    "net_send" => {
+                        net_send = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(*const u8, usize) -> i32>(
+                                addr,
+                            )
+                        })
+                    }
+                    "net_recv" => {
+                        net_recv = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(*mut u8, usize) -> i32>(
+                                addr,
+                            )
+                        })
+                    }
+                    "net_mac" => {
+                        net_mac = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(*mut u8) -> i32>(addr)
+                        })
+                    }
+                    "net_ready" => {
+                        net_ready = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn() -> i32>(addr)
+                        })
+                    }
+                    _ => {}
                 }
-                "net_recv" => {
-                    net_recv = Some(unsafe {
-                        core::mem::transmute::<usize, extern "C" fn(*mut u8, usize) -> i32>(addr)
-                    })
+            }
+            if abi_major >= 3 {
+                match name {
+                    "apdrv_remove" => {
+                        fn_remove = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+                        })
+                    }
+                    "apdrv_suspend" => {
+                        fn_suspend = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(u32, u32) -> i32>(addr)
+                        })
+                    }
+                    "apdrv_resume" => {
+                        fn_resume = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+                        })
+                    }
+                    "apdrv_shutdown" => {
+                        fn_shutdown = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+                        })
+                    }
+                    "apdrv_handoff" => {
+                        fn_handoff = Some(unsafe {
+                            core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+                        })
+                    }
+                    _ => {}
                 }
-                "net_mac" => {
-                    net_mac = Some(unsafe {
-                        core::mem::transmute::<usize, extern "C" fn(*mut u8) -> i32>(addr)
-                    })
-                }
-                "net_ready" => {
-                    net_ready = Some(unsafe {
-                        core::mem::transmute::<usize, extern "C" fn() -> i32>(addr)
-                    })
-                }
-                _ => {}
             }
         }
     }
+
+    // ABI v3 lifecycle entry points come from the metadata descriptor
+    // (text offsets patched by the packager). u32::MAX means absent.
+    if let Some(meta) = v3_meta {
+        let resolve = |off: u32| -> Option<usize> {
+            if off == u32::MAX || off >= hdr.text_size {
+                None
+            } else {
+                Some(text_addr + off as usize)
+            }
+        };
+        if let Some(addr) = resolve(meta.ops_remove) {
+            fn_remove = Some(unsafe {
+                core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+            });
+        }
+        if let Some(addr) = resolve(meta.ops_suspend) {
+            fn_suspend = Some(unsafe {
+                core::mem::transmute::<usize, extern "C" fn(u32, u32) -> i32>(addr)
+            });
+        }
+        if let Some(addr) = resolve(meta.ops_resume) {
+            fn_resume = Some(unsafe {
+                core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+            });
+        }
+        if let Some(addr) = resolve(meta.ops_shutdown) {
+            fn_shutdown = Some(unsafe {
+                core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+            });
+        }
+        if let Some(addr) = resolve(meta.ops_handoff) {
+            fn_handoff = Some(unsafe {
+                core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr)
+            });
+        }
+    }
+
+    let (meta_addr, match_count, meta_flags) = match v3_meta {
+        Some(meta) => (rodata_addr, meta.match_count, meta.flags),
+        None => (0, 0, 0),
+    };
 
     // Register in slot
     let mut chosen_idx = None;
@@ -915,6 +1218,16 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                 slot.target_device = hdr.target_device;
                 slot.bound_devices = 0;
                 slot.wx_enforced = (hdr.flags & APDRV_FLAG_ENFORCE_WX) != 0;
+                slot.abi_major = abi_major;
+                slot.abi_caps = abi_caps;
+                slot.meta_addr = meta_addr;
+                slot.match_count = match_count;
+                slot.meta_flags = meta_flags;
+                slot.fn_remove = fn_remove;
+                slot.fn_suspend = fn_suspend;
+                slot.fn_resume = fn_resume;
+                slot.fn_shutdown = fn_shutdown;
+                slot.fn_handoff = fn_handoff;
                 chosen_idx = Some(idx);
                 break;
             }
@@ -1056,7 +1369,230 @@ pub fn probe_pci_device(vendor: u16, device: u16) -> bool {
     false
 }
 
+
+/// Compute the match specificity of a v3 module against a device record.
+/// Returns `None` when no match-table entry matches. Higher is more
+/// specific; an exact vendor+device match beats class matches, which beat
+/// wildcard (`any`) entries.
+fn v3_match_score(slot: &LoadedModule, dev: &crate::kernel::driver_model::DeviceRecord) -> Option<u8> {
+    if slot.meta_addr == 0 || slot.match_count == 0 {
+        return None;
+    }
+    if dev.bus != crate::kernel::driver_model::BUS_PCI {
+        return None;
+    }
+    let rodata = slot.meta_addr as *const u8;
+    let meta = unsafe { core::ptr::read_unaligned(rodata as *const ApdrvMetaV3) };
+    let match_off = meta.match_off as usize;
+    let mut best = 0u8;
+    for i in 0..slot.match_count as usize {
+        let entry = unsafe {
+            core::ptr::read_unaligned(
+                rodata.add(match_off + i * APDRV_MATCH_SIZE) as *const ApdrvMatchV3,
+            )
+        };
+        if entry.bus != APDRV_MATCH_BUS_PCI {
+            continue;
+        }
+        let flags = entry.flags;
+        if flags & APDRV_MATCH_ANY != 0 {
+            if best < 1 {
+                best = 1;
+            }
+            continue;
+        }
+        let mut matched = true;
+        let mut score = 4u8;
+        if flags & APDRV_MATCH_VENDOR != 0 {
+            if entry.vendor != dev.vendor {
+                matched = false;
+            } else {
+                score += 4;
+            }
+        }
+        if flags & APDRV_MATCH_DEVICE != 0 {
+            if entry.device != dev.device {
+                matched = false;
+            } else {
+                score += 4;
+            }
+        }
+        if flags & APDRV_MATCH_CLASS != 0 {
+            if entry.class != dev.class {
+                matched = false;
+            } else {
+                score += 2;
+            }
+        }
+        if flags & APDRV_MATCH_SUBCLASS != 0 {
+            if entry.subclass != dev.subclass {
+                matched = false;
+            } else {
+                score += 2;
+            }
+        }
+        if flags & APDRV_MATCH_PROG_IF != 0 {
+            if entry.prog_if != dev.prog_if {
+                matched = false;
+            } else {
+                score += 2;
+            }
+        }
+        if flags & APDRV_MATCH_ACPI_HID != 0 {
+            // ACPI matching is not applicable to PCI devices.
+            matched = false;
+        }
+        if matched && score > best {
+            best = score;
+        }
+    }
+    if best > 0 {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+/// Legacy ABI (<3) matching by vendor/device header fields.
+fn legacy_match_score(slot: &LoadedModule, vendor: u16, device: u16) -> Option<u8> {
+    let v_exact = slot.target_vendor == vendor;
+    let d_exact = slot.target_device == device;
+    let v_wild = slot.target_vendor == 0xFFFF;
+    let d_wild = slot.target_device == 0xFFFF;
+    if !(v_exact || v_wild) || !(d_exact || d_wild) {
+        return None;
+    }
+    Some((v_exact as u8) * 2 + (d_exact as u8))
+}
+
+/// Probe one unbound device against all running modules.
+/// Returns true when a module bound (or took over) the device.
+pub fn probe_device(handle: u32, dev: &crate::kernel::driver_model::DeviceRecord) -> bool {
+    use crate::kernel::driver_model::BUS_PCI;
+
+    // Gather candidates (score, slot index) without holding the module
+    // registry across module probe callbacks.
+    let mut candidates: alloc::vec::Vec<(u8, usize)> = alloc::vec::Vec::new();
+    {
+        let mods = MODULE_REGISTRY.lock();
+        for (idx, slot) in mods.iter().enumerate() {
+            if slot.state != ModuleState::Running {
+                continue;
+            }
+            let score = if slot.abi_major >= 3 {
+                if dev.bus == BUS_PCI {
+                    v3_match_score(slot, dev)
+                } else {
+                    None
+                }
+            } else if dev.bus == BUS_PCI {
+                legacy_match_score(slot, dev.vendor, dev.device)
+            } else {
+                None
+            };
+            if let Some(score) = score {
+                candidates.push((score, idx));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    // Highest specificity first; stable by registry order.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    for (_, idx) in candidates {
+        let (abi_major, fn_probe, probe_v3_raw, meta_flags, fn_handoff) = {
+            let mods = MODULE_REGISTRY.lock();
+            let slot = &mods[idx];
+            if slot.state != ModuleState::Running {
+                continue;
+            }
+            (
+                slot.abi_major,
+                slot.fn_probe,
+                slot.fn_probe.map(|f| f as usize),
+                slot.meta_flags,
+                slot.fn_handoff,
+            )
+        };
+        let Some(probe_fn) = fn_probe else {
+            continue;
+        };
+        let result: i32 = if abi_major >= 3 {
+            match probe_v3_raw {
+                Some(addr) => {
+                    let f: extern "C" fn(u32) -> i32 =
+                        unsafe { core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr) };
+                    f(handle)
+                }
+                None => continue,
+            }
+        } else {
+            probe_fn(dev.vendor as u32, dev.device as u32)
+        };
+
+        if result == APDRV_PROBE_OK {
+            if crate::kernel::driver_model::bind_device(handle, idx as u32) {
+                let mut mods = MODULE_REGISTRY.lock();
+                if mods[idx].state == ModuleState::Running {
+                    mods[idx].bound_devices += 1;
+                }
+                crate::drivers::serial::print("APDRV: device handle ");
+                crate::drivers::serial::print_u64(handle as u64);
+                crate::drivers::serial::println(" bound");
+                return true;
+            }
+        } else if result == APDRV_PROBE_TAKEOVER
+            && abi_major >= 3
+            && (meta_flags & APDRV_META_FLAG_TAKEOVER) != 0
+            && dev.boot_core
+        {
+            let handoff_ok = match fn_handoff {
+                Some(f) => f(handle) == 0,
+                None => true,
+            };
+            if handoff_ok && crate::kernel::driver_model::takeover_device(handle, idx as u32) {
+                let mut mods = MODULE_REGISTRY.lock();
+                if mods[idx].state == ModuleState::Running {
+                    mods[idx].bound_devices += 1;
+                }
+                crate::drivers::serial::print("APDRV: device handle ");
+                crate::drivers::serial::print_u64(handle as u64);
+                crate::drivers::serial::println(" taken over from boot core");
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Probe every unbound device in the device model. Called after boot
+/// driver loading and can be re-run after `insmod`.
+pub fn probe_all_devices() -> usize {
+    let mut snapshot: alloc::vec::Vec<(u32, crate::kernel::driver_model::DeviceRecord)> =
+        alloc::vec::Vec::new();
+    crate::kernel::driver_model::for_each_unbound(|handle, rec| {
+        snapshot.push((handle, rec));
+    });
+    let mut bound = 0usize;
+    for (handle, rec) in snapshot {
+        if probe_device(handle, &rec) {
+            bound += 1;
+        }
+    }
+    bound
+}
+
 pub fn insmod(name: &str) {
+    // K-04 defense in depth: driver loading is a privileged ring-0
+    // operation; user tasks need SYS_ADMIN (serial shell is uid 0).
+    if crate::kernel::posix::current_task_is_user()
+        && !crate::kernel::purple_abi::task_has_cap(crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN)
+    {
+        crate::drivers::serial::println("APDRV: insmod permission denied");
+        return;
+    }
     crate::drivers::serial::print("APDRV: Loading module '");
     crate::drivers::serial::print(name);
     crate::drivers::serial::println("' via dynamic APDRV v3 loader");
@@ -1136,6 +1672,7 @@ pub fn insmod(name: &str) {
             crate::drivers::serial::print("APDRV: Module '");
             crate::drivers::serial::print(name);
             crate::drivers::serial::println("' loaded successfully");
+            probe_all_devices();
         }
         Err(reason) => {
             crate::drivers::serial::print("APDRV: Module '");
@@ -1147,6 +1684,7 @@ pub fn insmod(name: &str) {
 }
 
 pub fn list_modules() {
+    let mask_base = crate::kernel::posix::current_task_is_user();
     let mods = MODULE_REGISTRY.lock();
     crate::drivers::serial::println("=== APDRV v3 Loaded Native Modules ===");
     crate::drivers::serial::println(
@@ -1172,8 +1710,11 @@ pub fn list_modules() {
                 ModuleState::Error => crate::drivers::serial::print("ERROR    "),
                 _ => crate::drivers::serial::print("UNKNOWN  "),
             }
+            // K-04: module base addresses only for kernel (serial)
+            // callers; user-shell `modules` output masks them.
             crate::drivers::serial::print("0x");
-            crate::drivers::serial::print_hex(slot.base_addr as u64);
+            let shown_base = if mask_base { 0 } else { slot.base_addr as u64 };
+            crate::drivers::serial::print_hex(shown_base);
             crate::drivers::serial::print("  ");
             crate::drivers::serial::print_u64(slot.total_pages as u64);
             crate::drivers::serial::print("       ");
@@ -1189,6 +1730,11 @@ pub fn list_modules() {
 }
 
 pub fn unload_module(name: &str) -> Result<(), &'static str> {
+    if crate::kernel::posix::current_task_is_user()
+        && !crate::kernel::purple_abi::task_has_cap(crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN)
+    {
+        return Err("unload requires SYS_ADMIN");
+    }
     let clean = name.trim().trim_end_matches(".apdrv");
     let (slot_idx, fn_fini, base_addr, total_pages) = {
         let mut mods = MODULE_REGISTRY.lock();

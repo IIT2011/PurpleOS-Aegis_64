@@ -95,6 +95,9 @@ pub extern "C" fn smp_ap_entry() -> ! {
     let apic_id = crate::drivers::apic::get_id();
     let cpu_id = get_cpu_id();
 
+    // K-01: APs must get the same CR0.WP + SMEP/SMAP enforcement as the
+    // BSP (trampoline leaves them clear); features re-detected locally.
+    crate::arch::x86_64::cpu::init_cpu_protections();
     crate::arch::x86_64::gdt::init_ap(cpu_id);
     crate::arch::x86_64::idt::load_idt();
     crate::kernel::syscall::init_ap(cpu_id);

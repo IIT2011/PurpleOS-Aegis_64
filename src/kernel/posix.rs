@@ -821,6 +821,13 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
 
     match desc.fd_type {
         FdType::ConsoleStdin => {
+            // U-03: while the desktop is locked, console stdin belongs
+            // to the lock screen only — a background user task must
+            // never harvest PIN digits via read(0). Kernel tasks
+            // (serial shell) are the trusted physical console (K-06).
+            if crate::kernel::desktop_lock::is_locked() && current_task_is_user() {
+                return Err(-EAGAIN);
+            }
             let mut read_bytes = 0usize;
             while read_bytes < buf.len() {
                 if crate::drivers::keyboard::has_char() {
@@ -1315,6 +1322,11 @@ pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
 }
 
 pub fn posix_socket(domain: i32, sock_type: i32) -> Result<usize, i64> {
+    // Ring 3 tasks need a NETWORK-capable manifest (granted as
+    // PURPLE_CAP_RAW_NET); kernel tasks carry PURPLE_CAP_ALL.
+    if !crate::kernel::purple_abi::caller_may_use(crate::kernel::purple_abi::PURPLE_CAP_RAW_NET) {
+        return Err(-EPERM);
+    }
     let sid = crate::net::socket::create(domain, sock_type)?;
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
@@ -1368,29 +1380,13 @@ fn socket_id_for_fd(fd: usize) -> Result<usize, i64> {
 }
 
 pub fn posix_bind(fd: usize, addr: &[u8]) -> Result<(), i64> {
-    if addr.len() < 8 {
-        return Err(-EINVAL);
-    }
-    let family = u16::from_le_bytes([addr[0], addr[1]]);
-    if family != 2 {
-        return Err(-97); // -EAFNOSUPPORT
-    }
-    let port = u16::from_be_bytes([addr[2], addr[3]]);
-    let ip = [addr[4], addr[5], addr[6], addr[7]];
+    let (ip, port) = parse_sockaddr(addr)?;
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::bind(sid, ip, port)
 }
 
 pub fn posix_connect(fd: usize, addr: &[u8]) -> Result<(), i64> {
-    if addr.len() < 8 {
-        return Err(-EINVAL);
-    }
-    let family = u16::from_le_bytes([addr[0], addr[1]]);
-    if family != 2 {
-        return Err(-97); // -EAFNOSUPPORT
-    }
-    let port = u16::from_be_bytes([addr[2], addr[3]]);
-    let ip = [addr[4], addr[5], addr[6], addr[7]];
+    let (ip, port) = parse_sockaddr(addr)?;
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::connect(sid, ip, port)
 }
@@ -1400,9 +1396,29 @@ pub fn posix_listen(fd: usize, backlog: i32) -> Result<(), i64> {
     crate::net::socket::listen(sid, backlog)
 }
 
-pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 8]), i64> {
+pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
-    let (child_sid, rip, rport) = crate::net::socket::accept(sid)?;
+    // accept() honours O_NONBLOCK on the listening socket: a service loop
+    // polls instead of sleeping inside the kernel.
+    let nonblock = {
+        let s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        match s.current[cpu].and_then(|idx| s.tasks[idx].fd_table.get(fd)) {
+            Some(desc) => match desc.desc_idx {
+                Some(d) => OPEN_FILE_TABLE.lock()[d].flags & O_NONBLOCK != 0,
+                None => false,
+            },
+            None => false,
+        }
+    };
+    let (child_sid, rip, rport) = if nonblock {
+        match crate::net::socket::try_accept(sid)? {
+            Some(conn) => conn,
+            None => return Err(-EAGAIN),
+        }
+    } else {
+        crate::net::socket::accept(sid)?
+    };
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
@@ -1431,44 +1447,68 @@ pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 8]), i64> {
         desc_idx: Some(d_slot),
         flags: 0,
     };
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&rport.to_be_bytes());
-    sa[4..8].copy_from_slice(&rip);
-    Ok((new_fd, sa))
+    let (sa, sa_len) = write_sockaddr(rip, rport);
+    Ok((new_fd, sa, sa_len))
 }
 
-pub fn posix_getsockname(fd: usize) -> Result<[u8; 8], i64> {
+pub fn posix_getsockname(fd: usize) -> Result<([u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
     let (ip, port) = crate::net::socket::local_addr(sid)?;
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    Ok(sa)
+    Ok(write_sockaddr(ip, port))
 }
 
-pub fn posix_getpeername(fd: usize) -> Result<[u8; 8], i64> {
+pub fn posix_getpeername(fd: usize) -> Result<([u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
     let (ip, port) = crate::net::socket::peer_addr(sid)?;
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    Ok(sa)
+    Ok(write_sockaddr(ip, port))
 }
 
-fn parse_sockaddr(addr: &[u8]) -> Result<([u8; 4], u16), i64> {
-    if addr.len() < 8 {
+/// Serialize an address as `sockaddr_in` (16 bytes) or `sockaddr_in6`
+/// (28 bytes); the second value is the address length.
+fn write_sockaddr(addr: crate::net::addr::IpAddr, port: u16) -> ([u8; 28], u32) {
+    use crate::net::addr::IpAddr;
+    let mut sa = [0u8; 28];
+    match addr {
+        IpAddr::V4(ip) => {
+            sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[4..8].copy_from_slice(&ip);
+            (sa, 16)
+        }
+        IpAddr::V6(ip) => {
+            sa[0..2].copy_from_slice(&10u16.to_le_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[8..24].copy_from_slice(&ip);
+            (sa, 28)
+        }
+    }
+}
+
+fn parse_sockaddr(addr: &[u8]) -> Result<(crate::net::addr::IpAddr, u16), i64> {
+    use crate::net::addr::IpAddr;
+    if addr.len() < 2 {
         return Err(-EINVAL);
     }
     let family = u16::from_le_bytes([addr[0], addr[1]]);
-    if family != 2 {
-        return Err(-97); // -EAFNOSUPPORT
+    match family {
+        2 => {
+            if addr.len() < 8 {
+                return Err(-EINVAL);
+            }
+            let port = u16::from_be_bytes([addr[2], addr[3]]);
+            Ok((IpAddr::V4([addr[4], addr[5], addr[6], addr[7]]), port))
+        }
+        10 => {
+            if addr.len() < 24 {
+                return Err(-EINVAL);
+            }
+            let port = u16::from_be_bytes([addr[2], addr[3]]);
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&addr[8..24]);
+            Ok((IpAddr::V6(ip), port))
+        }
+        _ => Err(-97), // -EAFNOSUPPORT
     }
-    let port = u16::from_be_bytes([addr[2], addr[3]]);
-    let ip = [addr[4], addr[5], addr[6], addr[7]];
-    Ok((ip, port))
 }
 
 pub fn posix_sendto(
@@ -1594,14 +1634,11 @@ pub fn posix_recvfrom(
     fd: usize,
     buf: &mut [u8],
     dontwait: bool,
-) -> Result<(usize, [u8; 8]), i64> {
+) -> Result<(usize, [u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
     let (n, ip, port) = crate::net::socket::recv_from(sid, buf, dontwait)?;
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    Ok((n, sa))
+    let (sa, sa_len) = write_sockaddr(ip, port);
+    Ok((n, sa, sa_len))
 }
 
 pub fn posix_shutdown(fd: usize, how: i32) -> Result<(), i64> {
@@ -1975,126 +2012,10 @@ fn exec_stack_push(
     Some(*cursor)
 }
 
-/// Builds the Linux x86-64 initial stack (argc/argv/envp/auxv) for an ABI v2
-/// APEX image, mirroring `app_runtime::linux_initial_stack` but with real
-/// argv/envp vectors. Returns the initial rsp.
-fn exec_build_linux_stack(
-    space: &crate::kernel::apexec::AddressSpace,
-    image: &crate::kernel::apexec::Image<'_>,
-    argv: &[&str],
-    envp: &[&str],
-    execfn: &str,
-) -> Option<u64> {
-    use crate::mm::vmm::{PAGE_NO_EXECUTE, PAGE_WRITABLE};
-    let stack_size = image.stack_size as usize;
-    let stack_base = crate::kernel::apexec::STACK_TOP - image.stack_size;
-    let mut buf = alloc::vec![0u8; stack_size];
-    let mut cursor = stack_size;
-
-    let mut env_addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(envp.len());
-    for s in envp.iter().rev() {
-        let off = exec_stack_push(&mut buf, &mut cursor, s.as_bytes(), true)?;
-        env_addrs.push(stack_base + off as u64);
-    }
-    env_addrs.reverse();
-
-    let mut argv_addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(argv.len());
-    for s in argv.iter().rev() {
-        let off = exec_stack_push(&mut buf, &mut cursor, s.as_bytes(), true)?;
-        argv_addrs.push(stack_base + off as u64);
-    }
-    argv_addrs.reverse();
-
-    // execfn string (AT_EXECFN) when it differs from argv[0].
-    let execfn_addr = if argv.first() == Some(&execfn) {
-        argv_addrs.first().copied().unwrap_or(stack_base)
-    } else {
-        let off = exec_stack_push(&mut buf, &mut cursor, execfn.as_bytes(), true)?;
-        stack_base + off as u64
-    };
-
-    // AT_RANDOM bytes.
-    let random_off = exec_stack_push(&mut buf, &mut cursor, &[0u8; 16], false)?;
-    let random_addr = stack_base + random_off as u64;
-    let mut seed = crate::kernel::task::get_ticks()
-        ^ image.entry.rotate_left(7)
-        ^ image.phdr
-        ^ 0x9e37_79b9_7f4a_7c15;
-    for chunk in buf[random_off..random_off + 16].chunks_exact_mut(8) {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        chunk.copy_from_slice(&seed.to_le_bytes());
-    }
-
-    // Align the vector block to 16 bytes (absolute).
-    let aligned = (stack_base + cursor as u64) & !0xfu64;
-    cursor = (aligned - stack_base) as usize;
-
-    let aux: [(u64, u64); 15] = [
-        (3, image.phdr),                    // AT_PHDR
-        (4, 56),                            // AT_PHENT
-        (5, image.phnum),                   // AT_PHNUM
-        (6, 4096),                          // AT_PAGESZ
-        (8, 0),                             // AT_FLAGS
-        (9, image.entry),                   // AT_ENTRY
-        (11, posix_getuid() as u64),        // AT_UID
-        (12, posix_geteuid() as u64),       // AT_EUID
-        (13, posix_getgid() as u64),        // AT_GID
-        (14, posix_getegid() as u64),       // AT_EGID
-        (16, 0),                            // AT_HWCAP
-        (17, 100),                          // AT_CLKTCK
-        (23, 0),                            // AT_SECURE
-        (25, random_addr),                  // AT_RANDOM
-        (31, execfn_addr),                  // AT_EXECFN
-    ];
-    let words = 1 + (argv.len() + 1) + (envp.len() + 1) + (aux.len() + 1) * 2;
-    cursor = cursor.checked_sub(words * 8)?;
-    let rsp_off = cursor;
-    let put = |buf: &mut [u8], off: usize, value: u64| {
-        buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
-    };
-    put(&mut buf, rsp_off, argv.len() as u64);
-    let mut at = rsp_off + 8;
-    for addr in &argv_addrs {
-        put(&mut buf, at, *addr);
-        at += 8;
-    }
-    put(&mut buf, at, 0);
-    at += 8;
-    for addr in &env_addrs {
-        put(&mut buf, at, *addr);
-        at += 8;
-    }
-    put(&mut buf, at, 0);
-    at += 8;
-    for (kind, value) in aux {
-        put(&mut buf, at, kind);
-        put(&mut buf, at + 8, value);
-        at += 16;
-    }
-    put(&mut buf, at, 0);
-    put(&mut buf, at + 8, 0);
-
-    space.map_data(
-        stack_base,
-        image.stack_size,
-        &buf,
-        PAGE_WRITABLE | PAGE_NO_EXECUTE,
-    )?;
-    Some(stack_base + rsp_off as u64)
-}
-
-/// POSIX execve for APEX images (ABI v1 startup-record and ABI v2 Linux-stack
-/// layouts). On success the current task's address space, VMAs, brk, signal
-/// handlers and CLOEXEC descriptors are replaced (same PID, per POSIX), and
-/// an `ExecHandoff` is returned for the syscall layer to enter ring 3.
-/// The task's capability mask / native context is intentionally preserved:
-/// executing a new image never grants new privileges.
 pub fn posix_execve_image(
     path: &str,
-    argv: &[&str],
-    envp: &[&str],
+    _argv: &[&str],
+    _envp: &[&str],
 ) -> Result<ExecHandoff, i64> {
     use crate::kernel::apexec;
     use crate::mm::vmm::{PAGE_NO_EXECUTE, PAGE_WRITABLE};
@@ -2136,17 +2057,7 @@ pub fn posix_execve_image(
     let image = apexec::Image::parse(&bytes).map_err(|_| -ENOEXEC)?;
     let space = apexec::AddressSpace::new(&image).ok_or(-ENOMEM)?;
 
-    let argv_eff: alloc::vec::Vec<&str> = if argv.is_empty() {
-        alloc::vec![clean.as_str()]
-    } else {
-        argv.to_vec()
-    };
-    let rsp = if image.abi == 2 {
-        match exec_build_linux_stack(&space, &image, &argv_eff, envp, &clean) {
-            Some(r) => r,
-            None => return Err(-ENOMEM),
-        }
-    } else {
+    let rsp = {
         let stack_base = apexec::STACK_TOP - image.stack_size;
         if space
             .map_data(stack_base, image.stack_size, &[], PAGE_WRITABLE | PAGE_NO_EXECUTE)
@@ -2154,7 +2065,7 @@ pub fn posix_execve_image(
         {
             return Err(-ENOMEM);
         }
-        // ABI v1 startup record page (version only; no window/resources for a
+        // Native startup record page (version only; no window/resources for a
         // bare exec — GUI bundles still go through the app launcher).
         let mut record = [0u8; 4096];
         record[..8].copy_from_slice(&1u64.to_le_bytes());
@@ -2192,6 +2103,14 @@ pub fn posix_execve_image(
         let cgroup_id = t.cgroup_id;
         t.vmas = [Vma::empty(); MAX_VMAS_PER_TASK];
         t.sig_handlers = [0; 64];
+        // Exec of a bare (non-bundle) image drops all capabilities: the
+        // new program is unverified, so privileges from the previous
+        // image (or a privileged parent) must not carry over.
+        t.cap_mask = 0;
+        t.native = None; // U-01: unverified image inherits no app identity
+        // U-02: exec replaces the address space; charge the new image
+        // footprint instead of the old mappings.
+        t.user_mem_bytes = (bytes.len() as u64).saturating_add(image.stack_size);
         t.sig_pending = 0;
         t.brk_start = 0;
         t.brk_current = 0;
@@ -2213,6 +2132,11 @@ pub fn posix_execve_image(
     };
     if uncharge > 0 {
         crate::kernel::containers::uncharge_memory(cgroup_id, uncharge);
+    }
+    // K-07: old SHM attachments die with the old address space (only
+    // when it is actually destroyed, not shared with sibling threads).
+    if destroy_old && old_cr3 != 0 {
+        crate::kernel::ipc::release_shm_for_cr3(old_cr3);
     }
     release_fd_indices(&cloexec_indices);
 
@@ -2277,6 +2201,9 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                 crate::kernel::task::reclaim_task_at(&mut s, i);
                 s.tasks[i] = crate::kernel::task::Task::empty();
                 drop(s);
+                // K-07: drain channel/timer/SHM releases queued by
+                // reclaim_task_at (now that SCHED is dropped).
+                crate::kernel::purple_abi::drain_pending_releases();
 
                 release_fd_indices(&fd_indices);
 
@@ -2324,8 +2251,17 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
     let caller_pid = cur_idx.map_or(0, |i| s.tasks[i].id);
     for i in 0..crate::kernel::task::MAX_TASKS {
         let is_self = cur_idx == Some(i);
+        // Snapshot scalar fields before the &mut borrow (K-07 kill).
+        let (target_matches, target_in_syscall, target_running) = {
+            let t = &s.tasks[i];
+            (
+                t.id == pid as u32 && t.state != crate::kernel::task::TaskState::Unused,
+                t.in_syscall,
+                s.current.iter().any(|c| *c == Some(i)),
+            )
+        };
         let t = &mut s.tasks[i];
-        if t.id == pid as u32 && t.state != crate::kernel::task::TaskState::Unused {
+        if target_matches {
             if caller_uid != 0 && caller_uid != t.uid {
                 crate::crypto::audit::record(
                     crate::crypto::audit::AuditKind::UserSepDenied,
@@ -2339,9 +2275,27 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
                 return Ok(()); // Probing process existence
             }
             if sig == (SIGKILL as i32) || sig == (SIGTERM as i32) {
-                t.state = crate::kernel::task::TaskState::Terminated;
-                t.is_zombie = true;
-                t.exit_code = 128 + sig;
+                // K-07: unified deferred kill. A victim running or
+                // inside a syscall on some CPU must unwind through
+                // its own epilogue (force_exit) — marking it
+                // Terminated in place strands locks it may hold
+                // mid-syscall. Only a victim that is descheduled
+                // everywhere (and not in a syscall) is terminated
+                // immediately; reclaim releases its resources.
+                t.force_exit = true;
+                if matches!(
+                    t.state,
+                    crate::kernel::task::TaskState::Sleeping
+                        | crate::kernel::task::TaskState::Stopped
+                ) {
+                    t.state = crate::kernel::task::TaskState::Ready;
+                    t.sleep_until_ticks = 0;
+                }
+                if !target_in_syscall && !target_running {
+                    t.state = crate::kernel::task::TaskState::Terminated;
+                    t.is_zombie = true;
+                    t.exit_code = 128 + sig;
+                }
                 drop(s);
                 crate::kernel::smp::broadcast_resched();
                 return Ok(());
@@ -2481,6 +2435,26 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
+    // U-02: per-uid memory quota baseline (before the &mut borrow).
+    let (brk_uid, brk_used) = {
+        let t = &s.tasks[cur_idx];
+        let used = if t.uid == 0 {
+            0
+        } else {
+            s.tasks
+                .iter()
+                .filter(|o| {
+                    o.uid == t.uid
+                        && !matches!(
+                            o.state,
+                            crate::kernel::task::TaskState::Unused
+                                | crate::kernel::task::TaskState::Terminated
+                        )
+                })
+                .fold(0u64, |a, o| a.saturating_add(o.user_mem_bytes))
+        };
+        (t.uid, used)
+    };
     let task = &mut s.tasks[cur_idx];
 
     if addr == 0 || addr == task.brk_current {
@@ -2507,6 +2481,13 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
     if addr > task.brk_current {
         if new_page_top > cur_page_top {
             let diff = new_page_top - cur_page_top;
+            // U-02: brk growth counts against the per-uid quota.
+            if brk_uid != 0
+                && brk_used.saturating_add(diff)
+                    > crate::kernel::task::PER_UID_MEM_LIMIT
+            {
+                return Err(-ENOMEM);
+            }
             let frames_needed = (diff as usize) / 4096;
             if let Some(paddr) = crate::mm::pmm::alloc_frames(frames_needed) {
                 unsafe {
@@ -2538,12 +2519,18 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
                 return Err(-ENOMEM);
             }
         }
+        task.user_mem_bytes = task.user_mem_bytes.saturating_add(
+            new_page_top.saturating_sub(cur_page_top),
+        );
         task.brk_current = addr;
         Ok(task.brk_current)
     } else {
         // Heap contraction
         if new_page_top < cur_page_top {
             crate::mm::vmm::free_user_range(pml4, new_page_top, cur_page_top);
+            task.user_mem_bytes = task
+                .user_mem_bytes
+                .saturating_sub(cur_page_top - new_page_top);
         }
         task.brk_current = addr;
         Ok(task.brk_current)
@@ -2572,9 +2559,35 @@ pub fn posix_mmap(
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let mut cur_idx = s.current[cpu].unwrap_or(0);
+    // U-02: per-uid memory quota baseline (before the &mut borrow).
+    let (mmap_uid, mmap_used) = {
+        let t = &s.tasks[cur_idx];
+        let used = if t.uid == 0 {
+            0
+        } else {
+            s.tasks
+                .iter()
+                .filter(|o| {
+                    o.uid == t.uid
+                        && !matches!(
+                            o.state,
+                            crate::kernel::task::TaskState::Unused
+                                | crate::kernel::task::TaskState::Terminated
+                        )
+                })
+                .fold(0u64, |a, o| a.saturating_add(o.user_mem_bytes))
+        };
+        (t.uid, used)
+    };
     let task = &mut s.tasks[cur_idx];
 
     if !vma_has_free_slots(&task.vmas, 1) {
+        return Err(-ENOMEM);
+    }
+    if mmap_uid != 0
+        && mmap_used.saturating_add(aligned_len as u64)
+            > crate::kernel::task::PER_UID_MEM_LIMIT
+    {
         return Err(-ENOMEM);
     }
 
@@ -2698,6 +2711,7 @@ pub fn posix_mmap(
         let _ = crate::mm::pmm::free_frames(phys_frame, frames_needed);
         return Err(-ENOMEM);
     }
+    task.user_mem_bytes = task.user_mem_bytes.saturating_add(aligned_len as u64);
 
     Ok(vaddr)
 }
@@ -2734,10 +2748,12 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
         crate::mm::vmm::get_kernel_pml4()
     };
 
+    let mut removed_bytes: u64 = 0;
     for vma in task.vmas.iter() {
         if vma.in_use && vma.end > addr && vma.start < end {
             let u_start = vma.start.max(addr);
             let u_end = vma.end.min(end);
+            removed_bytes = removed_bytes.saturating_add(u_end - u_start);
             crate::mm::vmm::free_user_range(pml4, u_start, u_end);
         }
     }
@@ -2772,6 +2788,7 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
     for tail in split_tails.iter().take(tail_count) {
         let _ = insert_vma_slot(&mut task.vmas, *tail);
     }
+    task.user_mem_bytes = task.user_mem_bytes.saturating_sub(removed_bytes);
 
     Ok(())
 }
@@ -2963,6 +2980,10 @@ struct FutexWaiter {
     cr3: u64,
     uaddr: u64,
     woken: bool,
+    /// K-07: owning task, so exit can reclaim the slot (a killed
+    /// waiter otherwise leaks it and stale (cr3,uaddr) entries can
+    /// collide with a reused CR3).
+    pid: u32,
 }
 
 impl FutexWaiter {
@@ -2971,7 +2992,21 @@ impl FutexWaiter {
         cr3: 0,
         uaddr: 0,
         woken: false,
+        pid: 0,
     };
+}
+
+/// K-07: drop every futex wait slot owned by a dying task.
+pub fn release_futex_for_task(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut table = FUTEX_WAITERS.lock();
+    for entry in table.iter_mut() {
+        if entry.active && entry.pid == tid {
+            *entry = FutexWaiter::EMPTY;
+        }
+    }
 }
 
 const MAX_FUTEX_WAITERS: usize = 32;
@@ -3003,19 +3038,29 @@ pub fn posix_futex(uaddr: u64, op: i32, val: u32) -> Result<i64, i64> {
                     cr3,
                     uaddr,
                     woken: false,
+                    pid: crate::kernel::task::get_current_task_id(),
                 };
                 idx
             };
             let mut did_wake = false;
+            let mut interrupted = false;
             for _ in 0..500 {
                 if FUTEX_WAITERS.lock()[slot].woken {
                     did_wake = true;
                     break;
                 }
+                // K-07: a deferred kill must reach its syscall
+                // epilogue instead of sleeping through ~500 ticks.
+                if crate::kernel::task::current_force_exit() {
+                    interrupted = true;
+                    break;
+                }
                 crate::kernel::task::sleep(1);
             }
             FUTEX_WAITERS.lock()[slot] = FutexWaiter::EMPTY;
-            if did_wake {
+            if interrupted {
+                Err(-EINTR)
+            } else if did_wake {
                 Ok(0)
             } else {
                 Err(-110) // -ETIMEDOUT
@@ -3455,6 +3500,16 @@ pub fn posix_getgid() -> i64 {
 }
 pub fn posix_geteuid() -> i64 {
     posix_getuid()
+}
+
+/// True when the calling task is a ring-3 user task (kernel tasks,
+/// incl. the serial shell, are the trusted physical console).
+pub fn current_task_is_user() -> bool {
+    let s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    s.current[cpu]
+        .map(|idx| s.tasks[idx].is_user)
+        .unwrap_or(false)
 }
 pub fn posix_getegid() -> i64 {
     posix_getgid()
@@ -4228,6 +4283,11 @@ pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
     };
 
     loop {
+        // K-07: honor a deferred kill promptly so the task reaches
+        // the syscall epilogue and frees its resources.
+        if crate::kernel::task::current_force_exit() {
+            return Err(-EINTR);
+        }
         let mut ready = 0i64;
         for pfd in fds.iter_mut() {
             pfd.revents = 0;
@@ -4263,7 +4323,12 @@ pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
             let mut rev = 0i16;
             match fd_type {
                 FdType::ConsoleStdin => {
-                    if (pfd.events & POLLIN) != 0
+                    // U-03: locked desktop — stdin is not readable by
+                    // user tasks (mirrors the read gate above).
+                    let locked_out = crate::kernel::desktop_lock::is_locked()
+                        && current_task_is_user();
+                    if !locked_out
+                        && (pfd.events & POLLIN) != 0
                         && (crate::drivers::keyboard::has_char()
                             || crate::drivers::serial::has_char())
                     {
@@ -4724,6 +4789,13 @@ extern "C" fn usersep_dummy(_arg: *mut u8) {
     }
 }
 
+/// Quota filler that sleeps instead of hogging a CPU (test 20).
+extern "C" fn usersep_sleeper(_arg: *mut u8) {
+    loop {
+        crate::kernel::task::sleep(5000);
+    }
+}
+
 /// In-kernel user/user separation checks. Temporarily switches the calling
 /// (shell) task's identity between two synthetic users (1000/UserA and
 /// 1001/UserB) and restores it afterwards. Run via `usersep test`.
@@ -5033,6 +5105,419 @@ pub fn run_user_separation_tests() {
     };
     report(12, t12, "Cross-user write denial is audit-recorded");
 
+    // 13. Cross-user scheduler-state reads denied: as uid 1001 (caps
+    // stripped), CPU_GET_AFFINITY / TASK_GET_PRIORITY on a uid-1000 task
+    // return -EPERM; as uid 1000 the same queries succeed.
+    let t13 = {
+        // Live dummy owned by uid 1000 (a terminated guest would be
+        // orphan-reaped by K-07 before the queries run).
+        let guest_tid = match crate::kernel::task::spawn(
+            "usersep-sched",
+            usersep_dummy,
+            core::ptr::null_mut(),
+            crate::kernel::task::TaskPriority::Normal,
+        ) {
+            Some(t) => {
+                let mut s = crate::kernel::task::SCHED.lock();
+                for task in s.tasks.iter_mut() {
+                    if task.id == t {
+                        task.uid = 1000;
+                        task.gid = 1000;
+                        task.cpu_affinity = 1; // single-bit: unambiguous success value
+                    }
+                }
+                t
+            }
+            None => u32::MAX,
+        };
+        let saved_caps13 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        let restore_caps13 = |saved: u64| {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved;
+        };
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let aff_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_CPU_GET_AFFINITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        let pri_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_TASK_GET_PRIORITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        // Affinity is a bitmask (!0 == -1 as i64): success = not an error code.
+        let aff_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_CPU_GET_AFFINITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        let aff_ok = aff_rc != -EPERM && aff_rc != -ESRCH;
+        let pri_ok = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_TASK_GET_PRIORITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) >= 0;
+        restore_caps13(saved_caps13);
+        let _ = crate::kernel::task::kill(guest_tid);
+        aff_denied && pri_denied && aff_ok && pri_ok
+    };
+    report(13, t13, "Cross-user affinity/priority reads denied");
+
+    // 14. Creation inside a root-owned tree denied: a not-yet-existing
+    // path under a root-owned 0o755 directory must not be creatable by
+    // unprivileged users (ancestor write check), for either test user.
+    // The probe directory is left in place (harmless test artifact).
+    let t14 = {
+        let setup = crate::kernel::storage::with_fs(|fs| {
+            fs.mkdir_owned_mode("/SharedRoot", 0, 0, 0o755)
+        });
+        // Ok on first run; on re-runs the dir already exists.
+        let setup_ok = matches!(setup, Some(Ok(_)))
+            || crate::fs::vfs::is_directory("/SharedRoot");
+        if setup_ok {
+            crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+            let b_denied =
+                posix_open("/SharedRoot/evil.txt", O_WRONLY | O_CREAT, 0).is_err();
+            crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+            let a_denied =
+                posix_open("/SharedRoot/evil2.txt", O_WRONLY | O_CREAT, 0).is_err();
+            b_denied && a_denied
+        } else {
+            false
+        }
+    };
+    report(14, t14, "Create in root-owned tree denied (ancestor check)");
+
+    // 15. Top-level creation denied for unprivileged users: a new
+    // single-component PurpleFS path has no ancestor directory granting
+    // write access, so creation fails closed (root is exempt).
+    let t15 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let b_denied = posix_open("/evil_root_test.txt", O_WRONLY | O_CREAT, 0).is_err();
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        let a_denied = posix_open("/evil_root_test2.txt", O_WRONLY | O_CREAT, 0).is_err();
+        b_denied && a_denied
+    };
+    report(15, t15, "Top-level create denied for unprivileged users");
+
+    // 16. Raw global input gated to the-focused-window owner: as uid
+    // 1001 (SYS_ADMIN stripped), INPUT_KEY_EVENT/MOUSE_STATE must be
+    // -EPERM even though the caller is not the focused owner (the
+    // test harness window/console belongs to another identity).
+    let t16 = {
+        let saved_caps16 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let key_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_INPUT_KEY_EVENT,
+            0x1_0000,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        let mouse_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_INPUT_MOUSE_STATE,
+            0x1_0000,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps16;
+        }
+        key_denied && mouse_denied
+    };
+    report(16, t16, "Raw input gated to focused window owner");
+
+    // 17. U-04 username enumeration: as uid 1001, /Users listing shows
+    // only the caller's own profile; account.conf is root-only.
+    let t17 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let mut saw_b = false;
+        let mut saw_a = false;
+        let _ = crate::fs::vfs::list_directory("/Users", |name, _, _| {
+            if name == "UserB" {
+                saw_b = true;
+            }
+            if name == "UserA" {
+                saw_a = true;
+            }
+        });
+        let conf_denied =
+            posix_open("/System/Configuration/account.conf", O_RDONLY, 0).is_err();
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        saw_b && !saw_a && conf_denied
+    };
+    report(17, t17, "Username enumeration restricted (/Users + account.conf)");
+
+    // 18. K-02/K-03 telemetry gates: as uid 1001 with SYS_ADMIN
+    // stripped, FB_GET_INFO hides fb_phys, MEM_METRICS and
+    // HEALTH_CHECK are -EPERM, cross-user TASK_GET_INFO is -EPERM.
+    let t18 = {
+        let saved_caps18 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let mut fb = crate::kernel::purple_abi::PurpleFbInfo::default();
+        let fb_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_FB_GET_INFO,
+            &mut fb as *mut _ as u64,
+            0, 0, 0, 0, 0,
+        );
+        let fb_ok = fb_rc != 0 || fb.fb_phys == 0;
+        let mut scratch = [0u8; 64];
+        let mem_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_MEM_METRICS,
+            scratch.as_mut_ptr() as u64,
+            0, 0, 0, 0, 0,
+        );
+        let health_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_HEALTH_CHECK,
+            scratch.as_mut_ptr() as u64,
+            0, 0, 0, 0, 0,
+        );
+        // A uid-1000 dummy task for the cross-user info query.
+        let other_tid = crate::kernel::task::spawn(
+            "usersep-dummy3",
+            usersep_dummy,
+            core::ptr::null_mut(),
+            crate::kernel::task::TaskPriority::Normal,
+        );
+        let info_denied = match other_tid {
+            Some(tid3) => {
+                {
+                    let mut s = crate::kernel::task::SCHED.lock();
+                    for t in s.tasks.iter_mut() {
+                        if t.id == tid3 {
+                            t.uid = 1000;
+                            t.gid = 1000;
+                        }
+                    }
+                }
+                let r = crate::kernel::purple_abi::dispatch_native_syscall(
+                    crate::kernel::purple_abi::SYS_PURPLE_TASK_GET_INFO,
+                    tid3 as u64,
+                    scratch.as_mut_ptr() as u64,
+                    0, 0, 0, 0,
+                );
+                let _ = crate::kernel::task::kill(tid3);
+                r == -EPERM
+            }
+            None => false,
+        };
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps18;
+        }
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        fb_ok && mem_rc == -EPERM && health_rc == -EPERM && info_denied
+    };
+    report(18, t18, "Framebuffer phys + telemetry admin-gated (K-02/K-03)");
+
+    // 19. K-07 death sweep + quotas: channels/timers owned by the
+    // caller are reclaimed by release_task_resources; per-owner
+    // channel quota caps creation at MAX_CHANNELS_PER_OWNER.
+    let t19 = {
+        use crate::kernel::purple_abi as pabi;
+        let shell_tid = crate::kernel::task::get_current_task_id();
+        let mut created = 0usize;
+        let mut last_rc = 0i64;
+        for _ in 0..16 {
+            last_rc = pabi::dispatch_native_syscall(pabi::SYS_PURPLE_CHAN_CREATE, 0, 0, 0, 0, 0, 0);
+            if last_rc > 0 {
+                created += 1;
+            } else {
+                break;
+            }
+        }
+        let quota_hit = last_rc == -ENOMEM && created > 0 && created <= pabi::MAX_CHANNELS_PER_OWNER;
+        let timer_rc = pabi::dispatch_native_syscall(
+            pabi::SYS_PURPLE_TIMER_CREATE, 100_000, 0, 0, 0, 0, 0,
+        );
+        pabi::release_task_resources(shell_tid);
+        // After the sweep the quota slot proof: creation works again
+        // and the timer is gone (cancel -> -EBADF).
+        let again = pabi::dispatch_native_syscall(pabi::SYS_PURPLE_CHAN_CREATE, 0, 0, 0, 0, 0, 0);
+        let timer_gone = if timer_rc > 0 {
+            pabi::dispatch_native_syscall(
+                pabi::SYS_PURPLE_TIMER_CANCEL,
+                timer_rc as u64, 0, 0, 0, 0, 0,
+            ) == -EBADF
+        } else {
+            false
+        };
+        quota_hit && again > 0 && timer_gone
+    };
+    report(19, t19, "Channel/timer quota + death sweep reclaim (K-07)");
+
+    // 20. U-02 per-user task quota: with 16 live uid-1001 tasks, a
+    // uid-1001 guest spawn is refused; freeing one slot admits it.
+    let t20 = {
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        let count_1001 = {
+            let s = crate::kernel::task::SCHED.lock();
+            s.tasks
+                .iter()
+                .filter(|t| {
+                    t.uid == 1001
+                        && !matches!(
+                            t.state,
+                            crate::kernel::task::TaskState::Unused
+                                | crate::kernel::task::TaskState::Terminated
+                        )
+                })
+                .count()
+        };
+        let mut dummies: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let mut n = count_1001;
+        while n < crate::kernel::task::MAX_TASKS_PER_UID {
+            match crate::kernel::task::spawn(
+                "usersep-quota",
+                usersep_sleeper,
+                core::ptr::null_mut(),
+                crate::kernel::task::TaskPriority::Normal,
+            ) {
+                Some(tidq) => {
+                    {
+                        let mut s = crate::kernel::task::SCHED.lock();
+                        for t in s.tasks.iter_mut() {
+                            if t.id == tidq {
+                                t.uid = 1001;
+                                t.gid = 1001;
+                            }
+                        }
+                    }
+                    dummies.push(tidq);
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        let full = n >= crate::kernel::task::MAX_TASKS_PER_UID;
+        let rejected = if full {
+            crate::kernel::task::spawn_user_program_as(
+                "GuestQuota",
+                &GUEST_OPEN_CODE,
+                crate::kernel::task::TaskPriority::Normal,
+                1001, 1001, "/Users/UserB",
+            )
+            .is_none()
+        } else {
+            false
+        };
+        // Free one quota slot (kill a dummy) and confirm admission.
+        let admitted = match dummies.first() {
+            Some(&first) => {
+                let _ = crate::kernel::task::kill(first);
+                match crate::kernel::task::spawn_user_program_as(
+                    "GuestQuota2",
+                    &GUEST_OPEN_CODE,
+                    crate::kernel::task::TaskPriority::Normal,
+                    1001, 1001, "/Users/UserB",
+                ) {
+                    Some(gt) => {
+                        // Admission is proven by the spawn itself; do
+                        // not wait out the guest's spin loop.
+                        let _ = crate::kernel::task::kill(gt);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            None => false,
+        };
+        for &tidq in &dummies {
+            let _ = crate::kernel::task::kill(tidq);
+        }
+        serial(&alloc::format!(
+            "USERSEP20 result filled={} full={} rejected={} admitted={}",
+            n, full, rejected, admitted
+        ));
+        full && rejected && admitted
+    };
+    report(20, t20, "Per-user task quota enforced (U-02)");
+
+    // 21. U-01 reserved identity classification is kernel-side data,
+    // and U-03 locked poll gate: client poll is -EAGAIN while locked
+    // (checked against whichever lock state is reachable here).
+    let t21 = {
+        let reserved_ok = crate::kernel::apapplication::is_reserved_system_id("purple.settings")
+            && crate::kernel::apapplication::is_reserved_system_id("purple.files")
+            && crate::kernel::apapplication::is_reserved_system_id("purple.monitor")
+            && crate::kernel::apapplication::is_reserved_system_id("zyrix")
+            && !crate::kernel::apapplication::is_reserved_system_id("purple.example")
+            && !crate::kernel::apapplication::is_reserved_system_id("com.example");
+        let locked_now = crate::kernel::desktop_lock::is_locked();
+        let poll_rc = crate::compositor::client::poll(0xFFFF_FFFF, 0xFFFF_FFFF, 0x1_0000);
+        let poll_ok = if locked_now {
+            poll_rc == Err(-EAGAIN)
+        } else {
+            poll_rc == Err(-EBADF) || poll_rc == Err(-EFAULT)
+        };
+        reserved_ok && poll_ok
+    };
+    report(21, t21, "Reserved app IDs + locked-input gate (U-01/U-03)");
+
+    // 22. K-01 CPU protections active: CR0.WP set; CR4.SMEP/SMAP bits
+    // match CPUID leaf-7 detection on this CPU.
+    let t22 = {
+        use crate::arch::x86_64::cpu;
+        let wp = (cpu::read_cr0() >> 16) & 1 == 1;
+        let (smep_cpu, smap_cpu) = cpu::local_smep_smap();
+        let cr4 = cpu::read_cr4();
+        let smep_on = (cr4 >> 20) & 1 == 1;
+        let smap_on = (cr4 >> 21) & 1 == 1;
+        wp && smep_on == smep_cpu && smap_on == smap_cpu
+    };
+    report(22, t22, "CR0.WP/SMEP/SMAP active per CPUID (K-01)");
+
     // Restore the caller's original identity.
     crate::kernel::task::set_current_account(orig_uid, orig_gid, &orig_home);
     if !orig_cwd.is_empty() {
@@ -5135,10 +5620,16 @@ pub fn run_posix_self_test() {
         -1,
         0,
     ) {
-        Ok(vaddr) => unsafe {
-            let ptr = vaddr as *mut u64;
-            core::ptr::write_volatile(ptr, 0xAE64_BEEF_CAFE_0001);
-            let val = core::ptr::read_volatile(ptr);
+        Ok(vaddr) => {
+            // K-01/SMAP: user pages are only touched via uaccess STAC/CLAC.
+            let mut buf = [0u8; 8];
+            let mut val = 0u64;
+            let _ = crate::kernel::uaccess::copy_to_user(
+                &0xAE64_BEEF_CAFE_0001u64.to_le_bytes(),
+                vaddr,
+            );
+            let _ = crate::kernel::uaccess::copy_from_user(vaddr, &mut buf);
+            val = u64::from_le_bytes(buf);
             if val == 0xAE64_BEEF_CAFE_0001 {
                 let _ = posix_mprotect(vaddr, 4096, PROT_READ);
                 let _ = posix_munmap(vaddr, 4096);

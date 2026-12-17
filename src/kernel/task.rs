@@ -3,6 +3,51 @@ use crate::mm::pmm::{alloc_frames, free_frames, PAGE_SIZE};
 use crate::sync::Spinlock;
 
 pub const MAX_TASKS: usize = 32;
+
+/// U-02 per-user task quota: one uid may hold at most this many live
+/// tasks (threads + processes), so a fork/thread bomb cannot take
+/// every slot from other users or kernel spawns. Root (uid 0) and
+/// kernel tasks are exempt.
+pub const MAX_TASKS_PER_UID: usize = 16;
+
+/// U-02 per-user charged user-memory quota (mmap + brk + native heap
+/// + fork copies, summed over the uid's live tasks).
+pub const PER_UID_MEM_LIMIT: u64 = 256 * 1024 * 1024;
+
+fn uid_live_count_locked(s: &SchedState, uid: u16) -> usize {
+    if uid == 0 {
+        return 0;
+    }
+    s.tasks
+        .iter()
+        .filter(|t| {
+            t.uid == uid
+                && !matches!(t.state, TaskState::Unused | TaskState::Terminated)
+        })
+        .count()
+}
+
+fn uid_mem_used_locked(s: &SchedState, uid: u16) -> u64 {
+    if uid == 0 {
+        return 0;
+    }
+    s.tasks
+        .iter()
+        .filter(|t| {
+            t.uid == uid
+                && !matches!(t.state, TaskState::Unused | TaskState::Terminated)
+        })
+        .fold(0u64, |acc, t| acc.saturating_add(t.user_mem_bytes))
+}
+
+/// True when the calling task has a pending deferred kill.
+pub fn current_force_exit() -> bool {
+    let cpu_id = get_current_cpu();
+    let s = SCHED.lock();
+    s.current[cpu_id]
+        .map(|idx| s.tasks[idx].force_exit)
+        .unwrap_or(false)
+}
 pub const MAX_CPUS: usize = 8;
 // Native GUI tasks can enter the filesystem and shell from a syscall on
 // their kernel stack, including while other application stacks are live.
@@ -65,6 +110,11 @@ impl SimdState {
 pub struct NativeContext {
     pub capabilities: u32,
     pub app_id: crate::kernel::app_runtime::AppId,
+    /// Placement scope proven at verified launch (U-01): privileged
+    /// dispatch arms and the SYSADMIN manifest bit require System.
+    /// Derived from where the bundle was resolved, never from the
+    /// bundle's own claims.
+    pub scope: crate::kernel::apapplication::Scope,
 }
 
 #[derive(Clone, Copy)]
@@ -139,6 +189,11 @@ pub struct Task {
     pub in_syscall: bool,
     pub native: Option<NativeContext>,
     pub(crate) native_heap: alloc::vec::Vec<(u64, u64)>,
+    /// U-02: user-mapping bytes charged to this task (mmap/brk/native
+    /// heap/fork copy). Per-uid quota sums this over the uid's live
+    /// tasks. Threads sharing a CR3 charge 0 (charged once to the
+    /// space owner); terminated tasks stop counting at exit.
+    pub user_mem_bytes: u64,
     simd: SimdState,
 }
 
@@ -198,6 +253,7 @@ impl Task {
             in_syscall: false,
             native: None,
             native_heap: alloc::vec::Vec::new(),
+            user_mem_bytes: 0,
             simd: SimdState::initial(),
         }
     }
@@ -354,6 +410,9 @@ pub(crate) fn reclaim_task_at(s: &mut SchedState, idx: usize) {
     if tid != 0 {
         crate::kernel::events::unsubscribe(tid);
         crate::kernel::purple_abi::release_fb_for_task(tid);
+        // K-07: SCHED is held here, so channel/timer/SHM release is
+        // queued and drained lock-free of SCHED by exit/epilogue paths.
+        crate::kernel::purple_abi::queue_task_release(tid);
     }
     crate::kernel::containers::unregister_task(s.tasks[idx].cgroup_id);
     crate::kernel::posix::release_fd_indices(&fd_indices);
@@ -659,6 +718,30 @@ pub(crate) fn install_user_task_with_parent(
 ) -> Option<u32> {
     let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
     let mut s = SCHED.lock();
+    // U-02: per-user task quota, checked against the identity this
+    // task will carry (override > parent > active profile), before a
+    // slot is consumed. Root/kernel spawns are exempt.
+    let prospective_uid = match account_override {
+        Some((u, _, _, _)) => u,
+        None => s
+            .tasks
+            .iter()
+            .find(|pt| {
+                pt.id == parent_pid
+                    && parent_pid != 0
+                    && !matches!(pt.state, TaskState::Unused | TaskState::Terminated)
+            })
+            .map(|pt| pt.uid)
+            .unwrap_or_else(|| crate::kernel::accounts::local().uid),
+    };
+    if prospective_uid != 0
+        && uid_live_count_locked(&s, prospective_uid) >= MAX_TASKS_PER_UID
+    {
+        drop(s);
+        crate::mm::vmm::destroy_pml4(pml4);
+        let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+        return None;
+    }
     let idx = match alloc_task_slot(&mut s) {
         Some(idx) => idx,
         None => {
@@ -792,9 +875,30 @@ pub(crate) fn install_user_task_with_parent(
     t.cwd_len = home_len;
     t.home = home_buf;
     t.home_len = home_len;
-    t.cap_mask = crate::kernel::purple_abi::PURPLE_CAP_DIRECT_AUDIO
-        | crate::kernel::purple_abi::PURPLE_CAP_DIRECT_GPU
-        | crate::kernel::purple_abi::PURPLE_CAP_MULTI_CORE;
+    // Capabilities derive from the verified bundle manifest, never
+    // blanket-granted: generic/unsigned spawns receive none. GUI
+    // bundles (signature-verified before launch) get the hardware caps
+    // GUI presentation needs; the SYSADMIN manifest bit (only issuable
+    // at System scope) maps to PURPLE_CAP_SYS_ADMIN.
+    let manifest_caps = native.as_ref().map(|c| c.capabilities).unwrap_or(0);
+    t.cap_mask = if manifest_caps & crate::kernel::apapplication::NETWORK != 0 {
+        crate::kernel::purple_abi::PURPLE_CAP_RAW_NET
+    } else {
+        0
+    } | if manifest_caps & crate::kernel::apapplication::GUI != 0 {
+        crate::kernel::purple_abi::PURPLE_CAP_DIRECT_GPU
+            | crate::kernel::purple_abi::PURPLE_CAP_DIRECT_AUDIO
+            | crate::kernel::purple_abi::PURPLE_CAP_MULTI_CORE
+    } else {
+        0
+    } | if manifest_caps & crate::kernel::apapplication::SYSADMIN != 0
+        && native.is_some_and(|c| c.scope == crate::kernel::apapplication::Scope::System)
+    {
+        // U-01: SYSADMIN is only honored at proven System placement.
+        crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN
+    } else {
+        0
+    };
     t.native = native;
     t.cr3 = pml4 as u64;
     t.owns_cr3 = true;
@@ -916,10 +1020,12 @@ pub fn native_alive(id: u32) -> bool {
 }
 
 pub fn reap_native() {
+    // K-07: reap ANY terminated orphan (native or POSIX) whose parent
+    // is gone; zombies with a live parent stay for wait4. Previously
+    // non-native orphans leaked slots until spawn pressure.
     let mut scheduler = SCHED.lock();
     for index in 0..MAX_TASKS {
-        if scheduler.tasks[index].native.is_none()
-            || scheduler.tasks[index].state != TaskState::Terminated
+        if scheduler.tasks[index].state != TaskState::Terminated
             || scheduler.current.contains(&Some(index))
         {
             continue;
@@ -1051,6 +1157,12 @@ pub fn spawn_user_thread(
             drop(s);
             let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
             return Err(-EINVAL);
+        }
+        // U-02: per-user task quota for clone/thread spawns.
+        if parent_uid != 0 && uid_live_count_locked(&s, parent_uid) >= MAX_TASKS_PER_UID {
+            drop(s);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+            return Err(-EAGAIN);
         }
 
         let idx = match alloc_task_slot(&mut s) {
@@ -1231,6 +1343,26 @@ pub fn spawn_fork_child(
         let parent_sig_handlers = parent.sig_handlers;
         let parent_sig_mask = parent.sig_mask;
 
+        // U-02: per-user task + memory quotas for fork. The child
+        // gets its own address-space copy, charged at the parent's
+        // VMA footprint; check before consuming a slot.
+        if parent_uid != 0 {
+            let child_bytes: u64 = parent_vmas
+                .iter()
+                .filter(|v| v.in_use)
+                .map(|v| v.end.saturating_sub(v.start))
+                .sum();
+            if uid_live_count_locked(&s, parent_uid) >= MAX_TASKS_PER_UID
+                || uid_mem_used_locked(&s, parent_uid).saturating_add(child_bytes)
+                    > PER_UID_MEM_LIMIT
+            {
+                drop(s);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+                vmm::destroy_pml4(cloned);
+                return Err(-EAGAIN);
+            }
+        }
+
         let idx = match alloc_task_slot(&mut s) {
             Some(i) => i,
             None => {
@@ -1300,6 +1432,7 @@ pub fn spawn_fork_child(
             .filter(|v| v.in_use)
             .map(|v| v.end.saturating_sub(v.start))
             .sum();
+        t.user_mem_bytes = fork_vma_bytes; // U-02: child charged for its copy
 
         unsafe {
             let mut sp = kernel_stack_top as *mut u64;
@@ -1354,8 +1487,10 @@ pub fn exit_with_code(code: i32) -> ! {
     let mut s = SCHED.lock();
     let mut fd_indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
     let mut clear_tid: u64 = 0;
+    let mut self_tid: u32 = 0;
     if let Some(cur_idx) = s.current[cpu_id] {
         let tid = s.tasks[cur_idx].id;
+        self_tid = tid;
         clear_tid = s.tasks[cur_idx].clear_child_tid;
         s.tasks[cur_idx].clear_child_tid = 0;
         s.tasks[cur_idx].exit_code = code;
@@ -1369,6 +1504,13 @@ pub fn exit_with_code(code: i32) -> ! {
         // Do NOT free stack while still executing on it; alloc_task_slot/wait4 reaps it safely
     }
     drop(s);
+    // K-07: reclaim this task's channels/timers/SHM attachments and
+    // any releases queued by reclaim_task_at (SCHED no longer held).
+    if self_tid != 0 {
+        crate::kernel::purple_abi::release_task_resources(self_tid);
+        crate::kernel::posix::release_futex_for_task(self_tid);
+    }
+    crate::kernel::purple_abi::drain_pending_releases();
     if clear_tid != 0 {
         if crate::kernel::uaccess::validate_user_range(clear_tid, 4, true).is_ok() {
             let _ = crate::kernel::uaccess::copy_to_user(&0u32.to_ne_bytes(), clear_tid);
@@ -1481,7 +1623,9 @@ pub fn kill_native(task_id: u32) -> Result<(), &'static str> {
         return Err("Application task not found");
     };
     task.force_exit = true;
-    if task.state == TaskState::Sleeping {
+    // K-07: wake Stopped tasks too — a stopped task never reaches a
+    // syscall boundary, so without this the deferred kill never fires.
+    if matches!(task.state, TaskState::Sleeping | TaskState::Stopped) {
         task.state = TaskState::Ready;
         task.sleep_until_ticks = 0;
     }
@@ -1516,6 +1660,10 @@ pub fn syscall_exit_check() {
     if force {
         exit_with_code(137);
     }
+    // K-07: opportunistically drain deferred resource releases here
+    // (post-handler, locks unwound) for tasks reclaimed via wait4 /
+    // slot pressure whose owners never exited through exit_with_code.
+    crate::kernel::purple_abi::drain_pending_releases();
 }
 
 pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
@@ -1541,9 +1689,19 @@ pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
 fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
     let now = s.ticks;
 
-    // Wake sleeping tasks
+    // Wake sleeping tasks. `sleep()` drops the scheduler lock before
+    // calling `schedule()`, so a sleeping task may still be executing on
+    // its CPU. Waking it on *another* CPU in that window would resume it
+    // from its stale saved context and run the same task twice,
+    // corrupting its kernel stack. Its own CPU may wake it (it simply
+    // continues); other CPUs must wait until it has switched out.
     for i in 0..MAX_TASKS {
         if s.tasks[i].state == TaskState::Sleeping && now >= s.tasks[i].sleep_until_ticks {
+            let running_elsewhere =
+                (0..MAX_CPUS).any(|c| c != cpu_id && s.current[c] == Some(i));
+            if running_elsewhere {
+                continue;
+            }
             s.tasks[i].state = TaskState::Ready;
         }
     }
@@ -1612,6 +1770,9 @@ pub fn schedule() {
     };
 
     if cur_idx_opt == Some(next_idx) {
+        // Re-picked (e.g. a sleeper woken on its own CPU before switching
+        // out): it is executing, so it is Running, not Ready/Sleeping.
+        s.tasks[next_idx].state = TaskState::Running;
         return;
     }
 

@@ -1,15 +1,38 @@
 # VOIDGATE — Firewall Architecture & Structure
 
-> **2026-12-16:** the rules engine this design specifies is implemented
-> in `src/net/firewall.rs` (max 32 rules, default policies, packet
-> check + stats). This document remains the design record; API truth
-> is the code + `docs/NETWORKING_AND_TLS.md`.
+> **2026-12-16 (hardening revision):** Architecture is **complete and
+> frozen** — see Appendix D for this revision's hardening amendments
+> and Appendix E for the frozen-constant checklist.
+>
+> **Implementation update (2026-12-16, Phase 1 built):** the legacy
+> compiled-in filter `src/net/firewall.rs` is **deleted**. Kernel
+> plumbing (`src/kernel/sys_services.rs`: `.apsvc` loader, registry,
+> hook dispatch at every §32 site, emergency posture, Category-12
+> stubs `0x10C0..0x10CD` gated by `PURPLE_CAP_NET_ADMIN`, shell
+> `ring0:voidgate` binding) and the engine (`services-modules/voidgate/`,
+> packaged by `scripts/build_voidgate_services.py --all`, staged by
+> `build/mkpfs2_disk --voidgate-services` in the signed pipeline) are
+> implemented and host-tested (39 unit tests). **Recorded deviation:**
+> the Phase-1 logic crates are composed into ONE loadable module
+> (`vg-engine`, registry name `voidgate.core`) instead of 13 separate
+> `.apsvc` files — the kernel registry passes untyped ops pointers with
+> no inter-module symbol binding, so typed cross-service calls are
+> impossible without a shared ABI redesign (see `vg-engine` module
+> docs). The separate crates remain the unit-tested logic source.
+> > Phase-4/5 crates (`vg-dnsfilter`, `vg-appolicy`, `vg-ebpf`) are
+> logic-tested but not yet composed/staged. **Signed boot proven
+> 2026-12-16:** the original Creator key was lost and the trust root
+> rotated to the owner's replacement key (modulus in
+> `src/crypto/creator.rs`); full re-sign + UEFI/QEMU connectivity
+> test passed (see journal).
+> The `voidgate`/`firewall` cmd.dtbase records exist in the generator;
+> the signed `cmd.dtbase` is regenerated at signed-build time.
 
 | Field | Value |
 |---|---|
 | Name | **voidgate** (display name "Voidgate") |
 | Document | `docs/VOIDGATE_FIREWALL_DESIGN.md` |
-| Status | **Design complete. No voidgate code implemented yet.** This document is the exact target architecture and file structure to implement against. |
+| Status | **Phase 1 implemented (2026-12-16): kernel plumbing + combined `voidgate.core` engine module built, host-tested (39 tests), Creator-signed, image-staged, and QEMU-boot-proven 2026-12-16 after rotating the lost Creator key to the owner's replacement key.** Architecture remains frozen; the one recorded deviation (combined module vs 13 services) is documented above and in `vg-engine`. Deviations require updating this document in the same change. |
 | System | Purple OS / Aegis64 (`x86_64-unknown-none`, pure `no_std` Rust, monolithic kernel) |
 | **Placement (hard requirement)** | **The whole firewall must not be compiled/embedded in the kernel.** No voidgate rules, profiles, conntrack, policy, persistence, logging, or evaluator code is built into the kernel image. Voidgate is a **massive engine made of numerous independent system services**, stored on disk under **`/System/Services/Voidgate/`**, verified by the kernel trust handler **AegisDetect**, and loaded at boot like signed driver modules. The kernel keeps only generic platform plumbing (service loader, hook registry/dispatch, syscall/shell delegation stubs, fail-safe emergency posture) — the same way it already keeps no NIC logic when an APDRV network module is bound |
 | Replaces | `src/net/firewall.rs` (224-line compiled-in filter) — deleted from the kernel in implementation Phase 1, with no replacement filter code compiled in |
@@ -64,6 +87,8 @@
 40. Appendix A — packet walks (worked examples)
 41. Appendix B — limits and constants summary
 42. Appendix C — naming conventions
+43. Appendix D — Hardening amendments (2026-12-16)
+44. Appendix E — Frozen constants checklist
 
 ---
 
@@ -299,6 +324,8 @@ CTL: syscall/shell → kernel stub (cap check, copy+validate) → registered ops
 
 POSTROUTE is sanitation, not policy: full policy ran at LOCAL_OUT where owner context exists. It catches kernel bugs (wrong src IP, broadcast dst on unicast, oversized frames) at the last moment.
 
+**Non-IP ethertypes (hardening D.4):** ethertypes other than IPv4 (`0x0800`) and ARP (`0x0806`) — including IPv6 `0x86DD` in v1 — are dropped at LOCAL_IN dispatch before hook evaluation, counted as `non_ip_drop`. This is a kernel dispatch rule (no policy), recorded here so no future service can accidentally widen it: IPv6 handling arrives only with the §33.1 stack project.
+
 ### 7.2 Hook placement in existing code (exact dispatch sites)
 
 Kernel changes here are dispatch-only (build ctx, call registry, act on verdict):
@@ -337,7 +364,7 @@ Defined by the **kernel service ABI** (§10.3 — the frozen struct layout share
 | `owner_pid` | Diagnostic only; rules never match on pid |
 | `service` | `None|Dns|Dhcp|Http|Https|IcmpReply|Arp|System` (§19.2) |
 | `socket_id` | Diagnostic `-1` if none |
-| `tick` | `pit_get_ticks()` at build (fake-clock injectable in tests via inspector, §36.2) |
+| `tick` | `pit_get_ticks()` at build (fake-clock injectable in tests via inspector, §36.2). **u64 monotonic; all engine time comparisons use signed-difference arithmetic** (`(i64)(a - b)`) so the counter is wrap-safe at any rate (hardening D.6) |
 
 `TEST_PACKET` (§24) builds a context from validated user fields through the same path, in dry-run mode (no flow creation, no rule counters).
 
@@ -393,10 +420,10 @@ Defined by the **kernel service ABI** (§10.3 — the frozen struct layout share
 │   └── voidgate.rules.b              Mutable policy. Integrity: CRC32 + SHA-256 chain
 │                                     (§21.4) — NOT in components.manifest, NOT Creator-signed
 ├── schemas/
-│   ├── voidgate-policy.schema        Human-readable VOIDGATE1 grammar (tooling/GUI aid)
-│   └── voidgate-manifest.schema      Manifest grammar (§9.5)
+│   ├── policy.schema        Human-readable VOIDGATE1 grammar (tooling/GUI aid)
+│   └── manifest.schema      Manifest grammar (§9.5)
 └── licenses/
-    └── VOIDGATE-LICENSE.txt          Engine licence/notices (hashed in manifest)
+    └── LICENSE.txt          Engine licence/notices (hashed in manifest)
 ```
 
 That is 13 module files + manager bundle + manifest(+sig) + VERSION + 5 profiles(+sigs) + 2 policy slots + 2 schemas + licence = **27 staged files**, each with a job. There is deliberately **no single "voidgate.apdrv" monolith**: the point of the layout is that conntrack, policy, persistence, logging, etc. are separate signed services that compose through the registry (§10.4) and can be restaged independently.
@@ -518,7 +545,7 @@ Kernel dispatch never caches raw pointers across a possible unregister: it loads
 
 1. Loader maps module W^X, resolves imports, registers it `Running`, calls `entry_init`.
 2. `entry_init` calls ksym `svc_register(name, ops_ptr, abi_major) → handle` for each table it provides, and `svc_lookup(dep_name) → ops_ptr` for each dependency (§9.3), failing init (nonzero) if a required dep is absent. Lookups are cached in the module's `.data` thereafter.
-3. `vg-core` additionally calls `svc_set_voidgate_ready()` only after: its deps resolved, a snapshot is active in `vg-policy`, and persist has completed initial load-or-seed (§23.4). Until that call, kernel dispatch uses §6.3 emergency posture even though some callbacks exist.
+3. `vg-core` additionally calls `svc_set_voidgate_ready()` only after: its deps resolved, a snapshot is active in `vg-policy`, persist has completed initial load-or-seed (§23.4), **and the READY self-test battery passes** (hardening amendment D.1): a fixed in-module vector set run through `evaluate` in dry-run — established-flow allow, inbound-new drop under desktop defaults, martian drops (each §16 row), lockdown DNS-tag allow vs app-UDP:53 drop, REJECT rate-limit downgrade — must match expected verdicts exactly. Any mismatch ⇒ init failure (required-service path, §31: halt with `voidgate self-test failed: <vector>`). This closes the "signed-but-wrong evaluator returns ALLOW-all" hole (§5.3) without any kernel-side policy: the test vectors live in the signed engine, the *requirement to run them* is the kernel-side gate. Until that call, kernel dispatch uses §6.3 emergency posture even though some callbacks exist.
 4. `entry_ioctl(cmd, buf)` is the service-local backdoor for inspector/persist cross-calls that don't justify registry tables; cmd namespaces are per-service (`VGCORE_*`, `VGPERSIST_*`…) and documented in each crate's README. Cross-service calls at packet rate always go through cached registry tables, never ioctl-by-name.
 5. Boot-only lifecycle: `entry_fini` unregisters; runtime unload is refused while any registration is live or any dependent holds a cached pointer (APDRV bound-module precedent, `apdrv.rs:1203`). Engine replacement = restage + reboot.
 
@@ -586,7 +613,7 @@ Validation (failure rejects the whole add/apply): prefix ≤32; `lo≤hi≤65535
 
 ### 11.6 Owner match and app hashing — kernel computes, `vg-policy` matches
 
-Native apps: hash = 64-bit FNV-1a over `AppId` bytes (algorithm frozen in `voidgate-abi`). Collisions acceptable for matching, never for identity. POSIX tasks: `Uid` (+ task-name hash, Phase 4; name is spoofable — organisational only, uid is the security boundary).
+Native apps: **two** 64-bit hashes (hardening D.3) — FNV-1a-64 with seed `0xcbf29ce484222325` (`owner_app_hash`) and with seed `0x9e3779b97f4a7c15` (`owner_app_hash2`, kernel-computed alongside, carried in `PacketCtx`/`VoidgateFlow`/rule owner fields). An `app:` owner rule matches only when **both** hashes equal. Single-hash collision no longer suffices to inherit another app's allow rules; double collision (~2^-128 accident) is out of threat model. Hashes are matching tokens, never identity proof (kernel binds the real `AppId` to the task). POSIX tasks: `Uid` (+ task-name hash, Phase 4; name is spoofable — organisational only, uid is the security boundary).
 
 ### 11.7 Sets — `vg-policy`
 
@@ -718,7 +745,9 @@ Token buckets over ticks, integer math, burst = rate unless stated. Buckets: glo
 | ICMP echo-request to us | 1/s | 4 | DROP (`icmp_ratelimited++`) |
 | REJECT generation | 10/s | 20 | Downgrade to silent DROP |
 | ARP requests for our IP | 10/s | 20 | Ignore request |
+| NEW **inbound** flow creation (hardening D.5) | 50/s | 100 | DROP silently (`inbound_new_ratelimited++`) |
 | NEW outbound creation (Phase 2 option) | off default | — | DROP new (`newflow_ratelimited++`) |
+| ICMP errors (all types to us) | 10/s | 20 | DROP (`icmp_err_ratelimited++`) |
 
 ## 18. Profiles — signed preset **files** (`/System/Services/Voidgate/profiles/*.rules`)
 
@@ -805,11 +834,12 @@ The disk builder (`mkpfs2_disk`, §35.3) lists **every immutable file** under `/
 
 ### 21.4 Mutable policy trust model (stated residual risk)
 
-Runtime-changed policy cannot be Creator-signed (the Creator private key is external and must stay there). Instead: each saved generation embeds `prev_sha256` = SHA-256 of the previous file's bytes (genesis = 64 zeroes), its own CRC32, generation counter, and full grammar validation by `vg-persist`. Boot load verifies chain continuity *within the A/B pair as far as both slots exist* and CRC per slot. A privileged local writer can recompute the chain — accepted residual risk, identical in kind to any root-writable config on this OS, and strictly stronger than plain CRC. Phase-3b option (recorded, not promised): admin Ed25519 signing via a `trust.policy` System signer whose private key lives in the manager's protected store — only if such a store is ever designed; until then **no document/UI may claim policy files are "signed"**. Immutable files *are* signed (§21.1) and may be claimed as such.
+Runtime-changed policy cannot be Creator-signed (the Creator private key is external and must stay there). Instead: each saved generation embeds `prev_sha256` = SHA-256 of the previous file's bytes (genesis = 64 zeroes), its own CRC32, generation counter, and full grammar validation by `vg-persist`. Boot load verifies chain continuity *within the A/B pair as far as both slots exist* and CRC per slot. A privileged local writer can recompute the chain — accepted residual risk, identical in kind to any root-writable config on this OS, and strictly stronger than plain CRC. Phase-3b option (recorded, not promised): admin Ed25519 signing via a `trust.policy` System signer whose private key lives in the manager's protected store — only if such a store is ever designed; until then **no document/UI may claim policy files are "signed"**. Immutable files *are* signed (§21.1) and may be claimed as such. **Engine downgrade (hardening D.9, residual risk stated):** restaging an older *validly signed* engine+manifest is indistinguishable from a legitimate rollback without a monotonic hardware counter (none exists on this platform). Mitigation is procedural, not cryptographic: the manifest `engine=` epoch is covered by the image's signed components.manifest, so a downgrade requires producing a (Creator-signed) image containing the older epoch — i.e. it is a deliberate image-producer act, auditable at build time, never a runtime-only action. No runtime epoch counter is claimed.
 
 ### 21.5 Loader verification order (fail-closed, first failure wins)
 
 ```text
+0. **Read-once rule (hardening D.2):** every file is read into kernel/service-owned memory FIRST and hashed/verified against those in-memory bytes. No check-then-reopen by path anywhere in loader or `vg-persist` — a privileged writer swapping bytes between verify and use finds nothing to win, because the verified copy is the copy that executes/loads.
 1. manifest exists? ──no──► engine-absent path (§6.3/§31)   [directory present but manifest missing = broken ⇒ halt]
 2. verify_control_file(manifest) ──fail──► halt_boot("voidgate manifest signature failed")
 3. parse manifest (§9.5) ──fail──► halt_boot("voidgate manifest invalid: <reason>")
@@ -848,7 +878,7 @@ Kernel VM unchanged (`kernel/ebpf.rs`: 8 programs × 256 insns, forward-only ver
 
 Live policy: `/System/Services/Voidgate/policy/voidgate.rules.a` and `.b` (A/B slots). Factory presets: `/System/Services/Voidgate/profiles/*.rules` (§18). One system-wide policy (per-user expression via owner rules inside it; no per-user files — two files fighting over defaults is un-auditable). Max 8192 B/file, lines ≤128 B, printable ASCII, `\n` endings — same bounded-text discipline as `preferences.rs`, security rules replaced by §21.4.
 
-### 23.2 Grammar (exact; `schemas/voidgate-policy.schema` is the staged human copy)
+### 23.2 Grammar (exact; `schemas/policy.schema` is the staged human copy)
 
 ```text
 VOIDGATE1
@@ -922,7 +952,7 @@ Persisted: rules, sets, defaults, enabled, profile name, generation, id-counter 
 | `0x10CD` | `SYS_PURPLE_VOIDGATE_PROMPT_OP` | Phase 4 list/decide → appolicy+manager |
 | `0x10CE–0x10CF` | reserved | |
 
-**Stub contract (the kernel's entire voidgate syscall code):** (1) if no READY `voidgate.core` registration ⇒ `-ENOSYS` (+ audit `CapDenied detail="voidgate:engine-absent"`); (2) capability check (§25); (3) `safe_copy_from_user` into fixed kernel buffers, `version/struct_len` check (§24.2); (4) call `VoidgateOps.control(op, kernel_arg)`; (5) `safe_copy_to_user` results. No rule/profile/conntrack logic in stubs — a grep-auditable boundary (§4.1 gate).
+**Stub contract (the kernel's entire voidgate syscall code):** (1) if no READY `voidgate.core` registration ⇒ `-ENOSYS` (+ audit `CapDenied detail="voidgate:engine-absent"`); (2) capability check (§25); (3) `safe_copy_from_user` into fixed kernel buffers, `version/struct_len` check (§24.2); (4) call `VoidgateOps.control(op, kernel_arg)`; (5) `safe_copy_to_user` results. No rule/profile/conntrack logic in stubs — a grep-auditable boundary (§4.1 gate). **Consume-on-copy (hardening D.7):** log-drain style ops (`GET_LOG`, prompt reads) remove entries from the engine ring only after the kernel copy-out fully succeeds; a fault mid-copy leaves entries queued (at-least-once delivery, duplicates acceptable, loss is not).
 
 ### 24.2 Arguments & structs
 
@@ -948,7 +978,7 @@ Granting mechanisms unchanged (bundle manifests / `NativeContext.capabilities`; 
 
 ## 26. AegisShell CLI grammar (exact)
 
-`voidgate` command lives in the shell as a **delegating stub**: parse → capability-context (shell task) → same internal control calls as syscalls → format output. Engine absent ⇒ prints `voidgate: engine not loaded (/System/Services/Voidgate absent or failed — see serial/audit)` and exits nonzero. Alias `firewall`; natural grammar via `show` (`show firewall status`).
+`voidgate` command is registered in **`/System/CLI/cmd.dtbase`** (generated from `COMMANDS` in `scripts/generate_cmd_dtbase.py`, Creator-signed at build — never hand-edited, per `AGENTS.md`) as a `ring0:voidgate` record (alias record `firewall` → same target). The shell contains **no** hardcoded `voidgate` match arm: routing resolves the record via `cmddb::lookup` and binds the handler to its `target` string only; help/usage text comes from the database record. The handler is a **delegating stub**: parse → capability-context (shell task) → same internal control calls as syscalls → format output. Engine absent ⇒ prints `voidgate: engine not loaded (/System/Services/Voidgate absent or failed — see serial/audit)` and exits nonzero. Natural grammar via `show` (`show firewall status`) likewise resolves through cmd.dtbase records, not shell constants.
 
 ```text
 voidgate status | rules [input|output] | stats | flows [n] | log [n]
@@ -1143,7 +1173,7 @@ Hook in resolver (`dns::resolve_auto`): suffix list ≤64×64 B (file `policy/dn
 
 ### 36.1 Build gates (every phase)
 
-`cargo check` kernel (default + `signed-components`); **grep gate:** no voidgate rule/profile/conntrack symbols in `src/` beyond §35.1 list (the §4.1 constraint made mechanical); kernel `.bss`/image size delta <8 KiB statics (§30); `voidgate-abi` size/offset assertions vs kernel ABI (§10.3); `verify_voidgate_services.py` green; existing `posix test` + `nativetest` QEMU suites green.
+`cargo check` kernel (default + `signed-components`); **grep gate:** no voidgate rule/profile/conntrack symbols in `src/` beyond §35.1 list (the §4.1 constraint made mechanical); **dispatch-inventory gate (hardening D.8):** `verify_voidgate_services.py` asserts the §32 table against live source — every `send_raw` caller and every `SYS_PURPLE_NET_SEND_RAW/RECV_RAW` path in `src/` must appear in the table with a dispatch site, so a new send path cannot silently bypass the engine; kernel `.bss`/image size delta <8 KiB statics (§30); `voidgate-abi` size/offset assertions vs kernel ABI (§10.3); `verify_voidgate_services.py` green; existing `posix test` + `nativetest` QEMU suites green.
 
 ### 36.2 Engine self-test (`voidgate test`, via `vg-inspector`)
 
@@ -1181,13 +1211,15 @@ Each phase: STATUS.md dated entry + README line, build-script/staging updates in
 9. Engine code loads at boot only; updates = restage + reboot (§2.2, §21.5).
 10. IPv4-only claims; Forward/NAT/IPv6 reserved (§33).
 
-### 38.2 Open questions for the user (defaults assumed if unanswered)
+### 38.2 Former open questions — DECIDED (2026-12-16 hardening revision)
 
-1. Halt-on-broken vs degrade-on-broken for *optional* services (assumed: degrade, §9.3/§31)?
-2. Emergency posture when engine absent: deny-outbound (assumed, §6.3) vs allow-outbound-for-dev-convenience (weaker)?
-3. Manager service in Phase 4 at all (assumed yes) vs prompts handled purely by GUI pane?
-4. `signed-components` coupling: absent-engine halts in signed builds (assumed yes)?
-5. Read-only auditor capability (assumed no, v1)?
+Frozen; changing any of these requires a document revision in the same change:
+
+1. Optional services: **degrade** on failure (§9.3/§31).
+2. Emergency posture: **deny-outbound** (§6.3) — no dev-convenience allow path.
+3. Manager service: **yes, Phase 4** (§27) — prompts are never GUI-only hacks.
+4. `signed-components` coupling: **absent engine halts** signed builds (§6.3).
+5. Read-only auditor capability: **no in v1** — all §24 ops need `NET_ADMIN` (§24.4).
 
 ## 39. Glossary
 
@@ -1236,4 +1268,48 @@ Each phase: STATUS.md dated entry + README line, build-script/staging updates in
 
 ---
 
-*End of design. Implementation follows §37 phases; any deviation from §§4, 6, 9–10, 21 (placement, structure, trust) requires updating this document in the same change.*
+## Appendix D — Hardening amendments (2026-12-16 revision)
+
+Each amendment closes a specific flaw found by adversarial review of the
+prior draft. IDs D.1–D.9 are normative references for implementers/tests.
+
+| ID | Flaw | Fix (normative) | Where |
+|---|---|---|---|
+| D.1 | Signed-but-buggy evaluator returning ALLOW-all is indistinguishable from `off` (§5.3) | READY requires in-engine self-test battery (fixed vectors incl. established-allow, inbound-new drop, martians, lockdown DNS-vs-app, REJECT downgrade); any mismatch = required-service init failure ⇒ halt | §10.4 step 3, §31, §36.2 |
+| D.2 | Verify-then-reopen TOCTOU on engine files (privileged writer swaps bytes post-verify) | Read-once rule: hash/verify the exact in-memory copy that executes; no path re-open after verify anywhere in loader/persist | §21.5 step 0 |
+| D.3 | 64-bit AppId hash collision inherits another app's allow rules | Dual-hash owner matching (two FNV-1a seeds, both must equal) | §8, §11.6 |
+| D.4 | Non-IP ethertypes (incl. IPv6 in v1) had no specified disposition | Explicit kernel-dispatch DROP + `non_ip_drop` counter before hooks | §7.1 |
+| D.5 | Inbound NEW-flow flood exhausts conntrack/CPU before classification limits bite | Mandatory inbound-new token bucket (50/s, burst 100) + aggregate ICMP-error limiter, engine-side | §17 |
+| D.6 | Tick wraparound corrupts timeouts/rate math at long uptimes | u64 monotonic ticks + signed-difference comparisons everywhere in engine | §8 |
+| D.7 | Fault mid-copy-out loses queued log/prompt entries | Consume-on-copy: entries leave rings only after fully successful kernel copy-out (at-least-once) | §24.1 stub contract |
+| D.8 | A future send path added to `src/` silently bypasses §32 | Build-time dispatch-inventory gate asserts §32 table vs live source | §36.1 |
+| D.9 | Downgrade to older signed engine undetectable at runtime | Stated residual risk: epoch bound to Creator-signed image manifest (producer act, auditable); no runtime counter claimed | §21.4 |
+
+Also frozen by this revision: §38.2 decisions (degrade optionals, deny-outbound
+emergency, Phase-4 manager, signed-components halt, no auditor cap in v1),
+the `cmd.dtbase`-registered shell command (no hardcoded shell arm, §26 —
+per `AGENTS.md`), and the header/status clarification that today's shipped
+filter is the legacy `firewall.rs`, not this design.
+
+## Appendix E — Frozen constants checklist (implementation must match)
+
+| Item | Frozen value | § |
+|---|---|---|
+| Kernel voidgate code | 0 (dispatch/loader statics <8 KiB) | 4.1, 30 |
+| Modules / staged files | 13 `.apsvc` + manager (P4) = 27 files | 9.1 |
+| `.apsvc` magic/type | `APSVC100` / `AEGISVC1`, version 1, file ≤1 MiB | 10.1 |
+| Service ABI major | 1 (reserved low16); caps mask high16, bits 0–4 defined | 10.1–10.2 |
+| Policy magic / manifest magic | `VOIDGATE1` / `VOIDGATE-MANIFEST 1` | 9.5, 23 |
+| Signature domains | `PurpleOS/VOIDGATE/v1\0`, `…/VOIDGATE-SERVICE/v1\0`, `…/VOIDGATE-PROFILE/v1\0` | 21.2 |
+| Rules / sets / flows / log | 256 / 8×32 / 128 / 64 | 11, 15, 28 |
+| Timeouts TCP/UDP/ICMP | 30s/300s/10s · 30s · 5s (signed-diff tick math) | 15.6, D.6 |
+| Policy file cap | 8192 B, line ≤128 B | 23.1 |
+| Syscalls / cap / audit / events | `0x10C0–0x10CF` / `NET_ADMIN=1<<7` / `FwPolicy=7,FwDrop=8` / `1<<8,1<<9` | 24, 25, 28 |
+| App owner token | Dual FNV-1a-64 (seeds in §11.6) | D.3 |
+| Shell command | `voidgate` (+alias `firewall`) via cmd.dtbase `ring0:voidgate` | 26 |
+
+---
+
+*End of design. Architecture frozen 2026-12-16 (Appendix D). Implementation
+follows §37 phases; any deviation from §§4, 6, 9–10, 21 (placement,
+structure, trust) requires updating this document in the same change.*

@@ -1,0 +1,12 @@
+[package]
+name = "aegis3d"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-PurpleOS-Aegis64"
+description = "Aegis3D - hardware-independent graphics core for Purple OS"
+
+[features]
+default = []
+kernel = []
+
+[dependencies]
