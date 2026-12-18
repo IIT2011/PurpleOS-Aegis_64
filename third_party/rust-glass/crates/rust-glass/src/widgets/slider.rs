@@ -81,7 +81,10 @@ impl Widget for Slider<'_> {
         let h = (rest.y + 8.0 * k).max(ui.ctx.theme.control_height.min(32.0));
         let mut r = ui.allocate_response(vec2(w, h), Sense::Drag);
         ui.ctx.focusable(r.id);
-        let (lo, hi) = (*self.range.start(), *self.range.end());
+        let (lo, hi) = {
+            let (a, b) = (*self.range.start(), *self.range.end());
+            if a <= b { (a, b) } else { (b, a) }
+        };
         let span = (hi - lo).max(1e-6);
         let mut d = load_thumb(ui.ctx, r.id);
         // The thumb travels inside the track. All x values are relative to it.
@@ -106,7 +109,7 @@ impl Widget for Slider<'_> {
             let x = p.x - ox - grab.0;
             over = rubber_band(x - x.clamp(x0, x1), 10.0 * k);
             let mut v = lo + span * ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-            if let Some(s) = self.step {
+            if let Some(s) = self.step.filter(|s| *s > 0.0 && s.is_finite()) {
                 v = (lo + ((v - lo) / s).round() * s).clamp(lo, hi);
             }
             *self.value = v;
@@ -151,7 +154,7 @@ impl Widget for Slider<'_> {
         let track = Rect::from_center_size(r.rect.center(), vec2(w, track_h));
         let thumb = thumb_rect(ui.ctx, vec2(px, cy), &f);
         let glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
-        let step = self.step;
+        let step = self.step.filter(|s| *s > 0.0 && s.is_finite());
         let mut p = ui.painter();
         p.fill(track, Corner::Circular(track_h), track_c);
         let fill = Rect { min: track.min, max: vec2(px.max(track.min.x + track_h), track.max.y) };
@@ -222,7 +225,10 @@ impl Widget for DragValue<'_> {
         if r.hovered || r.held {
             ui.ctx.cursor = Cursor::ResizeHorizontal;
         }
-        let (lo, hi) = (*self.range.start(), *self.range.end());
+        let (lo, hi) = {
+            let (a, b) = (*self.range.start(), *self.range.end());
+            if a <= b { (a, b) } else { (b, a) }
+        };
         let before = *self.value;
         if r.held {
             *self.value = (*self.value + r.delta.x * self.speed).clamp(lo, hi);
@@ -272,20 +278,24 @@ impl Widget for Stepper<'_> {
         let rr = Rect { min: vec2(mid, rect.min.y), max: rect.max };
         let a = ui.interact(id.with(0), l, Sense::Click);
         let b = ui.interact(id.with(1), rr, Sense::Click);
+        let (lo, hi) = {
+            let (x, y) = (*self.range.start(), *self.range.end());
+            if x <= y { (x, y) } else { (y, x) }
+        };
         let before = *self.value;
         if a.clicked || ui.ctx.access_requested(id, &Action::Decrement) {
-            *self.value -= 1;
+            *self.value = (*self.value).saturating_sub(1);
         }
         if b.clicked || ui.ctx.access_requested(id, &Action::Increment) {
-            *self.value += 1;
+            *self.value = (*self.value).saturating_add(1);
         }
         if let Some(v) = ui.ctx.take_access_number(id) {
             *self.value = v.round() as i32;
         }
-        *self.value = (*self.value).clamp(*self.range.start(), *self.range.end());
-        let (lo, hi) = (*self.range.start() as f64, *self.range.end() as f64);
+        *self.value = (*self.value).clamp(lo, hi);
+        let (lo64, hi64) = (lo as f64, hi as f64);
         if let Some(n) = ui.access(id, Role::SpinButton, rect) {
-            n.numeric(*self.value as f64, lo, hi, Some(1.0));
+            n.numeric(*self.value as f64, lo64, hi64, Some(1.0));
         }
         if let Some(n) = ui.access(a.id, Role::Button, l) {
             n.label("Decrease");
@@ -302,7 +312,7 @@ impl Widget for Stepper<'_> {
                 bar = bar.union(g.rect);
             }
         }
-        let can = (*self.value > *self.range.start(), *self.value < *self.range.end());
+        let can = (*self.value > lo, *self.value < hi);
         let mut color = ui.surface.text_color();
         if ui.surface.is_glass() {
             let c = ui.surface.fill_color();

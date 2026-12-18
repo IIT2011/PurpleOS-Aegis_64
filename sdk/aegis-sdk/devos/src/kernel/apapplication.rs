@@ -2,6 +2,7 @@ use core::str;
 
 pub const MANIFEST_SIZE: usize = 336;
 pub const GUI: u32 = 0x02;
+pub const NETWORK: u32 = 0x08;
 pub const SYSADMIN: u32 = 0x10;
 const CAPABILITIES: u32 = 0x1f;
 
@@ -15,6 +16,8 @@ pub enum Error {
     Memory,
     Executable(super::apexec::Error),
 }
+
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -48,6 +51,15 @@ fn field(bytes: &[u8]) -> Result<&str, Error> {
     Ok(value)
 }
 
+/// Reserved privileged application IDs (U-01). These identities gate
+/// PIN/profile administration, app installation, task control and the
+/// package manager, so they may only ever run from System placement —
+/// never from a per-user app store, regardless of signer provisioning.
+/// Enforced in the kernel verification/launch path, not by convention.
+pub fn is_reserved_system_id(id: &str) -> bool {
+    matches!(id, "purple.settings" | "purple.files" | "purple.monitor" | "zyrix")
+}
+
 pub fn valid_id(id: &str) -> bool {
     id.split('.').all(|part| {
         !part.is_empty()
@@ -71,7 +83,14 @@ impl<'a> Bundle<'a> {
         if &header[..8] != b"APAPP200" || word(8) != 2 {
             return Err(Error::Unsupported);
         }
-        if word(12) as usize != MANIFEST_SIZE || word(0xe0) != 0 || word(0xe4) != 0 {
+        if word(12) as usize != MANIFEST_SIZE {
+            return Err(Error::Format);
+        }
+        // 0x0E0/0x0E4 are reserved and must be zero: the former Linux
+        // execution-type / ALCE-version declaration is retired. Nonzero
+        // words (old Linux-compatible packages) are rejected, never
+        // silently accepted as native (see docs/APAPPLICATION_SPECIFICATION.md).
+        if word(0xe0) != 0 || word(0xe4) != 0 {
             return Err(Error::Format);
         }
         let id = field(&header[0x10..0x30])?;
@@ -135,6 +154,6 @@ impl<'a> Bundle<'a> {
         })
     }
 }
-// PurpleFS v2's bitmap currently addresses a 128 MiB volume. Bundle sizes are
+// AegisFS v2's bitmap currently addresses a 128 MiB volume. Bundle sizes are
 // bounded by that storage capacity rather than a separate small package cap.
 pub const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;

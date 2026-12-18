@@ -88,25 +88,35 @@ pub fn extract_tar(source: &str, destination: &str) -> Result<usize, &'static st
     {
         return Err("Archive source must be a file in your home folder");
     }
+    // Bound the file before reading: a fixed-size read would silently
+    // truncate a larger archive and extract a partial tree.
+    let size = crate::fs::vfs::file_size(source)?;
+    if size == 0 || size > MAX_ARCHIVE_BYTES {
+        return Err("Archive exceeds the TAR extraction limit");
+    }
     let mut archive = Vec::new();
     archive
-        .try_reserve_exact(MAX_ARCHIVE_BYTES)
+        .try_reserve_exact(size)
         .map_err(|_| "Out of memory")?;
-    archive.resize(MAX_ARCHIVE_BYTES, 0);
+    archive.resize(size, 0);
     let length = crate::fs::vfs::read(source, &mut archive)?;
-    archive.truncate(length);
+    if length != size {
+        return Err("Incomplete archive read");
+    }
     if length < BLOCK {
         return Err("Archive is not a TAR file");
     }
 
     let mut offset = 0usize;
     let mut extracted = 0usize;
+    let mut saw_end_marker = false;
     while offset
         .checked_add(BLOCK)
         .is_some_and(|end| end <= archive.len())
     {
         let header = &archive[offset..offset + BLOCK];
         if header.iter().all(|byte| *byte == 0) {
+            saw_end_marker = true;
             break;
         }
         let expected = octal(&header[148..156])?;
@@ -190,6 +200,9 @@ pub fn extract_tar(source: &str, destination: &str) -> Result<usize, &'static st
     }
     if extracted == 0 {
         return Err("Archive contains no regular files");
+    }
+    if !saw_end_marker {
+        return Err("TAR archive is truncated (missing end-of-archive marker)");
     }
     Ok(extracted)
 }

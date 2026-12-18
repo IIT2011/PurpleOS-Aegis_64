@@ -25,6 +25,11 @@ use crate::zyrix::sha256::{sha256 as zy_sha256, Sha256 as ZySha256};
 
 const MAX_RECORD: usize = 18432 + 2048;
 const IO_TIMEOUT_MS: u64 = 500;
+/// Upper bound on a single buffered handshake message (the wire length
+/// field is 24-bit, so without a cap a peer could force ~16 MiB).
+const MAX_HANDSHAKE_MSG: usize = 256 * 1024;
+/// Overall deadline for skipping ChangeCipherSpec records.
+const CCS_SKIP_DEADLINE_MS: u64 = 15_000;
 
 fn sha256(data: &[u8]) -> [u8; 32] {
     ksha::hash(data)
@@ -291,9 +296,6 @@ fn verify_chain(certs: &[CertInfo], hostname: &str, now: i64) -> Result<(), &'st
     if !tls_prim::cert_matches_hostname(leaf, hostname) {
         return Err("certificate hostname mismatch");
     }
-    if now < leaf.not_before || now > leaf.not_after {
-        return Err("certificate expired or not yet valid");
-    }
     let bundle = super::https_roots::bundle_bytes().ok_or("CA bundle unavailable")?;
     let roots: Vec<CertInfo> = tls_prim::pem_certificates(&bundle)
         .iter()
@@ -302,14 +304,26 @@ fn verify_chain(certs: &[CertInfo], hostname: &str, now: i64) -> Result<(), &'st
     if roots.is_empty() {
         return Err("no authenticated CA roots");
     }
+
+    // Build the path leaf -> intermediates -> trust anchor.
+    let mut path: Vec<CertInfo> = alloc::vec![leaf.clone()];
     let mut current = leaf.clone();
+    let mut anchored = false;
     for _ in 0..10 {
+        let mut anchor: Option<&CertInfo> = None;
         for root in &roots {
-            if current.issuer_der == root.subject_der {
-                if verify_signed_by(&current, root) && verify_signed_by(root, root) {
-                    return Ok(());
-                }
+            if current.issuer_der == root.subject_der
+                && verify_signed_by(&current, root)
+                && verify_signed_by(root, root)
+            {
+                anchor = Some(root);
+                break;
             }
+        }
+        if let Some(root) = anchor {
+            path.push(root.clone());
+            anchored = true;
+            break;
         }
         let Some(issuer) = certs[1..]
             .iter()
@@ -324,9 +338,56 @@ fn verify_chain(certs: &[CertInfo], hostname: &str, now: i64) -> Result<(), &'st
         if !verify_signed_by(&current, &issuer) {
             return Err("certificate signature invalid");
         }
+        if path.iter().any(|c| c.tbs_full == issuer.tbs_full) {
+            return Err("certificate chain loop");
+        }
+        path.push(issuer.clone());
         current = issuer;
     }
-    Err("certificate chain too long")
+    if !anchored {
+        return Err("certificate chain too long");
+    }
+
+    // Every certificate in the path must be within its validity window,
+    // and any ExtendedKeyUsage must permit TLS server authentication.
+    for cert in &path {
+        if now < cert.not_before || now > cert.not_after {
+            return Err("certificate expired or not yet valid");
+        }
+        if !cert.eku.is_empty()
+            && !cert
+                .eku
+                .iter()
+                .any(|o| o.as_slice() == tls_prim::OID_SERVER_AUTH || o.as_slice() == tls_prim::OID_ANY_EKU)
+        {
+            return Err("certificate not valid for server authentication");
+        }
+    }
+    // The leaf must be allowed to produce signatures (TLS 1.3
+    // CertificateVerify is always a signature).
+    if let Some(ku) = leaf.key_usage {
+        if ku & (1 << 0) == 0 {
+            return Err("leaf key usage does not permit digital signature");
+        }
+    }
+    // Every issuer (intermediates and the anchor) must be a CA with a
+    // path length that covers the intermediates below it.
+    for (i, cert) in path.iter().enumerate().skip(1) {
+        if !cert.is_ca {
+            return Err("CA certificate lacks basicConstraints CA");
+        }
+        if let Some(ku) = cert.key_usage {
+            if ku & (1 << 5) == 0 {
+                return Err("CA key usage does not permit certificate signing");
+            }
+        }
+        if let Some(max_len) = cert.path_len {
+            if (i - 1) as u32 > max_len {
+                return Err("certificate path length constraint exceeded");
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------- TLS client ----------
@@ -337,6 +398,7 @@ struct Client {
     hs_buf: Vec<u8>,
     plain_buf: Vec<u8>,
     peer_eof: bool,
+    close_notify: bool,
     hs_tx_key: [u8; 32],
     hs_tx_iv: [u8; 12],
     hs_tx_seq: u64,
@@ -444,7 +506,11 @@ impl Client {
         iv: &[u8; 12],
         seq: &mut u64,
     ) -> Result<(Vec<u8>, u8), &'static str> {
+        let t0 = crate::drivers::pit::get_ticks();
         let (ctype, payload, header) = loop {
+            if ticks_ms(t0) >= CCS_SKIP_DEADLINE_MS {
+                return Err("TLS handshake timed out");
+            }
             let rec = self.read_record()?;
             if rec.0 == 20 {
                 continue; // ChangeCipherSpec (middlebox compat): skip
@@ -469,20 +535,23 @@ impl Client {
         Ok((plain[..end - 1].to_vec(), inner))
     }
 
-    fn pop_handshake(&mut self) -> Option<(u8, Vec<u8>, Vec<u8>)> {
+    fn pop_handshake(&mut self) -> Result<Option<(u8, Vec<u8>, Vec<u8>)>, &'static str> {
         if self.hs_buf.len() < 4 {
-            return None;
+            return Ok(None);
         }
         let len = ((self.hs_buf[1] as usize) << 16)
             | ((self.hs_buf[2] as usize) << 8)
             | self.hs_buf[3] as usize;
+        if len > MAX_HANDSHAKE_MSG {
+            return Err("TLS handshake message too large");
+        }
         if self.hs_buf.len() < 4 + len {
-            return None;
+            return Ok(None);
         }
         let full: Vec<u8> = self.hs_buf.drain(..4 + len).collect();
         let mtype = full[0];
         let body = full[4..].to_vec();
-        Some((mtype, full, body))
+        Ok(Some((mtype, full, body)))
     }
 
     fn read_handshake(
@@ -492,7 +561,7 @@ impl Client {
     ) -> Result<(u8, Vec<u8>, Vec<u8>), &'static str> {
         let t0 = crate::drivers::pit::get_ticks();
         loop {
-            if let Some(msg) = self.pop_handshake() {
+            if let Some(msg) = self.pop_handshake()? {
                 let _ = deadline_ms;
                 return Ok(msg);
             }
@@ -563,8 +632,11 @@ impl Client {
                 self.plain_buf.drain(..n);
                 return Ok(n);
             }
-            if self.peer_eof {
+            if self.close_notify {
                 return Ok(0);
+            }
+            if self.peer_eof {
+                return Err("TLS connection truncated without close_notify");
             }
             let key = self.app_rx_key;
             let iv = self.app_rx_iv;
@@ -576,9 +648,11 @@ impl Client {
                 21 => {
                     // RFC 8446 §6.1: alert payload is [level, description];
                     // close_notify is description 0 (normally [1, 0]), so
-                    // check the description byte, not the level.
-                    if content.last() == Some(&0) {
-                        self.peer_eof = true;
+                    // check the description byte, not the level. A TCP EOF
+                    // without close_notify is truncation and must not be
+                    // reported as orderly EOF.
+                    if content.len() == 2 && content[1] == 0 {
+                        self.close_notify = true;
                         return Ok(0);
                     }
                     return Err("TLS alert from peer");
@@ -631,6 +705,7 @@ fn handshake(stream: TcpStream, host: &str, timeout_ms: u64) -> Result<Client, &
         hs_buf: Vec::new(),
         plain_buf: Vec::new(),
         peer_eof: false,
+        close_notify: false,
         hs_tx_key: [0; 32],
         hs_tx_iv: [0; 12],
         hs_tx_seq: 0,
@@ -891,10 +966,8 @@ fn handshake(stream: TcpStream, host: &str, timeout_ms: u64) -> Result<Client, &
     cv_content.push(0);
     cv_content.extend_from_slice(&cv_hash);
     let cv_ok = match cv_alg {
-        0x0401 => match leaf_rsa {
-            Some((m, e)) => verify_pkcs1(&m, e, &cv_content, &cv_sig),
-            None => false,
-        },
+        // RFC 8446 §4.4.3: rsa_pkcs1_* is not allowed in CertificateVerify
+        // for TLS 1.3; only PSS (and ECDSA) are accepted here.
         0x0804 => match leaf_rsa {
             Some((m, e)) => verify_pss(&m, e, &sha256(&cv_content), &cv_sig),
             None => false,
@@ -1087,7 +1160,13 @@ fn https_get_inner(
     for line in lines {
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
-            content_length = v.trim().parse().ok();
+            let parsed: usize = v.trim().parse().map_err(|_| "bad Content-Length")?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting Content-Length headers");
+                }
+            }
+            content_length = Some(parsed);
         }
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             chunked = true;
@@ -1175,12 +1254,16 @@ fn https_get_inner(
         return Ok(GetOutcome::Done(total));
     }
     loop {
-        if let Some(cl) = content_length {
-            if total >= cl {
-                break;
+        let want = match content_length {
+            Some(cl) => {
+                if total >= cl {
+                    break;
+                }
+                buf.len().min(cl - total)
             }
-        }
-        let n = client.recv_app(&mut buf)?;
+            None => buf.len(),
+        };
+        let n = client.recv_app(&mut buf[..want])?;
         if n == 0 {
             break;
         }

@@ -1,9 +1,14 @@
-//! Kernel BSD-Style Socket Subsystem (AF_INET, SOCK_STREAM & SOCK_DGRAM)
+//! Kernel BSD-Style Socket Subsystem (AF_INET / AF_INET6, SOCK_STREAM &
+//! SOCK_DGRAM). IPv6 sockets are dual-stack: IPv4 destinations are accepted
+//! as v4-mapped addresses (`::ffff:a.b.c.d`) unless the address family is
+//! explicitly AF_INET.
 
-use super::{eth, firewall, ipv4, tcp, udp};
+use super::addr::IpAddr;
+use super::{eth, firewall, ipv4, ipv6, tcp, udp};
 use crate::sync::Spinlock;
 
 pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 10;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const MAX_SOCKETS: usize = 32;
@@ -27,13 +32,22 @@ pub enum SocketState {
 pub struct KernelSocket {
     pub state: SocketState,
     pub kind: SocketKind,
-    pub local_ip: [u8; 4],
+    /// Address family the socket was created with (AF_INET/AF_INET6).
+    pub family: u16,
+    pub local_ip: IpAddr,
     pub local_port: u16,
-    pub remote_ip: [u8; 4],
+    pub remote_ip: IpAddr,
     pub remote_port: u16,
+    /// Source of the last received datagram (recvfrom on unconnected UDP).
+    pub rx_src_ip: IpAddr,
+    pub rx_src_port: u16,
     pub rx_buf: [u8; 4096],
     pub rx_len: usize,
     pub rx_off: usize,
+    /// Datagram boundaries for SOCK_DGRAM receives (one entry per
+    /// queued datagram; the data lives concatenated in rx_buf).
+    pub rx_msg_len: [u16; 8],
+    pub rx_msg_count: usize,
     pub peer_sid: Option<usize>,
     pub closed_by_peer: bool,
     pub pending_accept: [Option<usize>; 8],
@@ -51,13 +65,18 @@ impl KernelSocket {
     const EMPTY: Self = Self {
         state: SocketState::Unused,
         kind: SocketKind::Stream,
-        local_ip: [0; 4],
+        family: 2,
+        local_ip: IpAddr::V4([0; 4]),
         local_port: 0,
-        remote_ip: [0; 4],
+        remote_ip: IpAddr::V4([0; 4]),
         remote_port: 0,
+        rx_src_ip: IpAddr::V4([0; 4]),
+        rx_src_port: 0,
         rx_buf: [0; 4096],
         rx_len: 0,
         rx_off: 0,
+        rx_msg_len: [0; 8],
+        rx_msg_count: 0,
         peer_sid: None,
         closed_by_peer: false,
         pending_accept: [None; 8],
@@ -74,6 +93,29 @@ impl KernelSocket {
 
 static SOCKETS: Spinlock<[KernelSocket; MAX_SOCKETS]> =
     Spinlock::new([KernelSocket::EMPTY; MAX_SOCKETS]);
+
+/// Append bytes to a socket's receive buffer. Datagram sockets keep
+/// message boundaries in `rx_msg_len` (a datagram that does not fit is
+/// truncated, like recv() without MSG_WAITALL); stream sockets are a
+/// byte pipe. Returns the number of bytes accepted.
+fn enqueue_rx(socks: &mut [KernelSocket; MAX_SOCKETS], sid: usize, data: &[u8]) -> usize {
+    if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
+        return 0;
+    }
+    let s = &mut socks[sid];
+    let avail = s.rx_buf.len().saturating_sub(s.rx_len);
+    let n = data.len().min(avail);
+    if s.kind == SocketKind::Dgram {
+        if s.rx_msg_count >= s.rx_msg_len.len() || n == 0 {
+            return 0;
+        }
+        s.rx_msg_len[s.rx_msg_count] = n as u16;
+        s.rx_msg_count += 1;
+    }
+    s.rx_buf[s.rx_len..s.rx_len + n].copy_from_slice(&data[..n]);
+    s.rx_len += n;
+    n
+}
 static mut NEXT_EPHEMERAL_PORT: u16 = 49152;
 
 fn alloc_ephemeral_port() -> u16 {
@@ -85,7 +127,7 @@ fn alloc_ephemeral_port() -> u16 {
 }
 
 pub fn create(domain: i32, sock_type: i32) -> Result<usize, i64> {
-    if domain != AF_INET {
+    if domain != AF_INET && domain != AF_INET6 {
         return Err(-97); // -EAFNOSUPPORT
     }
     let kind = match sock_type & 0xF {
@@ -101,15 +143,54 @@ pub fn create(domain: i32, sock_type: i32) -> Result<usize, i64> {
     let mut s = KernelSocket::EMPTY;
     s.state = SocketState::Open;
     s.kind = kind;
+    s.family = domain as u16;
     s.local_port = alloc_ephemeral_port();
     socks[idx] = s;
     Ok(idx)
 }
 
-pub fn bind(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
+/// True when an existing socket contends for `port` with a socket of
+/// `kind` bound to `ip`: same transport, and overlapping addresses (a
+/// wildcard address covers every specific address).
+fn bind_conflicts(existing: &KernelSocket, ip: IpAddr, kind: SocketKind, port: u16) -> bool {
+    existing.local_port == port
+        && existing.kind == kind
+        && (existing.local_ip.is_unspecified()
+            || ip.is_unspecified()
+            || existing.local_ip == ip
+            || (existing.local_ip.as_v4().is_some() && existing.local_ip.as_v4() == ip.as_v4()))
+}
+
+pub fn bind(sid: usize, ip: IpAddr, port: u16) -> Result<(), i64> {
     let mut socks = SOCKETS.lock();
     if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
         return Err(-9); // -EBADF
+    }
+    let family = socks[sid].family;
+    let ip = ip.for_family(family).ok_or(-22i64)?; // -EINVAL: address family mismatch
+    if port != 0 {
+        // Enforce port uniqueness; SO_REUSEADDR on both sockets opts out
+        // (e.g. multicast receivers). TCP and UDP port spaces are separate.
+        let kind = socks[sid].kind;
+        let reuse = socks[sid].reuse_addr;
+        for i in 0..MAX_SOCKETS {
+            if i == sid {
+                continue;
+            }
+            let other = socks[i];
+            // Sockets that actually own the port: bound/listening ones and
+            // connected datagram sockets (which still receive via
+            // deliver_udp). Accepted stream children share the listener's
+            // port but do not contend with it.
+            let uses_port = matches!(other.state, SocketState::Bound | SocketState::Listening)
+                || (other.kind == SocketKind::Dgram && other.state == SocketState::Connected);
+            if !uses_port {
+                continue;
+            }
+            if bind_conflicts(&other, ip, kind, port) && !(reuse && other.reuse_addr) {
+                return Err(-98); // -EADDRINUSE
+            }
+        }
     }
     socks[sid].local_ip = ip;
     if port != 0 {
@@ -130,31 +211,70 @@ pub fn listen(sid: usize, _backlog: i32) -> Result<(), i64> {
     if socks[sid].state != SocketState::Bound && socks[sid].state != SocketState::Listening {
         return Err(-22); // -EINVAL
     }
+    if socks[sid].state == SocketState::Bound {
+        // Two active listeners on one address/port are never allowed,
+        // even with SO_REUSEADDR (that is SO_REUSEPORT semantics).
+        let ip = socks[sid].local_ip;
+        let port = socks[sid].local_port;
+        for i in 0..MAX_SOCKETS {
+            if i == sid {
+                continue;
+            }
+            if socks[i].state == SocketState::Listening
+                && bind_conflicts(&socks[i], ip, SocketKind::Stream, port)
+            {
+                return Err(-98); // -EADDRINUSE
+            }
+        }
+    }
     socks[sid].state = SocketState::Listening;
     Ok(())
 }
 
-pub fn accept(sid: usize) -> Result<(usize, [u8; 4], u16), i64> {
+/// One non-blocking accept attempt: `None` when no connection is queued.
+pub fn try_accept(sid: usize) -> Result<Option<(usize, IpAddr, u16)>, i64> {
+    let mut socks = SOCKETS.lock();
+    if sid >= MAX_SOCKETS || socks[sid].state != SocketState::Listening {
+        return Err(-22); // -EINVAL
+    }
+    for slot in 0..socks[sid].pending_accept.len() {
+        if let Some(child_sid) = socks[sid].pending_accept[slot] {
+            socks[sid].pending_accept[slot] = None;
+            let rip = socks[child_sid].remote_ip;
+            let rport = socks[child_sid].remote_port;
+            return Ok(Some((child_sid, rip, rport)));
+        }
+    }
+    Ok(None)
+}
+
+pub fn accept(sid: usize) -> Result<(usize, IpAddr, u16), i64> {
+    let start = crate::drivers::pit::get_ticks();
     loop {
+        if let Some(conn) = try_accept(sid)? {
+            return Ok(conn);
+        }
+        // A bounded accept (SO_RCVTIMEO on the listener) lets a
+        // service stay responsive instead of sleeping forever.
+        let timeout = {
+            let socks = SOCKETS.lock();
+            if sid >= MAX_SOCKETS {
+                return Err(-9);
+            }
+            socks[sid].recv_timeout_ticks
+        };
+        if timeout > 0
+            && crate::drivers::pit::ticks_to_millis(
+                crate::drivers::pit::get_ticks().saturating_sub(start),
+            ) >= crate::drivers::pit::ticks_to_millis(timeout)
         {
-            let mut socks = SOCKETS.lock();
-            if sid >= MAX_SOCKETS || socks[sid].state != SocketState::Listening {
-                return Err(-22); // -EINVAL
-            }
-            for slot in 0..socks[sid].pending_accept.len() {
-                if let Some(child_sid) = socks[sid].pending_accept[slot] {
-                    socks[sid].pending_accept[slot] = None;
-                    let rip = socks[child_sid].remote_ip;
-                    let rport = socks[child_sid].remote_port;
-                    return Ok((child_sid, rip, rport));
-                }
-            }
+            return Err(-11); // -EAGAIN
         }
         crate::kernel::task::sleep(1);
     }
 }
 
-pub fn local_addr(sid: usize) -> Result<([u8; 4], u16), i64> {
+pub fn local_addr(sid: usize) -> Result<(IpAddr, u16), i64> {
     let socks = SOCKETS.lock();
     if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
         return Err(-9);
@@ -162,7 +282,7 @@ pub fn local_addr(sid: usize) -> Result<([u8; 4], u16), i64> {
     Ok((socks[sid].local_ip, socks[sid].local_port))
 }
 
-pub fn peer_addr(sid: usize) -> Result<([u8; 4], u16), i64> {
+pub fn peer_addr(sid: usize) -> Result<(IpAddr, u16), i64> {
     let socks = SOCKETS.lock();
     if sid >= MAX_SOCKETS || socks[sid].state != SocketState::Connected {
         return Err(-107); // -ENOTCONN
@@ -170,7 +290,7 @@ pub fn peer_addr(sid: usize) -> Result<([u8; 4], u16), i64> {
     Ok((socks[sid].remote_ip, socks[sid].remote_port))
 }
 
-pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
+pub fn connect(sid: usize, ip: IpAddr, port: u16) -> Result<(), i64> {
     let mut socks = SOCKETS.lock();
     if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
         return Err(-9); // -EBADF
@@ -178,11 +298,20 @@ pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
     if port == 0 {
         return Err(-22); // -EINVAL
     }
-    if socks[sid].kind == SocketKind::Stream && (ip == [127, 0, 0, 1] || ip == [0, 0, 0, 0]) {
+    let family = socks[sid].family;
+    let ip = ip.for_family(family).ok_or(-22i64)?;
+    let loopback = match ip.as_v4() {
+        // Native IPv4 or v4-mapped on a dual-stack socket.
+        Some(a) => a == [127, 0, 0, 1] || a == [0, 0, 0, 0],
+        None => ip.is_loopback() || ip.as_v6() == Some([0; 16]),
+    };
+    if socks[sid].kind == SocketKind::Stream && loopback {
         let listener_idx = socks.iter().position(|s| {
             s.state == SocketState::Listening
                 && s.local_port == port
-                && (s.local_ip == [127, 0, 0, 1] || s.local_ip == [0, 0, 0, 0])
+                && (s.local_ip.is_unspecified()
+                    || (s.local_ip.is_loopback() && s.local_ip.family() == ip.family()))
+                && (s.family == ip.family() || s.family == AF_INET6 as u16)
         });
         if let Some(lsid) = listener_idx {
             let free_slot = socks[lsid].pending_accept.iter().position(|p| p.is_none());
@@ -191,19 +320,21 @@ pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
                 .position(|s| s.state == SocketState::Unused);
             if let (Some(q_slot), Some(csid)) = (free_slot, child_idx) {
                 let cport = socks[sid].local_port;
+                let loop_ip = loopback_form(ip);
                 let mut child = KernelSocket::EMPTY;
                 child.state = SocketState::Connected;
                 child.kind = SocketKind::Stream;
-                child.local_ip = [127, 0, 0, 1];
+                child.family = ip.family();
+                child.local_ip = loop_ip;
                 child.local_port = port;
-                child.remote_ip = [127, 0, 0, 1];
+                child.remote_ip = loop_ip;
                 child.remote_port = cport;
                 child.peer_sid = Some(sid);
                 socks[csid] = child;
                 socks[lsid].pending_accept[q_slot] = Some(csid);
 
-                socks[sid].local_ip = [127, 0, 0, 1];
-                socks[sid].remote_ip = [127, 0, 0, 1];
+                socks[sid].local_ip = loop_ip;
+                socks[sid].remote_ip = loop_ip;
                 socks[sid].remote_port = port;
                 socks[sid].peer_sid = Some(csid);
                 socks[sid].state = SocketState::Connected;
@@ -213,10 +344,62 @@ pub fn connect(sid: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
         }
         return Err(-111); // -ECONNREFUSED
     }
+    if socks[sid].kind == SocketKind::Dgram && loopback {
+        if let Some(peer) = dgram_peer(&socks, sid, ip, port) {
+            if socks[sid].local_ip.is_unspecified() {
+                socks[sid].local_ip = loopback_form(ip);
+            }
+            socks[sid].remote_ip = ip;
+            socks[sid].remote_port = port;
+            socks[sid].peer_sid = Some(peer);
+            socks[peer].peer_sid = Some(sid);
+            socks[sid].state = SocketState::Connected;
+            return Ok(());
+        }
+    }
     socks[sid].remote_ip = ip;
     socks[sid].remote_port = port;
     socks[sid].state = SocketState::Connected;
     Ok(())
+}
+
+/// Loopback form of `ip`: `127.0.0.1`, `::1`, or the v4-mapped form of
+/// `127.0.0.1` when the caller asked for a v4-mapped destination.
+fn loopback_form(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => IpAddr::V4([127, 0, 0, 1]),
+        IpAddr::V6(a) if ip.is_v4_mapped() => {
+            let _ = a;
+            IpAddr::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1])
+        }
+        IpAddr::V6(_) => IpAddr::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    }
+}
+
+/// A bound datagram socket that can receive loopback traffic for
+/// `ip:port`, excluding `self_sid`.
+fn dgram_peer(
+    socks: &[KernelSocket; MAX_SOCKETS],
+    self_sid: usize,
+    ip: IpAddr,
+    port: u16,
+) -> Option<usize> {
+    socks.iter().enumerate().position(|(i, s)| {
+        let family_ok = match s.family {
+            f if f == AF_INET as u16 => ip.as_v4().is_some(),
+            f if f == AF_INET6 as u16 => true,
+            _ => false,
+        };
+        i != self_sid
+            && s.state != SocketState::Unused
+            && s.kind == SocketKind::Dgram
+            && s.peer_sid.is_none()
+            && s.local_port == port
+            && family_ok
+            && (s.local_ip.is_unspecified()
+                || s.local_ip == ip
+                || (s.local_ip.as_v4().is_some() && s.local_ip.as_v4() == ip.as_v4()))
+    })
 }
 
 pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
@@ -247,13 +430,31 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
         if peer >= MAX_SOCKETS || socks[peer].state == SocketState::Unused {
             return Err(-32); // -EPIPE
         }
-        let avail = socks[peer].rx_buf.len().saturating_sub(socks[peer].rx_len);
-        let n = data.len().min(avail);
-        let start = socks[peer].rx_len;
-        socks[peer].rx_buf[start..start + n].copy_from_slice(&data[..n]);
-        socks[peer].rx_len += n;
-        return Ok(n);
+        return Ok(enqueue_rx(&mut socks, peer, data));
     }
+    let Some(remote_v4) = remote_ip.as_v4() else {
+        // IPv6 destination: handled by the dedicated v6 send paths.
+        let remote6 = remote_ip.as_v6().unwrap();
+        return match kind {
+            SocketKind::Stream => {
+                let mut rx_tmp = [0u8; 4096];
+                match tcp::tcp_exchange6(remote6, remote_port, data, &mut rx_tmp, 3000) {
+                    Ok(n) => {
+                        let mut socks = SOCKETS.lock();
+                        if sid < MAX_SOCKETS && socks[sid].state == SocketState::Connected {
+                            let take = n.min(socks[sid].rx_buf.len());
+                            socks[sid].rx_buf[..take].copy_from_slice(&rx_tmp[..take]);
+                            socks[sid].rx_len = take;
+                            socks[sid].rx_off = 0;
+                        }
+                        Ok(data.len())
+                    }
+                    Err(_) => Err(-111), // -ECONNREFUSED
+                }
+            }
+            SocketKind::Dgram => send_dgram_frame6(local_port, remote6, remote_port, data),
+        };
+    };
     let cfg = *super::NET_CONFIG.lock();
     if cfg.ip == [0; 4] {
         return Err(-101); // -ENETUNREACH
@@ -263,7 +464,7 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
         firewall::FwDirection::Outbound,
         proto,
         cfg.ip,
-        remote_ip,
+        remote_v4,
         local_port,
         remote_port,
     ) {
@@ -273,7 +474,7 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
     match kind {
         SocketKind::Stream => {
             let mut rx_tmp = [0u8; 4096];
-            match tcp::tcp_exchange(remote_ip, remote_port, data, &mut rx_tmp, 3000) {
+            match tcp::tcp_exchange(remote_v4, remote_port, data, &mut rx_tmp, 3000) {
                 Ok(n) => {
                     let mut socks = SOCKETS.lock();
                     if sid < MAX_SOCKETS && socks[sid].state == SocketState::Connected {
@@ -287,7 +488,7 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
                 Err(_) => Err(-111), // -ECONNREFUSED
             }
         }
-        SocketKind::Dgram => send_dgram_frame(cfg.ip, local_port, remote_ip, remote_port, data),
+        SocketKind::Dgram => send_dgram_frame(cfg.ip, local_port, remote_v4, remote_port, data),
     }
 }
 
@@ -313,14 +514,10 @@ fn peer_try_send(sid: usize, data: &[u8]) -> Result<usize, i64> {
     if peer >= MAX_SOCKETS || socks[peer].state == SocketState::Unused {
         return Err(-32); // -EPIPE
     }
-    let avail = socks[peer].rx_buf.len().saturating_sub(socks[peer].rx_len);
-    if avail == 0 {
+    let n = enqueue_rx(&mut socks, peer, data);
+    if n == 0 {
         return Err(-11); // -EAGAIN
     }
-    let n = data.len().min(avail);
-    let start = socks[peer].rx_len;
-    socks[peer].rx_buf[start..start + n].copy_from_slice(&data[..n]);
-    socks[peer].rx_len += n;
     Ok(n)
 }
 
@@ -394,17 +591,122 @@ fn send_dgram_frame(
     Ok(payload_len)
 }
 
+/// Send one UDP datagram over IPv6 (or over IPv4 when the destination is
+/// v4-mapped). The IPv6 UDP checksum is mandatory (RFC 8200 §8.1).
+fn send_dgram_frame6(
+    local_port: u16,
+    remote_ip: [u8; 16],
+    remote_port: u16,
+    data: &[u8],
+) -> Result<usize, i64> {
+    if let Some(v4) = IpAddr::V6(remote_ip).as_v4() {
+        let cfg = *super::NET_CONFIG.lock();
+        if cfg.ip == [0; 4] {
+            return Err(-101); // -ENETUNREACH
+        }
+        if !firewall::check_packet(
+            firewall::FwDirection::Outbound,
+            17,
+            cfg.ip,
+            v4,
+            local_port,
+            remote_port,
+        ) {
+            return Err(-1); // -EPERM (blocked by firewall)
+        }
+        return send_dgram_frame(cfg.ip, local_port, v4, remote_port, data);
+    }
+    let src = super::ipv6_source_for(&remote_ip).ok_or(-101i64)?;
+    let payload_len = data.len().min(1400);
+    let udp_len = udp::UDP_HEADER_LEN + payload_len;
+    let mut buf = [0u8; udp::UDP_HEADER_LEN + 1400];
+    let len = udp::UdpHeader {
+        src_port: local_port,
+        dst_port: remote_port,
+        length: udp_len as u16,
+        checksum: 0,
+    }
+    .write_to(&data[..payload_len], &mut buf);
+    if len == 0 {
+        return Err(-5); // -EIO
+    }
+    let csum = ipv6::pseudo_header_checksum(&src, &remote_ip, ipv6::NEXT_HEADER_UDP, &buf[..len]);
+    let csum = if csum == 0 { u16::MAX } else { csum };
+    buf[6..8].copy_from_slice(&csum.to_be_bytes());
+    super::send_ipv6(
+        &remote_ip,
+        ipv6::NEXT_HEADER_UDP,
+        &buf[..len],
+        0,
+    )
+    .map_err(|_| -101i64)?;
+    Ok(payload_len)
+}
+
+/// Deliver an inbound UDP datagram to every matching datagram socket.
+/// Returns true when at least one socket accepted it.
+pub fn deliver_udp(
+    dst_ip: IpAddr,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> bool {
+    let mut socks = SOCKETS.lock();
+    let mut delivered = false;
+    for sid in 0..MAX_SOCKETS {
+        let (family, match_ok) = {
+            let s = &socks[sid];
+            let bound = s.state == SocketState::Bound || s.state == SocketState::Connected;
+            let local_ok = s.local_ip.is_unspecified()
+                || s.local_ip == dst_ip
+                || (s.local_ip.as_v4().is_some() && s.local_ip.as_v4() == dst_ip.as_v4());
+            let peer_ok = s.state != SocketState::Connected
+                || (s.remote_port == src_port
+                    && (s.remote_ip == src_ip
+                        || (s.remote_ip.as_v4().is_some() && s.remote_ip.as_v4() == src_ip.as_v4())));
+            // AF_INET sockets are IPv4-only; AF_INET6 sockets are
+            // dual-stack (IPv4 arrives as v4-mapped).
+            let family_ok = match s.family {
+                f if f == AF_INET as u16 => dst_ip.as_v4().is_some(),
+                f if f == AF_INET6 as u16 => true,
+                _ => false,
+            };
+            (
+                s.family,
+                s.state != SocketState::Unused
+                    && s.kind == SocketKind::Dgram
+                    && s.peer_sid.is_none()
+                    && s.local_port == dst_port
+                    && bound
+                    && family_ok
+                    && local_ok
+                    && peer_ok,
+            )
+        };
+        if !match_ok {
+            continue;
+        }
+        if enqueue_rx(&mut socks, sid, payload) > 0 {
+            socks[sid].rx_src_ip = src_ip.for_family(family).unwrap_or(src_ip);
+            socks[sid].rx_src_port = src_port;
+            delivered = true;
+        }
+    }
+    delivered
+}
+
 /// Sends to an explicit destination (`sendto` semantics). Connected stream
 /// sockets delegate to `send`; unconnected stream sockets connect first
 /// (matching Linux); connected datagram sockets reject a different dest.
 pub fn send_to(
     sid: usize,
-    ip: [u8; 4],
+    ip: IpAddr,
     port: u16,
     data: &[u8],
     dontwait: bool,
 ) -> Result<usize, i64> {
-    let (kind, state, remote_ip, remote_port, peer_sid, write_shutdown) = {
+    let (kind, state, remote_ip, remote_port, peer_sid, write_shutdown, family) = {
         let socks = SOCKETS.lock();
         if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
             return Err(-9);
@@ -417,8 +719,10 @@ pub fn send_to(
             s.remote_port,
             s.peer_sid,
             s.write_shutdown,
+            s.family,
         )
     };
+    let ip = ip.for_family(family).ok_or(-22i64)?;
     if write_shutdown {
         return Err(-32); // -EPIPE
     }
@@ -442,14 +746,33 @@ pub fn send_to(
             if state == SocketState::Connected && (remote_ip != ip || remote_port != port) {
                 return Err(-106); // -EISCONN
             }
+            let mut socks = SOCKETS.lock();
+            if ip.is_loopback() || ip.is_unspecified() {
+                if let Some(peer) = dgram_peer(&socks, sid, ip, port) {
+                    let local = if socks[sid].local_ip.is_unspecified() {
+                        loopback_form(ip)
+                    } else {
+                        socks[sid].local_ip
+                    };
+                    let src_port = socks[sid].local_port;
+                    let n = enqueue_rx(&mut socks, peer, data);
+                    if n > 0 {
+                        socks[peer].rx_src_ip = local;
+                        socks[peer].rx_src_port = src_port;
+                    }
+                    return Ok(n);
+                }
+            }
+            let local_port = socks[sid].local_port;
+            drop(socks);
+            if let Some(dst6) = ip.as_v6() {
+                return send_dgram_frame6(local_port, dst6, port, data);
+            }
+            let ip = ip.as_v4().unwrap();
             let cfg = *super::NET_CONFIG.lock();
             if cfg.ip == [0; 4] {
                 return Err(-101); // -ENETUNREACH
             }
-            let local_port = {
-                let socks = SOCKETS.lock();
-                socks[sid].local_port
-            };
             if !firewall::check_packet(
                 firewall::FwDirection::Outbound,
                 17,
@@ -472,6 +795,22 @@ pub fn try_recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
         return Err(-9);
     }
     let s = &mut socks[sid];
+    if s.kind == SocketKind::Dgram && s.rx_msg_count > 0 {
+        let msg = s.rx_msg_len[0] as usize;
+        let n = msg.min(out.len());
+        out[..n].copy_from_slice(&s.rx_buf[s.rx_off..s.rx_off + n]);
+        // Consume the whole datagram even when truncated.
+        s.rx_off += msg;
+        for i in 1..s.rx_msg_count {
+            s.rx_msg_len[i - 1] = s.rx_msg_len[i];
+        }
+        s.rx_msg_count -= 1;
+        if s.rx_off >= s.rx_len {
+            s.rx_len = 0;
+            s.rx_off = 0;
+        }
+        return Ok(n);
+    }
     if s.rx_off < s.rx_len {
         let avail = s.rx_len - s.rx_off;
         let n = avail.min(out.len());
@@ -494,7 +833,7 @@ pub fn recv_from(
     sid: usize,
     out: &mut [u8],
     dontwait: bool,
-) -> Result<(usize, [u8; 4], u16), i64> {
+) -> Result<(usize, IpAddr, u16), i64> {
     let n = if dontwait {
         try_recv(sid, out)?
     } else if recv_timeout_ticks_of(sid) > 0 {
@@ -514,6 +853,8 @@ pub fn recv_from(
             } else {
                 (s.remote_ip, s.remote_port)
             }
+        } else if !s.rx_src_ip.is_unspecified() {
+            (s.rx_src_ip, s.rx_src_port)
         } else {
             (s.remote_ip, s.remote_port)
         }
@@ -621,6 +962,21 @@ pub fn recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
                 return Err(-9);
             }
             let s = &mut socks[sid];
+            if s.kind == SocketKind::Dgram && s.rx_msg_count > 0 {
+                let msg = s.rx_msg_len[0] as usize;
+                let n = msg.min(out.len());
+                out[..n].copy_from_slice(&s.rx_buf[s.rx_off..s.rx_off + n]);
+                s.rx_off += msg;
+                for i in 1..s.rx_msg_count {
+                    s.rx_msg_len[i - 1] = s.rx_msg_len[i];
+                }
+                s.rx_msg_count -= 1;
+                if s.rx_off >= s.rx_len {
+                    s.rx_len = 0;
+                    s.rx_off = 0;
+                }
+                return Ok(n);
+            }
             if s.rx_off < s.rx_len {
                 let avail = s.rx_len - s.rx_off;
                 let n = avail.min(out.len());
@@ -686,45 +1042,150 @@ pub fn take_pass_fds(sid: usize, out: &mut [usize; 8]) -> usize {
     n
 }
 
-pub fn close(sid: usize) {
-    let passed = {
-        let mut socks = SOCKETS.lock();
-        if sid < MAX_SOCKETS {
-        if let Some(peer) = socks[sid].peer_sid {
-            if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
-                socks[peer].closed_by_peer = true;
-                if socks[peer].peer_sid == Some(sid) {
-                    socks[peer].peer_sid = None;
+/// Dual-stack socket self-test used by the `sock6` shell command.
+/// Every entry is a named check with its real runtime outcome.
+pub fn selftest() -> alloc::vec::Vec<(&'static str, bool)> {
+    let mut results: alloc::vec::Vec<(&'static str, bool)> = alloc::vec::Vec::new();
+    let v6_loop = IpAddr::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+    // --- UDP over IPv6 loopback: delivery, source address, boundaries ---
+    let mut udp_ok = false;
+    let mut src_ok = false;
+    let mut boundary_ok = false;
+    if let (Ok(a), Ok(b)) = (create(AF_INET6, SOCK_DGRAM), create(AF_INET6, SOCK_DGRAM)) {
+        if bind(a, v6_loop, 0).is_ok() {
+            if let Ok((la, pa)) = local_addr(a) {
+                let mut buf = [0u8; 64];
+                if send_to(b, la, pa, b"first", true) == Ok(5)
+                    && send_to(b, la, pa, b"second", true) == Ok(6)
+                {
+                    if let Ok((n, src, _)) = recv_from(a, &mut buf, true) {
+                        udp_ok = n == 5 && &buf[..5] == b"first";
+                        src_ok = src == v6_loop || src.is_unspecified();
+                    }
+                    let mut small = [0u8; 2];
+                    let truncated = recv_from(a, &mut small, true).map(|(n, _, _)| n) == Ok(2);
+                    let intact = send_to(b, la, pa, b"xyz", true) == Ok(3)
+                        && matches!(recv_from(a, &mut buf, true), Ok((3, _, _)) if &buf[..3] == b"xyz");
+                    boundary_ok = truncated && intact;
                 }
             }
         }
-        let pending = socks[sid].pending_accept;
-        for child_opt in pending {
-            if let Some(child) = child_opt {
-                if child < MAX_SOCKETS && socks[child].state != SocketState::Unused {
-                    if let Some(cpeer) = socks[child].peer_sid {
-                        if cpeer < MAX_SOCKETS && socks[cpeer].state != SocketState::Unused {
-                            socks[cpeer].closed_by_peer = true;
-                            if socks[cpeer].peer_sid == Some(child) {
-                                socks[cpeer].peer_sid = None;
+        close(a);
+        close(b);
+    }
+    results.push(("udp6 loopback delivery", udp_ok));
+    results.push(("udp6 recvfrom source address", src_ok));
+    results.push(("udp6 datagram boundaries (truncate keeps next)", boundary_ok));
+
+    // --- TCP over IPv6 loopback: connect/accept/echo both ways ---
+    let mut tcp_ok = false;
+    if let (Ok(l), Ok(c)) = (create(AF_INET6, SOCK_STREAM), create(AF_INET6, SOCK_STREAM)) {
+        if bind(l, v6_loop, 0).is_ok() && listen(l, 1).is_ok() {
+            if let Ok((_, lp)) = local_addr(l) {
+                if connect(c, v6_loop, lp).is_ok() {
+                    if let Ok((s, _, _)) = accept(l) {
+                        let mut buf = [0u8; 16];
+                        tcp_ok = send(c, b"ping") == Ok(4)
+                            && matches!(recv(s, &mut buf), Ok(4) if &buf[..4] == b"ping")
+                            && send(s, b"pong") == Ok(4)
+                            && matches!(recv(c, &mut buf), Ok(4) if &buf[..4] == b"pong");
+                        close(s);
+                    }
+                }
+            }
+        }
+        close(l);
+        close(c);
+    }
+    results.push(("tcp6 loopback connect/accept/echo", tcp_ok));
+
+    // --- Dual-stack: AF_INET6 socket talking to 127.0.0.1 ---
+    let mut dual_ok = false;
+    if let (Ok(l), Ok(c)) = (create(AF_INET6, SOCK_STREAM), create(AF_INET6, SOCK_STREAM)) {
+        if bind(l, IpAddr::V6([0; 16]), 0).is_ok() && listen(l, 1).is_ok() {
+            if let Ok((_, lp)) = local_addr(l) {
+                if connect(c, IpAddr::V4([127, 0, 0, 1]), lp).is_ok() {
+                        if let Ok((s, _, _)) = accept(l) {
+                                let mut buf = [0u8; 16];
+                        dual_ok = send(c, b"dual") == Ok(4)
+                            && matches!(recv(s, &mut buf), Ok(4) if &buf[..4] == b"dual");
+                        close(s);
+                    }
+                } else {
+                    }
+            }
+        }
+        close(l);
+        close(c);
+    }
+    results.push(("dual-stack v4-mapped accept on :: listener", dual_ok));
+
+    // --- Family enforcement: AF_INET socket rejects an IPv6 address ---
+    let family_ok = match create(AF_INET, SOCK_DGRAM) {
+        Ok(s) => {
+            let rejected = bind(s, v6_loop, 0) == Err(-22);
+            close(s);
+            rejected
+        }
+        Err(_) => false,
+    };
+    results.push(("AF_INET rejects IPv6 sockaddr (EINVAL)", family_ok));
+
+    results
+}
+
+pub fn close(sid: usize) {
+    // Every queued SCM_RIGHTS descriptor must be released: the listener's
+    // own queue plus the queues of not-yet-accepted children (which are
+    // discarded here). Collect first, release outside the socket lock.
+    let passed: alloc::vec::Vec<usize> = {
+        let mut socks = SOCKETS.lock();
+        if sid >= MAX_SOCKETS {
+            alloc::vec::Vec::new()
+        } else {
+            if let Some(peer) = socks[sid].peer_sid {
+                if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
+                    socks[peer].closed_by_peer = true;
+                    if socks[peer].peer_sid == Some(sid) {
+                        socks[peer].peer_sid = None;
+                    }
+                }
+            }
+            let pending = socks[sid].pending_accept;
+            let mut queued = alloc::vec::Vec::new();
+            for child_opt in pending {
+                if let Some(child) = child_opt {
+                    if child < MAX_SOCKETS && socks[child].state != SocketState::Unused {
+                        if let Some(cpeer) = socks[child].peer_sid {
+                            if cpeer < MAX_SOCKETS && socks[cpeer].state != SocketState::Unused {
+                                socks[cpeer].closed_by_peer = true;
+                                if socks[cpeer].peer_sid == Some(child) {
+                                    socks[cpeer].peer_sid = None;
+                                }
                             }
                         }
+                        queued.extend(socks[child].pending_fds.iter().flatten().copied());
+                        socks[child] = KernelSocket::EMPTY;
                     }
-                    socks[child] = KernelSocket::EMPTY;
                 }
             }
-        }
-            let passed = socks[sid].pending_fds;
+            queued.extend(socks[sid].pending_fds.iter().flatten().copied());
             socks[sid] = KernelSocket::EMPTY;
-            passed
-        } else {
-            [None; 8]
+            queued
         }
     };
-    // Release queued SCM_RIGHTS references that were never received.
-    let mut indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
-    for (i, d) in passed.iter().flatten().enumerate() {
-        indices[i] = Some(*d);
+    // Release in batches of MAX_FD_PER_TASK (release_fd_indices works on
+    // one fixed-size array at a time).
+    let mut at = 0usize;
+    while at < passed.len() {
+        let mut indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
+        let mut n = 0usize;
+        while at < passed.len() && n < indices.len() {
+            indices[n] = Some(passed[at]);
+            n += 1;
+            at += 1;
+        }
+        crate::kernel::posix::release_fd_indices(&indices);
     }
-    crate::kernel::posix::release_fd_indices(&indices);
 }

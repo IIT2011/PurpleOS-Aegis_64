@@ -209,6 +209,21 @@ pub fn verify_bundle_signature(binary: &[u8]) -> bool {
     verify_signature(&binary[..payload_end], &binary[payload_end..])
 }
 
+/// Verify a ZYRIX repository index: Creator RSA-2048 signature (512
+/// ASCII hex chars) over `PurpleOS/ZYRIX-REPO/v1\0` || index bytes.
+/// This authenticates metadata provenance only; package trust remains
+/// `verify_application` per bundle.
+pub fn verify_repo_index(index_bytes: &[u8], signature_hex: &[u8]) -> bool {
+    const DOMAIN: &[u8] = b"PurpleOS/ZYRIX-REPO/v1\0";
+    let mut message = alloc::vec::Vec::new();
+    if message.try_reserve_exact(DOMAIN.len() + index_bytes.len()).is_err() {
+        return false;
+    }
+    message.extend_from_slice(DOMAIN);
+    message.extend_from_slice(index_bytes);
+    verify_signature(&message, signature_hex)
+}
+
 /// Verify an APDRV package whose final 512 ASCII bytes hold an RSA signature
 /// over every preceding byte. Unsigned packages are rejected.
 pub fn verify_driver(_mod_name: &str, binary: &[u8]) -> bool {
@@ -217,6 +232,16 @@ pub fn verify_driver(_mod_name: &str, binary: &[u8]) -> bool {
         return false;
     }
 
+    let payload_end = binary.len() - APDRV_SIGNATURE_HEX_SIZE;
+    verify_signature(&binary[..payload_end], &binary[payload_end..])
+}
+
+/// Verify a firmware blob: payload followed by a 512-char hex RSA-2048
+/// Creator signature over the payload. Fail-closed.
+pub fn verify_firmware_blob(binary: &[u8]) -> bool {
+    if binary.len() <= APDRV_SIGNATURE_HEX_SIZE {
+        return false;
+    }
     let payload_end = binary.len() - APDRV_SIGNATURE_HEX_SIZE;
     verify_signature(&binary[..payload_end], &binary[payload_end..])
 }
@@ -366,7 +391,37 @@ pub fn verify_application<'a>(
     {
         return Err(Error::Policy);
     }
+    // Reserved privileged identities are only ever issuable at System
+    // scope; enforced here in the verifier, not just by placement.
+    if crate::kernel::apapplication::is_reserved_system_id(requested_id)
+        && scope != Scope::System
+    {
+        return Err(Error::Policy);
+    }
+    // Independent native executable validation: the image is parsed and
+    // structurally checked here regardless of what the manifest says.
     let image =
         crate::kernel::apexec::Image::parse(bundle.executable).map_err(Error::Executable)?;
     Ok(VerifiedApplication { bundle, image })
+}
+
+/// Verify a Voidgate system-service module (`.apsvc`): Creator RSA-2048
+/// signature (512 ASCII hex chars) over
+/// `PurpleOS/VOIDGATE-SERVICE/v1\0 || payload`, domain-separated from
+/// driver signatures (`verify_driver`) so a driver package can never be
+/// replayed as a service or vice versa. Fail-closed.
+pub fn verify_service_module(_mod_name: &str, binary: &[u8]) -> bool {
+    const DOMAIN: &[u8] = b"PurpleOS/VOIDGATE-SERVICE/v1\0";
+    let header_size = core::mem::size_of::<crate::kernel::apdrv::ApdrvHeader>();
+    if binary.len() < header_size + APDRV_SIGNATURE_HEX_SIZE {
+        return false;
+    }
+    let payload_end = binary.len() - APDRV_SIGNATURE_HEX_SIZE;
+    let mut message = alloc::vec::Vec::new();
+    if message.try_reserve_exact(DOMAIN.len() + payload_end).is_err() {
+        return false;
+    }
+    message.extend_from_slice(DOMAIN);
+    message.extend_from_slice(&binary[..payload_end]);
+    verify_signature(&message, &binary[payload_end..])
 }

@@ -36,7 +36,7 @@ const MOD_SHIFT: u8 = crate::drivers::keyboard::KBD_MOD_SHIFT;
 
 /// Built-in actions share one binding table so the shortcut editor can later
 /// replace defaults without adding feature-specific keyboard branches.
-pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 9] = [
+pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 10] = [
     ShortcutBinding {
         action: DesktopAction::Launcher,
         key: b' ',
@@ -80,6 +80,11 @@ pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 9] = [
     ShortcutBinding {
         action: DesktopAction::LockSession,
         key: b'l',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::QuickSettings,
+        key: b'q',
         modifiers: MOD_CTRL | MOD_ALT,
     },
 ];

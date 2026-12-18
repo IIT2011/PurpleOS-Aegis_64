@@ -84,7 +84,7 @@ pub struct Metadata {
     pub conflicts: Vec<IdConstraint>,
     pub replaces: Vec<PackageId>,
     pub scope_hint: ScopeHint,
-    /// Minimum PurpleFS format for ZYRIX-managed storage (4 for v4-only).
+    /// Minimum AegisFS format for ZYRIX-managed storage (4 for v4-only).
     pub min_fs_format: u8,
     pub exec_sha256: [u8; 32],
     pub license: String,

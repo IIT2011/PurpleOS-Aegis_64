@@ -18,13 +18,20 @@ struct DnsCacheEntry {
     ticks: u64,
 }
 
+#[derive(Copy, Clone)]
+enum DnsAnswer {
+    A([u8; 4]),
+    Aaaa([u8; 16]),
+}
+
 struct Query {
     server: [u8; 4],
     port: u16,
     id: u16,
+    qtype: u16,
     name: [u8; MAX_NAME],
     len: usize,
-    answer: Option<[u8; 4]>,
+    answer: Option<DnsAnswer>,
 }
 
 pub fn host(target: &str) -> &str {
@@ -138,8 +145,33 @@ pub fn resolve_auto(host: &str) -> Result<[u8; 4], &'static str> {
 }
 
 pub fn resolve(host: &str, server: [u8; 4]) -> Result<[u8; 4], &'static str> {
-    if let Some(cached) = cache_lookup(host) {
-        return Ok(cached);
+    match resolve_query(host, server, 1)? {
+        DnsAnswer::A(ip) => Ok(ip),
+        _ => Err("Unexpected DNS answer type"),
+    }
+}
+
+/// Resolve an AAAA (IPv6) record using the configured DNS server.
+pub fn resolve_aaaa_auto(host: &str) -> Option<[u8; 16]> {
+    if let Some(addr) = super::ipv6::parse_addr(host) {
+        return Some(addr);
+    }
+    let cfg = *NET_CONFIG.lock();
+    let server = cfg
+        .dns
+        .or_else(|| if cfg.ip[..3] == [10, 0, 2] { Some([10, 0, 2, 3]) } else { None })
+        .unwrap_or([1, 1, 1, 1]);
+    match resolve_query(host, server, 28) {
+        Ok(DnsAnswer::Aaaa(addr)) => Some(addr),
+        _ => None,
+    }
+}
+
+fn resolve_query(host: &str, server: [u8; 4], qtype: u16) -> Result<DnsAnswer, &'static str> {
+    if qtype == 1 {
+        if let Some(cached) = cache_lookup(host) {
+            return Ok(DnsAnswer::A(cached));
+        }
     }
     let mut name = [0; MAX_NAME];
     let len = encode(host, &mut name).ok_or("Invalid hostname or HTTP(S) address")?;
@@ -162,15 +194,16 @@ pub fn resolve(host: &str, server: [u8; 4]) -> Result<[u8; 4], &'static str> {
         server,
         port,
         id,
+        qtype,
         name,
         len,
         answer: None,
     });
     drop(pending);
-    let result = exchange(config, mac, server, port, id, &name[..len]);
+    let result = exchange(config, mac, server, port, id, qtype, &name[..len]);
     *QUERY.lock() = None;
-    if let Ok(ip) = result {
-        cache_store(host, ip);
+    if let (Ok(DnsAnswer::A(ip)), 1) = (&result, qtype) {
+        cache_store(host, *ip);
     }
     result
 }
@@ -181,8 +214,9 @@ fn exchange(
     server: [u8; 4],
     port: u16,
     id: u16,
+    qtype: u16,
     name: &[u8],
-) -> Result<[u8; 4], &'static str> {
+) -> Result<DnsAnswer, &'static str> {
     let mask = u32::from_be_bytes(config.subnet);
     let hop = if (u32::from_be_bytes(config.ip) ^ u32::from_be_bytes(server)) & mask == 0 {
         server
@@ -213,7 +247,8 @@ fn exchange(
     query[5] = 1; // One question
     let end = HEADER + name.len();
     query[HEADER..end].copy_from_slice(name);
-    query[end..end + 4].copy_from_slice(&[0, 1, 0, 1]); // A, IN
+    query[end..end + 2].copy_from_slice(&qtype.to_be_bytes());
+    query[end + 2..end + 4].copy_from_slice(&[0, 1]); // IN
     let mut frame = [0; 512];
     let eth_len = eth::EthHeader {
         dst_mac: destination,
@@ -251,11 +286,11 @@ fn exchange(
     let start = pit::get_ticks();
     loop {
         super::poll();
-        if let Some(ip) = QUERY.lock().as_ref().and_then(|q| q.answer) {
-            return Ok(ip);
+        if let Some(answer) = QUERY.lock().as_ref().and_then(|q| q.answer) {
+            return Ok(answer);
         }
         if elapsed(start) >= TIMEOUT_MS {
-            return Err("No usable IPv4 DNS reply");
+            return Err("No usable DNS reply");
         }
         pit::delay_ms(2);
     }
@@ -276,7 +311,7 @@ pub(super) fn receive(source: [u8; 4], destination: [u8; 4], packet: &[u8]) {
         && udp.dst_port == q.port
         && q.answer.is_none()
     {
-        q.answer = answer(bytes, q.id, &q.name[..q.len]);
+        q.answer = answer(bytes, q.id, q.qtype, &q.name[..q.len]);
     }
 }
 
@@ -323,15 +358,21 @@ fn name(bytes: &[u8], cursor: &mut usize, out: &mut [u8; MAX_NAME]) -> Option<us
     None
 }
 
-fn answer(bytes: &[u8], id: u16, question: &[u8]) -> Option<[u8; 4]> {
+fn answer(bytes: &[u8], id: u16, qtype: u16, question: &[u8]) -> Option<DnsAnswer> {
     if word(bytes, 0)? != id || word(bytes, 2)? & 0xfa0f != 0x8000 || word(bytes, 4)? != 1 {
         return None;
     }
     let mut cursor = HEADER;
     let mut owner = [0; MAX_NAME];
     let qlen = name(bytes, &mut cursor, &mut owner)?;
+    let expected_q = {
+        let mut q = [0u8; 4];
+        q[0..2].copy_from_slice(&qtype.to_be_bytes());
+        q[2..4].copy_from_slice(&[0, 1]);
+        q
+    };
     if !owner[..qlen].eq_ignore_ascii_case(question)
-        || bytes.get(cursor..cursor + 4)? != [0, 1, 0, 1]
+        || bytes.get(cursor..cursor + 4)? != expected_q
     {
         return None;
     }
@@ -354,9 +395,15 @@ fn answer(bytes: &[u8], id: u16, question: &[u8]) -> Option<[u8; 4]> {
                 continue;
             }
             if kind == 1 && size == 4 {
-                let ip = payload.try_into().ok()?;
+                let ip: [u8; 4] = payload.try_into().ok()?;
                 if super::unicast(ip) {
-                    return Some(ip);
+                    return Some(DnsAnswer::A(ip));
+                }
+            }
+            if kind == 28 && size == 16 {
+                let addr: [u8; 16] = payload.try_into().ok()?;
+                if super::ipv6::valid_wire_source(&addr) {
+                    return Some(DnsAnswer::Aaaa(addr));
                 }
             }
             if kind == 5 {

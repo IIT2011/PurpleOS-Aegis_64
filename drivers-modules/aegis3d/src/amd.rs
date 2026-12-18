@@ -320,8 +320,15 @@ impl<const N: usize> Pm4Builder<N> {
         if values.is_empty() {
             return Err(AmdError::PacketTooLarge);
         }
+        let count = values
+            .len()
+            .checked_add(1)
+            .ok_or(AmdError::PacketTooLarge)?;
+        if count > 0x3fff {
+            return Err(AmdError::PacketTooLarge);
+        }
         self.reserve(values.len() + 2)?;
-        self.push(pm4_type3(0x69, (values.len() + 1) as u16));
+        self.push(pm4_type3(0x69, count as u16));
         self.push(offset);
         for value in values {
             self.push(*value);
@@ -462,10 +469,10 @@ impl AmdFenceTimeline {
         Ok(sequence)
     }
 
-    /// Device interrupt/IH path: only a monotonically plausible sequence can
-    /// complete work, and older pending fences complete with it.
+    /// Device interrupt/IH path: only a sequence the driver actually
+    /// submitted can complete work, and older pending fences complete with it.
     pub fn signal(&mut self, sequence: u64) -> Result<(), AmdError> {
-        if sequence <= self.completed_sequence {
+        if sequence <= self.completed_sequence || sequence >= self.next_sequence {
             return Err(AmdError::StaleFence);
         }
         self.completed_sequence = sequence;

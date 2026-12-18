@@ -10,7 +10,7 @@
 
 use aegis_driver_sdk::*;
 use core::ptr;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 const DEV_MODERN_BLK: u16 = 0x1042;
@@ -75,6 +75,33 @@ static mut DEV: Dev = EMPTY_DEV;
 
 fn dev() -> *mut Dev {
     &raw mut DEV
+}
+
+// Serializes request submission/completion: the request buffer, descriptor
+// chain, avail index and used index are all shared single-instance state.
+static LOCK: AtomicBool = AtomicBool::new(false);
+
+struct DevGuard;
+
+impl Drop for DevGuard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release);
+    }
+}
+
+fn lock_dev() -> DevGuard {
+    while LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    DevGuard
+}
+
+fn disable_bus_mastering(loc: u32) {
+    let cmd = cfg_read_u32(loc, 0x04) & 0xFFFF;
+    cfg_write_u32(loc, 0x04, cmd & !0x4);
 }
 
 #[repr(C)]
@@ -214,20 +241,26 @@ unsafe fn init_queue(d: &mut Dev) -> bool {
     if desc.is_null() {
         return false;
     }
-    d.desc = desc;
-    d.desc_phys = phys;
+    let desc_phys = phys;
     let avail = dma_alloc(avail_bytes, &mut phys);
     if avail.is_null() {
+        dma_free(desc, desc_bytes);
         return false;
     }
-    d.avail = avail;
-    d.avail_phys = phys;
+    let avail_phys = phys;
     let used = dma_alloc(used_bytes, &mut phys);
     if used.is_null() {
+        dma_free(avail, avail_bytes);
+        dma_free(desc, desc_bytes);
         return false;
     }
+    let used_phys = phys;
+    d.desc = desc;
+    d.desc_phys = desc_phys;
+    d.avail = avail;
+    d.avail_phys = avail_phys;
     d.used = used;
-    d.used_phys = phys;
+    d.used_phys = used_phys;
     d.qsize = qsize;
     d.avail_idx = 0;
     d.last_used = 0;
@@ -239,6 +272,39 @@ unsafe fn init_queue(d: &mut Dev) -> bool {
     common_w16(d, 0x1C, 1); // queue_enable = 1
     d.notify_off = common_r16(d, 0x1E);
     true
+}
+
+/// Stop the device and release every DMA allocation owned by `Dev`.
+unsafe fn release_dev(d: &mut Dev) {
+    if d.common.valid() {
+        common_w8(d, 0x14, 0); // device_status = reset (clears DRIVER_OK)
+        // Wait (bounded) for the reset to take effect before freeing DMA the
+        // device could still be writing to.
+        for _ in 0..100_000 {
+            if common_r8(d, 0x14) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    if !d.desc.is_null() {
+        dma_free(d.desc, (d.qsize as u64) * 16);
+        d.desc = ptr::null_mut();
+    }
+    if !d.avail.is_null() {
+        dma_free(d.avail, 4 + (d.qsize as u64) * 2 + 2);
+        d.avail = ptr::null_mut();
+    }
+    if !d.used.is_null() {
+        dma_free(d.used, 4 + (d.qsize as u64) * 8 + 2);
+        d.used = ptr::null_mut();
+    }
+    if !d.req.is_null() {
+        dma_free(d.req, REQ_BUF_SIZE);
+        d.req = ptr::null_mut();
+    }
+    d.qsize = 0;
+    d.ready = false;
 }
 
 unsafe fn submit(d: &mut Dev, req_type: u32, sector: u64, buf_off: u64, len: u32, is_write: bool) -> i32 {
@@ -289,6 +355,10 @@ unsafe fn submit(d: &mut Dev, req_type: u32, sector: u64, buf_off: u64, len: u32
         }
         spins += 1;
         if spins > 200_000_000 {
+            // The avail index was already advanced, so the descriptor chain
+            // may still be owned by the device. Never reuse it: mark the
+            // device failed so every later request is rejected.
+            d.ready = false;
             return -110;
         }
         core::hint::spin_loop();
@@ -334,6 +404,7 @@ extern "C" fn blk_read(
     if count == 0 || buf.is_null() || len < (count as usize) * (SECTOR_SIZE as usize) {
         return -22;
     }
+    let _guard = lock_dev();
     let capacity = unsafe { (*dev()).capacity };
     if lba.checked_add(count as u64).is_none_or(|end| end > capacity) {
         return -22;
@@ -359,6 +430,7 @@ extern "C" fn blk_write(
     if count == 0 || buf.is_null() || len < (count as usize) * (SECTOR_SIZE as usize) {
         return -22;
     }
+    let _guard = lock_dev();
     let capacity = unsafe { (*dev()).capacity };
     if lba.checked_add(count as u64).is_none_or(|end| end > capacity) {
         return -22;
@@ -419,18 +491,22 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         (unsafe { parse_virtio_caps(loc) })
     else {
         log("VBLK: missing modern virtio PCI capabilities\n");
+        disable_bus_mastering(loc);
         return -19;
     };
     let Some(common) = map_cap(handle, &common_cap) else {
         log("VBLK: common config map failed\n");
+        disable_bus_mastering(loc);
         return -12;
     };
     let Some(notify) = map_cap(handle, &notify_cap) else {
         log("VBLK: notify map failed\n");
+        disable_bus_mastering(loc);
         return -12;
     };
     let Some(device_cfg) = map_cap(handle, &device_cap) else {
         log("VBLK: device config map failed\n");
+        disable_bus_mastering(loc);
         return -12;
     };
 
@@ -455,6 +531,8 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         let high = common_r32(d, 0x04);
         if high & 1 == 0 {
             log("VBLK: device lacks VIRTIO_F_VERSION_1\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -95;
         }
         common_w32(d, 0x08, 0);
@@ -466,10 +544,14 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         common_w8(d, 0x14, status);
         if common_r8(d, 0x14) & STATUS_FEATURES_OK == 0 {
             log("VBLK: FEATURES_OK rejected\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -95;
         }
         if !init_queue(d) {
             log("VBLK: queue 0 init failed\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -12;
         }
         // Notify multiplier lookup uses queue_notify_off * multiplier.
@@ -477,6 +559,8 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         let req = dma_alloc(REQ_BUF_SIZE, &mut phys);
         if req.is_null() {
             log("VBLK: request buffer alloc failed\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -12;
         }
         d.req = req;
@@ -488,6 +572,8 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         d.capacity = lo | (hi << 32);
         if d.capacity == 0 {
             log("VBLK: zero capacity\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -19;
         }
 
@@ -498,6 +584,8 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         let rc = do_read_sector(0, sector.as_mut_ptr());
         if rc != 0 {
             log_u64("VBLK: sector0 read rc=", rc as i64 as u64);
+            release_dev(d);
+            disable_bus_mastering(loc);
             return rc;
         }
         let magic = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
@@ -508,7 +596,10 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         Some(s) => s,
         None => {
             log("VBLK: blk_register failed\n");
-            unsafe { (*dev()).ready = false };
+            unsafe {
+                release_dev(&mut *dev());
+            }
+            disable_bus_mastering(loc);
             return -5;
         }
     };

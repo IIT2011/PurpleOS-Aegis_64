@@ -24,9 +24,9 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         disk_path = os.path.join(tmpdir, "disposable_test_disk.img")
-        mk_res = subprocess.run(["./build/mkpfs2_disk", disk_path], capture_output=True, text=True)
+        mk_res = subprocess.run(["./build/mkaegisfs_disk", disk_path], capture_output=True, text=True)
         if mk_res.returncode != 0:
-            print(f"[FAIL] mkpfs2_disk failed:\n{mk_res.stderr}")
+            print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
 
         cmd = [

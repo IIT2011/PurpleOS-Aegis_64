@@ -132,7 +132,7 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     }
     let size = crate::fs::vfs::file_size(source_path)?;
     if size == 0 || size > BUNDLE_LIMIT {
-        return Err("Application bundle exceeds the PurpleFS volume capacity");
+        return Err("Application bundle exceeds the AegisFS volume capacity");
     }
     let bytes = snapshot(source_path, BUNDLE_LIMIT)?;
     let limits = {
@@ -173,7 +173,11 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     if bundle.capabilities & apapplication::GUI == 0 {
         return Err("Only GUI application bundles can be installed here");
     }
-    let mut entries = *USER_APPLICATIONS.lock();
+    // Hold the catalog lock for the whole reserve/write/persist sequence:
+    // the free-slot scan, file-slot selection and index update must not
+    // interleave with another install (or removal) or two callers can pick
+    // the same entry/file slot and one silently overwrites the other.
+    let mut entries = USER_APPLICATIONS.lock();
     let existing = entries.iter().position(|entry| entry.matches(id));
     let old_slot = existing.map(|index| entries[index].slot);
     let already_listed = LAUNCHERS
@@ -228,13 +232,14 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     new_entry.id[..id.len()].copy_from_slice(id.as_bytes());
     new_entry.id_len = id.len();
     new_entry.slot = slot;
+    let old_entry = entries[entry_index];
     entries[entry_index] = new_entry;
 
-    if let Err(error) = persist_user_application_index(&entries) {
+    if let Err(error) = persist_user_application_index(&*entries) {
+        entries[entry_index] = old_entry;
         let _ = crate::fs::vfs::delete(&destination);
         return Err(error);
     }
-    *USER_APPLICATIONS.lock() = entries;
     if let Some(old_slot) = old_slot {
         if old_slot != slot {
             if let Ok(old_path) = user_application_path(old_slot) {
@@ -280,8 +285,9 @@ fn persist_user_application_index(
     let clean_index = index_path.trim_start_matches('/');
     let account = super::accounts::local();
     let result = crate::kernel::storage::with_fs(|fs| {
-        let written = fs.write_file_at_owned(clean_index, 0, &index, account.uid, account.gid)?;
-        if written != index.len() {
+        let written =
+            fs.write_file_at_owned(clean_index, 0, &index[..position], account.uid, account.gid)?;
+        if written != position {
             return Err("Incomplete application catalog write");
         }
         fs.set_mode(clean_index, 0o600)?;
@@ -297,7 +303,9 @@ pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
     if !super::posix::normal_home_child(path) || path.len() > 55 {
         return Err("Choose an app installed in this user's home folder");
     }
-    let mut entries = *USER_APPLICATIONS.lock();
+    // Same serialization as install: the catalog must not change between
+    // the lookup, the persisted removal and the launcher update.
+    let mut entries = USER_APPLICATIONS.lock();
     let Some(index) = entries.iter().position(|entry| {
         if entry.slot == 0 {
             return false;
@@ -319,10 +327,12 @@ pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
     }
 
     entries[index] = UserApplication::EMPTY;
-    persist_user_application_index(&entries)?;
+    if let Err(error) = persist_user_application_index(&*entries) {
+        entries[index] = removed;
+        return Err(error);
+    }
     crate::fs::vfs::delete(path)?;
     crate::kernel::storage::sync()?;
-    *USER_APPLICATIONS.lock() = entries;
 
     let mut system_path = alloc::string::String::new();
     system_path
@@ -416,16 +426,26 @@ fn policy_entry(line: &str) -> Option<(&str, [u8; 32], u32, u32)> {
     Some((id, public_key, capabilities, priority))
 }
 
+/// Fail closed: forget any previously authenticated trust snapshot so
+/// `signer()`, `classify_package()` and ZYRIX verification stop trusting a
+/// stale policy after a failed reload. Resetting the epoch to zero marks
+/// the snapshot as unavailable for the rest of this boot.
+fn disable_trust() {
+    *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+    *POLICY.lock() = None;
+    POLICY_EPOCH.store(0, core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Load a boot-scoped trust snapshot. Missing or invalid policy disables
 /// launch (no exceptions).
 pub fn init() {
     load_user_applications();
     let Ok(bytes) = snapshot(POLICY_PATH, POLICY_LIMIT) else {
-        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        disable_trust();
         return;
     };
     let Ok(text) = core::str::from_utf8(&bytes) else {
-        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        disable_trust();
         return;
     };
     let mut lines = text.lines();
@@ -434,7 +454,7 @@ pub fn init() {
         || !aegis_detect::verify_control_file(POLICY_PATH, POLICY_TAG, &bytes)
     {
         crate::drivers::serial::println("AegisDetect: GUI application trust policy rejected");
-        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        disable_trust();
         return;
     }
     let mut catalog = [None; MAX_LAUNCHERS];
@@ -982,7 +1002,33 @@ pub fn dispatch(
     c: u64,
 ) -> i64 {
     use crate::compositor::client;
-    if native.capabilities & apapplication::GUI == 0 {
+    // GUI is required only by the window/desktop service calls; console-only
+    // tasks must still be able to exit, yield, get their pid, map memory and
+    // write to the console. Each arm below keeps its own capability checks.
+    if native.capabilities & apapplication::GUI == 0
+        && matches!(
+            number,
+            SYS_WINDOW_CREATE
+                | SYS_WINDOW_CLOSE
+                | SYS_WINDOW_PRESENT
+                | SYS_WINDOW_POLL
+                | SYS_WINDOW_SIZE
+                | SYS_WINDOW_GLASS
+                | SYS_PREFERENCE_GET
+                | SYS_PREFERENCE_SET
+                | SYS_DESKTOP_PIN_SET
+                | SYS_ACCOUNT_PROFILE_INFO
+                | SYS_ACCOUNT_PROFILE_SWITCH
+                | SYS_MONITOR_SNAPSHOT
+                | SYS_TASK_CONTROL
+                | SYS_SPAWN_APP
+                | SYS_NOTIFICATION_SEND
+                | SYS_CLIPBOARD_PUSH
+                | SYS_CLIPBOARD_GET
+                | SYS_INSTALL_APP
+                | SYS_REMOVE_APP
+        )
+    {
         return -posix::EPERM;
     }
     // U-01: privileged identities only exercise their arms from proven
@@ -1317,85 +1363,112 @@ fn map_memory(length: u64) -> Result<i64, i64> {
         return Err(-posix::EINVAL);
     }
     let length = length.next_multiple_of(PAGE);
-    let mut scheduler = task::SCHED.lock();
-    let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
-    let target_cr3 = scheduler.tasks[cur_idx].cr3;
-    let owner_idx = scheduler
-        .tasks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            t.cr3 == target_cr3
-                && !matches!(
-                    t.state,
-                    task::TaskState::Unused | task::TaskState::Terminated
-                )
-        })
-        .min_by_key(|(_, t)| t.id)
-        .map(|(i, _)| i)
-        .unwrap_or(cur_idx);
-    if scheduler.tasks[owner_idx].native_heap.len() >= task::NATIVE_MAPPINGS {
-        return Err(-posix::ENOSPC);
-    }
-    // U-02: native heap charges count against the per-uid quota.
-    {
-        let uid = scheduler.tasks[cur_idx].uid;
-        if uid != 0 {
-            let used: u64 = scheduler
-                .tasks
-                .iter()
-                .filter(|t| {
-                    t.uid == uid
-                        && !matches!(
-                            t.state,
-                            task::TaskState::Unused | task::TaskState::Terminated
-                        )
-                })
-                .fold(0u64, |a, t| a.saturating_add(t.user_mem_bytes));
-            if used.saturating_add(length) > task::PER_UID_MEM_LIMIT {
-                return Err(-posix::ENOMEM);
+    // Select and reserve the address range under the scheduler lock, then
+    // drop it before allocating frames / touching page tables.
+    let (target_cr3, address) = {
+        let mut scheduler = task::SCHED.lock();
+        let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
+        let target_cr3 = scheduler.tasks[cur_idx].cr3;
+        // Account and reserve on the calling task: it cannot be reaped while
+        // executing this call, whereas the lowest-id thread sharing the CR3
+        // could disappear between dropping the lock and mapping.
+        if scheduler.tasks[cur_idx].native_heap.len() >= task::NATIVE_MAPPINGS {
+            return Err(-posix::ENOSPC);
+        }
+        // U-02: native heap charges count against the per-uid quota.
+        {
+            let uid = scheduler.tasks[cur_idx].uid;
+            if uid != 0 {
+                let used: u64 = scheduler
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.uid == uid
+                            && !matches!(
+                                t.state,
+                                task::TaskState::Unused | task::TaskState::Terminated
+                            )
+                    })
+                    .fold(0u64, |a, t| a.saturating_add(t.user_mem_bytes));
+                let projected = used.checked_add(length).ok_or(-posix::ENOMEM)?;
+                if projected > task::PER_UID_MEM_LIMIT {
+                    return Err(-posix::ENOMEM);
+                }
             }
         }
-    }
-    scheduler.tasks[owner_idx]
-        .native_heap
-        .try_reserve(1)
-        .map_err(|_| -posix::ENOMEM)?;
-    let limit = apexec::HEAP_BASE + apexec::HEAP_SIZE;
-    let mut address = apexec::HEAP_BASE;
-    loop {
-        let end = address + length;
-        if end > limit {
-            return Err(-posix::ENOMEM);
+        scheduler.tasks[cur_idx]
+            .native_heap
+            .try_reserve(1)
+            .map_err(|_| -posix::ENOMEM)?;
+        let limit = apexec::HEAP_BASE
+            .checked_add(apexec::HEAP_SIZE)
+            .ok_or(-posix::ENOMEM)?;
+        let mut address = apexec::HEAP_BASE;
+        loop {
+            let end = address.checked_add(length).ok_or(-posix::ENOMEM)?;
+            if end > limit {
+                return Err(-posix::ENOMEM);
+            }
+            // Check across all tasks sharing this CR3 (including unreaped threads) so
+            // concurrent or exited threads never cause HEAP_BASE address reuse.
+            let mut next: Option<u64> = None;
+            for t in scheduler
+                .tasks
+                .iter()
+                .filter(|t| t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused))
+            {
+                for &(base, size) in t.native_heap.iter() {
+                    let Some(entry_end) = base.checked_add(size) else {
+                        continue;
+                    };
+                    if address < entry_end && base < end {
+                        next = Some(match next {
+                            Some(previous) => previous.max(entry_end),
+                            None => entry_end,
+                        });
+                    }
+                }
+            }
+            match next {
+                Some(after) => address = after,
+                None => break,
+            }
         }
-        // Check across all tasks sharing this CR3 (including unreaped threads) so
-        // concurrent or exited threads never cause HEAP_BASE address reuse.
-        let overlap = scheduler
-            .tasks
-            .iter()
-            .filter(|t| t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused))
-            .flat_map(|t| t.native_heap.iter())
-            .filter(|&&(base, size)| address < base + size && base < end)
-            .map(|&(base, size)| base + size)
-            .max();
-        let Some(after) = overlap else {
-            break;
-        };
-        address = after;
-    }
-    apexec::map_private(
+        // Reserve the range in the shared heap table before releasing the
+        // lock so a concurrent map for the same CR3 cannot pick it too.
+        scheduler.tasks[cur_idx].native_heap.push((address, length));
+        scheduler.tasks[cur_idx].user_mem_bytes =
+            scheduler.tasks[cur_idx].user_mem_bytes.saturating_add(length);
+        (target_cr3, address)
+    };
+    if apexec::map_private(
         target_cr3 as *mut _,
         address,
         length,
         &[],
         PAGE_WRITABLE | PAGE_NO_EXECUTE,
     )
-    .ok_or(-posix::ENOMEM)?;
-    scheduler.tasks[owner_idx]
-        .native_heap
-        .push((address, length));
-    scheduler.tasks[owner_idx].user_mem_bytes =
-        scheduler.tasks[owner_idx].user_mem_bytes.saturating_add(length);
+    .is_none()
+    {
+        // Roll the reservation back; map_private already freed any pages
+        // it managed to map before failing.
+        let mut scheduler = task::SCHED.lock();
+        for t in scheduler.tasks.iter_mut() {
+            if t.cr3 != target_cr3 {
+                continue;
+            }
+            if let Some(pos) = t
+                .native_heap
+                .iter()
+                .position(|&mapping| mapping == (address, length))
+            {
+                t.native_heap.swap_remove(pos);
+                t.user_mem_bytes = t.user_mem_bytes.saturating_sub(length);
+                break;
+            }
+        }
+        return Err(-posix::ENOMEM);
+    }
     Ok(address as i64)
 }
 

@@ -3,7 +3,7 @@
 Status: current as of 2026-12-16. These modules live in `src/kernel/`,
 compile into the kernel (`cargo check` covers them), and are wired to
 the extent stated per item. **None of them is on the boot critical path**:
-the system boots, mounts PurpleFS, loads drivers, and reaches the shell
+the system boots, mounts AegisFS, loads drivers, and reaches the shell
 with all of them present but unused. Treat each as a tested core with
 partial integration, not as a finished OS feature — the "Wired" column
 below says exactly how far integration goes today.
@@ -14,7 +14,7 @@ below says exactly how far integration goes today.
 | Gaming mode | `src/kernel/gaming.rs` | ~215 lines | Partially — controller registry + per-game profiles exist; consumed by desktop/gaming shell paths | Reversible low-latency optimizations (scheduler policy, motion quality tier, toast suppression) + HID gamepad state tracking. Not a boot-path feature |
 | Health watchdog | `src/kernel/health.rs` | ~139 lines | Boot milestone timing recorded during init | Boot-phase timing + system-wide health watchdog counters; reporting/diagnostics surface, no automatic remediation |
 | Unified event bus | `src/kernel/events.rs` | ~190 lines | Kernel-emitted events ring buffer (process lifecycle, VFS mutations, networking, memory pressure, security) | Bounded lock-protected ring; consumers are diagnostics/`secaudit`-style reporting. No userspace subscription ABI yet |
-| Kernel updater | `src/kernel/updater.rs` | ~183 lines | Diagnostics only | Transactional update-payload verification (SHA-256 pre-check), rollback staging logic, PurpleFS + trust-manifest health inspection for recovery. **No live OS self-update path is enabled** |
+| Kernel updater | `src/kernel/updater.rs` | ~183 lines | Diagnostics only | Transactional update-payload verification (SHA-256 pre-check), rollback staging logic, AegisFS + trust-manifest health inspection for recovery. **No live OS self-update path is enabled** |
 | eBPF-style VM | `src/kernel/ebpf.rs` | ~208 lines | **Core only** — verifier + interpreter present; no syscall attaches programs | Sandboxed loop-free bytecode (max 256 insns/program, 8 programs, 256 B stack). Intended for packet filtering/telemetry hooks. Not reachable from userspace today |
 | io_uring-style I/O ring | `src/kernel/io_ring.rs` | ~309 lines | **Core only** — SQ/CQ ring types + DMA buffer registry present; no syscall front-end | `MAX_IO_RINGS=8`, depth 32, 16 registered DMA bufs designed. POSIX path still uses synchronous syscalls + `epoll`/`eventfd`/`timerfd` |
 | Hypervisor | `src/kernel/hypervisor.rs` | ~180 lines | **Probe only** — VMX/SVM detection via CPUID/MSR (`VirtBackend` enum) | `MAX_VMS=4`, 8 mem slots/VM designed. No guest execution path is enabled; booting a guest is not supported |

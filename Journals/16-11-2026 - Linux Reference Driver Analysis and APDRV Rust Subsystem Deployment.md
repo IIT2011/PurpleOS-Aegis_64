@@ -129,7 +129,7 @@ At boot time, `kernel::apdrv::init()`:
 7. Auto-probes discovered PCI bus devices and binds matching modules.
 
 ### 5.2. Filesystem & Security Integration
-- **PurpleFS (`src/fs/purplefs_v3.rs` & `purplefs_v2.rs`):** Integrated real driver binaries directly into root `/` and `/System/Drivers/` paths, completely removing any placeholder strings.
+- **AegisFS (`src/fs/aegisfs_v3.rs` & `aegisfs_v2.rs`):** Integrated real driver binaries directly into root `/` and `/System/Drivers/` paths, completely removing any placeholder strings.
 - **AegisDetect (`src/security/aegis_detect.rs`):** Expanded the authenticated baseline registry to cover all 9 trusted core system and driver components (welcome.txt, version.txt, motd, e1000.apdrv, storage.apdrv, xhci.apdrv, hdaudio.apdrv, bochs_gpu.apdrv, r8139.apdrv), verified 9/9 at boot.
 - **AegisShell (`src/kernel/shell.rs`):** Implemented `lsmod` (calls `apdrv::list_modules()`), `insmod <module>`, updated `ls` directory listing, and hardware device discovery.
 
@@ -147,7 +147,7 @@ PCI: Scanning PCI Bus hierarchy...
   [0:2] Device 1234:1111 (Class=3, Sub=0)
   [0:3] Device 8086:100e (Class=2, Sub=0)
 Storage: Scanning legacy ATA channels (Primary & Secondary)...
-PurpleFS: Mounted volume 'PurpleSystem' (Pure Rust Filesystem Engine)
+AegisFS: Mounted volume 'PurpleSystem' (Pure Rust Filesystem Engine)
 AegisDetect: Loaded and authenticated trusted baseline (SHA-256)
 AegisDetect: Verification summary: 9/9 components verified (9 trusted, 0 tampered/missing)
 PurpleDetect: Peripheral Discovery and Hardware Inventory Daemon online
@@ -258,7 +258,7 @@ AegisDetect: Verification summary: 12/12 components verified (12 trusted, 0 tamp
    - Configured git credential helper via `gh auth setup-git` bound to active account `IIT2011`.
 2. **Metadata & Repository Configuration:**
    - Synchronized GitHub repository description:
-     `Purple OS / Aegis64: Independent 64-bit OS Kernel in pure bare-metal Rust with SMP, PurpleFS, APDRV drivers, and 3D GPU acceleration (Under Heavy Active Development)`
+     `Purple OS / Aegis64: Independent 64-bit OS Kernel in pure bare-metal Rust with SMP, AegisFS, APDRV drivers, and 3D GPU acceleration (Under Heavy Active Development)`
    - Tagged topics: `operating-system`, `rust`, `kernel`, `x86-64`, `bare-metal`, `apdrv`, `os-development`, `purple-os`, `3d-acceleration`.
 3. **Documentation Updates:**
    - Fully overhauled `README.md`, `STATUS.md`, and `TESTING.md` with prominent active development warnings, pure bare-metal Rust architecture instructions, authentic hardware driver breakdowns, and APDRV v3 specifications.

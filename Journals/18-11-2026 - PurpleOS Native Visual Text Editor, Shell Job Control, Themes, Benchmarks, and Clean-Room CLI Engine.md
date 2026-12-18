@@ -28,14 +28,14 @@ All implementations are 100% pure bare-metal Rust (`#![no_std]`, `#![no_main]`),
 - **Syntax**: `edit <file>` (e.g., `edit /tmp/notes.txt`, `edit config.sys`).
 - **File Discovery & Buffering**:
   - Automatically resolves relative paths against `$PWD`.
-  - Reads existing content from VFS memory mountpoints or PurpleFS disk partitions.
+  - Reads existing content from VFS memory mountpoints or AegisFS disk partitions.
   - Splits file lines into line buffers, tracking byte length and total line count.
   - Initializes empty buffers for new files.
 - **Visual Editing & Command Interface**:
   - Renders top editor header with file metadata, line count, and active hotkeys.
   - Displays formatted line numbers (`01 | Line content`).
   - Hotkeys:
-    - `Ctrl+S` (`0x13`): Instantly persists buffer to VFS/PurpleFS disk and provides status feedback.
+    - `Ctrl+S` (`0x13`): Instantly persists buffer to VFS/AegisFS disk and provides status feedback.
     - `Ctrl+Q` (`0x11`) / `Ctrl+X` (`0x18`): Closes editor immediately and restores standard prompt.
     - `Ctrl+L` (`0x0C`): Redraws editor screen, header, and all line contents.
   - Command mode:

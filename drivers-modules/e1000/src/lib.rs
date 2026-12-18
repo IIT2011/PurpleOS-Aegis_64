@@ -131,6 +131,38 @@ impl Dev {
         }
     }
 
+    /// Release every coherent DMA allocation owned by the device.
+    unsafe fn release_dma(&mut self) {
+        if !self.rx_descs.is_null() {
+            dma_free_coherent(
+                self.rx_descs as *mut u8,
+                (NUM_RX * core::mem::size_of::<RxDesc>()) as u64,
+            );
+            self.rx_descs = core::ptr::null_mut();
+        }
+        for i in 0..NUM_RX {
+            let p = self.rx_bufs[i];
+            if !p.is_null() {
+                dma_free_coherent(p, BUF_SIZE as u64);
+                self.rx_bufs[i] = core::ptr::null_mut();
+            }
+        }
+        if !self.tx_descs.is_null() {
+            dma_free_coherent(
+                self.tx_descs as *mut u8,
+                (NUM_TX * core::mem::size_of::<TxDesc>()) as u64,
+            );
+            self.tx_descs = core::ptr::null_mut();
+        }
+        for i in 0..NUM_TX {
+            let p = self.tx_bufs[i];
+            if !p.is_null() {
+                dma_free_coherent(p, BUF_SIZE as u64);
+                self.tx_bufs[i] = core::ptr::null_mut();
+            }
+        }
+    }
+
     unsafe fn read_reg(&self, reg: usize) -> u32 {
         core::ptr::read_volatile((self.mmio + reg) as *const u32)
     }
@@ -158,11 +190,16 @@ impl Dev {
         unsafe {
             let ctrl = self.read_reg(REG_CTRL);
             self.write_reg(REG_CTRL, ctrl | CTRL_RST);
+            let mut reset_done = false;
             for _ in 0..50_000 {
                 if self.read_reg(REG_CTRL) & CTRL_RST == 0 {
+                    reset_done = true;
                     break;
                 }
                 core::hint::spin_loop();
+            }
+            if !reset_done {
+                return Err(());
             }
         }
         let (w0, w1, w2) = (
@@ -204,13 +241,14 @@ impl Dev {
             return Err(());
         }
         self.rx_descs = rx_ptr as *mut RxDesc;
-        for (i, slot) in self.rx_bufs.iter_mut().enumerate() {
+        for i in 0..NUM_RX {
             let mut phys = 0u64;
             let buf = unsafe { dma_alloc_coherent(BUF_SIZE as u64, &mut phys) };
             if buf.is_null() {
+                unsafe { self.release_dma() };
                 return Err(());
             }
-            *slot = buf;
+            self.rx_bufs[i] = buf;
             unsafe {
                 let d = self.rx_descs.add(i);
                 core::ptr::addr_of_mut!((*d).buffer_addr).write_unaligned(phys);
@@ -222,16 +260,18 @@ impl Dev {
         let mut tx_phys = 0u64;
         let tx_ptr = unsafe { dma_alloc_coherent(tx_ring as u64, &mut tx_phys) };
         if tx_ptr.is_null() {
+            unsafe { self.release_dma() };
             return Err(());
         }
         self.tx_descs = tx_ptr as *mut TxDesc;
-        for (i, slot) in self.tx_bufs.iter_mut().enumerate() {
+        for i in 0..NUM_TX {
             let mut phys = 0u64;
             let buf = unsafe { dma_alloc_coherent(BUF_SIZE as u64, &mut phys) };
             if buf.is_null() {
+                unsafe { self.release_dma() };
                 return Err(());
             }
-            *slot = buf;
+            self.tx_bufs[i] = buf;
             unsafe {
                 let d = self.tx_descs.add(i);
                 core::ptr::addr_of_mut!((*d).buffer_addr).write_unaligned(phys);
@@ -379,6 +419,19 @@ pub extern "C" fn driver_init() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn driver_fini() -> i32 {
+    let dev = lock_dev();
+    let d = unsafe { &mut *dev };
+    if d.mmio != 0 {
+        unsafe {
+            d.write_reg(REG_IMC, 0xFFFF_FFFF);
+            d.write_reg(REG_RCTL, 0);
+            d.write_reg(REG_TCTL, 0);
+            let _ = d.read_reg(REG_ICR);
+        }
+    }
+    unsafe { d.release_dma() };
+    d.ready = false;
+    unlock_dev();
     0
 }
 

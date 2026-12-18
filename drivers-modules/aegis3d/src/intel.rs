@@ -142,6 +142,7 @@ pub struct RingCursor {
     size: u32,
     head: u32,
     tail: u32,
+    used: u32,
 }
 
 impl RingCursor {
@@ -153,6 +154,7 @@ impl RingCursor {
             size: size_bytes,
             head: 0,
             tail: 0,
+            used: 0,
         })
     }
 
@@ -168,17 +170,14 @@ impl RingCursor {
         self.tail
     }
 
+    /// Free space in bytes.  Tracked explicitly so a full ring (head == tail)
+    /// is not mistaken for an empty one.
     pub const fn free_bytes(&self) -> u32 {
-        let used = if self.tail >= self.head {
-            self.tail - self.head
-        } else {
-            self.size - (self.head - self.tail)
-        };
-        self.size - used
+        self.size - self.used
     }
 
     pub const fn used_bytes(&self) -> u32 {
-        self.size - self.free_bytes()
+        self.used
     }
 
     /// Advance the producer tail; the low bits must stay 4-byte aligned.
@@ -190,6 +189,7 @@ impl RingCursor {
             return Err(IntelError::RingOverflow);
         }
         self.tail = (self.tail + bytes) % self.size;
+        self.used += bytes;
         Ok(self.tail)
     }
 
@@ -198,10 +198,11 @@ impl RingCursor {
         if !bytes.is_multiple_of(4) {
             return Err(IntelError::RingMisaligned);
         }
-        if bytes > self.used_bytes() {
+        if bytes > self.used {
             return Err(IntelError::RingOverflow);
         }
         self.head = (self.head + bytes) % self.size;
+        self.used -= bytes;
         Ok(self.head)
     }
 }
@@ -249,9 +250,14 @@ impl<const N: usize> IntelRingBuilder<N> {
         self.push(MI_NOOP)
     }
 
-    pub fn emit_store_dword(&mut self, gpu_va: u32, value: u32) -> Result<(), IntelError> {
+    pub fn emit_store_dword(&mut self, gpu_va: u64, value: u32) -> Result<(), IntelError> {
         self.reserve(4)?;
-        for word in [MI_STORE_DWORD_IMM_GGTT, gpu_va, 0, value] {
+        for word in [
+            MI_STORE_DWORD_IMM_GGTT,
+            gpu_va as u32,
+            (gpu_va >> 32) as u32,
+            value,
+        ] {
             self.push(word)?;
         }
         Ok(())
@@ -407,12 +413,16 @@ pub fn capabilities_for(device: IntelDevice, evidence: IntelProbeEvidence) -> Ca
 /// acceleration, and shader execution requires a verified render queue.
 pub fn backend_status(device: IntelDevice, evidence: IntelProbeEvidence) -> BackendStatus {
     let capabilities = capabilities_for(device, evidence);
-    let level =
-        if evidence.display_configured && evidence.ring_verified && evidence.persistent_queue {
-            AccelerationLevel::Gpu2d
-        } else {
-            AccelerationLevel::None
-        };
+    let level = if evidence.mmio_mapped
+        && evidence.forcewake_acked
+        && evidence.display_configured
+        && evidence.ring_verified
+        && evidence.persistent_queue
+    {
+        AccelerationLevel::Gpu2d
+    } else {
+        AccelerationLevel::None
+    };
     BackendStatus {
         kind: BackendKind::Intel,
         level,
@@ -503,6 +513,16 @@ mod tests {
         let mut b = IntelRingBuilder::<2>::new();
         b.emit_store_dword(0, 0).unwrap_err();
         assert_eq!(b.len(), 0);
+    }
+
+    #[test]
+    fn store_dword_keeps_the_high_ggtt_address_word() {
+        let mut b = IntelRingBuilder::<4>::new();
+        b.emit_store_dword(0x1_2345_6789, 0xaa).unwrap();
+        assert_eq!(
+            b.finish().unwrap(),
+            [MI_STORE_DWORD_IMM_GGTT, 0x2345_6789, 0x1, 0xaa]
+        );
     }
 
     #[test]

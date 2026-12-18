@@ -29,6 +29,72 @@ pub const STATE_QUARANTINED: u8 = 1;
 pub const PROVENANCE_ONLINE: u8 = 0;
 pub const PROVENANCE_IMPORTED: u8 = 1;
 pub const PROVENANCE_SEEDED: u8 = 2;
+/// Highest slot accepted by the kernel's `System/Zyrix` and `<home>/A`
+/// allocators (`no free blob slot` above this bound).
+pub const MAX_SLOT: u32 = 100_000;
+/// `PackageClass` discriminants stored by the adapter
+/// (`SystemCore=0`, `SystemApp=1`, `UserApp=2`, `UnsignedException=3`,
+/// `Unknown=4`).
+pub const MAX_CLASS: u8 = 4;
+/// Bundle capability parse mask (`metadata::CAPS_PARSE_MASK`).
+pub const CAPS_MASK: u32 = 0x1F;
+/// Highest bundle priority (`apapplication` manifest priority is 1..=3).
+pub const MAX_PRIORITY: u8 = 3;
+
+/// Canonical ownership paths are relative to the filesystem root, use
+/// `/` separators, and contain no `.`/`..`/empty components. Legacy
+/// generations stored an optional leading `/`; that is stripped on
+/// decode so every consumer sees one canonical form.
+fn normalize_owned_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_PATH {
+        return None;
+    }
+    let path = raw.trim_start_matches('/');
+    if path.is_empty()
+        || path.len() > MAX_PATH
+        || path.ends_with('/')
+        || path
+            .bytes()
+            .any(|b| !(0x20..=0x7E).contains(&b) || b == b'\\')
+        || !path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+fn validate_row(r: &InstalledRow) -> Result<(), ZyrixError> {
+    if r.class > MAX_CLASS
+        || r.state > STATE_QUARANTINED
+        || r.provenance > PROVENANCE_SEEDED
+        || r.blob_slot > MAX_SLOT
+        || r.activation_slot > MAX_SLOT
+    {
+        return Err(ZyrixError::Malformed("installed row field"));
+    }
+    if r.priority > MAX_PRIORITY {
+        return Err(ZyrixError::InvalidPriority);
+    }
+    if r.caps & !CAPS_MASK != 0 {
+        return Err(ZyrixError::InvalidCapabilities);
+    }
+    if r.blob_slot > 0 && r.size == 0 {
+        return Err(ZyrixError::Malformed("installed row size"));
+    }
+    if r.state == STATE_QUARANTINED && (r.blob_slot == 0 || r.activation_slot != 0) {
+        return Err(ZyrixError::Malformed("quarantined row slots"));
+    }
+    // Activation slots are per-user copies only; system-store rows never
+    // carry one, and a user copy must be owned by a real (non-root) user.
+    if r.activation_slot > 0 {
+        if r.class != 2 || r.owner_uid == 0 {
+            return Err(ZyrixError::Malformed("activation slot owner"));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledRow {
@@ -72,7 +138,7 @@ pub struct RepoHwm {
     pub repo_id: String,
     pub epoch: u64,
     pub index_sha256: [u8; 32],
-    /// Live PurpleFS volume generation observed when this HWM was
+    /// Live AegisFS volume generation observed when this HWM was
     /// committed (snapshot-event witness; see kernel coordinator).
     pub fs_generation: u64,
 }
@@ -120,13 +186,30 @@ impl DbGen {
             return Err(ZyrixError::MetadataTooLarge);
         }
         for h in &self.hwms {
-            if h.repo_id.len() > MAX_REPO_ID {
+            // Same domain as `RepoIndex::validate` (the id comes from a
+            // signed index header).
+            if h.repo_id.len() > MAX_REPO_ID
+                || h.repo_id.bytes().any(|b| !(0x21..=0x7E).contains(&b))
+            {
                 return Err(ZyrixError::Malformed("hwm repo id"));
             }
         }
+        for (i, h) in self.hwms.iter().enumerate() {
+            if self.hwms[i + 1..].iter().any(|other| other.repo_id == h.repo_id) {
+                return Err(ZyrixError::DuplicateEntry);
+            }
+        }
+        for r in &self.rows {
+            validate_row(r)?;
+        }
         for o in &self.ownership {
-            if o.path.len() > MAX_PATH || o.path.is_empty() {
+            if normalize_owned_path(&o.path).as_deref() != Some(o.path.as_str()) {
                 return Err(ZyrixError::Malformed("ownership path"));
+            }
+            // Ownership records drive removal: they must name a row that
+            // actually exists in this generation.
+            if !self.rows.iter().any(|r| r.id == o.owner_id) {
+                return Err(ZyrixError::Malformed("ownership owner"));
             }
         }
         for pair in self.rows.windows(2) {
@@ -336,9 +419,9 @@ impl DbGen {
                 return Err(ZyrixError::Malformed("ownership path"));
             }
             let raw = cur.take(len)?;
-            let path = core::str::from_utf8(raw)
-                .map_err(|_| ZyrixError::InvalidUtf8)?
-                .to_owned();
+            let text = core::str::from_utf8(raw).map_err(|_| ZyrixError::InvalidUtf8)?;
+            let path = normalize_owned_path(text)
+                .ok_or(ZyrixError::Malformed("ownership path"))?;
             let owner_id = cur.package_id()?;
             let sha: [u8; 32] = cur.take(32)?.try_into().unwrap();
             ownership.push(OwnershipRow {
@@ -464,5 +547,58 @@ mod tests {
         let bytes = db.encode().unwrap();
         assert_eq!(DbGen::decode(&bytes).unwrap(), db);
         let _ = vec![1u8];
+    }
+
+    #[test]
+    fn rejects_out_of_range_row_fields() {
+        let mut db = sample();
+        db.rows[0].class = MAX_CLASS + 1;
+        assert!(db.validate().is_err());
+        let mut db = sample();
+        db.rows[0].state = STATE_QUARANTINED + 1;
+        assert!(db.validate().is_err());
+        let mut db = sample();
+        db.rows[0].provenance = PROVENANCE_SEEDED + 1;
+        assert!(db.validate().is_err());
+        let mut db = sample();
+        db.rows[0].priority = MAX_PRIORITY + 1;
+        assert!(db.validate().is_err());
+        let mut db = sample();
+        db.rows[0].caps = !CAPS_MASK;
+        assert!(db.validate().is_err());
+        let mut db = sample();
+        db.rows[0].blob_slot = MAX_SLOT + 1;
+        assert!(db.validate().is_err());
+        // A quarantined row has no activation copy.
+        let mut db = sample();
+        db.rows[0].state = STATE_QUARANTINED;
+        assert!(db.validate().is_err());
+        db.rows[0].activation_slot = 0;
+        assert!(db.validate().is_ok());
+        // Activation slots only belong to user rows with a real owner.
+        let mut db = sample();
+        db.rows[0].owner_uid = 0;
+        assert!(db.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_ownership_paths() {
+        assert!(normalize_owned_path("Users/../System/Kernel").is_none());
+        assert!(normalize_owned_path("Users/./User/A/1.apapplication").is_none());
+        assert!(normalize_owned_path("Users//User/A/1.apapplication").is_none());
+        assert!(normalize_owned_path("Users/User/A/1.apapplication/").is_none());
+        assert!(normalize_owned_path("Users\\User\\A").is_none());
+        // Legacy absolute form is canonicalized, never kept.
+        assert_eq!(
+            normalize_owned_path("/Users/User/A/00000001.apapplication").as_deref(),
+            Some("Users/User/A/00000001.apapplication")
+        );
+        let mut db = sample();
+        db.ownership[0].path = "Users/../System/Kernel".to_string();
+        assert!(db.validate().is_err());
+        // Ownership must name an existing row.
+        let mut db = sample();
+        db.ownership[0].owner_id = PackageId::new("ghost").unwrap();
+        assert!(db.validate().is_err());
     }
 }

@@ -327,8 +327,9 @@ impl CommandBuffer {
             return Err(StatusCode::InvalidArgument);
         }
         let mut summary = BatchSummary::default();
+        let mut pipeline_bound = false;
         for command in &self.commands[..self.len as usize] {
-            validate_one(owner, command, resources, &mut summary)?;
+            validate_one(owner, command, resources, &mut summary, &mut pipeline_bound)?;
         }
         summary.checksum = checksum(&self.commands[..self.len as usize]);
         self.summary = summary;
@@ -375,6 +376,7 @@ fn validate_one(
     command: &Command,
     resources: &mut impl ResourceValidator,
     summary: &mut BatchSummary,
+    pipeline_bound: &mut bool,
 ) -> Result<(), StatusCode> {
     let op = command.opcode().ok_or(StatusCode::CorruptCommand)?;
     match op {
@@ -405,13 +407,20 @@ fn validate_one(
         }
         CommandOp::SetPipeline => {
             resources.validate_pipeline(owner, Handle(command.resource))?;
+            *pipeline_bound = true;
         }
         CommandOp::Draw => {
             if command.a == 0 || command.b == 0 || command.c == 0 {
                 return Err(StatusCode::InvalidArgument);
             }
-            if command.a > resources.max_vertex_count() {
+            if command.a > resources.max_vertex_count() || command.b > resources.max_vertex_count()
+            {
                 return Err(StatusCode::OutOfRange);
+            }
+            if command.d as u64 != SOFTWARE_VERTEX_STRIDE
+                || command.length != (command.a as u64) * SOFTWARE_VERTEX_STRIDE
+            {
+                return Err(StatusCode::InvalidArgument);
             }
             resources.validate_buffer(
                 owner,
@@ -421,6 +430,9 @@ fn validate_one(
                 false,
             )?;
             resources.validate_surface(owner, Handle(command.aux))?;
+            if !*pipeline_bound {
+                return Err(StatusCode::InvalidState);
+            }
             summary.draws = summary.draws.saturating_add(1);
         }
         CommandOp::Dispatch => {
@@ -642,6 +654,19 @@ impl FencePool {
         Ok(())
     }
 
+    /// Discard every fence owned by a terminating context.  The caller must
+    /// have checked that no submission still references them.
+    pub fn release_owner(&mut self, owner: ContextId) -> u32 {
+        let mut released = 0;
+        for slot in &mut self.fences {
+            if slot.is_some_and(|fence| fence.owner == owner) {
+                *slot = None;
+                released += 1;
+            }
+        }
+        released
+    }
+
     pub fn get(&self, owner: ContextId, id: u32) -> Result<Fence, StatusCode> {
         let fence = self
             .fences
@@ -814,6 +839,33 @@ mod tests {
     }
 
     #[test]
+    fn draw_needs_a_bound_pipeline_and_a_consistent_length() {
+        let mut cb = CommandBuffer::new(OWNER);
+        cb.push(OWNER, Command::draw(Handle(10), 0, 3, 1, Handle(30)))
+            .unwrap();
+        assert_eq!(
+            cb.validate(OWNER, &mut mock()),
+            Err(StatusCode::InvalidState)
+        );
+
+        let mut cb = CommandBuffer::new(OWNER);
+        cb.push(OWNER, Command::set_pipeline(Handle(20))).unwrap();
+        let mut short = Command::draw(Handle(10), 0, 3, 1, Handle(30));
+        short.length = 1;
+        cb.push(OWNER, short).unwrap();
+        assert_eq!(
+            cb.validate(OWNER, &mut mock()),
+            Err(StatusCode::InvalidArgument)
+        );
+
+        let mut cb = CommandBuffer::new(OWNER);
+        cb.push(OWNER, Command::set_pipeline(Handle(20))).unwrap();
+        cb.push(OWNER, Command::draw(Handle(10), 0, 3, u32::MAX, Handle(30)))
+            .unwrap();
+        assert_eq!(cb.validate(OWNER, &mut mock()), Err(StatusCode::OutOfRange));
+    }
+
+    #[test]
     fn command_buffer_state_machine_is_strict() {
         let mut cb = CommandBuffer::new(OWNER);
         cb.push(OWNER, Command::signal()).unwrap();
@@ -867,5 +919,31 @@ mod tests {
         assert_eq!(pool.release(OWNER, id), Err(StatusCode::Busy));
         pool.complete(OWNER, id, 2).unwrap();
         pool.release(OWNER, id).unwrap();
+    }
+
+    #[test]
+    fn releasing_an_owner_reclaims_its_fences() {
+        let mut pool = FencePool::new();
+        let a = pool.submit(OWNER, 1, 10).unwrap();
+        pool.complete(OWNER, a, 2).unwrap();
+        let b = pool.submit(OWNER, 3, 10).unwrap();
+        let other = pool.submit(OTHER, 3, 10).unwrap();
+        // A pending fence is reclaimed too: the caller checked there is no
+        // submission left that could complete it.
+        assert_eq!(pool.release_owner(OWNER), 2);
+        assert_eq!(pool.get(OWNER, a), Err(StatusCode::InvalidHandle));
+        assert_eq!(pool.get(OWNER, b), Err(StatusCode::InvalidHandle));
+        assert_eq!(
+            pool.get(OTHER, other),
+            Ok(Fence {
+                id: other,
+                owner: OTHER,
+                sequence: 3,
+                state: FenceState::Pending,
+                submitted_tick: 3,
+                timeout_ticks: 10,
+                completed_tick: 0,
+            })
+        );
     }
 }

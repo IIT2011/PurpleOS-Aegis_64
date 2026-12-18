@@ -34,7 +34,7 @@ Following verification in QEMU with symmetric multiprocessing (4 CPUs online) an
 | **Local APIC & SMP** | `src/drivers/apic.rs`, `src/kernel/smp.rs` | Local APIC MMIO controller, inter-processor interrupts (IPI INIT & SIPI sequence), 16-bit real mode bootstrap trampoline (`smp_trampoline.s`), 4/4 online cores. |
 | **PCI Bus** | `src/drivers/pci.rs` | PCI Configuration Space scanning across bus 0..8, slot 0..32, func 0..8. |
 | **Block Devices & Storage** | `src/drivers/block_dev.rs`, `storage/` | Unified `BlockDevice` trait; IDE ATA PIO mode (Primary/Secondary master/slave, LBA28/LBA48), SATA AHCI 1.3 PRDT DMA, NVMe 1.4 queue controller. |
-| **Filesystems** | `src/fs/gpt.rs`, `purplefs_v2.rs`, `purplefs_v3.rs` | GPT partition table parser, PurpleFS v2 flat filesystem parser, PurpleFS v3 hierarchical filesystem reader. |
+| **Filesystems** | `src/fs/gpt.rs`, `aegisfs_v2.rs`, `aegisfs_v3.rs` | GPT partition table parser, AegisFS v2 flat filesystem parser, AegisFS v3 hierarchical filesystem reader. |
 | **Cryptography & Integrity** | `src/crypto/sha256.rs`, `security/aegis_detect.rs` | Pure Rust cryptographic SHA-256 and HMAC-SHA256 engine; AegisDetect trusted manifest verification. |
 | **Peripherals & Networking** | `purple_detect.rs`, `netdev.rs`, `e1000.rs` | Automatic device scanner, virtual NIC interface, Intel 82540EM Gigabit Ethernet NIC. |
 | **Dynamic Execution** | `kernel/apdrv.rs`, `apapp.rs`, `apexec.rs`, `ksym.rs` | APDRV v3 kernel driver container with W^X enforcement; APAPP application bundles; APEXEC dynamic execution engine; symbol registry. |
@@ -78,7 +78,7 @@ PCI: Scanning PCI Bus hierarchy...
   [0:2] Device 1234:1111 (Class=3, Sub=0)
   [0:3] Device 8086:100e (Class=2, Sub=0)
 Storage: Scanning legacy ATA channels (Primary & Secondary)...
-PurpleFS: Mounted volume 'PurpleSystem' (Pure Rust Filesystem Engine)
+AegisFS: Mounted volume 'PurpleSystem' (Pure Rust Filesystem Engine)
 AegisDetect: Loaded and authenticated trusted baseline (SHA-256)
 AegisDetect: Verification summary: 4/4 components verified (4 trusted, 0 tampered/missing)
 PurpleDetect: Peripheral Discovery and Hardware Inventory Daemon online

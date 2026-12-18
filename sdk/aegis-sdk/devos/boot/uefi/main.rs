@@ -343,7 +343,7 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable)
         return EFI_SECURITY_VIOLATION;
     }
     let Some(disk) = system_disk::SystemDisk::open(image, services) else {
-        print_status(table, b"AegisX64: PurpleFS system partition unavailable. Boot halted.\r\n");
+        print_status(table, b"AegisX64: AegisFS system partition unavailable. Boot halted.\r\n");
         return EFI_LOAD_ERROR;
     };
     let Some((kernel, signature)) = disk.kernel_files() else {

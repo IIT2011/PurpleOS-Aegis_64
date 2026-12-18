@@ -68,6 +68,7 @@ impl PixelFormat {
 
     pub const fn from_u32(value: u32) -> Option<Self> {
         Some(match value {
+            0 => Self::Invalid,
             1 => Self::Rgba8Unorm,
             2 => Self::Bgra8Unorm,
             3 => Self::R8Unorm,
@@ -301,6 +302,21 @@ mod tests {
         assert_eq!(PixelFormat::R8Unorm.bytes_per_pixel(), 1);
         assert!(PixelFormat::Depth32Float.is_depth());
         assert!(!PixelFormat::Bgra8Unorm.is_depth());
+    }
+
+    #[test]
+    fn invalid_format_round_trips() {
+        assert_eq!(PixelFormat::from_u32(0), Some(PixelFormat::Invalid));
+        for format in [
+            PixelFormat::Rgba8Unorm,
+            PixelFormat::Bgra8Unorm,
+            PixelFormat::R8Unorm,
+            PixelFormat::Rg8Unorm,
+            PixelFormat::Depth32Float,
+        ] {
+            assert_eq!(PixelFormat::from_u32(format as u32), Some(format));
+        }
+        assert_eq!(PixelFormat::from_u32(6), None);
     }
 
     #[test]

@@ -39,6 +39,7 @@ enum TcpState {
 #[derive(Clone, Debug)]
 struct Flow {
     proto: u8,
+    family: u32,
     ip_a: [u8; 4],
     port_a: u16, // initiator source port (or ICMP id)
     ip_b: [u8; 4],
@@ -75,6 +76,12 @@ impl Flow {
     }
     fn matches(&self, ctx: &PacketCtx) -> Option<bool> {
         // Some(true)=forward (initiator direction), Some(false)=reverse, None=no match.
+        // A flow is only ever about one L3 protocol and one address
+        // family: a TCP segment must never match a UDP flow (or an
+        // ICMP echo a UDP flow that happens to share the pseudo-port).
+        if self.proto != ctx.proto || self.family != ctx.family {
+            return None;
+        }
         let (a_ip, a_port) = (ctx.src_ip, ctx.src_port);
         let (b_ip, b_port) = (ctx.dst_ip, ctx.dst_port);
         if ctx.proto == 1 {
@@ -249,6 +256,7 @@ impl Conntrack {
         };
         self.flows.push(Flow {
             proto: ctx.proto,
+            family: ctx.family,
             ip_a: ctx.src_ip,
             port_a: ctx.src_port,
             ip_b: ctx.dst_ip,
@@ -331,6 +339,24 @@ mod tests {
         // Unsolicited inbound UDP => New.
         let u = in_(17, [8, 8, 8, 8], 53, [10, 0, 0, 2], 53000, 130);
         assert_eq!(ct.classify(&u), Class::New);
+    }
+
+    #[test]
+    fn flow_protocol_and_family_never_cross_match() {
+        let mut ct = Conntrack::new();
+        let q = out(17, [10, 0, 0, 2], 50000, [1, 1, 1, 1], 53, 100);
+        ct.observe(&q);
+        // Same 4-tuple but TCP: the UDP flow must not classify it Established.
+        let tcp = in_(6, [1, 1, 1, 1], 53, [10, 0, 0, 2], 50000, 110);
+        assert_eq!(ct.classify(&tcp), Class::New);
+        // ICMP echo reusing the UDP pseudo-port must not match either.
+        let mut icmp = in_(1, [1, 1, 1, 1], 50000, [10, 0, 0, 2], 0, 120);
+        icmp.icmp_type = 8;
+        assert_eq!(ct.classify(&icmp), Class::New);
+        // Same tuple in another address family is a different flow.
+        let mut v6 = out(17, [10, 0, 0, 2], 50000, [1, 1, 1, 1], 53, 130);
+        v6.family = 6;
+        assert_eq!(ct.classify(&v6), Class::New);
     }
 
     #[test]

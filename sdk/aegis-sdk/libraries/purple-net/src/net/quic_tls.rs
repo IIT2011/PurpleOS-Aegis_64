@@ -107,6 +107,18 @@ fn parse_u24(data: &[u8], off: usize) -> Result<usize, &'static str> {
         .ok_or("truncated QUIC TLS message")
 }
 
+/// Constant-time byte-slice equality (length is not secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 /// HKDF-Expand-Label from a raw traffic secret (not the [u8;32] TLS
 /// helper: QUIC derives AES-128 keys and 16-byte HP keys from it).
 pub fn expand_label(secret: &[u8; 32], label: &[u8], out: &mut [u8]) {
@@ -235,8 +247,12 @@ impl Tls13Quic {
         hello
     }
 
-    fn derive_handshake_secrets(&mut self, server_share: &[u8; 32]) {
+    fn derive_handshake_secrets(&mut self, server_share: &[u8; 32]) -> Result<(), &'static str> {
         let shared = tls_prim::x25519(&self.ephemeral, server_share);
+        // RFC 8446 §7.4.2: reject low-order points producing all-zero.
+        if shared == [0u8; 32] {
+            return Err("QUIC TLS bad key share (zero shared secret)");
+        }
         let zeros = [0u8; 32];
         let empty_hash = sha256::hash(b"");
         let early_secret = tls_prim::hkdf_extract(None, &zeros);
@@ -247,6 +263,7 @@ impl Tls13Quic {
         let sh_hash = self.transcript.clone().finalize();
         self.c_hs = tls_prim::derive_secret(&self.handshake_secret, b"c hs traffic", &sh_hash);
         self.s_hs = tls_prim::derive_secret(&self.handshake_secret, b"s hs traffic", &sh_hash);
+        Ok(())
     }
 
     fn expect_message(&self) -> Result<(), &'static str> {
@@ -401,7 +418,7 @@ impl Tls13Quic {
                     return Err("QUIC TLS no X25519 key share from server");
                 };
                 self.transcript.update(msg);
-                self.derive_handshake_secrets(&share);
+                self.derive_handshake_secrets(&share)?;
                 self.state = State::WaitEncryptedExtensions;
                 out.secrets_ready = true;
             }
@@ -503,7 +520,7 @@ impl Tls13Quic {
                 let mut fin_key = [0u8; 32];
                 tls_prim::hkdf_expand_label(&self.s_hs, b"finished", b"", &mut fin_key);
                 let expected = sha256::hmac(&fin_key, &hash_before);
-                if body != expected {
+                if !ct_eq(body, &expected) {
                     return Err("QUIC TLS server Finished verification failed");
                 }
                 self.transcript.update(msg);

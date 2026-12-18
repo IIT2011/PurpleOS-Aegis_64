@@ -95,6 +95,12 @@ pub extern "C" fn smp_ap_entry() -> ! {
     let apic_id = crate::drivers::apic::get_id();
     let cpu_id = get_cpu_id();
 
+    // K-01: APs must get the same CR0.WP + SMEP/SMAP enforcement as the
+    // BSP (trampoline leaves them clear); features re-detected locally.
+    crate::arch::x86_64::cpu::init_cpu_protections();
+    // IA32_PAT is per logical CPU: repeat the BSP's PAT setup on every AP
+    // so framebuffer write-combining is consistent across cores.
+    crate::mm::vmm::init_pat();
     crate::arch::x86_64::gdt::init_ap(cpu_id);
     crate::arch::x86_64::idt::load_idt();
     crate::kernel::syscall::init_ap(cpu_id);
@@ -121,9 +127,13 @@ pub extern "C" fn smp_ap_entry() -> ! {
 pub fn init() {
     let madt = get_madt_info();
     let total_cpus = madt.cpu_count;
+    let max_cpus = crate::kernel::task::MAX_CPUS;
+    // APIC ids beyond this cannot be assigned a CPU number: get_cpu_id()
+    // would alias them to CPU 0 and corrupt the BSP's scheduler/TSS state.
+    let mappable = total_cpus.min(max_cpus).min(madt.apic_ids.len());
 
     unsafe {
-        for (idx, &apic) in madt.apic_ids[..total_cpus.min(8)].iter().enumerate() {
+        for (idx, &apic) in madt.apic_ids[..mappable].iter().enumerate() {
             APIC_TO_CPU_MAP[apic as usize] = idx as u8;
         }
     }
@@ -155,7 +165,7 @@ pub fn init() {
 
         let data = SMP_TRAMPOLINE_PHYS as *mut TrampolineData;
 
-        for i in 1..total_cpus {
+        for i in 1..mappable {
             let apic_id = madt.apic_ids[i] as u32;
 
             // Allocate 16 KiB dedicated kernel stack for AP
@@ -222,6 +232,14 @@ pub fn init() {
                 crate::drivers::serial::print_u64(i as u64);
                 crate::drivers::serial::println(" timed out waiting for SIPI response");
             }
+        }
+
+        if total_cpus > mappable {
+            crate::drivers::serial::print("SMP: skipping ");
+            crate::drivers::serial::print_u64((total_cpus - mappable) as u64);
+            crate::drivers::serial::println(
+                " CPU(s): no CPU id mapping beyond MAX_CPUS",
+            );
         }
     }
 

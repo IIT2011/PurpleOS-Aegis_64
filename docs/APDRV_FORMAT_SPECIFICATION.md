@@ -251,7 +251,7 @@ When specialized hardware registers, proprietary DMA ring engines, or vendor mic
 - **`gpu-intel.apdrv`**: Intel HD Graphics Gen9/Gen11 Accelerator (`8086:5912`)
 - **`gpu-amd.apdrv`**: AMD Radeon GCN/RDNA Blit Accelerator (`1002:67DF`)
 
-### 8.3. Directory Structure on PurpleFS
+### 8.3. Directory Structure on AegisFS
 Driver modules reside in canonical paths on the filesystem:
 1. **Primary Directory:** `/System/Drivers/`
    ```

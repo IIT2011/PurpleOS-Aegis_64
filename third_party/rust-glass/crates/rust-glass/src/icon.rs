@@ -96,10 +96,14 @@ icons! {
 }
 
 impl Icon {
+    /// Largest raster side in pixels; keeps buffers bounded and `n * n`
+    /// from overflowing a `u32`.
+    pub(crate) const MAX_RASTER_PX: u32 = 2048;
+
     /// Coverage mask of `px` by `px` pixels.
     #[cfg(feature = "std")]
     pub(crate) fn rasterize(self, px: u32) -> (Vec<u8>, u32, u32) {
-        let n = px.max(1);
+        let n = px.clamp(1, Self::MAX_RASTER_PX);
         let mut out = vec![0u8; (n * n) as usize];
         let scale = Transform::scale(n as f32 / 24.0, n as f32 / 24.0);
         for part in self.parts() {

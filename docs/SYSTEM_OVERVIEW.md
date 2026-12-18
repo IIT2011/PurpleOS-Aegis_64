@@ -4,7 +4,7 @@ This is the entry document for Purple OS: what it is, how it boots, how
 the kernel is organized, how applications and drivers load, how trust
 works, and how to build and test it. For dated change history see
 `STATUS.md`; for the authoritative filesystem format see
-`docs/PURPLEFS_V3_CONTRACT.md`; for the driver ABI see
+`docs/AEGISFS_V3_CONTRACT.md`; for the driver ABI see
 `docs/DRIVER_ABI.md`.
 
 ---
@@ -23,7 +23,7 @@ are all in-tree Rust (`src/`, ~93k lines) plus a small UEFI bootloader
 |---|---|
 | **Aegis64** | The kernel |
 | **AegisSched_64** | The multi-core preemptive scheduler |
-| **PurpleFS** | The native filesystem (unified v2/v3/v4 driver, current format v4) |
+| **AegisFS** | The native filesystem (unified v2/v3/v4 driver, current format v4) |
 | **AegisDetect** | Cryptographic boot/app verification authority |
 | **APDRV v3** | Dynamically loadable driver modules (`.apdrv` / `.apdrvb`) |
 | **APEXEC** | Application executable container inside `.apapplication` bundles |
@@ -41,13 +41,13 @@ application source tree to build the kernel.
 ```
 UEFI firmware
   └─ ESP (FAT partition): AegisX64.efi            (boot/uefi, PE/COFF)
-       ├─ reads /System/Kernel/kernel.elf + kernel.sig from PurpleFS
+       ├─ reads /System/Kernel/kernel.elf + kernel.sig from AegisFS
        ├─ verifies RSA-2048 signature with the embedded Creator modulus
        └─ jumps to kernel entry (_start → _start_rust, src/main.rs)
             ├─ CPUID/feature discovery, PMM from UEFI memory map
             ├─ GDT/IDT, PIC, PIT timer, SMP AP startup (up to 8 CPUs)
             ├─ PCI enumeration + PurpleDetect hardware inventory
-            ├─ mount PurpleFS system volume; AegisDetect boot policy
+            ├─ mount AegisFS system volume; AegisDetect boot policy
             │    (component manifest if present, cmd.dtbase signature)
             ├─ APDRV boot drivers load from /System/Drivers/*.apdrv
             ├─ network init (no NIC identity until a driver binds)
@@ -69,8 +69,8 @@ additionally requires a Secure Boot handoff flag; development images
 | Scheduler/tasks | `kernel/task.rs`, `kernel/smp.rs`, `arch/` | preemptive SMP scheduler (global spinlock, per-CPU current slots, 4 priority tiers), fork/execve, native app tasks |
 | Syscalls | `kernel/syscall.rs`, `kernel/posix.rs`, `kernel/purple_abi.rs` | Linux x86-64 syscall surface (203 defined / 202 dispatched / 201 functional) + Purple native ABI (`0x1100+`) + ZYRIX dispatch (`0x111f`) |
 | Memory | `mm/pmm.rs`, `mm/vmm.rs` | physical bitmap allocator (4 GiB window), 4-level paging, per-process PML4, MMIO identity maps, W^X enforced for modules |
-| Filesystem | `fs/purplefs_v4.rs`, `fs/vfs.rs`, `fs/{ext2,fat,iso9660,ramfs,gpt}.rs` | PurpleFS v2/v3/v4 driver (see §4), unified VFS over `/System`, `/Users`, `/dev`, `/proc`, `/tmp`, block devices |
-| Drivers | `drivers/` | PCI enumeration, serial, PS/2 keyboard/mouse, xHCI + USB HID keyboard, AHCI/ATA/NVMe storage, e1000/RTL8139 NICs (e1000 now external, see §6), Intel GPU bring-up, battery/EC, audio (AC97 fallback) |
+| Filesystem | `fs/aegisfs_v4.rs`, `fs/vfs.rs`, `fs/{ext2,fat,iso9660,ramfs,gpt}.rs` | AegisFS v2/v3/v4 driver (see §4), unified VFS over `/System`, `/Users`, `/dev`, `/proc`, `/tmp`, block devices |
+| Drivers | `drivers/` | PCI enumeration, serial, PS/2 keyboard/mouse, xHCI + USB HID keyboard, AHCI/ATA/NVMe storage, e1000/RTL8139 NICs (e1000 now external, see §6), Intel GPU bring-up, battery/EC, audio via one facade over Intel HDA, AC'97, Virtio-Sound, ES1370 and SB16 backends (`docs/AUDIO_DRIVERS.md`) |
 | Module loader | `kernel/apdrv.rs`, `kernel/ksym.rs` | APDRV v3 loader (see §6), kernel symbol import table |
 | Network | `net/` | Ethernet II, ARP, IPv4 + IPv6/NDP, ICMP/ICMPv6, UDP (dual-stack), TCP (streams API), DHCP, DNS (A/AAAA), SNTP, TLS client primitives + SHA-512, HTTPS roots verification; signed Voidgate dispatch hooks |
 | GUI | `compositor/`, `ui/`, `third_party/rust-glass` | software window server: windows, dock, panels, lock screen (first-run PIN enrollment), virtual text console menus; rust-glass-rendered top bar, desktop card, lock foreground and shared glass primitive; GUI client ABI in `compositor/client.rs` + `sdk/gui/` |
@@ -85,10 +85,10 @@ locks are spinlocks with interrupts disabled on acquire. Code that
 terminates a task must let it unwind through its own syscall return
 (deferred kill, §6) — terminating a task mid-syscall strands its locks.
 
-## 4. PurpleFS (format locked)
+## 4. AegisFS (format locked)
 
-Authoritative contract: `docs/PURPLEFS_V3_CONTRACT.md`; handoff:
-`AI_RESUME_PURPLEFS_V4.md`. One unified driver (`src/fs/purplefs_v4.rs`)
+Authoritative contract: `docs/AEGISFS_V3_CONTRACT.md`; handoff:
+`AI_RESUME_AEGISFS_V4.md`. One unified driver (`src/fs/aegisfs_v4.rs`)
 reads/writes **v2, v3, and v4** volumes:
 
 - **v2** — flat geometry, journaled block writes (one logical block per
@@ -131,8 +131,8 @@ Applications ship as **`.apapplication` bundles**: a signed container
   priority ceiling); AegisDetect is the only decision point.
 - The packer (`scripts/package_gui_app.py`) enforces the loader
   contract: high-base (≥ 2^39) ET_EXEC images, ≤16 PT_LOADs, stack
-  ≤ 1 MiB, native ABI v1 only (the former ABI v2 Linux startup is retired →
-  kernel builds argc/argv/envp/auxv with `AT_PHDR`).
+  ≤ 1 MiB, native ABI v1 only (the former ABI v2 Linux startup is retired;
+  `argv`/`envp` are currently ignored by `execve`).
 
 Current system set: Terminal, Purple Files, Purple Settings,
 Purple Monitor (sources in the applications repo). Firefox/Gecko is
@@ -243,7 +243,7 @@ ZYRIX commands through the standard cmd.dtbase path. Design docs:
 cargo check --target x86_64-unknown-none          # fast kernel type-check
 python3 scripts/build_aegis_efi.py --build-kernel --development \
   --signing-key keys/creator_private_key.pem     # kernel + loader + kernel.sig
-python3 build/mkpfs2_disk target/system.img --format v4 \
+python3 build/mkaegisfs_disk target/system.img --format v4 \
   --signing-key keys/creator_private_key.pem \
   --applications-dir build/applications \
   --kernel target/x86_64-unknown-none/debug/aegis64 \
@@ -257,12 +257,12 @@ python3 scripts/build_uefi_disk.py --development \
 Creator-key passphrase: the key is encrypted; scripts read
 `AEGIS_CREATOR_KEY_PASSPHRASE` env or `keys/creator_key.txt`
 (never commit either). For sandboxed tests, the ephemeral-key
-workflow in `AI_RESUME_PURPLEFS_V4.md` applies (patch modulus,
+workflow in `AI_RESUME_AEGISFS_V4.md` applies (patch modulus,
 sign test artifacts, **restore byte-identically and delete the
 ephemeral key** afterward).
 
 Guest verification layers: `native test` (25 subsystem checks incl.
-PurpleFS fault cases #1–#40 as test 21), `ring3 test` (userspace
+AegisFS fault cases #1–#40 as test 21), `ring3 test` (userspace
 fork/execve/IPC/socket exercise), `scripts/test_qemu_posix.py`
 (12/12 core + 15/15 extended), `posix test` in-shell. Expected native
 result: **24/25** (raw network telemetry 6/10 is a known pre-existing
@@ -288,7 +288,7 @@ First boot on a fresh volume requires desktop PIN enrollment
 |---|---|
 | `src/` | kernel (see §3) |
 | `boot/uefi/` | AegisX64 UEFI loader |
-| `build/mkpfs2_disk` | PurpleFS image builder (v2/v3/v4) |
+| `build/mkaegisfs_disk` | AegisFS image builder (v2/v3/v4) |
 | `build/drivers_apdrv/`, APDRV bundles | signed driver modules staged to `/System/Drivers/` |
 | `build/applications/` | packaged system-app bundles + trust policy (artifacts, not source) |
 | `build/cmd.dtbase` | generated+Creator-signed command database (never hand-edit) |
@@ -341,7 +341,7 @@ with **no userspace ABI yet**; do not claim them as features.
 | Topic | Document |
 |---|---|
 | Boot trust / signing workflow | `docs/AEGISDETECT_BOOT_TRUST.md`, `docs/SECURITY_MODEL.md` |
-| PurpleFS format (authoritative) | `docs/PURPLEFS_V3_CONTRACT.md` (+ `AI_RESUME_PURPLEFS_V4.md` handoff) |
+| AegisFS format (authoritative) | `docs/AEGISFS_V3_CONTRACT.md` (+ `AI_RESUME_AEGISFS_V4.md` handoff) |
 | Image root layout (actual builder output) | `docs/PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md` |
 | App bundle / executable formats | `docs/APAPPLICATION_SPECIFICATION.md`, `docs/APEXEC_FORMAT_SPECIFICATION.md` |
 | GUI ABI (calls `0x1100–0x111F`) | `docs/PURPLE_GUI_ABI.md`, `docs/AEGIS64_USERSPACE_ABI.md` |
@@ -350,6 +350,7 @@ with **no userspace ABI yet**; do not claim them as features.
 | APDRVB bundles / categories | `docs/APDRVB_FORMAT_SPECIFICATION.md`, `docs/DRIVER_CATEGORIES.md` |
 | Networking + TLS | `docs/NETWORKING_AND_TLS.md` |
 | Userspace networking (`purple-net`) | `docs/USERSPACE_NETWORKING.md` |
+| Audio drivers and blockers | `docs/AUDIO_DRIVERS.md` |
 | Aegis3D architecture / ABI / provenance | `docs/AEGIS3D_ARCHITECTURE.md`, `docs/AEGIS3D_ABI.md`, `docs/AEGIS3D_PROVENANCE.md` |
 | rust-glass kernel UI toolkit (vendored) | `third_party/rust-glass/KERNEL_UI_GUIDE.md`, `third_party/rust-glass/PURPLE_PORT.md` (Aegis64 integration in `src/ui/`; adapter crate `purple-glass`) |
 | Driver expansion plan | `docs/DRIVER_EXPANSION_PLAN.md`, `docs/DRIVER_ABI.md` |

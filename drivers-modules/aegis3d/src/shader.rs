@@ -23,7 +23,14 @@ impl Fixed {
     pub const HALF: Self = Self(HALF);
 
     pub const fn from_int(value: i32) -> Self {
-        Self(value << 16)
+        let shifted = (value as i64) << 16;
+        if shifted > i32::MAX as i64 {
+            Self(i32::MAX)
+        } else if shifted < i32::MIN as i64 {
+            Self(i32::MIN)
+        } else {
+            Self(shifted as i32)
+        }
     }
 
     pub const fn from_ratio(num: i32, den: i32) -> Self {
@@ -78,7 +85,13 @@ impl Fixed {
 
     #[inline]
     pub const fn abs(self) -> Self {
-        Self(if self.0 < 0 { -self.0 } else { self.0 })
+        if self.0 == i32::MIN {
+            Self(i32::MAX)
+        } else if self.0 < 0 {
+            Self(-self.0)
+        } else {
+            self
+        }
     }
 
     #[inline]
@@ -212,13 +225,20 @@ impl Vec4 {
     }
 
     pub fn dot(self, o: Self) -> Fixed {
-        Fixed(
-            (((self.x.0 as i64) * (o.x.0 as i64)
-                + (self.y.0 as i64) * (o.y.0 as i64)
-                + (self.z.0 as i64) * (o.z.0 as i64)
-                + (self.w.0 as i64) * (o.w.0 as i64))
-                >> 16) as i32,
-        )
+        // The four products do not fit an i64 together; accumulate in i128 and
+        // saturate instead of wrapping.
+        let sum = (self.x.0 as i128) * (o.x.0 as i128)
+            + (self.y.0 as i128) * (o.y.0 as i128)
+            + (self.z.0 as i128) * (o.z.0 as i128)
+            + (self.w.0 as i128) * (o.w.0 as i128);
+        let shifted = sum >> 16;
+        Fixed(if shifted > i32::MAX as i128 {
+            i32::MAX
+        } else if shifted < i32::MIN as i128 {
+            i32::MIN
+        } else {
+            shifted as i32
+        })
     }
 
     pub fn length(self) -> Fixed {
@@ -327,9 +347,8 @@ impl ShaderOp {
             | Self::Min
             | Self::Max
             | Self::Dot
-            | Self::Mix
             | Self::Sample2D => 2,
-            Self::Mad | Self::SdfRoundRect => 3,
+            Self::Mad | Self::SdfRoundRect | Self::Mix => 3,
         }
     }
 }
@@ -983,6 +1002,30 @@ mod tests {
         assert_eq!(Fixed::from_int(9).sqrt(), Fixed::from_int(3));
         assert_eq!(Fixed::from_int(-1).sqrt(), Fixed::ZERO);
         assert_eq!(Fixed::from_int(1).div(Fixed::ZERO), Fixed::ZERO);
+    }
+
+    #[test]
+    fn fixed_point_extremes_saturate_instead_of_wrapping() {
+        assert_eq!(Fixed::from_int(32767), Fixed(32767 << 16));
+        assert_eq!(Fixed::from_int(32768), Fixed(i32::MAX));
+        assert_eq!(Fixed::from_int(i32::MAX), Fixed(i32::MAX));
+        assert_eq!(Fixed::from_int(-32768), Fixed(i32::MIN));
+        assert_eq!(Fixed::from_int(-65536), Fixed(i32::MIN));
+        assert_eq!(Fixed(i32::MIN).abs(), Fixed(i32::MAX));
+        let big = Vec4::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+        assert_eq!(big.dot(big), Fixed(i32::MAX));
+    }
+
+    #[test]
+    fn mix_consumes_three_sources() {
+        assert_eq!(ShaderOp::Mix.arity(), 3);
+        let a = Vec4::ZERO;
+        let b = Vec4::splat(Fixed::ONE);
+        let t = Vec4::new(HALF, 0, 0, 0);
+        assert_eq!(
+            eval_arithmetic(ShaderOp::Mix, a, b, t),
+            Some(Vec4::splat(Fixed(HALF)))
+        );
     }
 
     #[test]

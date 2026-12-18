@@ -27,7 +27,7 @@ stated otherwise.
    verified via firmware `db`.
 2. Loader reads `/System/Kernel/kernel.elf` + `kernel.sig` (264 B:
    8 B little-endian `aegis_uefi_entry` + 256 B RSA signature) from the
-   PurpleFS partition on the same GPT disk; verifies the Creator
+   AegisFS partition on the same GPT disk; verifies the Creator
    signature **before mapping any ELF segment**. Failure = halt.
 3. Kernel requires the disk-backed UEFI handoff (refuses to run when
    loaded any other way). With feature `signed-components`, loader +
@@ -44,7 +44,7 @@ stated otherwise.
 Test workflow warning: sandboxed/ephemeral-key boot tests patch the
 embedded modulus and regenerate `cmd.dtbase`; both must be restored
 byte-identically and the ephemeral key deleted afterwards
-(`AI_RESUME_PURPLEFS_V4.md`). Never commit sandbox artifacts.
+(`AI_RESUME_AEGISFS_V4.md`). Never commit sandbox artifacts.
 
 ## 3. Accounts, PIN, and sudo
 
@@ -53,7 +53,7 @@ byte-identically and the ephemeral key deleted afterwards
   `/System/Configuration/account.conf` (`APACCOUNT1`, verified by
   AegisDetect) or provisioned defaults (`User`/1000). Homes are mode
   `0700`, owned by their profile. Profiles are provisioned at image
-  build time (`mkpfs2_disk --account-profile`); there is no runtime
+  build time (`mkaegisfs_disk --account-profile`); there is no runtime
   account-creation UI.
 - **Per-task identity** (`docs/USER_SEPARATION.md`): every task carries
   its own uid/gid/home from spawn/launch; switching the active profile
@@ -68,7 +68,7 @@ byte-identically and the ephemeral key deleted afterwards
   fallback otherwise) is stored in a root-owned mode-0600 file under
   `/System/Configuration`; the PIN itself is never stored. Wrong-PIN
   attempts are rate-limited (`blocked_until`). **This is a lock screen,
-  not disk encryption** — PurpleFS volumes are plaintext at rest.
+  not disk encryption** — AegisFS volumes are plaintext at rest.
 - **sudo**: development kernels may opt into `development-sudo`
   (Terminal prompts for a test password, one invocation at a time;
   protected builds reject the feature). Production elevation is
@@ -209,6 +209,6 @@ remaining gaps: `docs/VOIDGATE_FIREWALL_DESIGN.md`.
   checks (`USER_SEPARATION.md` residuals), no hardware root of trust
   beyond UEFI Secure Boot + the embedded Creator modulus.
 - Durability evidence is RAM-disk fault injection + QEMU flush
-  semantics, not hardware power-loss proof (`PURPLEFS_V3_CONTRACT.md`).
+  semantics, not hardware power-loss proof (`AEGISFS_V3_CONTRACT.md`).
 - eBPF/io_uring/hypervisor/livepatch cores exist but expose no
   userspace attack surface today (`docs/EXPERIMENTAL_SUBSYSTEMS.md`).

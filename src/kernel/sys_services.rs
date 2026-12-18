@@ -43,6 +43,25 @@ pub const SVC_CAPS_SUPPORTED: u32 = SVC_CAP_HOOK_EVALUATE
     | SVC_CAP_EBPF
     | SVC_CAP_TASK_IDENTITY;
 
+/// Capability a service must declare in its signed header before it may
+/// import a symbol. Unlisted symbols are ABI-neutral helpers (heap, crypto,
+/// logging). Registry access is tied to HOOK_EVALUATE because a service
+/// that publishes hooks is the one that needs the registry; audit-record
+/// stays neutral because the staged engine declares only HOOK_EVALUATE|VFS
+/// and records load diagnostics before READY.
+fn import_capability(name: &str) -> u32 {
+    match name {
+        "svc_register" | "svc_lookup" | "svc_unregister" | "svc_set_voidgate_ready" => {
+            SVC_CAP_HOOK_EVALUATE
+        }
+        "vg_vfs_read" | "vg_vfs_write" | "vg_vfs_file_size" => SVC_CAP_VFS,
+        "vg_ebpf_load" | "vg_ebpf_run" | "vg_ebpf_unload" => SVC_CAP_EBPF,
+        "vg_current_identity" => SVC_CAP_TASK_IDENTITY,
+        "vg_event_emit" => SVC_CAP_AUDIT_EVENT,
+        _ => 0,
+    }
+}
+
 // Relocation types (shared layout with APDRV v3).
 const RELOC_NONE: u32 = 0;
 const RELOC_64: u32 = 1;
@@ -208,6 +227,7 @@ const _: () = assert!(core::mem::size_of::<VoidgateStats>() == 48);
 const _: () = assert!(core::mem::size_of::<VoidgateOps>() == 32);
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VoidgateOps {
     pub abi_major: u32,
     pub abi_minor: u32,
@@ -264,14 +284,38 @@ struct RegSlot {
     name_len: u8,
     ops: usize,
     abi_major: u32,
+    /// Registration sequence of the service image that created this
+    /// slot; `svc_unregister` only accepts the owning image's handle.
+    owner_seq: u64,
     in_use: bool,
 }
 
 impl RegSlot {
-    const EMPTY: Self = Self { name: [0; 32], name_len: 0, ops: 0, abi_major: 0, in_use: false };
+    const EMPTY: Self = Self {
+        name: [0; 32],
+        name_len: 0,
+        ops: 0,
+        abi_major: 0,
+        owner_seq: 0,
+        in_use: false,
+    };
+}
+
+/// Identity of the service image whose `entry_init` is currently
+/// executing. The registry imports (register/unregister/READY) are only
+/// honoured inside this context and only for the image's own name, so a
+/// module cannot impersonate `voidgate.core` or tear down another
+/// service's registration by guessing its handle.
+#[derive(Clone, Copy)]
+struct RegContext {
+    name: [u8; 32],
+    name_len: u8,
+    seq: u64,
 }
 
 static REGISTRY: Spinlock<[RegSlot; MAX_SERVICES]> = Spinlock::new([RegSlot::EMPTY; MAX_SERVICES]);
+static REG_CONTEXT: Spinlock<Option<RegContext>> = Spinlock::new(None);
+static REG_SEQ: AtomicU64 = AtomicU64::new(1);
 static ENGINE_READY: AtomicBool = AtomicBool::new(false);
 static ENGINE_ABSENT_DROP_IN: AtomicU64 = AtomicU64::new(0);
 static ENGINE_ABSENT_DROP_OUT: AtomicU64 = AtomicU64::new(0);
@@ -293,6 +337,8 @@ fn slot_name_bytes(name: &[u8]) -> [u8; 32] {
 
 /// `svc_register` import for service modules: register an ops table under
 /// a dotted name (e.g. "voidgate.core"). Returns handle (>0) or -1.
+/// Only the service image currently running `entry_init` may register,
+/// and only under the name declared in its signed header.
 pub extern "C" fn svc_register(
     name_ptr: *const u8,
     name_len: u32,
@@ -309,6 +355,10 @@ pub extern "C" fn svc_register(
     if core::str::from_utf8(name).is_err() {
         return -1;
     }
+    let Some(ctx) = reg_context() else { return -1 };
+    if &ctx.name[..ctx.name_len as usize] != name {
+        return -1; // not this image's declared service name
+    }
     let mut reg = REGISTRY.lock();
     for slot in reg.iter_mut() {
         if slot.in_use && &slot.name[..slot.name_len as usize] == name {
@@ -322,12 +372,17 @@ pub extern "C" fn svc_register(
                 name_len: name.len() as u8,
                 ops: ops_ptr as usize,
                 abi_major,
+                owner_seq: ctx.seq,
                 in_use: true,
             };
             return (i + 1) as i64;
         }
     }
     -1
+}
+
+fn reg_context() -> Option<RegContext> {
+    *REG_CONTEXT.lock()
 }
 
 /// `svc_lookup` import: resolve a registered ops table by name (0 = absent).
@@ -345,21 +400,50 @@ pub extern "C" fn svc_lookup(name_ptr: *const u8, name_len: u32) -> usize {
     0
 }
 
-/// `svc_unregister` import: remove a registration by handle.
+/// `svc_unregister` import: remove a registration by handle. Only the
+/// image that created the registration (same `entry_init` context) may
+/// remove it; a handle alone is not authority over another service.
 pub extern "C" fn svc_unregister(handle: i64) -> i32 {
     if handle <= 0 || handle as usize > MAX_SERVICES {
         return -1;
     }
-    let mut reg = REGISTRY.lock();
-    let slot = &mut reg[(handle - 1) as usize];
-    if !slot.in_use {
-        return -1;
-    }
-    *slot = RegSlot::EMPTY;
-    if handle_name_is(&reg, b"voidgate.core") == false {
+    let Some(ctx) = reg_context() else { return -1 };
+    let removed_core = {
+        let mut reg = REGISTRY.lock();
+        let slot = &mut reg[(handle - 1) as usize];
+        if !slot.in_use || slot.owner_seq != ctx.seq {
+            return -1;
+        }
+        let was_core = &slot.name[..slot.name_len as usize] == b"voidgate.core";
+        *slot = RegSlot::EMPTY;
+        was_core
+    };
+    if removed_core {
         ENGINE_READY.store(false, Ordering::SeqCst);
     }
     0
+}
+
+/// Drop every registration made by load sequence `seq` (failed
+/// `entry_init`): a service must never stay registered after its frames
+/// are freed.
+fn rollback_registrations(seq: u64) {
+    let removed_core = {
+        let mut reg = REGISTRY.lock();
+        let mut removed_core = false;
+        for slot in reg.iter_mut() {
+            if slot.in_use && slot.owner_seq == seq {
+                if &slot.name[..slot.name_len as usize] == b"voidgate.core" {
+                    removed_core = true;
+                }
+                *slot = RegSlot::EMPTY;
+            }
+        }
+        removed_core
+    };
+    if removed_core {
+        ENGINE_READY.store(false, Ordering::SeqCst);
+    }
 }
 
 fn handle_name_is(reg: &[RegSlot; MAX_SERVICES], name: &[u8]) -> bool {
@@ -367,9 +451,14 @@ fn handle_name_is(reg: &[RegSlot; MAX_SERVICES], name: &[u8]) -> bool {
 }
 
 /// `svc_set_voidgate_ready` import: flip READY. Kernel gate (D.1 support):
-/// only succeeds when `voidgate.core` is registered. The core's own
-/// self-test battery runs engine-side before persist calls this (§10.4).
+/// only `voidgate.core`'s own init may do it, and only when that service
+/// is registered. The core's self-test battery runs engine-side before
+/// this call (§10.4).
 pub extern "C" fn svc_set_voidgate_ready() -> i32 {
+    let Some(ctx) = reg_context() else { return -1 };
+    if &ctx.name[..ctx.name_len as usize] != b"voidgate.core" {
+        return -1;
+    }
     let reg = REGISTRY.lock();
     if handle_name_is(&reg, b"voidgate.core") {
         ENGINE_READY.store(true, Ordering::SeqCst);
@@ -383,11 +472,16 @@ pub fn engine_ready() -> bool {
     ENGINE_READY.load(Ordering::SeqCst)
 }
 
-fn core_ops() -> Option<&'static VoidgateOps> {
+/// Copy the core ops table out while the registry lock is held. The
+/// module's ops table lives in its mapped image, so a raw pointer read
+/// after unlock would be a use-after-unregister; the copy is the
+/// in-flight-safe primitive (the code pointers themselves stay valid:
+/// service frames are never freed while registered).
+fn core_ops() -> Option<VoidgateOps> {
     let reg = REGISTRY.lock();
     for slot in reg.iter() {
         if slot.in_use && &slot.name[..slot.name_len as usize] == b"voidgate.core" {
-            return Some(unsafe { &*(slot.ops as *const VoidgateOps) });
+            return Some(unsafe { *(slot.ops as *const VoidgateOps) });
         }
     }
     None
@@ -702,7 +796,19 @@ pub extern "C" fn vg_vfs_read(
     let (Some(path), true) = (path_from(path_ptr, path_len), !out_ptr.is_null()) else {
         return -1;
     };
-    let mut buf = alloc::vec![0u8; out_cap as usize];
+    // `out_cap` is module-controlled: never let a service turn it into a
+    // multi-GiB kernel allocation (OOM abort). Services are ≤1 MiB, and
+    // the engine's own readers cap files far below that.
+    if out_cap == 0 || out_cap as usize > SVC_MAX_FILE {
+        return -1;
+    }
+    // try_reserve keeps a heap-pressure failure an error return instead
+    // of an allocator abort in the kernel.
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(out_cap as usize).is_err() {
+        return -1;
+    }
+    buf.resize(out_cap as usize, 0);
     match crate::fs::vfs::read(&path, &mut buf) {
         Ok(n) => {
             unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr, n) };
@@ -880,6 +986,33 @@ pub extern "C" fn vg_ebpf_run(id: i64, ctx_ptr: *const u8) -> u64 {
     if id < 0 || ctx_ptr.is_null() {
         return 0;
     }
+    // The module supplies a raw pointer to the frozen 16×u32 context.
+    // Validate it before forming the reference: canonical, 4-byte
+    // aligned, and fully mapped by supervisor pages in the kernel page
+    // table (module memory is identity-mapped and may live at low
+    // physical addresses, so an address-range test would be wrong).
+    let addr = ctx_ptr as u64;
+    let len = core::mem::size_of::<[u32; 16]>() as u64;
+    if !crate::mm::vmm::is_canonical(addr) || addr % 4 != 0 {
+        return 0;
+    }
+    let Some(end) = addr.checked_add(len) else { return 0 };
+    let pml4 = crate::mm::vmm::get_kernel_pml4();
+    if pml4.is_null() {
+        return 0;
+    }
+    {
+        let _vm = crate::mm::vmm::vm_lock();
+        let Some((_, f0)) = crate::mm::vmm::get_mapping_assume_locked(pml4, addr) else {
+            return 0;
+        };
+        let Some((_, f1)) = crate::mm::vmm::get_mapping_assume_locked(pml4, end - 1) else {
+            return 0;
+        };
+        if f0 & crate::mm::vmm::PAGE_USER != 0 || f1 & crate::mm::vmm::PAGE_USER != 0 {
+            return 0;
+        }
+    }
     let ctx = unsafe { &*(ctx_ptr as *const [u32; 16]) };
     crate::kernel::ebpf::run_program(id as usize, ctx).unwrap_or(0)
 }
@@ -1021,7 +1154,8 @@ fn load_service(image: &[u8]) -> Result<(), &'static str> {
     if reserved & 0xFFFF != SVC_ABI_MAJOR {
         return Err("service ABI major incompatible");
     }
-    if reserved >> 16 & !SVC_CAPS_SUPPORTED != 0 {
+    let caps = reserved >> 16;
+    if caps & !SVC_CAPS_SUPPORTED != 0 {
         return Err("service capability bits unsupported");
     }
     if u16::from_le_bytes(image[H_VENDOR..H_VENDOR + 2].try_into().unwrap()) != 0xFFFF
@@ -1106,6 +1240,12 @@ fn load_service(image: &[u8]) -> Result<(), &'static str> {
         return Err("service sections empty");
     }
     let base_phys = alloc_frames(total_pages).ok_or("service frame allocation failed")?;
+    // Frames come from the general pool and may hold stale kernel data.
+    // Zero the whole allocation up front (not just .bss): unwritten page
+    // tails are mapped (text executable) and must never expose leftovers.
+    unsafe {
+        core::ptr::write_bytes(base_phys as *mut u8, 0, total_pages * PAGE_SIZE);
+    }
     let text_addr = base_phys;
     let rodata_addr = text_addr + text_pages * PAGE_SIZE;
     let data_addr = rodata_addr + rodata_pages * PAGE_SIZE;
@@ -1157,6 +1297,14 @@ fn load_service(image: &[u8]) -> Result<(), &'static str> {
                     }
                     let name = core::str::from_utf8(&image[sstart..sstart + name_len])
                         .map_err(|_| fail(base_phys, total_pages, "service import name utf8"))?;
+                    let required = import_capability(name);
+                    if required != 0 && caps & required != required {
+                        return Err(fail(
+                            base_phys,
+                            total_pages,
+                            "service import requires undeclared capability",
+                        ));
+                    }
                     match crate::kernel::ksym::lookup(name) {
                         Some(a) => a,
                         None => return Err(fail(base_phys, total_pages, "service import unresolved")),
@@ -1206,8 +1354,26 @@ fn load_service(image: &[u8]) -> Result<(), &'static str> {
     }
     let _ = mapped;
     if entry_init != ENTRY_ABSENT {
+        // Scope registry authority to this image's own init: it may only
+        // register/unregister/READY under the name in its signed header.
+        let seq = REG_SEQ.fetch_add(1, Ordering::SeqCst);
+        let mut ctx = RegContext { name: [0; 32], name_len: 0, seq };
+        while (ctx.name_len as usize) < 31 {
+            let b = image[H_NAME + ctx.name_len as usize];
+            if b == 0 {
+                break;
+            }
+            ctx.name[ctx.name_len as usize] = b;
+            ctx.name_len += 1;
+        }
+        *REG_CONTEXT.lock() = Some(ctx);
         let init_fn: extern "C" fn() -> i32 = unsafe { core::mem::transmute(text_addr + entry_init as usize) };
-        if init_fn() != 0 {
+        let rc = init_fn();
+        *REG_CONTEXT.lock() = None;
+        if rc != 0 {
+            // init may have registered before failing: never leave the
+            // registry pointing into frames we are about to free.
+            rollback_registrations(seq);
             restore_default_perms(pml4, base_phys as u64, total_pages);
             return Err(fail(base_phys, total_pages, "service init failed"));
         }

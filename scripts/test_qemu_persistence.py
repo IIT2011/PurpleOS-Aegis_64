@@ -42,17 +42,17 @@ def run_qemu_session(disk_path, commands, timeout_sec=8):
     return stdout
 
 def main():
-    print("=== Launching Aegis64 QEMU Multi-Boot PurpleFS Persistence Test ===")
+    print("=== Launching Aegis64 QEMU Multi-Boot AegisFS Persistence Test ===")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         disk_path = os.path.join(tmpdir, "disposable_persistence_disk.img")
         print(f"Creating disposable GPT test disk: {disk_path}")
 
-        mk_res = subprocess.run(["./build/mkpfs2_disk", disk_path], capture_output=True, text=True)
+        mk_res = subprocess.run(["./build/mkaegisfs_disk", disk_path], capture_output=True, text=True)
         if mk_res.returncode != 0:
-            print(f"[FAIL] mkpfs2_disk failed:\n{mk_res.stderr}")
+            print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Disposable GPT disk image initialized with PurpleFS v2 partition")
+        print("[OK] Disposable GPT disk image initialized with AegisFS v2 partition")
 
         # -------------------------------------------------------------
         # Session 1: Boot, Mount, Remount RW, Write File, Sync, Remount RO
@@ -73,11 +73,11 @@ def main():
 
         # Assertions for Session 1
         s1_assertions = [
-            ("Session 1 Remount RW", "PurpleFS volume remounted READ-WRITE."),
+            ("Session 1 Remount RW", "AegisFS volume remounted READ-WRITE."),
             ("Session 1 Touch File", "Successfully created file 'persist_token.txt'"),
             ("Session 1 Write File", "Successfully wrote"),
             ("Session 1 Sync Flush", "Filesystem transactions committed and cache flushed to disk."),
-            ("Session 1 Remount RO", "PurpleFS volume remounted READ-ONLY.")
+            ("Session 1 Remount RO", "AegisFS volume remounted READ-ONLY.")
         ]
         for label, needle in s1_assertions:
             if needle not in out1:
@@ -101,7 +101,7 @@ def main():
 
         # Assertions for Session 2
         s2_assertions = [
-            ("Session 2 Clean Boot Mount", "PurpleFS: Mounted volume 'PurpleSystem'"),
+            ("Session 2 Clean Boot Mount", "AegisFS: Mounted volume 'PurpleSystem'"),
             ("Session 2 Read-Only Mode", "Mount State:   MOUNTED (Read-Only Kernel Mode)"),
             ("Session 2 File Listed", "persist_token.txt"),
             ("Session 2 File Peek Header", "=== File: persist_token.txt"),
@@ -113,7 +113,7 @@ def main():
                 return 1
             print(f"[OK] Verified: {label}")
 
-        print("\n>>> ALL MULTI-BOOT PURPLEFS PERSISTENCE TESTS PASSED! <<<")
+        print("\n>>> ALL MULTI-BOOT AEGISFS PERSISTENCE TESTS PASSED! <<<")
         return 0
 
 if __name__ == "__main__":

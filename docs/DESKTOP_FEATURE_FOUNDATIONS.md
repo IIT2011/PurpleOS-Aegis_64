@@ -87,8 +87,10 @@ Purple Files exposes installation from the selected `.apapplication` file's
 context menu and removal from the per-user app folder. Install/update verifies
 the signed bundle against the system's approved app ID and publisher key,
 writes into the active profile, then updates the launcher catalog. Removal
-refuses running apps and restores a system version when present. PurpleFS
-allows signed bundles up to the PurpleFS volume capacity (format-dependent; v4 supports far larger volumes than the historical 128 MiB v2 limit).
+refuses running apps and restores a system version when present. The kernel
+caps signed bundles at 128 MiB (`apapplication::MAX_BUNDLE_BYTES`), independent
+of the mounted AegisFS format; the packer caps them at 32 MiB (see
+`docs/PURPLE_GUI_ABI.md`).
 
 Notifications and clipboard history are visible from desktop panels. Apps can
 submit bounded notifications and clipboard text through the GUI ABI; private
@@ -127,7 +129,7 @@ boundaries, preference keys, render order, and visual validation gaps, see
 
 ## Remaining work and limits
 
-- Validate persistence across reboot with a writable PurpleFS image. The latest
+- Validate persistence across reboot with a writable AegisFS image. The latest
   visual QEMU review used a read-only disk, so that run verified the session
   behavior but not disk persistence.
 - Extend automated guest coverage for theme controls, cursor choices,

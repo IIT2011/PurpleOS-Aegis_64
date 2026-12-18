@@ -146,7 +146,54 @@ fn bcs_store_dword_packet(gpu_va: u32, marker: u32) -> [u32; 8] {
     ]
 }
 
+/// Write back/invalidate the cache lines covering `[address, address+len)`.
+/// The ring, HWSP and GGTT pages are normal write-back memory, so the GPU must
+/// not be allowed to read stale CPU-written data and the CPU must not poll a
+/// stale cached HWSP value.
+fn flush_cache_lines(address: u64, len: usize) {
+    let mut offset = 0usize;
+    while offset < len {
+        // SAFETY: callers only pass mapped kernel memory.
+        unsafe { core::arch::x86_64::_mm_clflush((address as *const u8).add(offset)) };
+        offset += 64;
+    }
+    // SAFETY: MFENCE has no memory operands; it only orders memory accesses.
+    unsafe { core::arch::x86_64::_mm_mfence() };
+}
+
+/// Trigger a GGTT invalidation and order it before later PTE accesses.
+///
+/// The invalidation write is posted, so a read-back is the documented
+/// completion mechanism (i915 relies on exactly that).  Where the hardware
+/// also clears the enable bit when the walk finishes we wait for it, but a
+/// stuck bit is not treated as failure; only an unreadable register is.
+fn ggtt_invalidate(mmio: u64) -> Result<(), &'static str> {
+    let register = (mmio + GGTT_INVALIDATE) as *mut u32;
+    // SAFETY: the caller mapped the invalidation register as MMIO.
+    let mut value = unsafe {
+        core::ptr::write_volatile(register, 1);
+        core::ptr::read_volatile(register)
+    };
+    if value == u32::MAX {
+        return Err("GGTT invalidation register is unreadable");
+    }
+    for _ in 0..WAKE_POLL_LIMIT {
+        if value & 1 == 0 {
+            return Ok(());
+        }
+        value = unsafe { core::ptr::read_volatile(register) };
+        if value == u32::MAX {
+            return Err("GGTT invalidation register is unreadable");
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
 fn probe_bcs0_ring(mmio: u64, table: u64, table_bytes: u64) -> Result<(), &'static str> {
+    if crate::arch::x86_64::cpu::cpuid(1, 0).edx & (1 << 19) == 0 {
+        return Err("guest CPU does not expose CLFLUSH");
+    }
     let offsets = scratch_pte_range(table_bytes).ok_or("GGTT too small for BCS0 ring probe")?;
     crate::mm::vmm::map_mmio_range(table + offsets.start, GPU_PAGE_BYTES as usize)?;
     crate::mm::vmm::map_mmio_range(mmio + BCS0_BASE, 0x3000)?;
@@ -195,18 +242,39 @@ fn probe_bcs0_ring(mmio: u64, table: u64, table_bytes: u64) -> Result<(), &'stat
     let orig_ring_pte = unsafe { core::ptr::read_volatile(ring_entry) };
     let orig_hwsp_pte = unsafe { core::ptr::read_volatile(hwsp_entry) };
 
+    let packet = bcs_store_dword_packet(hwsp_gpu_va, RING_COMPLETION_MARKER);
+    let packet_bytes = (packet.len() * 4) as u32;
     unsafe {
         ring_page.write_bytes(0, GPU_PAGE_BYTES as usize);
         hwsp_page.write_bytes(0, GPU_PAGE_BYTES as usize);
-        let packet = bcs_store_dword_packet(hwsp_gpu_va, RING_COMPLETION_MARKER);
         let ring_words = core::slice::from_raw_parts_mut(ring_page as *mut u32, packet.len());
         ring_words.copy_from_slice(&packet);
-        core::arch::x86_64::_mm_mfence();
+    }
+    // Publish the ring contents and the zeroed HWSP before the PTEs point at
+    // them; mfence alone does not write back dirty cache lines.
+    flush_cache_lines(ring_page as u64, GPU_PAGE_BYTES as usize);
+    flush_cache_lines(hwsp_page as u64, GPU_PAGE_BYTES as usize);
 
+    unsafe {
         core::ptr::write_volatile(ring_entry, ring_phys | GGTT_PRESENT);
         core::ptr::write_volatile(hwsp_entry, hwsp_phys | GGTT_PRESENT);
-        core::ptr::write_volatile((mmio + GGTT_INVALIDATE) as *mut u32, 1);
+    }
+    flush_cache_lines(ring_entry as u64, GGTT_ENTRY_BYTES as usize);
+    flush_cache_lines(hwsp_entry as u64, GGTT_ENTRY_BYTES as usize);
+    if ggtt_invalidate(mmio).is_err() {
+        // The PTEs may or may not be visible.  Put the originals back but keep
+        // the scratch pages reserved: the GPU could still hold the new ones.
+        unsafe {
+            core::ptr::write_volatile(ring_entry, orig_ring_pte);
+            core::ptr::write_volatile(hwsp_entry, orig_hwsp_pte);
+        }
+        flush_cache_lines(ring_entry as u64, GGTT_ENTRY_BYTES as usize);
+        flush_cache_lines(hwsp_entry as u64, GGTT_ENTRY_BYTES as usize);
+        let _ = ggtt_invalidate(mmio);
+        return Err("GGTT invalidation failed after ring PTE install; pages kept reserved");
+    }
 
+    unsafe {
         let ctl = (mmio + BCS0_BASE + RING_CTL_OFF) as *mut u32;
         let head = (mmio + BCS0_BASE + RING_HEAD_OFF) as *mut u32;
         let tail = (mmio + BCS0_BASE + RING_TAIL_OFF) as *mut u32;
@@ -220,11 +288,14 @@ fn probe_bcs0_ring(mmio: u64, table: u64, table_bytes: u64) -> Result<(), &'stat
         core::ptr::write_volatile(start, ring_gpu_va);
         core::ptr::write_volatile(ctl, 1); // 4 KiB ring + valid bit
         core::arch::x86_64::_mm_mfence();
-        core::ptr::write_volatile(tail, (packet.len() * 4) as u32);
+        core::ptr::write_volatile(tail, packet_bytes);
     }
 
     let mut completed = false;
     for _ in 0..WAKE_POLL_LIMIT {
+        // The GPU writes the marker through the GGTT; drop our clean cached
+        // line so the read observes device memory.
+        flush_cache_lines(hwsp_page as u64, 4);
         if unsafe { core::ptr::read_volatile(hwsp_page as *const u32) } == RING_COMPLETION_MARKER {
             completed = true;
             break;
@@ -232,28 +303,49 @@ fn probe_bcs0_ring(mmio: u64, table: u64, table_bytes: u64) -> Result<(), &'stat
         core::hint::spin_loop();
     }
 
-    unsafe {
-        core::ptr::write_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *mut u32, 0);
-        for _ in 0..20_000 {
-            let head = core::ptr::read_volatile((mmio + BCS0_BASE + RING_HEAD_OFF) as *const u32) & 0x1F_FFFC;
-            let tail = core::ptr::read_volatile((mmio + BCS0_BASE + RING_TAIL_OFF) as *const u32) & 0x1F_FFFC;
-            let ctl = core::ptr::read_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *const u32);
-            if head == tail && (ctl & 1) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
+    unsafe { core::ptr::write_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *mut u32, 0) };
+    let mut stopped = false;
+    for _ in 0..WAKE_POLL_LIMIT {
+        let head = unsafe { core::ptr::read_volatile((mmio + BCS0_BASE + RING_HEAD_OFF) as *const u32) }
+            & 0x1F_FFFC;
+        let tail = unsafe { core::ptr::read_volatile((mmio + BCS0_BASE + RING_TAIL_OFF) as *const u32) }
+            & 0x1F_FFFC;
+        let ctl = unsafe { core::ptr::read_volatile((mmio + BCS0_BASE + RING_CTL_OFF) as *const u32) };
+        if head == tail && (ctl & 1) == 0 {
+            stopped = true;
+            break;
         }
-        core::ptr::write_volatile(ring_entry, orig_ring_pte);
-        core::ptr::write_volatile(hwsp_entry, orig_hwsp_pte);
-        core::ptr::write_volatile((mmio + GGTT_INVALIDATE) as *mut u32, 1);
-        let restored = core::ptr::read_volatile(ring_entry) == orig_ring_pte
-            && core::ptr::read_volatile(hwsp_entry) == orig_hwsp_pte;
+        core::hint::spin_loop();
+    }
+
+    // Only detach and free the scratch pages once the ring is provably idle:
+    // RING_START/HWS_PGA must not keep pointing at freed memory.
+    if stopped {
+        unsafe {
+            core::ptr::write_volatile((mmio + BCS0_BASE + RING_START_OFF) as *mut u32, 0);
+            core::ptr::write_volatile((mmio + BCS0_BASE + RING_HWS_PGA_GEN6_OFF) as *mut u32, 0);
+            core::ptr::write_volatile(ring_entry, orig_ring_pte);
+            core::ptr::write_volatile(hwsp_entry, orig_hwsp_pte);
+        }
+        flush_cache_lines(ring_entry as u64, GGTT_ENTRY_BYTES as usize);
+        flush_cache_lines(hwsp_entry as u64, GGTT_ENTRY_BYTES as usize);
+        let invalidated = ggtt_invalidate(mmio).is_ok();
+        let restored = invalidated
+            && unsafe {
+                core::ptr::read_volatile(ring_entry) == orig_ring_pte
+                    && core::ptr::read_volatile(hwsp_entry) == orig_hwsp_pte
+            };
         if restored {
-            crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize);
-            crate::drivers::dma::free_coherent(hwsp_page, GPU_PAGE_BYTES as usize);
+            unsafe {
+                crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize);
+                crate::drivers::dma::free_coherent(hwsp_page, GPU_PAGE_BYTES as usize);
+            }
         }
     }
 
+    if !stopped {
+        return Err("BCS0 ring did not stop; scratch pages left mapped");
+    }
     if completed {
         Ok(())
     } else {
@@ -285,8 +377,7 @@ fn probe_aperture(
         return Err("GGTT does not cover the aperture test window");
     }
     let start = end - GPU_PAGE_BYTES;
-    let invalidate = (mmio + GGTT_INVALIDATE) as *mut u32;
-    crate::mm::vmm::map_mmio_range(invalidate as u64, 4)?;
+    crate::mm::vmm::map_mmio_range(mmio + GGTT_INVALIDATE, 4)?;
     crate::mm::vmm::map_mmio_range(table + start, GPU_PAGE_BYTES as usize)?;
     let entry_offset = (start / GGTT_ENTRY_BYTES..end / GGTT_ENTRY_BYTES)
         .rev()
@@ -312,9 +403,10 @@ fn probe_aperture(
     let result = with_scratch_pte(
         address,
         || unsafe { core::ptr::read_volatile(entry) },
-        |value| unsafe {
-            core::ptr::write_volatile(entry, value);
-            core::ptr::write_volatile(invalidate, 1);
+        |value| {
+            unsafe { core::ptr::write_volatile(entry, value) };
+            // Posted invalidation followed by the completion/read-back poll.
+            let _ = ggtt_invalidate(mmio);
         },
         || unsafe { aperture_word.read_volatile() == APERTURE_TEST_WORD },
         &mut restored,

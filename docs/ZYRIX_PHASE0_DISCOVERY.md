@@ -23,7 +23,7 @@ below is stated as found in the current tree, not as desired.
 |---|---|
 | Kernel (single crate `aegis64`, no workspace) | `src/main.rs`, `src/kernel/`, `src/fs/`, `src/net/`, `src/security/`, `src/crypto/`, `src/compositor/`, `src/arch/` |
 | UEFI loader (separate binary) | `boot/uefi/{main,system_disk}.rs` |
-| Disk image builder (Python, host-side tooling only) | `build/mkpfs2_disk` |
+| Disk image builder (Python, host-side tooling only) | `build/mkaegisfs_disk` |
 | Signing/packaging scripts (host-side tooling only) | `scripts/{purpleos-aegis64,package_gui_app.py,build_aegis_efi.py,build_uefi_disk.py,kernel_signing.py,sign_and_stage_apps.sh}` |
 | Native GUI apps (separate no_std crates) | `Apps Sources/{Terminal,Purple Files,purple-settings,purple-monitor,VLC}/` |
 | GUI SDK | `sdk/gui/{purple_gui.h,purple_gui.ld}`; userspace CRT `sdk/purple_crt/` |
@@ -40,7 +40,7 @@ Only x86_64 is real today.
 `src/main.rs:54-205` (key steps): serial/`aegis_detect::init()` (log-only) →
 UEFI magic + disk-kernel check (else `halt_boot`) → CPU/memory/VMM/heap →
 GDT/syscalls/PIT/APIC → `task::init()` → SMP → PCI → `storage::init()`
-(mounts PurpleFS **read-only**) → **`aegis_detect::enforce_boot_policy()`**
+(mounts AegisFS **read-only**) → **`aegis_detect::enforce_boot_policy()`**
 (`src/security/aegis_detect.rs:28`: component-manifest verify if present or
 `signed-components`; `cmddb::init()` must pass) → `set_read_write(true)` →
 `accounts::init()` (signed `/System/Configuration/account.conf`, else default
@@ -75,9 +75,9 @@ AegisDetect never depends on ZYRIX.
   User apps: `<home>/A/%08d.apapplication` slots + `USERAPPS1` index, mode 0600,
   ≤128 apps, 32 launchers. Resolution is user-first, then
   `/System/Applications/<id>.apapplication`.
-- **PurpleFS v2**: 128 MiB volume max, 256 inodes, **one 4 KiB root directory
+- **AegisFS v2**: 128 MiB volume max, 256 inodes, **one 4 KiB root directory
   block for the whole volume**, 55-byte full-path limit, metadata redo journal
-  (≤7 blocks/tx on v2/v3, 63 on v4, crash recovery on mount, `src/fs/purplefs_v4.rs` — unified v2/v3/v4 driver).
+  (≤7 blocks/tx on v2/v3, 63 on v4, crash recovery on mount, `src/fs/aegisfs_v4.rs` — unified v2/v3/v4 driver).
 - **Tasks/IPC**: Ring-3 native GUI tasks (caps fixed at creation; no SYS_ADMIN
   reachable), Ring-0 `task::spawn` workers, POSIX fork/execve (APEX only,
   cap-preserving), pipes/channels/SHM/sockets+SCM_RIGHTS, kernel events.
@@ -96,7 +96,7 @@ AegisDetect never depends on ZYRIX.
   fixed 9-module bundle; runtime-dropped drivers are not auto-loaded.
 - `src/kernel/containers.rs` cgroups: structures exist, enforcement partial
   (`register_task` uncalled, charges only on fork/mmap).
-- `fs_registry` capability flags are stale (PurpleFS v2 declares no-write/
+- `fs_registry` capability flags are stale (AegisFS v2 declares no-write/
   no-journal; it is RW+journaled in practice).
 
 ### Absent (ZYRIX must build or explicitly gate on)
@@ -162,7 +162,7 @@ extend this pattern; its disposition is a policy decision for the user.
 - Runtime edits to component-manifest-listed files halt the next boot; files
   not listed are unverified at boot. Mutable ZYRIX state must be
   manifest-excluded and self-verifying (precedent: `Users/*/A/*` exclusion,
-  `build/mkpfs2_disk:398-400`).
+  `build/mkaegisfs_disk:398-400`).
 
 ## 6. Threat model (summary)
 
@@ -200,7 +200,7 @@ hardware anchor exists — never claim tamper-proof).
 - G-4 **No atomic multi-file commit / snapshot**: journal is metadata-only,
   ≤7 blocks; data written pre-commit unflushed. → slot-blob + generation-DB
   pattern with hash-validated fallback generations (integrity preserved,
-  newest-tx loss possible). True atomicity = PurpleFS format work (Phase 6+).
+  newest-tx loss possible). True atomicity = AegisFS format work (Phase 6+).
 - G-5 **FS budgets** (inodes/dirents/128 MiB/55 B paths): → short names,
   generation retention ≤2–3, GC with reference checks, preflight accounting.
 - G-6 **Bundle metadata poverty**: version/author/description parsed then
@@ -242,14 +242,14 @@ hardware anchor exists — never claim tamper-proof).
 zyrix-core (pure model: identity/version/metadata/resolver/policy/txn FSM)
    ├─> aegis_detect::verify_application + policy accessor (G-2)   [trust]
    ├─> apapplication::Bundle::parse (pre-trust inspection only)   [format]
-   ├─> storage::with_fs* + PurpleFS *_owned APIs                  [store/txn]
+   ├─> storage::with_fs* + AegisFS *_owned APIs                  [store/txn]
    ├─> accounts::local/profile                                    [per-user scope]
    ├─> task::spawn (Ring-0 worker, optional async)                [execution]
    ├─> net via kernel socket layer (blocked on G-8 for transfer)  [Phase 5]
    └─> sha256 (in-tree) / ed25519-dalek (via AegisDetect only)    [crypto]
 zyrix GUI bundle ("zyrix" app id, APTRUST1-authorized)
    └─> app_runtime dispatch arm gated on app_id (new, Phase 9)
-host tooling (mkpfs2_disk / package_gui_app.py / purpleos-aegis64)
+host tooling (mkaegisfs_disk / package_gui_app.py / purpleos-aegis64)
    └─> seeds System/Zyrix/* (manifest-excluded DB/blobs), signs policy
 ```
 No circular dependencies: AegisDetect ← ZYRIX (consumer only); resolver never

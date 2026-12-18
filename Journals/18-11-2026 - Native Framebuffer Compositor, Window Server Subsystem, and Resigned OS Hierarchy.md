@@ -10,7 +10,7 @@
 
 ## 1. Executive Summary
 
-In this milestone, PurpleOS / Aegis64 deployed a full native window server and framebuffer compositor subsystem written from scratch in 100% pure, safe Rust (`#![no_std]`). All components were strictly implemented with zero external crate dependencies, zero hardcoded dimensions, and zero compilation warnings. The system hierarchy was updated to seed the canonical service descriptors, frameworks, and desktop configurations onto the persistent PurpleFS v2 disk layout, followed by full cryptographic resigning of the centralized command database (`/System/CLI/cmd.dtbase`) under the Creator Root Trust Anchor.
+In this milestone, PurpleOS / Aegis64 deployed a full native window server and framebuffer compositor subsystem written from scratch in 100% pure, safe Rust (`#![no_std]`). All components were strictly implemented with zero external crate dependencies, zero hardcoded dimensions, and zero compilation warnings. The system hierarchy was updated to seed the canonical service descriptors, frameworks, and desktop configurations onto the persistent AegisFS v2 disk layout, followed by full cryptographic resigning of the centralized command database (`/System/CLI/cmd.dtbase`) under the Creator Root Trust Anchor.
 
 ---
 
@@ -77,8 +77,8 @@ The compositor lives natively across multiple tiers of the operating system:
 - **`/dev/compositor`:** Reading returns real-time engine telemetry (status, resolution, active window count, double-buffering mode, VFS nodes). Writing dispatches compositor control commands (`start`, `stop`, `demo`, `render`).
 - **`/dev/fb0`:** Dynamically queries linear framebuffer resolution, pitch, bpp, and memory format directly from `VIDEO`.
 
-### 4.2. Seeded Hierarchy on PurpleFS v2
-The disk generation script `build/mkpfs2_disk` seeds:
+### 4.2. Seeded Hierarchy on AegisFS v2
+The disk generation script `build/mkaegisfs_disk` seeds:
 1. `/System/Configuration/desktop.cfg`: Desktop configuration.
 2. `/System/Services/Compositor`: Kernel subsystem service metadata.
 3. `/System/Frameworks/Compositor.framework/compositor.conf`: Native compositor framework definition.

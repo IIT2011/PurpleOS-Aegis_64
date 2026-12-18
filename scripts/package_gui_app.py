@@ -28,7 +28,7 @@ IMAGE_LIMIT = STACK_TOP - MAX_STACK - MAX_BUNDLE - HEAP_SIZE - 5 * PAGE
 
 def app_id(value):
     if len(value) > MAX_ID or not re.fullmatch(r"[a-z0-9]+(?:\.[a-z0-9]+)*", value):
-        raise ValueError("Application ID must fit the PurpleFS path and use lowercase alphanumeric segments")
+        raise ValueError("Application ID must fit the AegisFS path and use lowercase alphanumeric segments")
     return value
 
 

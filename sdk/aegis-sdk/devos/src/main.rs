@@ -117,18 +117,20 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     use arch::x86_64::boot::{AEGIS_UEFI_BOOT_MAGIC, AEGIS_UEFI_DISK_KERNEL, MultibootInfo};
     #[cfg(feature = "dev-os")]
     let dev_direct_boot = magic != AEGIS_UEFI_BOOT_MAGIC || mbi_addr == 0;
-    #[cfg(not(feature = "dev-os"))]
-    let dev_direct_boot = false;
-    let boot_info: &MultibootInfo = if dev_direct_boot {
+    let boot_info: &MultibootInfo = 'boot: {
         // DEV-OS ONLY (SDK copy): relaxed direct boot for QEMU `-kernel`.
         // Production kernels halt here and require the UEFI disk loader.
-        drivers::serial::println("=================================================");
-        drivers::serial::println("DEV-OS BUILD — FOR DEVELOPMENT ONLY");
-        drivers::serial::println("Not for daily use. Unsigned apps need per-launch confirmation.");
-        drivers::serial::println("Session is time-limited; user installs and online repos are disabled.");
-        drivers::serial::println("=================================================");
-        dev_boot::info()
-    } else {
+        // The whole branch is cfg-gated: without `dev-os`, `dev_boot` does not
+        // exist and must not be name-resolved.
+        #[cfg(feature = "dev-os")]
+        if dev_direct_boot {
+            drivers::serial::println("=================================================");
+            drivers::serial::println("DEV-OS BUILD — FOR DEVELOPMENT ONLY");
+            drivers::serial::println("Not for daily use. Unsigned apps need per-launch confirmation.");
+            drivers::serial::println("Session is time-limited; user installs and online repos are disabled.");
+            drivers::serial::println("=================================================");
+            break 'boot dev_boot::info();
+        }
         if magic != AEGIS_UEFI_BOOT_MAGIC || mbi_addr == 0 {
             security::aegis_detect::halt_boot("kernel requires the native UEFI disk loader");
         }
@@ -193,7 +195,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     // 11. PCI Bus Enumeration
     drivers::pci::init();
 
-    // 12. Storage Subsystem & PurpleFS Auto-Mount
+    // 12. Storage Subsystem & AegisFS Auto-Mount
     kernel::storage::init();
     fs::fs_registry::init();
     if kernel::storage::is_mounted() {

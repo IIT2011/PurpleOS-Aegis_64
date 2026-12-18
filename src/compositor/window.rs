@@ -391,30 +391,9 @@ impl Window {
         if client.contains(mx, my) {
             let cx = (mx - client.x) as usize;
             let cy = (my - client.y) as usize;
-            if self.is_csd && cy < 44 {
-                let w = self.client_w as i32;
-                let lx = cx as i32;
-                let ly = cy as i32;
-                let csd_controls = [
-                    (w - 20, WindowHitArea::CloseButton),
-                    (w - 42, WindowHitArea::MaximizeButton),
-                    (w - 64, WindowHitArea::MinimizeButton),
-                ];
-                for (btn_x, action) in csd_controls {
-                    let dx = lx - btn_x;
-                    let dy = ly - 22;
-                    if dx * dx + dy * dy <= 100 {
-                        return action;
-                    }
-                }
-                if self
-                    .app_id
-                    .is_some_and(|id| crate::compositor::app_catalog::title_strip(id.as_str()))
-                    || lx < 160
-                {
-                    return WindowHitArea::Titlebar;
-                }
-            }
+            // CSD windows draw their own chrome (render_decorations returns
+            // before the titlebar and controls), so nothing here may steal
+            // clicks from the client surface.
             return WindowHitArea::Client(cx, cy);
         }
         WindowHitArea::None

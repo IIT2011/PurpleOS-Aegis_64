@@ -72,6 +72,9 @@ pub struct VirtioGpu2d<Q: ControlQueue> {
     features: GpuFeatures,
     display: DisplayInfo,
     resources: [Option<Resource>; MAX_RESOURCES],
+    /// Total bytes attached behind each resource slot, parallel to
+    /// `resources`.  Kept separate so the public `Resource` shape is stable.
+    backing_bytes: [u64; MAX_RESOURCES],
     next_resource: u32,
     next_fence: u64,
 }
@@ -83,6 +86,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
             features,
             display: DisplayInfo::default(),
             resources: [None; MAX_RESOURCES],
+            backing_bytes: [0; MAX_RESOURCES],
             next_resource: 1,
             next_fence: 1,
         }
@@ -147,7 +151,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         let mut request = [0u8; CONTROL_REQUEST_MAX];
         let mut enc = Encoder::new(&mut request);
         enc.header(cmd::GET_DISPLAY_INFO, 0, fence, 0);
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         let len = self.submit(
             &request[..request_len],
@@ -207,11 +211,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
             .iter()
             .position(|r| r.is_none())
             .ok_or(VirtioGpuError::OutOfResources)?;
-        let id = self.next_resource;
-        self.next_resource = self
-            .next_resource
-            .checked_add(1)
-            .ok_or(VirtioGpuError::OutOfResources)?;
+        let id = self.allocate_resource_id()?;
         let fence = self.fence();
         let mut request = [0u8; CONTROL_REQUEST_MAX];
         let mut enc = Encoder::new(&mut request);
@@ -220,7 +220,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         enc.u32(pixel_format);
         enc.u32(width);
         enc.u32(height);
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(
             &request[..request_len],
@@ -247,10 +247,14 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         if entries.is_empty() || entries.len() > 16 {
             return Err(VirtioGpuError::InvalidBacking);
         }
+        let mut total = 0u64;
         for entry in entries {
             if entry.length == 0 || entry.addr.checked_add(entry.length as u64).is_none() {
                 return Err(VirtioGpuError::InvalidBacking);
             }
+            total = total
+                .checked_add(entry.length as u64)
+                .ok_or(VirtioGpuError::InvalidBacking)?;
         }
         let slot = self.resource_slot(resource_id)?;
         let resource = self.resources[slot].ok_or(VirtioGpuError::InvalidResource)?;
@@ -268,7 +272,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
             enc.u32(entry.length);
             enc.u32(0);
         }
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(
             &request[..request_len],
@@ -280,6 +284,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
             .as_mut()
             .ok_or(VirtioGpuError::InvalidResource)?
             .attached = true;
+        self.backing_bytes[slot] = total;
         Ok(())
     }
 
@@ -305,7 +310,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         enc.rect(rect);
         enc.u32(scanout_id);
         enc.u32(resource_id);
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(
             &request[..request_len],
@@ -332,6 +337,17 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
     ) -> Result<(), VirtioGpuError> {
         let resource = self.attached_resource(resource_id)?;
         self.check_rect(resource, rect)?;
+        let slot = self.resource_slot(resource_id)?;
+        let bytes = (rect.width as u64)
+            .checked_mul(rect.height as u64)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(VirtioGpuError::InvalidRect)?;
+        let end = offset
+            .checked_add(bytes)
+            .ok_or(VirtioGpuError::InvalidBacking)?;
+        if end > self.backing_bytes[slot] {
+            return Err(VirtioGpuError::InvalidBacking);
+        }
         let fence = self.fence();
         let mut request = [0u8; CONTROL_REQUEST_MAX];
         let mut enc = Encoder::new(&mut request);
@@ -340,7 +356,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         enc.u64(offset);
         enc.u32(resource_id);
         enc.u32(0);
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(
             &request[..request_len],
@@ -361,7 +377,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         enc.rect(rect);
         enc.u32(resource_id);
         enc.u32(0);
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(
             &request[..request_len],
@@ -383,7 +399,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         let mut enc = Encoder::new(&mut request);
         enc.header(cmd::RESOURCE_UNREF, 0, fence, 0);
         enc.u32(resource_id);
-        let request_len = enc.len();
+        let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(
             &request[..request_len],
@@ -392,6 +408,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
             fence,
         )?;
         self.resources[slot] = None;
+        self.backing_bytes[slot] = 0;
         Ok(())
     }
 
@@ -441,6 +458,23 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         self.next_resource
     }
 
+    /// Reserve the id range below `next` for another layer of the device.
+    pub(crate) fn reserve_resource_ids(&mut self, next: u32) {
+        if next > self.next_resource {
+            self.next_resource = next;
+        }
+    }
+
+    /// Allocate one id from the shared device-wide resource id space.
+    pub(crate) fn allocate_resource_id(&mut self) -> Result<u32, VirtioGpuError> {
+        let id = self.next_resource;
+        self.next_resource = self
+            .next_resource
+            .checked_add(1)
+            .ok_or(VirtioGpuError::OutOfResources)?;
+        Ok(id)
+    }
+
     /// Submit an arbitrary control request through this queue's transport.
     /// Used by the 3D layer, which shares the same control queue.
     pub(crate) fn submit_control_raw(
@@ -462,19 +496,36 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
 struct Encoder<'a> {
     buffer: &'a mut [u8],
     len: usize,
+    overflow: bool,
 }
 
 impl<'a> Encoder<'a> {
     fn new(buffer: &'a mut [u8]) -> Self {
-        Self { buffer, len: 0 }
+        Self {
+            buffer,
+            len: 0,
+            overflow: false,
+        }
     }
 
-    fn len(&self) -> usize {
-        self.len
+    /// Length of the encoded request, or an error if any write did not fit.
+    fn finish(&self) -> Result<usize, VirtioGpuError> {
+        if self.overflow {
+            Err(VirtioGpuError::OutOfResources)
+        } else {
+            Ok(self.len)
+        }
     }
 
     fn bytes(&mut self, value: &[u8]) {
-        let end = self.len + value.len();
+        let Some(end) = self.len.checked_add(value.len()) else {
+            self.overflow = true;
+            return;
+        };
+        if end > self.buffer.len() {
+            self.overflow = true;
+            return;
+        }
         self.buffer[self.len..end].copy_from_slice(value);
         self.len = end;
     }

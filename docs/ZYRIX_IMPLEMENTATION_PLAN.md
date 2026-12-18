@@ -12,7 +12,7 @@
 
 Companion: `docs/ZYRIX_PHASE0_DISCOVERY.md` (gap analysis G-1…G-14).
 Rules inherited from the master prompt, non-negotiable: no fake success, no
-mock-as-real, no atomicity/rollback claims beyond what PurpleFS proves, no
+mock-as-real, no atomicity/rollback claims beyond what AegisFS proves, no
 security weakening for speed/features, AegisDetect remains sole trust
 authority, every feature ships with tests + documented limitations or is
 reported blocked with the exact missing OS capability.
@@ -20,9 +20,10 @@ reported blocked with the exact missing OS capability.
 **Execution constraint (updated 2026-12-14):** the Gecko port build that
 originally gated this plan is stopped by user decision (frozen at the FT2
 wall since 2026-12-13, canonical tree in the applications repo), so the
-blanket no-builds constraint no longer applies. Phase 1+ code below is
-still *planned, not started* — it begins when the owner prioritizes it,
-slice by slice, each with its tests compile-checked as it lands.
+blanket no-builds constraint no longer applies. The status block above
+supersedes this paragraph: Phases 1–8 have since landed in `src/zyrix/`;
+the phase table below is retained as the plan record, and only the
+remaining items listed above are still open.
 
 ## Phase map (master prompt phases → attainable slices)
 
@@ -63,10 +64,10 @@ diagnostics read-only elsewhere).
    (pure transitions). No FS/network/trust calls — pure logic only.
 2. Host tests for all of the above (the unittest/fuzz base; mirrors VLC crate).
 3. Kernel binding: `src/kernel/zyrix.rs` (init after `app_runtime::init`),
-   `pub(crate)` policy accessor (G-2), generation-DB store on PurpleFS
+   `pub(crate)` policy accessor (G-2), generation-DB store on AegisFS
    `*_owned` APIs inside single `with_fs` transactions, dispatch arm gated
    on `app_id=="zyrix"`.
-4. Host staging: seed `System/Zyrix/*` via `mkpfs2_disk` (manifest-excluded),
+4. Host staging: seed `System/Zyrix/*` via `mkaegisfs_disk` (manifest-excluded),
    reconcile the single canonical trust-policy flow (G-11) and Purple Files
    `/A` mismatch (G-12) as prerequisites, not afterthoughts.
 5. Package Center GUI app (future app in the applications repository, `applications/zyrix/` — application sources never belong in this repo; see `docs/APP_REPOSITORY_SEPARATION.md`), signed and staged like

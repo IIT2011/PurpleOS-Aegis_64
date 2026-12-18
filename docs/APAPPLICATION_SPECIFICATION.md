@@ -35,7 +35,7 @@ Text fields contain valid UTF-8 followed by a NUL and zero padding. Reject contr
 
 Priority must be in the listed range. GUI apps must specify nonzero width and height within the system's client surface limits. Both dimensions must be zero for apps without the GUI capability.
 
-The executable starts at byte 336 and must have nonzero size. Present optional sections follow in table order, immediately after the previous present section. An absent section has offset and size both zero. Reject mixed-zero pairs, gaps, overlaps, trailing bytes, arithmetic overflow and ranges outside the file. Apply a system bundle size limit before allocating a snapshot. Version 2 has no standalone CRC field.
+The executable starts at byte 336 and must have nonzero size. Present optional sections follow in table order, immediately after the previous present section. An absent section has offset and size both zero. Reject mixed-zero pairs, gaps, overlaps, trailing bytes, arithmetic overflow and ranges outside the file. Apply a system bundle size limit before allocating a snapshot: the kernel uses `apapplication::MAX_BUNDLE_BYTES` = 128 MiB; the reference packer (`scripts/package_gui_app.py`) caps at 32 MiB; `execve` caps a standalone APEX image at 32 MiB. Version 2 has no standalone CRC field.
 
 The executable is a complete [APEXEC binary](APEXEC_FORMAT_SPECIFICATION.md) (the `.apexe` native executable payload). Resources and metadata are optional, opaque data sections. Applications may define their own encoding for these bytes. Their contents confer no capabilities or executable mappings. Shared library loading requires a future format revision.
 
@@ -77,7 +77,7 @@ The manifest requests capabilities. AegisDetect rejects unknown bits and denies 
 
 ## 4. Discovery and runtime
 
-Core applications reside in `/System/Applications/`. User-installed applications reside in `/System/Users/<user>/Applications/`. The launcher resolves the system location first. If a system candidate exists but verification fails, the launch fails. It does not fall back to a user copy. `/System/Kernel/Applications/` is invalid. The application manager checks the verified manifest ID against the requested ID or registered launch entry.
+Core applications reside in `/System/Applications/`. User-installed applications are staged in the account's `/Users/<account>/A/` directory (`%08d.apapplication` slots plus a `USERAPPS1` index), not in `/System/Users/<user>/Applications/`; the VFS synthesizes that view at runtime. Resolution order (`app_runtime::application_path_scoped`) is: per-user slot first for non-reserved IDs, then the ZYRIX system store, then `/System/Applications/`. Once a candidate path is selected, a verification failure fails the launch; it does not fall back to another copy. `/System/Kernel/Applications/` is invalid. The application manager checks the verified manifest ID against the requested ID or registered launch entry.
 
 1. AegisDetect supplies the verified bundle and authorization to the APEXEC loader. The loader validates the executable, creates a private user address space, maps code and data with the permissions specified by APEXEC, and prepares the user stack and entry point.
 2. The application service maps present resource and metadata sections read-only. For a GUI app, it provisions an initial client window with the manifest title and size and prepares its handle before starting the task.

@@ -10,11 +10,11 @@
 
 **Purple OS** is an independent, native-first 64-bit operating system engineered from scratch in **pure bare-metal Rust** (`#![no_std]`, `#![no_main]`, `target = "x86_64-unknown-none"`, with a freestanding Rust runtime and selected no-std dependencies).
 
-Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **PurpleFS (unified v2/v3/v4 driver, current format v4)**, its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
+Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, its mounted native filesystem is **AegisFS** (codename **AegisFS64V4**; unified v2/v3/v4 driver, current format v4), its modular driver package architecture is **APDRV v3**, its hardware discovery system is **PurpleDetect**, and its cryptographic boot verification system is **AegisDetect**.
 
-**New readers start here:** [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) explains the whole system — boot chain, kernel architecture, PurpleFS, apps, drivers/driver ABI, networking/TLS, ZYRIX, security model, and build/test workflows.
+**New readers start here:** [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) explains the whole system — boot chain, kernel architecture, AegisFS, apps, drivers/driver ABI, networking/TLS, ZYRIX, security model, and build/test workflows.
 
-**Current status:** PurpleFS v4 — Locked In (see [PurpleFS contract](docs/PURPLEFS_V3_CONTRACT.md)). Application sources live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall — it does not build end-to-end yet. **ZYRIX** (the package manager) kernel implementation has landed (`src/zyrix/`, behind the default-on `zyrix-kernel` feature; AegisDetect remains sole trust authority). The network stack gained TCP streams and a TLS client implementation (`src/net/tcp.rs`, `tls*.rs`, `sha512.rs`). APDRV drivers now stage as category bundles (`.apdrvb`) when present, with individual `.apdrv` fallback.
+**Current status:** AegisFS v4 — Locked In (see [AegisFS contract](docs/AEGISFS_V3_CONTRACT.md)). Application sources live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall — it does not build end-to-end yet. **ZYRIX** (the package manager) kernel implementation has landed (`src/zyrix/`, behind the default-on `zyrix-kernel` feature; AegisDetect remains sole trust authority). The network stack gained TCP streams and a TLS client implementation (`src/net/tcp.rs`, `tls*.rs`, `sha512.rs`). APDRV drivers now stage as category bundles (`.apdrvb`) when present, with individual `.apdrv` fallback.
 
 The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics substrate with a verified software backend, Virtio-GPU 2D, and Intel/Adreno bring-up primitives), the **rust-glass** kernel desktop toolkit (the top bar, desktop card, lock-screen foreground and shared glass primitive render through it), the **`purple-net` userspace networking engine** (TLS 1.2/1.3, HTTP/1.1, HTTP/2, HTTP/3/QUIC, WebSocket), kernel **IPv6/NDP**, the **Voidgate** service firewall, and the first **Virtio block/network** APDRV modules. See [STATUS.md](STATUS.md) for the dated record and the new documents linked below.
 
@@ -23,7 +23,7 @@ The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics
 
 ### ZYRIX package manager (kernel landed 2026-12-16)
 
-[ZYRIX](docs/ZYRIX_IMPLEMENTATION_PLAN.md) is the PurpleOS package manager (package identity/versioning, metadata, dependency constraints, install/remove transactions on top of PurpleFS + AegisDetect). Phase 0 discovery ([gap analysis](docs/ZYRIX_PHASE0_DISCOVERY.md), gaps G-1…G-14) is complete and the **kernel implementation has landed** (`src/zyrix/`, default-on `zyrix-kernel` feature): ZMET metadata, ZIDX1 repo indexes, ZPYDB1 generation DBs, resolver, transaction FSM, and dispatch via `SYS_ZYRIX_DISPATCH (0x111f)` — formats in [`docs/ZYRIX_FORMATS.md`](docs/ZYRIX_FORMATS.md). AegisDetect remains the sole trust authority — ZYRIX adds no parallel trust root — and capabilities PurpleFS does not prove (e.g. atomic rename) are honestly-labelled fallbacks, never simulated as atomic. The Package Center GUI is future work in the applications repository; the kernel dispatch + shell verbs are the live surface today. Full system map: [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md); security model: [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md).
+[ZYRIX](docs/ZYRIX_IMPLEMENTATION_PLAN.md) is the PurpleOS package manager (package identity/versioning, metadata, dependency constraints, install/remove transactions on top of AegisFS + AegisDetect). Phase 0 discovery ([gap analysis](docs/ZYRIX_PHASE0_DISCOVERY.md), gaps G-1…G-14) is complete and the **kernel implementation has landed** (`src/zyrix/`, default-on `zyrix-kernel` feature): ZMET metadata, ZIDX1 repo indexes, ZPYDB1 generation DBs, resolver, transaction FSM, and dispatch via `SYS_ZYRIX_DISPATCH (0x111f)` — formats in [`docs/ZYRIX_FORMATS.md`](docs/ZYRIX_FORMATS.md). AegisDetect remains the sole trust authority — ZYRIX adds no parallel trust root — and capabilities AegisFS does not prove (e.g. atomic rename) are honestly-labelled fallbacks, never simulated as atomic. The Package Center GUI is future work in the applications repository; the kernel dispatch + shell verbs are the live surface today. Full system map: [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md); security model: [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md).
 
 ## 1. Architectural Overview
 
@@ -31,7 +31,7 @@ The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics
 +--------------------------------------------------------------------------+
 |                       AegisShell 2.0 (User Console)                      |
 +--------------------------------------------------------------------------+
-|          PurpleFS v4 (Filesystem)  |  APAPP Subsystem (Applications)     |
+|          AegisFS v4 (Filesystem)  |  APAPP Subsystem (Applications)     |
 +--------------------------------------------------------------------------+
 |   APDRV v3 Dynamic Kernel Modules (W^X Enforced, Hardware PCI Matching)   |
 |  [e1000] [r8139] [xhci] [hdaudio] [bochs_gpu] [gpu-intel/amd/nvidia]     |
@@ -61,9 +61,9 @@ The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics
 - **Userspace Networking (`purple-net`):** Ring-3-ready networking engine in `sdk/aegis-sdk/libraries/purple-net/` with TLS 1.2/1.3, HTTP/1.1, HTTP/2 + HPACK, HTTP/3 + QUIC v1 + QPACK, WebSocket and a service core with caller identity, session ownership and quotas. The `netd` example exposes it over POSIX sockets. See [Userspace networking](docs/USERSPACE_NETWORKING.md).
 - **Voidgate Service Firewall:** Policy/conntrack/ratelimit/logging/persistence engine built as signed `.apsvc` service modules (`services-modules/voidgate/`), dispatched by the kernel service registry (`src/kernel/sys_services.rs`), with Category-12 control syscalls under `PURPLE_CAP_NET_ADMIN`. The legacy compiled-in `src/net/firewall.rs` is gone. See [Voidgate design](docs/VOIDGATE_FIREWALL_DESIGN.md).
 - **Driver Model v3:** ABI v3 metadata/match tables, device handles, IRQ/MSI-X, DMA mapping, signed firmware, block operations vtable and a driver SDK (`drivers-modules/sdk/`), plus the first Wave 1 drivers `virtio-blk` and `virtio-net`. See [Driver expansion plan](docs/DRIVER_EXPANSION_PLAN.md) and [Driver ABI](docs/DRIVER_ABI.md).
-- **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. After boot verification passes, `src/main.rs` promotes PurpleFS to writable mode for persistent PIN enrollment and user preferences.
-- **UEFI Loader (`boot/uefi/main.rs`):** Verifies the signed kernel on PurpleFS and loads ELF segments at `0x101000`, with automatic high-memory staging and post-`ExitBootServices` relocation if Boot Services occupy `0x800000+`.
-- **Native Filesystem (PurpleFS, unified driver `src/fs/purplefs_v4.rs`):** GPT-backed volumes with 4096-byte blocks, journaled durability, snapshots and LZSS compression (v3), and 64-bit block addressing supporting 64 TiB volumes / 8 TiB files (v4, builder `--format v4`). The boot loader reads v2/v3/v4. See [PurpleFS contract](docs/PURPLEFS_V3_CONTRACT.md).
+- **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. After boot verification passes, `src/main.rs` promotes AegisFS to writable mode for persistent PIN enrollment and user preferences.
+- **UEFI Loader (`boot/uefi/main.rs`):** Verifies the signed kernel on AegisFS and loads ELF segments at `0x101000`, with automatic high-memory staging and post-`ExitBootServices` relocation if Boot Services occupy `0x800000+`.
+- **Native Filesystem (AegisFS, unified driver `src/fs/aegisfs_v4.rs`):** GPT-backed volumes with 4096-byte blocks, journaled durability, snapshots and LZSS compression (v3), and 64-bit block addressing supporting 64 TiB volumes / 8 TiB files (v4, builder `--format v4`). The boot loader reads v2/v3/v4. See [AegisFS contract](docs/AEGISFS_V3_CONTRACT.md).
 - **Fast Hardware Syscalls:** MSR-based `SYSCALL`/`SYSRET` handler (`EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`) with user pointer validation.
 
 ---
@@ -82,7 +82,7 @@ See [Testing](TESTING.md) for the matching test.
 - **Virtio-Net (`drivers-modules/virtio-net/`):** Modern Virtio-PCI network driver packaged as an APDRV module and exercised by `scripts/test_qemu_virtio_drivers.py`.
 
 ### Audio & USB Subsystems
-- **Intel High Definition Audio (`src/drivers/audio.rs`):** Full controller state machine (`CRST` reset sequencing), 256-entry CORB and RIRB DMA rings, codec verb dispatch engine (`send_verb`), and 44.1 kHz 16-bit stereo PCM stream descriptors.
+- **Audio (`src/drivers/audio*.rs`):** One PCM facade over native backends - Intel HDA (full controller state machine, CORB/RIRB DMA rings, codec verb dispatch), AC'97 (ICH/SiS/nForce/AMD/Ali/VIA), Virtio-Sound, Ensoniq ES1370 and Sound Blaster 16 with 8237 DMA. Each backend probes its controller, registers it with PurpleDetect and falls back in priority order; see [Audio drivers](docs/AUDIO_DRIVERS.md).
 - **xHCI USB 3.0 Host Controller (`src/drivers/usb.rs`):** Capability/Operational MMIO register maps, `HCRST` reset, Device Context Base Address Array (DCBAA), 64-entry TRB command ring with cycle toggle, and doorbell register signaling.
 
 ### Display & Modesetting
@@ -140,12 +140,12 @@ Build the kernel for `x86_64-unknown-none`, then follow the
 [boot trust guide](docs/AEGISDETECT_BOOT_TRUST.md) to sign the kernel, stage it
 under `/System/Kernel`, and package the UEFI disk. Attach that disk to a QEMU
 machine with x86-64 UEFI firmware. The firmware starts AegisX64 from the EFI
-System Partition, and AegisX64 reads and verifies the kernel on PurpleFS.
+System Partition, and AegisX64 reads and verifies the kernel on AegisFS.
 
 Purple Desktop starts automatically when the kernel finds an active framebuffer.
 The Purple Bar and Purple Dock render over the wallpaper, and AegisShell stays
 available over serial. The system disk builder stages the bundled fonts on
-PurpleFS. The desktop uses compiled Inter Regular and Bold glyph coverage.
+AegisFS. The desktop uses compiled Inter Regular and Bold glyph coverage.
 Regenerate the coverage with `python scripts/generate_inter_font.py`.
 
 
@@ -209,9 +209,9 @@ Storage devices in Aegis64 are decoupled from generic `/dev` character devices a
 | `/dev` | Non-Storage Devices | Character & pseudo devices (`null`, `zero`, `console`) |
 | `/proc` | Introspection | Virtual procfs (`version`, `meminfo`, `uptime`, `cpuinfo`, `tasks`) |
 | `/tmp` | Volatile Storage | In-memory TmpFS with a 4 KiB per-file limit |
-| `/` | Root Storage | Mounted PurpleFS volume (v2/v3/v4) from GPT partition |
+| `/` | Root Storage | Mounted AegisFS volume (v2/v3/v4) from GPT partition |
 
-AHCI and NVMe support logical blocks of 512 to 4096 bytes. GPT and the PurpleFS boot path currently require 512-byte logical blocks. Storage paths expose read-only sector-zero inspection. Writes to raw device paths are rejected to protect partition metadata; persistent file writes are available only through the mounted filesystem.
+AHCI and NVMe support logical blocks of 512 to 4096 bytes. GPT and the AegisFS boot path currently require 512-byte logical blocks. Storage paths expose read-only sector-zero inspection. Writes to raw device paths are rejected to protect partition metadata; persistent file writes are available only through the mounted filesystem.
 
 ---
 
@@ -230,7 +230,7 @@ AegisShell 2.5 provides a complete terminal environment combining the ergonomics
 | `type <file>` | `cat <file>` | `read <file>` / `peek` | Reads and outputs file contents via unified VFS |
 | — | `head [-n lines] <file>`| `show first lines` | Displays the first N lines of a file (default 10) |
 | — | `tail [-n lines] <file>`| `show last lines` | Displays the last N lines of a file (default 10) |
-| `copy <src> <dst>` | `cp <src> <dst>` | `copy <src> to <dst>` | Copies files across filesystems (PurpleFS, TmpFS, ProcFS) |
+| `copy <src> <dst>` | `cp <src> <dst>` | `copy <src> to <dst>` | Copies files across filesystems (AegisFS, TmpFS, ProcFS) |
 | `ren` / `move` | `mv <src> <dst>` | `move <src> to <dst>` | Moves or renames files |
 | `del <file>` / `erase` | `rm <file>` | `delete <file>` | Deletes a file from storage |
 | — | `touch <file>` | `create <file>` | Creates an empty file |
@@ -270,7 +270,7 @@ Aegis64 contains a Rust POSIX compatibility layer for future applications. The k
 - **Hardware Syscall Vector:** Standard x86_64 Linux ABI (`SYSCALL`/`SYSRET` with syscall ID in `RAX`, arguments in `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9`).
 - **Standard Syscalls Supported:**
   - File I/O: `open` (2), `close` (3), `read` (0), `write` (1), `readv` (19), `writev` (20), `lseek` (8), `stat` (4), `fstat` (5), `openat` (257), `newfstatat` (262), `faccessat` (269), `statx` (332), `fsync`/`fdatasync` (74/75), `pipe` (22), `dup` (32), `dup2` (33).
-  - Process Control: `wait4` (61), `kill` (62), `getpid` (39), `gettid` (186), `getppid` (110), `getuid` (102), `getgid` (104), `sched_setaffinity`/`sched_getaffinity` (203/204). `fork` (57) deep-clones the address space and resumes the child at the post-syscall RIP with RAX = 0; `execve` (59) loads APEX images (ABI v1/v2 stacks) into the current task.
+  - Process Control: `wait4` (61), `kill` (62), `getpid` (39), `gettid` (186), `getppid` (110), `getuid` (102), `getgid` (104), `sched_setaffinity`/`sched_getaffinity` (203/204). `fork` (57) deep-clones the address space and resumes the child at the post-syscall RIP with RAX = 0; `execve` (59) loads ABI v1 APEX images into the current task (argv/envp are currently ignored; the capability mask is dropped).
   - Sockets & Events: `socket`/`bind`/`listen`/`accept`/`connect` (41–52), `sendto`/`recvfrom`, `sendmsg`/`recvmsg` (with `SCM_RIGHTS` fd passing over loopback), `shutdown`, `setsockopt`/`getsockopt` (54/55); `epoll_create1`/`epoll_ctl`/`epoll_wait` (291/233/232, level- and edge-triggered), `eventfd2` (290), `timerfd_*` (283/286/287), `ppoll` (271), `pselect6` (270).
   - Virtual Memory: `brk` (12), `mmap` (9), `munmap` (11).
   - Time & Clock: `clock_gettime` (228), `nanosleep` (35) with astronomical Gregorian leap-year CMOS RTC epoch calculation; `CLOCK_MONOTONIC` is TSC-interpolated (1 ns resolution).

@@ -69,7 +69,7 @@ def main():
     print("Formatting GPT disk with applications...")
     subprocess.check_call([
         sys.executable,
-        "build/mkpfs2_disk",
+        "build/mkaegisfs_disk",
         disk_path,
         "--signing-key", "keys/creator_private_key.pem",
         "--applications-dir", "build/applications"

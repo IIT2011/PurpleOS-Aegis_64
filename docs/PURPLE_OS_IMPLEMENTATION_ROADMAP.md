@@ -8,7 +8,7 @@
 > requires generation-specific initialization.
 
 ## Phase 0 — repository audit and spec gate
-Status: **complete**. Specs exist: `docs/PURPLEFS_V3_CONTRACT.md`
+Status: **complete**. Specs exist: `docs/AEGISFS_V3_CONTRACT.md`
 (authoritative), `docs/SYSTEM_OVERVIEW.md`, `docs/DRIVER_ABI.md`.
 
 ## Phase 1 — core interfaces and architecture freeze
@@ -17,14 +17,14 @@ docs: block/char VFS, driver lifecycle + DMA via ksym (`ksym.rs`,
 24 imports), resource/logging surfaces. GUI ABI v1
 (`docs/PURPLE_GUI_ABI.md`) and native ABIs `0x1000–0x111F` are versioned.
 
-## Phase 2 — PurpleFS v3 (+v4)
+## Phase 2 — AegisFS v3 (+v4)
 Status: **complete, locked in**. Unified v2/v3/v4 driver
-(`src/fs/purplefs_v4.rs`); v3 superblock extension, snapshots,
+(`src/fs/aegisfs_v4.rs`); v3 superblock extension, snapshots,
 compression; v4 u64 geometry/tree mapping/journal hardening
 (cases #1–#40). Format is locked — no changes without authorization.
 
 ## Phase 3 — storage image builder and GPT validation
-Status: **complete**. `build/mkpfs2_disk` (v2/v3/v4) +
+Status: **complete**. `build/mkaegisfs_disk` (v2/v3/v4) +
 `scripts/build_uefi_disk.py` (GPT + ESP).
 
 ## Phase 4 — UEFI boot and recovery
@@ -34,8 +34,9 @@ updater diagnostics (`src/kernel/updater.rs`); no separate rescue
 partition in the shipped image.
 
 ## Phase 5 — `.apdrv` ecosystem
-Status: **complete as a platform**. APDRV v3 format + ABI v2
-(caps/exports), dual-signed APDRVB category bundles, data-driven
+Status: **complete as a platform**. APDRV v3 container + ABI v3
+(metadata descriptor, match table, device handles; ABI v2 caps/exports
+still accepted), dual-signed APDRVB category bundles, data-driven
 discovery at `/System/Drivers/`, specificity-ordered PCI probing.
 Specs: `docs/APDRV_FORMAT_SPECIFICATION.md`,
 `docs/APDRVB_FORMAT_SPECIFICATION.md`, `docs/DRIVER_ABI.md`.

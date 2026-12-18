@@ -45,8 +45,8 @@ In accordance with architectural requirements, all device drivers across the Pur
 - Constructs genuine APDRV100 v3 binary packages with x86-64 machine code, section headers (`.text`, `.rodata`, `.data`, `.bss`), relocation tables (`APDRV_RELOC_64`), and symbol import tables.
 - Emits both category packages and sub-driver aliases into `build/drivers_apdrv/` and `build/`.
 
-### C. PurpleFS Filesystem Seeding ([`build/mkpfs2_disk`](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkpfs2_disk))
-- Automatically seeds all 8 unified category modules onto PurpleFS partitions alongside legacy files and `e1000.apdrv`, enabling dynamic filesystem discovery (`list files`, `dir`) and on-demand `insmod`.
+### C. AegisFS Filesystem Seeding ([`build/mkaegisfs_disk`](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkaegisfs_disk))
+- Automatically seeds all 8 unified category modules onto AegisFS partitions alongside legacy files and `e1000.apdrv`, enabling dynamic filesystem discovery (`list files`, `dir`) and on-demand `insmod`.
 
 ---
 
@@ -55,7 +55,7 @@ In accordance with architectural requirements, all device drivers across the Pur
 1. **Storage & APDRV Integration Test ([`scripts/test_qemu_storage.py`](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/test_qemu_storage.py))**:
    - Verified automated boot loading of all 8 unified category modules with $W\oplus X$ enforcement.
    - Verified runtime dynamic `insmod e1000.apdrv` loading and `lsmod` listing all active modules.
-   - Result: **ALL STAGE 4B STORAGE & PURPLEFS INTEGRATION TESTS PASSED (100%)**.
+   - Result: **ALL STAGE 4B STORAGE & AEGISFS INTEGRATION TESTS PASSED (100%)**.
 
 2. **Full Shell Command Test Suite ([`scripts/test_all_commands.py`](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/test_all_commands.py))**:
    - 124 shell commands executed sequentially in QEMU.

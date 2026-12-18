@@ -469,10 +469,16 @@ pub fn connect<'a>(
     if off + 2 <= sh.len() {
         let ext_len = u16_at(sh, off)? as usize;
         off += 2;
+        let ext_end = off
+            .checked_add(ext_len)
+            .ok_or("TLS 1.2 truncated ServerHello extensions")?;
+        let exts = sh
+            .get(off..ext_end)
+            .ok_or("TLS 1.2 truncated ServerHello extensions")?;
         let mut eo = 0;
         while eo + 4 <= ext_len {
-            let etype = u16_at(&sh[off..off + ext_len], eo)?;
-            let elen = u16_at(&sh[off..off + ext_len], eo + 2)? as usize;
+            let etype = u16_at(exts, eo)?;
+            let elen = u16_at(exts, eo + 2)? as usize;
             if etype == 0x0017 {
                 extended_master_secret = true;
             }

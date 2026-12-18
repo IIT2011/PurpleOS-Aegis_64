@@ -38,7 +38,7 @@ must equal the bundle manifest key-id, checked by the kernel adapter),
 `caps_required` (checked against policy ceilings — metadata **never
 grants** capabilities), `priority_req`, `deps[]`, `conflicts[]`,
 `replaces[]`, `scope_hint`, `min_fs_format` (ZYRIX-managed storage
-requires PurpleFS v4), `exec_sha256`, `license`, `channel`,
+requires AegisFS v4), `exec_sha256`, `license`, `channel`,
 `min_policy_epoch`.
 
 Because ZMET lives inside the Ed25519-signed bundle, metadata is
@@ -76,7 +76,7 @@ digest/shared refs) for drift detection and safe removal.
 
 Runtime-mutable and **manifest-excluded** (never in
 `components.manifest`; self-verifying instead). Staged by
-`mkpfs2_disk` with an empty genesis placeholder:
+`mkaegisfs_disk` with an empty genesis placeholder:
 
 ```
 System/Zyrix/
@@ -90,7 +90,7 @@ System/Zyrix/
 
 Commit point of a transaction = a fully valid new generation DB
 (trailer verifies **and** all referenced blobs verify). No claim of
-atomic rename is made beyond what PurpleFS journaling proves.
+atomic rename is made beyond what AegisFS journaling proves.
 
 ## 6. Transaction FSM (`txn.rs`, pure)
 

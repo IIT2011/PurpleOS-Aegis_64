@@ -178,6 +178,10 @@ impl OpenFileDescription {
     }
 }
 
+/// Lock order is `SCHED -> OPEN_FILE_TABLE`. OFT is a leaf: never call into
+/// the VFS, uaccess, or the scheduler while holding it (snapshot the OFD,
+/// drop the guard, then do the slow work and re-validate with
+/// `commit_ofd_offset`).
 pub static OPEN_FILE_TABLE: Spinlock<[OpenFileDescription; MAX_OPEN_FILES]> = Spinlock::new([
     // Slots 0, 1, 2 for initial stdin, stdout, stderr
     OpenFileDescription {
@@ -278,7 +282,12 @@ pub const MAX_TIMERFDS: usize = 16;
 
 #[derive(Copy, Clone)]
 pub struct EpollWatch {
+    /// fd number at registration time (only a hint: it is re-resolved
+    /// against `desc_idx` on every wait).
     pub fd: usize,
+    /// Open-file-description identity. Watches are keyed by this, not by
+    /// the fd number, so a closed/reused fd cannot be watched by accident.
+    pub desc_idx: usize,
     pub events: u32,
     pub data: u64,
     pub edge_reported: bool,
@@ -297,6 +306,7 @@ impl EpollInstance {
         active: false,
         watches: [EpollWatch {
             fd: 0,
+            desc_idx: 0,
             events: 0,
             data: 0,
             edge_reported: false,
@@ -384,6 +394,60 @@ fn desc_idx_for_fd(fd: usize) -> Result<usize, i64> {
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
     s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)
+}
+
+/// Snapshot of the open-file-description state needed to run slow I/O
+/// (VFS, console, user copies) after dropping the OFT lock.
+#[derive(Copy, Clone)]
+struct OfdSnapshot {
+    fd_type: FdType,
+    path: [u8; 128],
+    path_len: usize,
+    offset: usize,
+    flags: u32,
+}
+
+/// Copies one OFD out of the open-file table. Lock order is
+/// SCHED -> OFT (see `OPEN_FILE_TABLE`); OFT is dropped before returning so
+/// callers never run VFS code under it.
+fn snapshot_ofd(desc_idx: usize) -> Result<OfdSnapshot, i64> {
+    let oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+        return Err(-EBADF);
+    }
+    let d = &oft[desc_idx];
+    Ok(OfdSnapshot {
+        fd_type: d.fd_type,
+        path: d.path,
+        path_len: d.path_len.min(d.path.len()),
+        offset: d.offset,
+        flags: d.flags,
+    })
+}
+
+/// Commits a file-offset advance after unlocked I/O. The descriptor is
+/// re-validated first: if it was closed (or reused for a different file)
+/// meanwhile the update is dropped instead of corrupting the new owner.
+fn commit_ofd_offset(desc_idx: usize, fd_type: FdType, path: &[u8], start: usize, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let mut oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES {
+        return;
+    }
+    let d = &mut oft[desc_idx];
+    let plen = d.path_len.min(d.path.len());
+    if d.ref_count == 0 || d.fd_type != fd_type || &d.path[..plen] != path {
+        return;
+    }
+    if d.offset == start {
+        d.offset = start.saturating_add(delta);
+    } else {
+        // Another thread sharing this OFD advanced it concurrently; never
+        // lose its progress.
+        d.offset = d.offset.saturating_add(delta);
+    }
 }
 
 /// Per-Process File Descriptor (Indexes into OPEN_FILE_TABLE)
@@ -478,6 +542,9 @@ pub struct Timeval {
     pub tv_usec: i64,
 }
 
+/// Linux x86_64 `struct termios` (asm-generic/termbits.h): 44 bytes with
+/// NCCS = 19 control characters. Keeping the exact size matters because
+/// TCGETS writes `size_of::<Termios>()` into the guest buffer.
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Termios {
@@ -486,7 +553,7 @@ pub struct Termios {
     pub c_cflag: u32,
     pub c_lflag: u32,
     pub c_line: u8,
-    pub c_cc: [u8; 32],
+    pub c_cc: [u8; 19],
     pub c_ispeed: u32,
     pub c_ospeed: u32,
 }
@@ -682,6 +749,20 @@ pub fn posix_open(path: &str, flags: u32, _mode: u32) -> Result<usize, i64> {
         (d_slot, fd)
     };
 
+    let exists =
+        crate::fs::vfs::file_size(clean).is_ok() || crate::fs::vfs::is_directory(clean);
+    if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 && exists {
+        return Err(-EEXIST);
+    }
+    if (flags & O_DIRECTORY) != 0 {
+        if !exists {
+            return Err(-ENOENT);
+        }
+        if !crate::fs::vfs::is_directory(clean) {
+            return Err(-ENOTDIR);
+        }
+    }
+
     if (flags & O_CREAT) != 0 {
         if crate::fs::vfs::file_size(clean).is_err() {
             crate::fs::vfs::write(clean, b"").map_err(|_| -EIO)?;
@@ -768,9 +849,34 @@ pub fn posix_close(fd: usize) -> Result<(), i64> {
             None
         }
     };
+    if final_type.is_some() {
+        epoll_forget_desc(desc_idx);
+    }
     dispatch_fd_close(final_type);
 
     Ok(())
+}
+
+/// Drops epoll watches that refer to an open file description whose last
+/// reference is going away. Watches are keyed by OFD identity, so a stale fd
+/// number can never keep a closed file "watched".
+fn epoll_forget_desc(desc_idx: usize) {
+    let mut insts = EPOLL_INSTANCES.lock();
+    for inst in insts.iter_mut() {
+        if !inst.active {
+            continue;
+        }
+        let mut i = 0;
+        while i < inst.len {
+            if inst.watches[i].desc_idx == desc_idx {
+                let last = inst.len - 1;
+                inst.watches[i] = inst.watches[last];
+                inst.len = last;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 pub(crate) fn dispatch_fd_close(final_type: Option<FdType>) {
@@ -809,18 +915,20 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_WRONLY {
         return Err(-EBADF);
     }
 
-    let desc = &mut oft[desc_idx];
-    if (desc.flags & 3) == O_WRONLY {
-        return Err(-EBADF);
-    }
-
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::ConsoleStdin => {
+            // U-03: while the desktop is locked, console stdin belongs
+            // to the lock screen only — a background user task must
+            // never harvest PIN digits via read(0). Kernel tasks
+            // (serial shell) are the trusted physical console (K-06).
+            if crate::kernel::desktop_lock::is_locked() && current_task_is_user() {
+                return Err(-EAGAIN);
+            }
             let mut read_bytes = 0usize;
             while read_bytes < buf.len() {
                 if crate::drivers::keyboard::has_char() {
@@ -837,28 +945,47 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
         }
         FdType::ConsoleStdout | FdType::ConsoleStderr => Err(-EBADF),
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
-            let offset = desc.offset;
-            match crate::fs::vfs::read_at(path_str, offset, buf) {
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
+            match crate::fs::vfs::read_at(path_str, snap.offset, buf) {
                 Ok(read_bytes) => {
-                    desc.offset = desc.offset.saturating_add(read_bytes);
+                    commit_ofd_offset(
+                        desc_idx,
+                        FdType::VfsFile,
+                        &snap.path[..snap.path_len],
+                        snap.offset,
+                        read_bytes,
+                    );
                     Ok(read_bytes)
                 }
                 Err(_) => Err(-ENOENT),
             }
         }
-        FdType::PipeRead(id) => {
-            drop(oft);
-            crate::kernel::ipc::pipe_read(id, buf)
-        }
-        FdType::Socket(sid) => {
-            drop(oft);
-            crate::net::socket::recv(sid, buf)
-        }
+        FdType::PipeRead(id) => loop {
+            match crate::kernel::ipc::pipe_read(id, buf) {
+                // The pipe registry cannot sleep, so a blocking read polls
+                // with the scheduler quantum until data or EOF arrives.
+                Err(e) if e == -EAGAIN && (snap.flags & O_NONBLOCK) == 0 => {
+                    if crate::kernel::task::current_force_exit() {
+                        return Err(-EINTR);
+                    }
+                    crate::kernel::task::sleep(1);
+                }
+                other => return other,
+            }
+        },
+        FdType::Socket(sid) => crate::net::socket::recv(sid, buf),
         FdType::EventFd => {
             const EFD_SEMAPHORE: u32 = 0x0000_0001;
             if buf.len() < 8 {
                 return Err(-EINVAL);
+            }
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            let desc = &mut oft[desc_idx];
+            if desc.fd_type != FdType::EventFd {
+                return Err(-EBADF);
             }
             if desc.offset == 0 {
                 return Err(-EAGAIN);
@@ -877,7 +1004,6 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
             if buf.len() < 8 {
                 return Err(-EINVAL);
             }
-            drop(oft);
             let mut timers = TIMERFDS.lock();
             if id >= MAX_TIMERFDS || !timers[id].active {
                 return Err(-EBADF);
@@ -913,17 +1039,12 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_RDONLY {
         return Err(-EBADF);
     }
 
-    let desc = &mut oft[desc_idx];
-    if (desc.flags & 3) == O_RDONLY {
-        return Err(-EBADF);
-    }
-
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::ConsoleStdout | FdType::ConsoleStderr => {
             if let Ok(text) = core::str::from_utf8(data) {
                 crate::drivers::serial::print(text);
@@ -939,38 +1060,55 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
         }
         FdType::ConsoleStdin => Err(-EBADF),
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             require_writable_path(path_str)?;
-            let offset = desc.offset;
-            match crate::fs::vfs::write_at(path_str, offset, data) {
+            match crate::fs::vfs::write_at(path_str, snap.offset, data) {
                 Ok(written) => {
-                    desc.offset = desc.offset.saturating_add(written);
+                    commit_ofd_offset(
+                        desc_idx,
+                        FdType::VfsFile,
+                        &snap.path[..snap.path_len],
+                        snap.offset,
+                        written,
+                    );
                     Ok(written)
                 }
                 Err(_) => Err(-EIO),
             }
         }
-        FdType::PipeWrite(id) => {
-            drop(oft);
+        FdType::PipeWrite(id) => loop {
             match crate::kernel::ipc::pipe_write(id, data) {
-                Ok(n) => Ok(n),
+                Ok(n) => return Ok(n),
+                // Blocking write on a full pipe: wait for the reader to
+                // drain it (the registry lock cannot sleep).
+                Err(e) if e == -EAGAIN && (snap.flags & O_NONBLOCK) == 0 => {
+                    if crate::kernel::task::current_force_exit() {
+                        return Err(-EINTR);
+                    }
+                    crate::kernel::task::sleep(1);
+                }
                 Err(e) if e == -EPIPE => {
                     // Send SIGPIPE to current process
                     let _ = posix_kill(posix_getpid() as i32, SIGPIPE as i32);
-                    Err(-EPIPE)
+                    return Err(-EPIPE);
                 }
-                Err(e) => Err(e),
+                Err(e) => return Err(e),
             }
-        }
-        FdType::Socket(sid) => {
-            drop(oft);
-            crate::net::socket::send(sid, data)
-        }
+        },
+        FdType::Socket(sid) => crate::net::socket::send(sid, data),
         FdType::EventFd => {
             if data.len() < 8 {
                 return Err(-EINVAL);
             }
             let add = u64::from_le_bytes(data[..8].try_into().unwrap());
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            let desc = &mut oft[desc_idx];
+            if desc.fd_type != FdType::EventFd {
+                return Err(-EBADF);
+            }
             let cur = desc.offset as u64;
             let next = cur.saturating_add(add).min(0xFFFF_FFFF_FFFF_FFFE);
             desc.offset = next as usize;
@@ -993,20 +1131,16 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
-        return Err(-EBADF);
-    }
-
-    let desc = &mut oft[desc_idx];
-    match desc.fd_type {
+    let snap = snapshot_ofd(desc_idx)?;
+    match snap.fd_type {
         FdType::VfsFile => {
-            let cur = desc.offset as i64;
+            let cur = snap.offset as i64;
             let target = match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => cur.checked_add(offset).ok_or(-EOVERFLOW)?,
                 SEEK_END => {
-                    let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+                    let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
+                    // VFS lookup runs without OFT held (see lock order).
                     let file_size = crate::fs::vfs::file_size(path_str).unwrap_or(0) as i64;
                     file_size.checked_add(offset).ok_or(-EOVERFLOW)?
                 }
@@ -1015,6 +1149,18 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
 
             if target < 0 {
                 return Err(-EINVAL);
+            }
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            let desc = &mut oft[desc_idx];
+            // Re-validate identity: the fd may have been closed/reused while
+            // the file size was read without the lock.
+            if desc.fd_type != FdType::VfsFile
+                || &desc.path[..desc.path_len] != &snap.path[..snap.path_len]
+            {
+                return Err(-EBADF);
             }
             desc.offset = target as usize;
             Ok(target)
@@ -1038,7 +1184,7 @@ pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
     statbuf.st_dev = 1;
     statbuf.st_nlink = 1;
     let mut md_mode: Option<u16> = None;
-    if let Some(md) = crate::fs::vfs::purplefs_metadata(clean) {
+    if let Some(md) = crate::fs::vfs::aegisfs_metadata(clean) {
         statbuf.st_uid = md.uid as u32;
         statbuf.st_gid = md.gid as u32;
         md_mode = Some(md.mode);
@@ -1221,6 +1367,9 @@ pub(crate) fn release_fd_indices(indices: &[Option<usize>; MAX_FD_PER_TASK]) {
                 None
             }
         };
+        if final_type.is_some() {
+            epoll_forget_desc(desc_idx);
+        }
         dispatch_fd_close(final_type);
     }
 }
@@ -1315,6 +1464,11 @@ pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
 }
 
 pub fn posix_socket(domain: i32, sock_type: i32) -> Result<usize, i64> {
+    // Ring 3 tasks need a NETWORK-capable manifest (granted as
+    // PURPLE_CAP_RAW_NET); kernel tasks carry PURPLE_CAP_ALL.
+    if !crate::kernel::purple_abi::caller_may_use(crate::kernel::purple_abi::PURPLE_CAP_RAW_NET) {
+        return Err(-EPERM);
+    }
     let sid = crate::net::socket::create(domain, sock_type)?;
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
@@ -1368,29 +1522,13 @@ fn socket_id_for_fd(fd: usize) -> Result<usize, i64> {
 }
 
 pub fn posix_bind(fd: usize, addr: &[u8]) -> Result<(), i64> {
-    if addr.len() < 8 {
-        return Err(-EINVAL);
-    }
-    let family = u16::from_le_bytes([addr[0], addr[1]]);
-    if family != 2 {
-        return Err(-97); // -EAFNOSUPPORT
-    }
-    let port = u16::from_be_bytes([addr[2], addr[3]]);
-    let ip = [addr[4], addr[5], addr[6], addr[7]];
+    let (ip, port) = parse_sockaddr(addr)?;
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::bind(sid, ip, port)
 }
 
 pub fn posix_connect(fd: usize, addr: &[u8]) -> Result<(), i64> {
-    if addr.len() < 8 {
-        return Err(-EINVAL);
-    }
-    let family = u16::from_le_bytes([addr[0], addr[1]]);
-    if family != 2 {
-        return Err(-97); // -EAFNOSUPPORT
-    }
-    let port = u16::from_be_bytes([addr[2], addr[3]]);
-    let ip = [addr[4], addr[5], addr[6], addr[7]];
+    let (ip, port) = parse_sockaddr(addr)?;
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::connect(sid, ip, port)
 }
@@ -1400,9 +1538,29 @@ pub fn posix_listen(fd: usize, backlog: i32) -> Result<(), i64> {
     crate::net::socket::listen(sid, backlog)
 }
 
-pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 8]), i64> {
+pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
-    let (child_sid, rip, rport) = crate::net::socket::accept(sid)?;
+    // accept() honours O_NONBLOCK on the listening socket: a service loop
+    // polls instead of sleeping inside the kernel.
+    let nonblock = {
+        let s = crate::kernel::task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        match s.current[cpu].and_then(|idx| s.tasks[idx].fd_table.get(fd)) {
+            Some(desc) => match desc.desc_idx {
+                Some(d) => OPEN_FILE_TABLE.lock()[d].flags & O_NONBLOCK != 0,
+                None => false,
+            },
+            None => false,
+        }
+    };
+    let (child_sid, rip, rport) = if nonblock {
+        match crate::net::socket::try_accept(sid)? {
+            Some(conn) => conn,
+            None => return Err(-EAGAIN),
+        }
+    } else {
+        crate::net::socket::accept(sid)?
+    };
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
@@ -1431,44 +1589,68 @@ pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 8]), i64> {
         desc_idx: Some(d_slot),
         flags: 0,
     };
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&rport.to_be_bytes());
-    sa[4..8].copy_from_slice(&rip);
-    Ok((new_fd, sa))
+    let (sa, sa_len) = write_sockaddr(rip, rport);
+    Ok((new_fd, sa, sa_len))
 }
 
-pub fn posix_getsockname(fd: usize) -> Result<[u8; 8], i64> {
+pub fn posix_getsockname(fd: usize) -> Result<([u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
     let (ip, port) = crate::net::socket::local_addr(sid)?;
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    Ok(sa)
+    Ok(write_sockaddr(ip, port))
 }
 
-pub fn posix_getpeername(fd: usize) -> Result<[u8; 8], i64> {
+pub fn posix_getpeername(fd: usize) -> Result<([u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
     let (ip, port) = crate::net::socket::peer_addr(sid)?;
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    Ok(sa)
+    Ok(write_sockaddr(ip, port))
 }
 
-fn parse_sockaddr(addr: &[u8]) -> Result<([u8; 4], u16), i64> {
-    if addr.len() < 8 {
+/// Serialize an address as `sockaddr_in` (16 bytes) or `sockaddr_in6`
+/// (28 bytes); the second value is the address length.
+fn write_sockaddr(addr: crate::net::addr::IpAddr, port: u16) -> ([u8; 28], u32) {
+    use crate::net::addr::IpAddr;
+    let mut sa = [0u8; 28];
+    match addr {
+        IpAddr::V4(ip) => {
+            sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[4..8].copy_from_slice(&ip);
+            (sa, 16)
+        }
+        IpAddr::V6(ip) => {
+            sa[0..2].copy_from_slice(&10u16.to_le_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[8..24].copy_from_slice(&ip);
+            (sa, 28)
+        }
+    }
+}
+
+fn parse_sockaddr(addr: &[u8]) -> Result<(crate::net::addr::IpAddr, u16), i64> {
+    use crate::net::addr::IpAddr;
+    if addr.len() < 2 {
         return Err(-EINVAL);
     }
     let family = u16::from_le_bytes([addr[0], addr[1]]);
-    if family != 2 {
-        return Err(-97); // -EAFNOSUPPORT
+    match family {
+        2 => {
+            if addr.len() < 8 {
+                return Err(-EINVAL);
+            }
+            let port = u16::from_be_bytes([addr[2], addr[3]]);
+            Ok((IpAddr::V4([addr[4], addr[5], addr[6], addr[7]]), port))
+        }
+        10 => {
+            if addr.len() < 24 {
+                return Err(-EINVAL);
+            }
+            let port = u16::from_be_bytes([addr[2], addr[3]]);
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&addr[8..24]);
+            Ok((IpAddr::V6(ip), port))
+        }
+        _ => Err(-97), // -EAFNOSUPPORT
     }
-    let port = u16::from_be_bytes([addr[2], addr[3]]);
-    let ip = [addr[4], addr[5], addr[6], addr[7]];
-    Ok((ip, port))
 }
 
 pub fn posix_sendto(
@@ -1528,11 +1710,28 @@ pub fn posix_collect_pass_fds(
 }
 
 pub fn posix_release_pass_refs(descs: &[usize]) {
-    let mut oft = OPEN_FILE_TABLE.lock();
     for &d in descs {
-        if d < MAX_OPEN_FILES && oft[d].ref_count > 0 {
-            oft[d].ref_count -= 1;
+        // On the final reference, release the underlying resource too
+        // (sockets close, epoll/timerfd slots clear) instead of leaking it.
+        let final_type = {
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if d < MAX_OPEN_FILES && oft[d].ref_count > 0 {
+                oft[d].ref_count -= 1;
+                if oft[d].ref_count == 0 {
+                    let ft = oft[d].fd_type;
+                    oft[d] = OpenFileDescription::unused();
+                    Some(ft)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if final_type.is_some() {
+            epoll_forget_desc(d);
         }
+        dispatch_fd_close(final_type);
     }
 }
 
@@ -1594,14 +1793,11 @@ pub fn posix_recvfrom(
     fd: usize,
     buf: &mut [u8],
     dontwait: bool,
-) -> Result<(usize, [u8; 8]), i64> {
+) -> Result<(usize, [u8; 28], u32), i64> {
     let sid = socket_id_for_fd(fd)?;
     let (n, ip, port) = crate::net::socket::recv_from(sid, buf, dontwait)?;
-    let mut sa = [0u8; 8];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    Ok((n, sa))
+    let (sa, sa_len) = write_sockaddr(ip, port);
+    Ok((n, sa, sa_len))
 }
 
 pub fn posix_shutdown(fd: usize, how: i32) -> Result<(), i64> {
@@ -1669,76 +1865,90 @@ pub fn posix_dup(oldfd: usize) -> Result<usize, i64> {
         return Err(-EBADF);
     }
 
-    let (desc_idx, target) = {
-        let mut s = crate::kernel::task::SCHED.lock();
-        let cpu = crate::kernel::smp::get_current_cpu();
-        let cur_idx = s.current[cpu].unwrap_or(0);
-        let task = &mut s.tasks[cur_idx];
+    // Take the OFT reference while SCHED is held and before the fd becomes
+    // visible: a concurrent close/teardown cannot then drop the last
+    // reference (freeing the OFD) between install and increment.
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let task = &mut s.tasks[cur_idx];
 
-        let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+    let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+    let target = (0..MAX_FD_PER_TASK)
+        .find(|&i| task.fd_table[i].desc_idx.is_none())
+        .ok_or(-EMFILE)?;
 
-        let mut free_slot = None;
-        for i in 0..MAX_FD_PER_TASK {
-            if task.fd_table[i].desc_idx.is_none() {
-                free_slot = Some(i);
-                break;
-            }
+    {
+        let mut oft = OPEN_FILE_TABLE.lock();
+        if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+            return Err(-EBADF);
         }
-
-        let target = free_slot.ok_or(-EMFILE)?;
-        task.fd_table[target] = FileDescriptor {
-            desc_idx: Some(desc_idx),
-            flags: 0, // POSIX requirement: FD_CLOEXEC is cleared on dup
-        };
-        (desc_idx, target)
-    };
-
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
         oft[desc_idx].ref_count += 1;
     }
+
+    task.fd_table[target] = FileDescriptor {
+        desc_idx: Some(desc_idx),
+        flags: 0, // POSIX requirement: FD_CLOEXEC is cleared on dup
+    };
 
     Ok(target)
 }
 
 pub fn posix_dup2(oldfd: usize, newfd: usize) -> Result<usize, i64> {
+    dup2_impl(oldfd, newfd, false)
+}
+
+/// Shared dup2/dup3 implementation: installs `newfd` with FD_CLOEXEC in the
+/// same SCHED-critical section that publishes it (no close/reuse race).
+fn dup2_impl(oldfd: usize, newfd: usize, cloexec: bool) -> Result<usize, i64> {
     if oldfd >= MAX_FD_PER_TASK || newfd >= MAX_FD_PER_TASK {
         return Err(-EBADF);
     }
 
+    let cpu = crate::kernel::smp::get_current_cpu();
     let desc_idx = {
-        let mut s = crate::kernel::task::SCHED.lock();
-        let cpu = crate::kernel::smp::get_current_cpu();
-        let mut cur_idx = s.current[cpu].unwrap_or(0);
-        let desc_idx = s.tasks[cur_idx].fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+        let s = crate::kernel::task::SCHED.lock();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[oldfd].desc_idx.ok_or(-EBADF)?
+    };
 
-        if oldfd == newfd {
-            return Ok(newfd);
+    if oldfd == newfd {
+        return Ok(newfd);
+    }
+
+    // newfd may be occupied: close it first, then retry under SCHED. The
+    // retry loop re-validates oldfd each time because posix_close drops
+    // the scheduler lock.
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        if attempts > 16 {
+            return Err(-EBUSY);
         }
-
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        if s.tasks[cur_idx].fd_table[oldfd].desc_idx != Some(desc_idx) {
+            return Err(-EBADF);
+        }
         if s.tasks[cur_idx].fd_table[newfd].desc_idx.is_some() {
             drop(s);
             let _ = posix_close(newfd);
-            s = crate::kernel::task::SCHED.lock();
-            cur_idx = s.current[cpu].unwrap_or(0);
-            if s.tasks[cur_idx].fd_table[oldfd].desc_idx != Some(desc_idx) {
+            continue;
+        }
+        // Reference the OFD before publishing the descriptor (see dup).
+        {
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
                 return Err(-EBADF);
             }
+            oft[desc_idx].ref_count += 1;
         }
-
         s.tasks[cur_idx].fd_table[newfd] = FileDescriptor {
             desc_idx: Some(desc_idx),
-            flags: 0,
+            flags: if cloexec { FD_CLOEXEC } else { 0 },
         };
-        desc_idx
-    };
-
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
-        oft[desc_idx].ref_count += 1;
+        return Ok(newfd);
     }
-
-    Ok(newfd)
 }
 
 pub fn posix_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<i64, i64> {
@@ -1877,6 +2087,7 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
                     Ok(0)
                 }
                 FIONREAD => {
+                    drop(oft);
                     let avail: i32 = if crate::drivers::keyboard::has_char()
                         || crate::drivers::serial::has_char()
                     {
@@ -1884,7 +2095,6 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
                     } else {
                         0
                     };
-                    drop(oft);
                     let bytes = avail.to_le_bytes();
                     crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
                     Ok(0)
@@ -1895,8 +2105,8 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
         FdType::PipeRead(id) => {
             const FIONREAD: u64 = 0x541B;
             if req == FIONREAD {
-                let avail = crate::kernel::ipc::pipe_readable_bytes(id) as i32;
                 drop(oft);
+                let avail = crate::kernel::ipc::pipe_readable_bytes(id) as i32;
                 let bytes = avail.to_le_bytes();
                 crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
                 Ok(0)
@@ -1907,12 +2117,17 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
         FdType::VfsFile => {
             const FIONREAD: u64 = 0x541B;
             if req == FIONREAD {
-                let path_str =
-                    core::str::from_utf8(&oft[desc_idx].path[..oft[desc_idx].path_len]).unwrap_or("");
-                let off = oft[desc_idx].offset;
+                let mut path_buf = [0u8; 128];
+                let (plen, off) = {
+                    let len = oft[desc_idx].path_len.min(128);
+                    path_buf[..len].copy_from_slice(&oft[desc_idx].path[..len]);
+                    (len, oft[desc_idx].offset)
+                };
+                drop(oft);
+                let path_str = core::str::from_utf8(&path_buf[..plen]).unwrap_or("");
+                // VFS query outside OFT (lock order SCHED -> OFT).
                 let sz = crate::fs::vfs::file_size(path_str).unwrap_or(0);
                 let rem = sz.saturating_sub(off) as i32;
-                drop(oft);
                 let bytes = rem.to_le_bytes();
                 crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
                 Ok(0)
@@ -1975,126 +2190,10 @@ fn exec_stack_push(
     Some(*cursor)
 }
 
-/// Builds the Linux x86-64 initial stack (argc/argv/envp/auxv) for an ABI v2
-/// APEX image, mirroring `app_runtime::linux_initial_stack` but with real
-/// argv/envp vectors. Returns the initial rsp.
-fn exec_build_linux_stack(
-    space: &crate::kernel::apexec::AddressSpace,
-    image: &crate::kernel::apexec::Image<'_>,
-    argv: &[&str],
-    envp: &[&str],
-    execfn: &str,
-) -> Option<u64> {
-    use crate::mm::vmm::{PAGE_NO_EXECUTE, PAGE_WRITABLE};
-    let stack_size = image.stack_size as usize;
-    let stack_base = crate::kernel::apexec::STACK_TOP - image.stack_size;
-    let mut buf = alloc::vec![0u8; stack_size];
-    let mut cursor = stack_size;
-
-    let mut env_addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(envp.len());
-    for s in envp.iter().rev() {
-        let off = exec_stack_push(&mut buf, &mut cursor, s.as_bytes(), true)?;
-        env_addrs.push(stack_base + off as u64);
-    }
-    env_addrs.reverse();
-
-    let mut argv_addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(argv.len());
-    for s in argv.iter().rev() {
-        let off = exec_stack_push(&mut buf, &mut cursor, s.as_bytes(), true)?;
-        argv_addrs.push(stack_base + off as u64);
-    }
-    argv_addrs.reverse();
-
-    // execfn string (AT_EXECFN) when it differs from argv[0].
-    let execfn_addr = if argv.first() == Some(&execfn) {
-        argv_addrs.first().copied().unwrap_or(stack_base)
-    } else {
-        let off = exec_stack_push(&mut buf, &mut cursor, execfn.as_bytes(), true)?;
-        stack_base + off as u64
-    };
-
-    // AT_RANDOM bytes.
-    let random_off = exec_stack_push(&mut buf, &mut cursor, &[0u8; 16], false)?;
-    let random_addr = stack_base + random_off as u64;
-    let mut seed = crate::kernel::task::get_ticks()
-        ^ image.entry.rotate_left(7)
-        ^ image.phdr
-        ^ 0x9e37_79b9_7f4a_7c15;
-    for chunk in buf[random_off..random_off + 16].chunks_exact_mut(8) {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        chunk.copy_from_slice(&seed.to_le_bytes());
-    }
-
-    // Align the vector block to 16 bytes (absolute).
-    let aligned = (stack_base + cursor as u64) & !0xfu64;
-    cursor = (aligned - stack_base) as usize;
-
-    let aux: [(u64, u64); 15] = [
-        (3, image.phdr),                    // AT_PHDR
-        (4, 56),                            // AT_PHENT
-        (5, image.phnum),                   // AT_PHNUM
-        (6, 4096),                          // AT_PAGESZ
-        (8, 0),                             // AT_FLAGS
-        (9, image.entry),                   // AT_ENTRY
-        (11, posix_getuid() as u64),        // AT_UID
-        (12, posix_geteuid() as u64),       // AT_EUID
-        (13, posix_getgid() as u64),        // AT_GID
-        (14, posix_getegid() as u64),       // AT_EGID
-        (16, 0),                            // AT_HWCAP
-        (17, 100),                          // AT_CLKTCK
-        (23, 0),                            // AT_SECURE
-        (25, random_addr),                  // AT_RANDOM
-        (31, execfn_addr),                  // AT_EXECFN
-    ];
-    let words = 1 + (argv.len() + 1) + (envp.len() + 1) + (aux.len() + 1) * 2;
-    cursor = cursor.checked_sub(words * 8)?;
-    let rsp_off = cursor;
-    let put = |buf: &mut [u8], off: usize, value: u64| {
-        buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
-    };
-    put(&mut buf, rsp_off, argv.len() as u64);
-    let mut at = rsp_off + 8;
-    for addr in &argv_addrs {
-        put(&mut buf, at, *addr);
-        at += 8;
-    }
-    put(&mut buf, at, 0);
-    at += 8;
-    for addr in &env_addrs {
-        put(&mut buf, at, *addr);
-        at += 8;
-    }
-    put(&mut buf, at, 0);
-    at += 8;
-    for (kind, value) in aux {
-        put(&mut buf, at, kind);
-        put(&mut buf, at + 8, value);
-        at += 16;
-    }
-    put(&mut buf, at, 0);
-    put(&mut buf, at + 8, 0);
-
-    space.map_data(
-        stack_base,
-        image.stack_size,
-        &buf,
-        PAGE_WRITABLE | PAGE_NO_EXECUTE,
-    )?;
-    Some(stack_base + rsp_off as u64)
-}
-
-/// POSIX execve for APEX images (ABI v1 startup-record and ABI v2 Linux-stack
-/// layouts). On success the current task's address space, VMAs, brk, signal
-/// handlers and CLOEXEC descriptors are replaced (same PID, per POSIX), and
-/// an `ExecHandoff` is returned for the syscall layer to enter ring 3.
-/// The task's capability mask / native context is intentionally preserved:
-/// executing a new image never grants new privileges.
 pub fn posix_execve_image(
     path: &str,
-    argv: &[&str],
-    envp: &[&str],
+    _argv: &[&str],
+    _envp: &[&str],
 ) -> Result<ExecHandoff, i64> {
     use crate::kernel::apexec;
     use crate::mm::vmm::{PAGE_NO_EXECUTE, PAGE_WRITABLE};
@@ -2136,17 +2235,7 @@ pub fn posix_execve_image(
     let image = apexec::Image::parse(&bytes).map_err(|_| -ENOEXEC)?;
     let space = apexec::AddressSpace::new(&image).ok_or(-ENOMEM)?;
 
-    let argv_eff: alloc::vec::Vec<&str> = if argv.is_empty() {
-        alloc::vec![clean.as_str()]
-    } else {
-        argv.to_vec()
-    };
-    let rsp = if image.abi == 2 {
-        match exec_build_linux_stack(&space, &image, &argv_eff, envp, &clean) {
-            Some(r) => r,
-            None => return Err(-ENOMEM),
-        }
-    } else {
+    let rsp = {
         let stack_base = apexec::STACK_TOP - image.stack_size;
         if space
             .map_data(stack_base, image.stack_size, &[], PAGE_WRITABLE | PAGE_NO_EXECUTE)
@@ -2154,7 +2243,7 @@ pub fn posix_execve_image(
         {
             return Err(-ENOMEM);
         }
-        // ABI v1 startup record page (version only; no window/resources for a
+        // Native startup record page (version only; no window/resources for a
         // bare exec — GUI bundles still go through the app launcher).
         let mut record = [0u8; 4096];
         record[..8].copy_from_slice(&1u64.to_le_bytes());
@@ -2168,6 +2257,13 @@ pub fn posix_execve_image(
     };
     let entry = image.entry;
     let new_pml4 = space.into_pml4();
+
+    // Heap base for the new image. APEX images live at or above
+    // apexec::USER_MIN (512 GiB), so the traditional low brk base is safe and
+    // stays below the 0x5000_0000_0000 brk cap. Leaving brk at 0 let a
+    // subsequent brk() map over the image at address 0 (brk() itself now
+    // also validates the page tables and USER_SPACE_MIN).
+    const EXEC_BRK_BASE: u64 = 0x0000_0000_1000_0000;
 
     let mut cloexec_indices = [None; MAX_FD_PER_TASK];
     let mut uncharge: u64 = 0;
@@ -2192,9 +2288,17 @@ pub fn posix_execve_image(
         let cgroup_id = t.cgroup_id;
         t.vmas = [Vma::empty(); MAX_VMAS_PER_TASK];
         t.sig_handlers = [0; 64];
+        // Exec of a bare (non-bundle) image drops all capabilities: the
+        // new program is unverified, so privileges from the previous
+        // image (or a privileged parent) must not carry over.
+        t.cap_mask = 0;
+        t.native = None; // U-01: unverified image inherits no app identity
+        // U-02: exec replaces the address space; charge the new image
+        // footprint instead of the old mappings.
+        t.user_mem_bytes = (bytes.len() as u64).saturating_add(image.stack_size);
         t.sig_pending = 0;
-        t.brk_start = 0;
-        t.brk_current = 0;
+        t.brk_start = EXEC_BRK_BASE;
+        t.brk_current = EXEC_BRK_BASE;
         t.fs_base = 0;
         t.clear_child_tid = 0;
         t.native_heap.clear();
@@ -2213,6 +2317,11 @@ pub fn posix_execve_image(
     };
     if uncharge > 0 {
         crate::kernel::containers::uncharge_memory(cgroup_id, uncharge);
+    }
+    // K-07: old SHM attachments die with the old address space (only
+    // when it is actually destroyed, not shared with sibling threads).
+    if destroy_old && old_cr3 != 0 {
+        crate::kernel::ipc::release_shm_for_cr3(old_cr3);
     }
     release_fd_indices(&cloexec_indices);
 
@@ -2273,13 +2382,9 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                 }
                 let pid = t.id as i32;
                 let exit_code = t.exit_code;
-                let fd_indices = take_fd_indices(&mut t.fd_table);
-                crate::kernel::task::reclaim_task_at(&mut s, i);
-                s.tasks[i] = crate::kernel::task::Task::empty();
                 drop(s);
-
-                release_fd_indices(&fd_indices);
-
+                // Copy the status out *before* reaping: an EFAULT must leave
+                // the zombie waitable instead of losing the exit status.
                 if !status_ptr.is_null() {
                     let exit_status = (exit_code & 0xFF) << 8;
                     let slice = unsafe {
@@ -2290,6 +2395,36 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                     };
                     crate::kernel::uaccess::copy_to_user(slice, status_ptr as u64)?;
                 }
+
+                // Reap only the exact child whose status was copied, and only
+                // if it is still a descheduled zombie (another waiter thread
+                // may have reaped it in the meantime).
+                let mut s = crate::kernel::task::SCHED.lock();
+                let mut found = None;
+                for j in 0..crate::kernel::task::MAX_TASKS {
+                    let t = &s.tasks[j];
+                    let running = s.current.iter().any(|c| *c == Some(j));
+                    if t.id == pid as u32
+                        && t.ppid == my_pid
+                        && (t.is_zombie || t.state == crate::kernel::task::TaskState::Terminated)
+                        && !running
+                    {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                let Some(j) = found else {
+                    return Err(-ECHILD);
+                };
+                let fd_indices = take_fd_indices(&mut s.tasks[j].fd_table);
+                crate::kernel::task::reclaim_task_at(&mut s, j);
+                s.tasks[j] = crate::kernel::task::Task::empty();
+                drop(s);
+                // K-07: drain channel/timer/SHM releases queued by
+                // reclaim_task_at (now that SCHED is dropped).
+                crate::kernel::purple_abi::drain_pending_releases();
+
+                release_fd_indices(&fd_indices);
                 return Ok(pid);
             }
         }
@@ -2324,8 +2459,17 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
     let caller_pid = cur_idx.map_or(0, |i| s.tasks[i].id);
     for i in 0..crate::kernel::task::MAX_TASKS {
         let is_self = cur_idx == Some(i);
+        // Snapshot scalar fields before the &mut borrow (K-07 kill).
+        let (target_matches, target_in_syscall, target_running) = {
+            let t = &s.tasks[i];
+            (
+                t.id == pid as u32 && t.state != crate::kernel::task::TaskState::Unused,
+                t.in_syscall,
+                s.current.iter().any(|c| *c == Some(i)),
+            )
+        };
         let t = &mut s.tasks[i];
-        if t.id == pid as u32 && t.state != crate::kernel::task::TaskState::Unused {
+        if target_matches {
             if caller_uid != 0 && caller_uid != t.uid {
                 crate::crypto::audit::record(
                     crate::crypto::audit::AuditKind::UserSepDenied,
@@ -2339,9 +2483,27 @@ pub fn posix_kill(pid: i32, sig: i32) -> Result<(), i64> {
                 return Ok(()); // Probing process existence
             }
             if sig == (SIGKILL as i32) || sig == (SIGTERM as i32) {
-                t.state = crate::kernel::task::TaskState::Terminated;
-                t.is_zombie = true;
-                t.exit_code = 128 + sig;
+                // K-07: unified deferred kill. A victim running or
+                // inside a syscall on some CPU must unwind through
+                // its own epilogue (force_exit) — marking it
+                // Terminated in place strands locks it may hold
+                // mid-syscall. Only a victim that is descheduled
+                // everywhere (and not in a syscall) is terminated
+                // immediately; reclaim releases its resources.
+                t.force_exit = true;
+                if matches!(
+                    t.state,
+                    crate::kernel::task::TaskState::Sleeping
+                        | crate::kernel::task::TaskState::Stopped
+                ) {
+                    t.state = crate::kernel::task::TaskState::Ready;
+                    t.sleep_until_ticks = 0;
+                }
+                if !target_in_syscall && !target_running {
+                    t.state = crate::kernel::task::TaskState::Terminated;
+                    t.is_zombie = true;
+                    t.exit_code = 128 + sig;
+                }
                 drop(s);
                 crate::kernel::smp::broadcast_resched();
                 return Ok(());
@@ -2481,6 +2643,26 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
+    // U-02: per-uid memory quota baseline (before the &mut borrow).
+    let (brk_uid, brk_used) = {
+        let t = &s.tasks[cur_idx];
+        let used = if t.uid == 0 {
+            0
+        } else {
+            s.tasks
+                .iter()
+                .filter(|o| {
+                    o.uid == t.uid
+                        && !matches!(
+                            o.state,
+                            crate::kernel::task::TaskState::Unused
+                                | crate::kernel::task::TaskState::Terminated
+                        )
+                })
+                .fold(0u64, |a, o| a.saturating_add(o.user_mem_bytes))
+        };
+        (t.uid, used)
+    };
     let task = &mut s.tasks[cur_idx];
 
     if addr == 0 || addr == task.brk_current {
@@ -2494,6 +2676,12 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
     if addr > 0x0000_5000_0000_0000 {
         return Err(-ENOMEM);
     }
+    // Never map the heap over the null guard (or below the start of user
+    // space). brk_start can be stale/zero after exec, so this check cannot
+    // rely on bookkeeping alone.
+    if addr < crate::kernel::uaccess::USER_SPACE_MIN {
+        return Ok(task.brk_current);
+    }
 
     let pml4 = if task.cr3 != 0 {
         task.cr3 as *mut crate::mm::vmm::PageTable
@@ -2506,7 +2694,34 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
 
     if addr > task.brk_current {
         if new_page_top > cur_page_top {
+            // Validate against actual mappings and VMAs, not just brk
+            // bookkeeping: the image mapped by exec has no VMAs, and
+            // map_page would silently overwrite any existing PTE.
+            for vma in task.vmas.iter() {
+                if vma.in_use && cur_page_top < vma.end && new_page_top > vma.start {
+                    return Err(-ENOMEM);
+                }
+            }
+            let mut check = cur_page_top;
+            while check < new_page_top {
+                // A kernel identity-map PTE has no PAGE_USER and may be
+                // overridden (established user-over-identity path); a user
+                // mapping (image, stack, SHM) must never be clobbered.
+                if let Some((_, flags)) = crate::mm::vmm::get_mapping(pml4, check) {
+                    if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                        return Err(-ENOMEM);
+                    }
+                }
+                check += 4096;
+            }
             let diff = new_page_top - cur_page_top;
+            // U-02: brk growth counts against the per-uid quota.
+            if brk_uid != 0
+                && brk_used.saturating_add(diff)
+                    > crate::kernel::task::PER_UID_MEM_LIMIT
+            {
+                return Err(-ENOMEM);
+            }
             let frames_needed = (diff as usize) / 4096;
             if let Some(paddr) = crate::mm::pmm::alloc_frames(frames_needed) {
                 unsafe {
@@ -2538,12 +2753,18 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
                 return Err(-ENOMEM);
             }
         }
+        task.user_mem_bytes = task.user_mem_bytes.saturating_add(
+            new_page_top.saturating_sub(cur_page_top),
+        );
         task.brk_current = addr;
         Ok(task.brk_current)
     } else {
         // Heap contraction
         if new_page_top < cur_page_top {
             crate::mm::vmm::free_user_range(pml4, new_page_top, cur_page_top);
+            task.user_mem_bytes = task
+                .user_mem_bytes
+                .saturating_sub(cur_page_top - new_page_top);
         }
         task.brk_current = addr;
         Ok(task.brk_current)
@@ -2568,15 +2789,52 @@ pub fn posix_mmap(
 
     let aligned_len = len.checked_add(4095).ok_or(-ENOMEM)? & !4095;
     let frames_needed = aligned_len / 4096;
+    // Cheap sanity bound before the address-space scan: an absurd length
+    // must not make us walk billions of page-table entries.
+    if frames_needed > crate::mm::pmm::free_frames_count() {
+        return Err(-ENOMEM);
+    }
 
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
     let mut cur_idx = s.current[cpu].unwrap_or(0);
+    // U-02: per-uid memory quota baseline (before the &mut borrow).
+    let (mmap_uid, mmap_used) = {
+        let t = &s.tasks[cur_idx];
+        let used = if t.uid == 0 {
+            0
+        } else {
+            s.tasks
+                .iter()
+                .filter(|o| {
+                    o.uid == t.uid
+                        && !matches!(
+                            o.state,
+                            crate::kernel::task::TaskState::Unused
+                                | crate::kernel::task::TaskState::Terminated
+                        )
+                })
+                .fold(0u64, |a, o| a.saturating_add(o.user_mem_bytes))
+        };
+        (t.uid, used)
+    };
     let task = &mut s.tasks[cur_idx];
 
     if !vma_has_free_slots(&task.vmas, 1) {
         return Err(-ENOMEM);
     }
+    if mmap_uid != 0
+        && mmap_used.saturating_add(aligned_len as u64)
+            > crate::kernel::task::PER_UID_MEM_LIMIT
+    {
+        return Err(-ENOMEM);
+    }
+
+    let pml4 = if task.cr3 != 0 {
+        task.cr3 as *mut crate::mm::vmm::PageTable
+    } else {
+        crate::mm::vmm::get_kernel_pml4()
+    };
 
     let vaddr = if addr != 0 && (flags & MAP_FIXED) != 0 {
         if (addr & 0xFFF) != 0 {
@@ -2598,28 +2856,62 @@ pub fn posix_mmap(
         if task.brk_current > task.brk_start && addr < task.brk_current && end > task.brk_start {
             return Err(-EINVAL);
         }
+        // Page tables are the authority: image/stack/SHM mappings are not
+        // all represented by VMAs. Kernel identity-map PTEs (no PAGE_USER)
+        // may be overridden; a live user mapping may not.
+        let mut check = addr;
+        while check < end {
+            if let Some((_, flags)) = crate::mm::vmm::get_mapping(pml4, check) {
+                if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                    return Err(-EINVAL);
+                }
+            }
+            check += 4096;
+        }
         addr
     } else {
         // Dynamic Virtual Address Allocation with ASLR slide in user mmap region
         let mut alloc_addr = 0x0000_6000_0000_0000u64 + crate::kernel::task::aslr_page_offset(4096);
-        for vma in task.vmas.iter() {
-            if vma.in_use && alloc_addr < vma.end {
-                alloc_addr = (vma.end + 4095) & !4095;
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            if attempts > 4096 {
+                return Err(-ENOMEM);
+            }
+            let want_end = alloc_addr
+                .checked_add(aligned_len as u64)
+                .ok_or(-ENOMEM)?;
+            if want_end > crate::kernel::uaccess::USER_SPACE_MAX {
+                return Err(-ENOMEM);
+            }
+            let mut bumped = false;
+            for vma in task.vmas.iter() {
+                if vma.in_use && alloc_addr < vma.end && want_end > vma.start {
+                    alloc_addr = (vma.end + 4095) & !4095;
+                    bumped = true;
+                }
+            }
+            // Skip ranges holding user mappings (image, stack and SHM have
+            // no VMA). Kernel identity-map PTEs are overridable.
+            let scan_end = alloc_addr
+                .checked_add(aligned_len as u64)
+                .ok_or(-ENOMEM)?;
+            let mut page = alloc_addr;
+            while page < scan_end {
+                if let Some((_, flags)) = crate::mm::vmm::get_mapping(pml4, page) {
+                    if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                        alloc_addr = page + 4096;
+                        bumped = true;
+                        break;
+                    }
+                }
+                page += 4096;
+            }
+            if !bumped {
+                break;
             }
         }
-        let end = alloc_addr
-            .checked_add(aligned_len as u64)
-            .ok_or(-ENOMEM)?;
-        if end > crate::kernel::uaccess::USER_SPACE_MAX {
-            return Err(-ENOMEM);
-        }
         alloc_addr
-    };
-
-    let pml4 = if task.cr3 != 0 {
-        task.cr3 as *mut crate::mm::vmm::PageTable
-    } else {
-        crate::mm::vmm::get_kernel_pml4()
     };
 
     let phys_frame = crate::mm::pmm::alloc_frames(frames_needed).ok_or(-ENOMEM)?;
@@ -2698,6 +2990,7 @@ pub fn posix_mmap(
         let _ = crate::mm::pmm::free_frames(phys_frame, frames_needed);
         return Err(-ENOMEM);
     }
+    task.user_mem_bytes = task.user_mem_bytes.saturating_add(aligned_len as u64);
 
     Ok(vaddr)
 }
@@ -2734,10 +3027,12 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
         crate::mm::vmm::get_kernel_pml4()
     };
 
+    let mut removed_bytes: u64 = 0;
     for vma in task.vmas.iter() {
         if vma.in_use && vma.end > addr && vma.start < end {
             let u_start = vma.start.max(addr);
             let u_end = vma.end.min(end);
+            removed_bytes = removed_bytes.saturating_add(u_end - u_start);
             crate::mm::vmm::free_user_range(pml4, u_start, u_end);
         }
     }
@@ -2772,6 +3067,7 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
     for tail in split_tails.iter().take(tail_count) {
         let _ = insert_vma_slot(&mut task.vmas, *tail);
     }
+    task.user_mem_bytes = task.user_mem_bytes.saturating_sub(removed_bytes);
 
     Ok(())
 }
@@ -2803,13 +3099,17 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
     // Validate full VMA ownership, user accessibility, and mapping presence before any mutation.
     let mut curr = addr;
     while curr < end {
-        if find_vma_for_page(&task.vmas, curr).is_none() {
-            return Err(-ENOMEM);
-        }
+        let vma = find_vma_for_page(&task.vmas, curr).ok_or(-ENOMEM)?;
         let (_, old_flags) = crate::mm::vmm::get_mapping(pml4, curr).ok_or(-ENOMEM)?;
         if (old_flags & crate::mm::vmm::PAGE_PRESENT) == 0
-            || (old_flags & (crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_SW_OWNED)) == 0
+            || (old_flags & crate::mm::vmm::PAGE_SW_OWNED) == 0
         {
+            return Err(-EACCES);
+        }
+        // PROT_NONE pages are intentionally mapped without PAGE_USER; they
+        // are still user-owned (SW_OWNED + VMA) and must be mprotect-able
+        // back to a usable protection.
+        if (old_flags & crate::mm::vmm::PAGE_USER) == 0 && vma.prot != PROT_NONE {
             return Err(-EACCES);
         }
         curr += 4096;
@@ -2963,6 +3263,10 @@ struct FutexWaiter {
     cr3: u64,
     uaddr: u64,
     woken: bool,
+    /// K-07: owning task, so exit can reclaim the slot (a killed
+    /// waiter otherwise leaks it and stale (cr3,uaddr) entries can
+    /// collide with a reused CR3).
+    pid: u32,
 }
 
 impl FutexWaiter {
@@ -2971,7 +3275,21 @@ impl FutexWaiter {
         cr3: 0,
         uaddr: 0,
         woken: false,
+        pid: 0,
     };
+}
+
+/// K-07: drop every futex wait slot owned by a dying task.
+pub fn release_futex_for_task(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut table = FUTEX_WAITERS.lock();
+    for entry in table.iter_mut() {
+        if entry.active && entry.pid == tid {
+            *entry = FutexWaiter::EMPTY;
+        }
+    }
 }
 
 const MAX_FUTEX_WAITERS: usize = 32;
@@ -3003,19 +3321,29 @@ pub fn posix_futex(uaddr: u64, op: i32, val: u32) -> Result<i64, i64> {
                     cr3,
                     uaddr,
                     woken: false,
+                    pid: crate::kernel::task::get_current_task_id(),
                 };
                 idx
             };
             let mut did_wake = false;
+            let mut interrupted = false;
             for _ in 0..500 {
                 if FUTEX_WAITERS.lock()[slot].woken {
                     did_wake = true;
                     break;
                 }
+                // K-07: a deferred kill must reach its syscall
+                // epilogue instead of sleeping through ~500 ticks.
+                if crate::kernel::task::current_force_exit() {
+                    interrupted = true;
+                    break;
+                }
                 crate::kernel::task::sleep(1);
             }
             FUTEX_WAITERS.lock()[slot] = FutexWaiter::EMPTY;
-            if did_wake {
+            if interrupted {
+                Err(-EINTR)
+            } else if did_wake {
                 Ok(0)
             } else {
                 Err(-110) // -ETIMEDOUT
@@ -3157,6 +3485,18 @@ fn epoll_id_for_fd(fd: usize) -> Result<usize, i64> {
     }
 }
 
+/// Finds a live fd in the calling task's table that still refers to
+/// `desc_idx` (a dup may have replaced the fd used at registration).
+fn fd_for_desc_idx(desc_idx: usize) -> Option<usize> {
+    let s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    s.tasks[cur_idx]
+        .fd_table
+        .iter()
+        .position(|d| d.desc_idx == Some(desc_idx))
+}
+
 pub fn posix_epoll_create1(flags: u32) -> Result<usize, i64> {
     let mut insts = EPOLL_INSTANCES.lock();
     let Some(id) = insts.iter().position(|i| !i.active) else {
@@ -3197,7 +3537,11 @@ pub fn posix_epoll_ctl(
     }
     let mut insts = EPOLL_INSTANCES.lock();
     let inst = &mut insts[id];
-    let pos = inst.watches[..inst.len].iter().position(|w| w.fd == fd);
+    // Identity is the open file description: the fd number alone can be
+    // closed and reused behind our back.
+    let pos = inst.watches[..inst.len]
+        .iter()
+        .position(|w| w.desc_idx == desc_idx);
     match op {
         EPOLL_CTL_ADD => {
             let (events, data) = event.ok_or(-EINVAL)?;
@@ -3209,6 +3553,7 @@ pub fn posix_epoll_ctl(
             }
             inst.watches[inst.len] = EpollWatch {
                 fd,
+                desc_idx,
                 events,
                 data,
                 edge_reported: false,
@@ -3251,6 +3596,7 @@ pub fn posix_epoll_wait(
     let id = epoll_id_for_fd(epfd)?;
     let mut watches = [EpollWatch {
         fd: 0,
+        desc_idx: 0,
         events: 0,
         data: 0,
         edge_reported: false,
@@ -3264,21 +3610,29 @@ pub fn posix_epoll_wait(
     };
     let mut pfds = [PollFd::default(); MAX_EPOLL_WATCHES];
     for i in 0..len {
-        pfds[i].fd = if watches[i].disabled { -1 } else { watches[i].fd as i32 };
+        // Re-resolve by OFD identity: the registered fd may have been closed
+        // and reused. A watch with no live fd simply produces no events.
+        let live_fd = fd_for_desc_idx(watches[i].desc_idx);
+        pfds[i].fd = match live_fd {
+            Some(f) if !watches[i].disabled => f as i32,
+            _ => -1,
+        };
         // Map EPOLL{IN,PRI,OUT} onto POLL bits; ERR/HUP are always reported.
         pfds[i].events = (watches[i].events & 0x7) as i16;
     }
     posix_poll(&mut pfds[..len], timeout_ms)?;
     let mut count = 0usize;
     for i in 0..len {
-        let ready = pfds[i].revents != 0;
+        // POLLNVAL is not an epoll event: an invalid fd is silently skipped.
+        let ready =
+            pfds[i].revents != 0 && (pfds[i].revents & POLLNVAL) == 0;
         let mut include = false;
         {
             let mut insts = EPOLL_INSTANCES.lock();
             let inst = &mut insts[id];
             if let Some(w) = inst.watches[..inst.len]
                 .iter_mut()
-                .find(|w| w.fd == watches[i].fd)
+                .find(|w| w.desc_idx == watches[i].desc_idx)
             {
                 let is_et = w.events & EPOLLET != 0;
                 if ready {
@@ -3455,6 +3809,16 @@ pub fn posix_getgid() -> i64 {
 }
 pub fn posix_geteuid() -> i64 {
     posix_getuid()
+}
+
+/// True when the calling task is a ring-3 user task (kernel tasks,
+/// incl. the serial shell, are the trusted physical console).
+pub fn current_task_is_user() -> bool {
+    let s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    s.current[cpu]
+        .map(|idx| s.tasks[idx].is_user)
+        .unwrap_or(false)
 }
 pub fn posix_getegid() -> i64 {
     posix_getgid()
@@ -3989,17 +4353,13 @@ pub fn posix_pread64(fd: usize, buf: &mut [u8], offset: i64) -> Result<usize, i6
         let cur_idx = s.current[cpu].unwrap_or(0);
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_WRONLY {
         return Err(-EBADF);
     }
-    let desc = &oft[desc_idx];
-    if (desc.flags & 3) == O_WRONLY {
-        return Err(-EBADF);
-    }
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             crate::fs::vfs::read_at(path_str, offset as usize, buf).map_err(|_| -ENOENT)
         }
         FdType::PipeRead(_) => Err(-ESPIPE),
@@ -4020,17 +4380,13 @@ pub fn posix_pwrite64(fd: usize, data: &[u8], offset: i64) -> Result<usize, i64>
         let cur_idx = s.current[cpu].unwrap_or(0);
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_RDONLY {
         return Err(-EBADF);
     }
-    let desc = &oft[desc_idx];
-    if (desc.flags & 3) == O_RDONLY {
-        return Err(-EBADF);
-    }
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             require_writable_path(path_str)?;
             crate::fs::vfs::write_at(path_str, offset as usize, data).map_err(|_| -EIO)
         }
@@ -4073,18 +4429,14 @@ pub fn posix_ftruncate(fd: usize, length: i64) -> Result<(), i64> {
         let cur_idx = s.current[cpu].unwrap_or(0);
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
-        return Err(-EBADF);
-    }
-    let desc = &oft[desc_idx];
-    if (desc.flags & 3) == O_RDONLY {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_RDONLY {
         return Err(-EINVAL);
     }
-    if desc.fd_type != FdType::VfsFile {
+    if snap.fd_type != FdType::VfsFile {
         return Err(-EINVAL);
     }
-    let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+    let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
     require_writable_path(path_str)?;
     crate::fs::vfs::truncate(path_str, length as usize).map_err(|_| -EIO)
 }
@@ -4112,14 +4464,7 @@ pub fn posix_dup3(oldfd: usize, newfd: usize, flags: u32) -> Result<usize, i64> 
     if (flags & !O_CLOEXEC) != 0 {
         return Err(-EINVAL);
     }
-    let res = posix_dup2(oldfd, newfd)?;
-    if (flags & O_CLOEXEC) != 0 {
-        let mut s = crate::kernel::task::SCHED.lock();
-        let cpu = crate::kernel::smp::get_current_cpu();
-        let cur_idx = s.current[cpu].unwrap_or(0);
-        s.tasks[cur_idx].fd_table[res].flags = FD_CLOEXEC;
-    }
-    Ok(res)
+    dup2_impl(oldfd, newfd, (flags & O_CLOEXEC) != 0)
 }
 
 pub fn posix_pipe2(pipefd: &mut [i32; 2], flags: u32) -> Result<(), i64> {
@@ -4228,6 +4573,11 @@ pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
     };
 
     loop {
+        // K-07: honor a deferred kill promptly so the task reaches
+        // the syscall epilogue and frees its resources.
+        if crate::kernel::task::current_force_exit() {
+            return Err(-EINTR);
+        }
         let mut ready = 0i64;
         for pfd in fds.iter_mut() {
             pfd.revents = 0;
@@ -4263,7 +4613,12 @@ pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
             let mut rev = 0i16;
             match fd_type {
                 FdType::ConsoleStdin => {
-                    if (pfd.events & POLLIN) != 0
+                    // U-03: locked desktop — stdin is not readable by
+                    // user tasks (mirrors the read gate above).
+                    let locked_out = crate::kernel::desktop_lock::is_locked()
+                        && current_task_is_user();
+                    if !locked_out
+                        && (pfd.events & POLLIN) != 0
                         && (crate::drivers::keyboard::has_char()
                             || crate::drivers::serial::has_char())
                     {
@@ -4363,19 +4718,23 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
-        return Err(-EBADF);
-    }
-
-    let desc = &oft[desc_idx];
-    if desc.fd_type != FdType::VfsFile {
-        return Err(-ENOTDIR);
-    }
-    let mut path_buf = [0u8; 128];
-    let plen = desc.path_len.min(128);
-    path_buf[..plen].copy_from_slice(&desc.path[..plen]);
-    drop(oft);
+    // Snapshot path + directory cursor. OFD.offset is the resume point
+    // (entry index), so repeated getdents64 calls make progress instead of
+    // restarting at "." forever.
+    let (path_buf, plen, start_index) = {
+        let oft = OPEN_FILE_TABLE.lock();
+        if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+            return Err(-EBADF);
+        }
+        let desc = &oft[desc_idx];
+        if desc.fd_type != FdType::VfsFile {
+            return Err(-ENOTDIR);
+        }
+        let mut path_buf = [0u8; 128];
+        let plen = desc.path_len.min(128);
+        path_buf[..plen].copy_from_slice(&desc.path[..plen]);
+        (path_buf, plen, desc.offset)
+    };
 
     let path_str = core::str::from_utf8(&path_buf[..plen]).unwrap_or("/");
     if path_str != "/" && !crate::fs::vfs::is_directory(path_str) {
@@ -4386,68 +4745,114 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
 
     let mut written_bytes = 0usize;
     let mut current_dirp = dirp as *mut u8;
+    let mut index = 0usize;
+    let mut next_index = start_index;
+    let mut copy_err: Option<i64> = None;
 
     let dot_entries: [(&str, u8); 2] = [(".", 4), ("..", 4)];
     for (name, dtype) in dot_entries.iter() {
-        let name_bytes = name.as_bytes();
-        let reclen = core::mem::size_of::<LinuxDirent64>();
-        if written_bytes + reclen > count {
+        if !emit_dirent(
+            name,
+            *dtype,
+            index,
+            start_index,
+            count,
+            &mut written_bytes,
+            &mut current_dirp,
+            &mut next_index,
+            &mut copy_err,
+        ) {
             break;
         }
-
-        let mut entry = LinuxDirent64 {
-            d_ino: fnv1a_64(name_bytes),
-            d_off: (written_bytes + reclen) as i64,
-            d_reclen: reclen as u16,
-            d_type: *dtype,
-            d_name: [0; 256],
-        };
-        entry.d_name[..name_bytes.len()].copy_from_slice(name_bytes);
-        entry.d_name[name_bytes.len()] = 0;
-
-        let slice = unsafe {
-            core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
-        };
-        crate::kernel::uaccess::copy_to_user(slice, current_dirp as u64)?;
-        written_bytes += reclen;
-        current_dirp = unsafe { current_dirp.add(reclen) };
+        index += 1;
     }
 
-    let mut copy_err: Option<i64> = None;
-    let _ = crate::fs::vfs::list_directory(path_str, |name, _size, is_dir| {
-        if copy_err.is_some() {
-            return;
-        }
-        let name_bytes = name.as_bytes();
-        let reclen = core::mem::size_of::<LinuxDirent64>();
-        if written_bytes + reclen <= count {
-            let mut entry = LinuxDirent64 {
-                d_ino: fnv1a_64(name_bytes),
-                d_off: (written_bytes + reclen) as i64,
-                d_reclen: reclen as u16,
-                d_type: if is_dir { 4 } else { 8 },
-                d_name: [0; 256],
-            };
-            let copy_len = name_bytes.len().min(255);
-            entry.d_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-            entry.d_name[copy_len] = 0;
-
-            let slice = unsafe {
-                core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
-            };
-            if let Err(e) = crate::kernel::uaccess::copy_to_user(slice, current_dirp as u64) {
-                copy_err = Some(e);
+    if copy_err.is_none() && index == dot_entries.len() {
+        let _ = crate::fs::vfs::list_directory(path_str, |name, _size, is_dir| {
+            if copy_err.is_some() {
                 return;
             }
-            written_bytes += reclen;
-            current_dirp = unsafe { current_dirp.add(reclen) };
+            // Once an entry does not fit, stop advancing: next_index must
+            // stay at the first unemitted entry.
+            if !emit_dirent(
+                name,
+                if is_dir { 4 } else { 8 },
+                index,
+                start_index,
+                count,
+                &mut written_bytes,
+                &mut current_dirp,
+                &mut next_index,
+                &mut copy_err,
+            ) {
+                return;
+            }
+            index += 1;
+        });
+    }
+
+    // Persist the resume point (validated against the OFD identity).
+    {
+        let mut oft = OPEN_FILE_TABLE.lock();
+        if desc_idx < MAX_OPEN_FILES
+            && oft[desc_idx].ref_count > 0
+            && oft[desc_idx].fd_type == FdType::VfsFile
+            && &oft[desc_idx].path[..oft[desc_idx].path_len] == &path_buf[..plen]
+        {
+            oft[desc_idx].offset = next_index;
         }
-    });
+    }
     if let Some(e) = copy_err {
         return Err(e);
     }
 
     Ok(written_bytes as i64)
+}
+
+/// Emits one directory entry for `posix_getdents64` when `index` is at or
+/// after the resume point. Returns false when the caller must stop (buffer
+/// full or copy fault); `next_index` only advances on a successful copy.
+fn emit_dirent(
+    name: &str,
+    dtype: u8,
+    index: usize,
+    start_index: usize,
+    count: usize,
+    written_bytes: &mut usize,
+    current_dirp: &mut *mut u8,
+    next_index: &mut usize,
+    copy_err: &mut Option<i64>,
+) -> bool {
+    if index < start_index {
+        return true;
+    }
+    let reclen = core::mem::size_of::<LinuxDirent64>();
+    if written_bytes.saturating_add(reclen) > count {
+        return false;
+    }
+    let name_bytes = name.as_bytes();
+    let mut entry = LinuxDirent64 {
+        d_ino: fnv1a_64(name_bytes),
+        d_off: (index + 1) as i64,
+        d_reclen: reclen as u16,
+        d_type: dtype,
+        d_name: [0; 256],
+    };
+    let copy_len = name_bytes.len().min(255);
+    entry.d_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    entry.d_name[copy_len] = 0;
+
+    let slice = unsafe {
+        core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
+    };
+    if let Err(e) = crate::kernel::uaccess::copy_to_user(slice, *current_dirp as u64) {
+        *copy_err = Some(e);
+        return false;
+    }
+    *written_bytes += reclen;
+    *current_dirp = unsafe { (*current_dirp).add(reclen) };
+    *next_index = index + 1;
+    true
 }
 
 // ============================================================================
@@ -4724,6 +5129,13 @@ extern "C" fn usersep_dummy(_arg: *mut u8) {
     }
 }
 
+/// Quota filler that sleeps instead of hogging a CPU (test 20).
+extern "C" fn usersep_sleeper(_arg: *mut u8) {
+    loop {
+        crate::kernel::task::sleep(5000);
+    }
+}
+
 /// In-kernel user/user separation checks. Temporarily switches the calling
 /// (shell) task's identity between two synthetic users (1000/UserA and
 /// 1001/UserB) and restores it afterwards. Run via `usersep test`.
@@ -4757,7 +5169,7 @@ pub fn run_user_separation_tests() {
             passed += 1;
         }
         serial(&alloc::format!(
-            "[USERSEP TEST {n}/10] {label}... [{}]",
+            "[USERSEP TEST {n}] {label}... [{}]",
             if ok { "PASSED" } else { "FAILED" }
         ));
     };
@@ -4998,6 +5410,454 @@ pub fn run_user_separation_tests() {
     }
     report(10, t10, "chmod + group/other mode classes");
 
+    // 11. Raw-device reads require PURPLE_CAP_RAW_STORAGE: an
+    // unprivileged task (caps stripped, uid 1001) is denied /dev/kmsg.
+    let t11 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let saved_caps11 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !(crate::kernel::purple_abi::PURPLE_CAP_RAW_STORAGE
+                | crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN);
+            saved
+        };
+        let denied = posix_open("/dev/kmsg", O_RDONLY, 0).is_err();
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps11;
+        }
+        denied
+    };
+    report(11, t11, "Raw-device read requires RAW_STORAGE cap");
+
+    // 12. Denied cross-user write-open is audit-recorded
+    // (UserSepDenied counted in denial_count).
+    let t12 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let (_t_before, denials_before) = crate::crypto::audit::stats();
+        let denied = posix_open("/Users/UserA/own.txt", O_WRONLY, 0).is_err();
+        let (_t_after, denials_after) = crate::crypto::audit::stats();
+        denied && denials_after > denials_before
+    };
+    report(12, t12, "Cross-user write denial is audit-recorded");
+
+    // 13. Cross-user scheduler-state reads denied: as uid 1001 (caps
+    // stripped), CPU_GET_AFFINITY / TASK_GET_PRIORITY on a uid-1000 task
+    // return -EPERM; as uid 1000 the same queries succeed.
+    let t13 = {
+        // Live dummy owned by uid 1000 (a terminated guest would be
+        // orphan-reaped by K-07 before the queries run).
+        let guest_tid = match crate::kernel::task::spawn(
+            "usersep-sched",
+            usersep_dummy,
+            core::ptr::null_mut(),
+            crate::kernel::task::TaskPriority::Normal,
+        ) {
+            Some(t) => {
+                let mut s = crate::kernel::task::SCHED.lock();
+                for task in s.tasks.iter_mut() {
+                    if task.id == t {
+                        task.uid = 1000;
+                        task.gid = 1000;
+                        task.cpu_affinity = 1; // single-bit: unambiguous success value
+                    }
+                }
+                t
+            }
+            None => u32::MAX,
+        };
+        let saved_caps13 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        let restore_caps13 = |saved: u64| {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved;
+        };
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let aff_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_CPU_GET_AFFINITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        let pri_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_TASK_GET_PRIORITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        // Affinity is a bitmask (!0 == -1 as i64): success = not an error code.
+        let aff_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_CPU_GET_AFFINITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        let aff_ok = aff_rc != -EPERM && aff_rc != -ESRCH;
+        let pri_ok = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_TASK_GET_PRIORITY,
+            guest_tid as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) >= 0;
+        restore_caps13(saved_caps13);
+        let _ = crate::kernel::task::kill(guest_tid);
+        aff_denied && pri_denied && aff_ok && pri_ok
+    };
+    report(13, t13, "Cross-user affinity/priority reads denied");
+
+    // 14. Creation inside a root-owned tree denied: a not-yet-existing
+    // path under a root-owned 0o755 directory must not be creatable by
+    // unprivileged users (ancestor write check), for either test user.
+    // The probe directory is left in place (harmless test artifact).
+    let t14 = {
+        let setup = crate::kernel::storage::with_fs(|fs| {
+            fs.mkdir_owned_mode("/SharedRoot", 0, 0, 0o755)
+        });
+        // Ok on first run; on re-runs the dir already exists.
+        let setup_ok = matches!(setup, Some(Ok(_)))
+            || crate::fs::vfs::is_directory("/SharedRoot");
+        if setup_ok {
+            crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+            let b_denied =
+                posix_open("/SharedRoot/evil.txt", O_WRONLY | O_CREAT, 0).is_err();
+            crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+            let a_denied =
+                posix_open("/SharedRoot/evil2.txt", O_WRONLY | O_CREAT, 0).is_err();
+            b_denied && a_denied
+        } else {
+            false
+        }
+    };
+    report(14, t14, "Create in root-owned tree denied (ancestor check)");
+
+    // 15. Top-level creation denied for unprivileged users: a new
+    // single-component AegisFS path has no ancestor directory granting
+    // write access, so creation fails closed (root is exempt).
+    let t15 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let b_denied = posix_open("/evil_root_test.txt", O_WRONLY | O_CREAT, 0).is_err();
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        let a_denied = posix_open("/evil_root_test2.txt", O_WRONLY | O_CREAT, 0).is_err();
+        b_denied && a_denied
+    };
+    report(15, t15, "Top-level create denied for unprivileged users");
+
+    // 16. Raw global input gated to the-focused-window owner: as uid
+    // 1001 (SYS_ADMIN stripped), INPUT_KEY_EVENT/MOUSE_STATE must be
+    // -EPERM even though the caller is not the focused owner (the
+    // test harness window/console belongs to another identity).
+    let t16 = {
+        let saved_caps16 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let key_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_INPUT_KEY_EVENT,
+            0x1_0000,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        let mouse_denied = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_INPUT_MOUSE_STATE,
+            0x1_0000,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) == -EPERM;
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps16;
+        }
+        key_denied && mouse_denied
+    };
+    report(16, t16, "Raw input gated to focused window owner");
+
+    // 17. U-04 username enumeration: as uid 1001, /Users listing shows
+    // only the caller's own profile; account.conf is root-only.
+    let t17 = {
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let mut saw_b = false;
+        let mut saw_a = false;
+        let _ = crate::fs::vfs::list_directory("/Users", |name, _, _| {
+            if name == "UserB" {
+                saw_b = true;
+            }
+            if name == "UserA" {
+                saw_a = true;
+            }
+        });
+        let conf_denied =
+            posix_open("/System/Configuration/account.conf", O_RDONLY, 0).is_err();
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        saw_b && !saw_a && conf_denied
+    };
+    report(17, t17, "Username enumeration restricted (/Users + account.conf)");
+
+    // 18. K-02/K-03 telemetry gates: as uid 1001 with SYS_ADMIN
+    // stripped, FB_GET_INFO hides fb_phys, MEM_METRICS and
+    // HEALTH_CHECK are -EPERM, cross-user TASK_GET_INFO is -EPERM.
+    let t18 = {
+        let saved_caps18 = {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            let saved = s.tasks[cur].cap_mask;
+            s.tasks[cur].cap_mask &= !crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN;
+            saved
+        };
+        crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");
+        let mut fb = crate::kernel::purple_abi::PurpleFbInfo::default();
+        let fb_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_FB_GET_INFO,
+            &mut fb as *mut _ as u64,
+            0, 0, 0, 0, 0,
+        );
+        let fb_ok = fb_rc != 0 || fb.fb_phys == 0;
+        let mut scratch = [0u8; 64];
+        let mem_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_MEM_METRICS,
+            scratch.as_mut_ptr() as u64,
+            0, 0, 0, 0, 0,
+        );
+        let health_rc = crate::kernel::purple_abi::dispatch_native_syscall(
+            crate::kernel::purple_abi::SYS_PURPLE_HEALTH_CHECK,
+            scratch.as_mut_ptr() as u64,
+            0, 0, 0, 0, 0,
+        );
+        // A uid-1000 dummy task for the cross-user info query.
+        let other_tid = crate::kernel::task::spawn(
+            "usersep-dummy3",
+            usersep_dummy,
+            core::ptr::null_mut(),
+            crate::kernel::task::TaskPriority::Normal,
+        );
+        let info_denied = match other_tid {
+            Some(tid3) => {
+                {
+                    let mut s = crate::kernel::task::SCHED.lock();
+                    for t in s.tasks.iter_mut() {
+                        if t.id == tid3 {
+                            t.uid = 1000;
+                            t.gid = 1000;
+                        }
+                    }
+                }
+                let r = crate::kernel::purple_abi::dispatch_native_syscall(
+                    crate::kernel::purple_abi::SYS_PURPLE_TASK_GET_INFO,
+                    tid3 as u64,
+                    scratch.as_mut_ptr() as u64,
+                    0, 0, 0, 0,
+                );
+                let _ = crate::kernel::task::kill(tid3);
+                r == -EPERM
+            }
+            None => false,
+        };
+        {
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            let cur = s.current[cpu].unwrap_or(0);
+            s.tasks[cur].cap_mask = saved_caps18;
+        }
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        fb_ok && mem_rc == -EPERM && health_rc == -EPERM && info_denied
+    };
+    report(18, t18, "Framebuffer phys + telemetry admin-gated (K-02/K-03)");
+
+    // 19. K-07 death sweep + quotas: channels/timers owned by the
+    // caller are reclaimed by release_task_resources; per-owner
+    // channel quota caps creation at MAX_CHANNELS_PER_OWNER.
+    let t19 = {
+        use crate::kernel::purple_abi as pabi;
+        let shell_tid = crate::kernel::task::get_current_task_id();
+        let mut created = 0usize;
+        let mut last_rc = 0i64;
+        for _ in 0..16 {
+            last_rc = pabi::dispatch_native_syscall(pabi::SYS_PURPLE_CHAN_CREATE, 0, 0, 0, 0, 0, 0);
+            if last_rc > 0 {
+                created += 1;
+            } else {
+                break;
+            }
+        }
+        let quota_hit = last_rc == -ENOMEM && created > 0 && created <= pabi::MAX_CHANNELS_PER_OWNER;
+        let timer_rc = pabi::dispatch_native_syscall(
+            pabi::SYS_PURPLE_TIMER_CREATE, 100_000, 0, 0, 0, 0, 0,
+        );
+        pabi::release_task_resources(shell_tid);
+        // After the sweep the quota slot proof: creation works again
+        // and the timer is gone (cancel -> -EBADF).
+        let again = pabi::dispatch_native_syscall(pabi::SYS_PURPLE_CHAN_CREATE, 0, 0, 0, 0, 0, 0);
+        let timer_gone = if timer_rc > 0 {
+            pabi::dispatch_native_syscall(
+                pabi::SYS_PURPLE_TIMER_CANCEL,
+                timer_rc as u64, 0, 0, 0, 0, 0,
+            ) == -EBADF
+        } else {
+            false
+        };
+        quota_hit && again > 0 && timer_gone
+    };
+    report(19, t19, "Channel/timer quota + death sweep reclaim (K-07)");
+
+    // 20. U-02 per-user task quota: with 16 live uid-1001 tasks, a
+    // uid-1001 guest spawn is refused; freeing one slot admits it.
+    let t20 = {
+        crate::kernel::task::set_current_account(1000, 1000, "/Users/UserA");
+        let count_1001 = {
+            let s = crate::kernel::task::SCHED.lock();
+            s.tasks
+                .iter()
+                .filter(|t| {
+                    t.uid == 1001
+                        && !matches!(
+                            t.state,
+                            crate::kernel::task::TaskState::Unused
+                                | crate::kernel::task::TaskState::Terminated
+                        )
+                })
+                .count()
+        };
+        let mut dummies: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let mut n = count_1001;
+        while n < crate::kernel::task::MAX_TASKS_PER_UID {
+            match crate::kernel::task::spawn(
+                "usersep-quota",
+                usersep_sleeper,
+                core::ptr::null_mut(),
+                crate::kernel::task::TaskPriority::Normal,
+            ) {
+                Some(tidq) => {
+                    {
+                        let mut s = crate::kernel::task::SCHED.lock();
+                        for t in s.tasks.iter_mut() {
+                            if t.id == tidq {
+                                t.uid = 1001;
+                                t.gid = 1001;
+                            }
+                        }
+                    }
+                    dummies.push(tidq);
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        let full = n >= crate::kernel::task::MAX_TASKS_PER_UID;
+        let rejected = if full {
+            crate::kernel::task::spawn_user_program_as(
+                "GuestQuota",
+                &GUEST_OPEN_CODE,
+                crate::kernel::task::TaskPriority::Normal,
+                1001, 1001, "/Users/UserB",
+            )
+            .is_none()
+        } else {
+            false
+        };
+        // Free one quota slot (kill a dummy) and confirm admission.
+        let admitted = match dummies.first() {
+            Some(&first) => {
+                let _ = crate::kernel::task::kill(first);
+                match crate::kernel::task::spawn_user_program_as(
+                    "GuestQuota2",
+                    &GUEST_OPEN_CODE,
+                    crate::kernel::task::TaskPriority::Normal,
+                    1001, 1001, "/Users/UserB",
+                ) {
+                    Some(gt) => {
+                        // Admission is proven by the spawn itself; do
+                        // not wait out the guest's spin loop.
+                        let _ = crate::kernel::task::kill(gt);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            None => false,
+        };
+        for &tidq in &dummies {
+            let _ = crate::kernel::task::kill(tidq);
+        }
+        serial(&alloc::format!(
+            "USERSEP20 result filled={} full={} rejected={} admitted={}",
+            n, full, rejected, admitted
+        ));
+        full && rejected && admitted
+    };
+    report(20, t20, "Per-user task quota enforced (U-02)");
+
+    // 21. U-01 reserved identity classification is kernel-side data,
+    // and U-03 locked poll gate: client poll is -EAGAIN while locked
+    // (checked against whichever lock state is reachable here).
+    let t21 = {
+        let reserved_ok = crate::kernel::apapplication::is_reserved_system_id("purple.settings")
+            && crate::kernel::apapplication::is_reserved_system_id("purple.files")
+            && crate::kernel::apapplication::is_reserved_system_id("purple.monitor")
+            && crate::kernel::apapplication::is_reserved_system_id("zyrix")
+            && !crate::kernel::apapplication::is_reserved_system_id("purple.example")
+            && !crate::kernel::apapplication::is_reserved_system_id("com.example");
+        let locked_now = crate::kernel::desktop_lock::is_locked();
+        let poll_rc = crate::compositor::client::poll(0xFFFF_FFFF, 0xFFFF_FFFF, 0x1_0000);
+        let poll_ok = if locked_now {
+            poll_rc == Err(-EAGAIN)
+        } else {
+            poll_rc == Err(-EBADF) || poll_rc == Err(-EFAULT)
+        };
+        reserved_ok && poll_ok
+    };
+    report(21, t21, "Reserved app IDs + locked-input gate (U-01/U-03)");
+
+    // 22. K-01 CPU protections active: CR0.WP set; CR4.SMEP/SMAP bits
+    // match CPUID leaf-7 detection on this CPU.
+    let t22 = {
+        use crate::arch::x86_64::cpu;
+        let wp = (cpu::read_cr0() >> 16) & 1 == 1;
+        let (smep_cpu, smap_cpu) = cpu::local_smep_smap();
+        let cr4 = cpu::read_cr4();
+        let smep_on = (cr4 >> 20) & 1 == 1;
+        let smap_on = (cr4 >> 21) & 1 == 1;
+        wp && smep_on == smep_cpu && smap_on == smap_cpu
+    };
+    report(22, t22, "CR0.WP/SMEP/SMAP active per CPUID (K-01)");
+
     // Restore the caller's original identity.
     crate::kernel::task::set_current_account(orig_uid, orig_gid, &orig_home);
     if !orig_cwd.is_empty() {
@@ -5100,10 +5960,16 @@ pub fn run_posix_self_test() {
         -1,
         0,
     ) {
-        Ok(vaddr) => unsafe {
-            let ptr = vaddr as *mut u64;
-            core::ptr::write_volatile(ptr, 0xAE64_BEEF_CAFE_0001);
-            let val = core::ptr::read_volatile(ptr);
+        Ok(vaddr) => {
+            // K-01/SMAP: user pages are only touched via uaccess STAC/CLAC.
+            let mut buf = [0u8; 8];
+            let mut val = 0u64;
+            let _ = crate::kernel::uaccess::copy_to_user(
+                &0xAE64_BEEF_CAFE_0001u64.to_le_bytes(),
+                vaddr,
+            );
+            let _ = crate::kernel::uaccess::copy_from_user(vaddr, &mut buf);
+            val = u64::from_le_bytes(buf);
             if val == 0xAE64_BEEF_CAFE_0001 {
                 let _ = posix_mprotect(vaddr, 4096, PROT_READ);
                 let _ = posix_munmap(vaddr, 4096);
@@ -5244,12 +6110,19 @@ pub fn run_posix_self_test() {
     let mut uts = PosixUtsname::default();
     let mut sinfo = PosixSysinfo::default();
     let mut cres = Timespec::default();
+    // CLOCK_MONOTONIC resolution is 10 ms on plain PIT ticks, but 1 ns once
+    // the TSC-interpolated clock has been calibrated at boot.
+    let expected_res = if crate::drivers::pit::tsc_clock_ready() {
+        1
+    } else {
+        10_000_000
+    };
     if posix_uname(&mut uts).is_ok()
         && uts.sysname.starts_with(b"PurpleOS")
         && posix_sysinfo(&mut sinfo).is_ok()
         && sinfo.totalram > 0
         && posix_clock_getres(CLOCK_MONOTONIC, &mut cres).is_ok()
-        && cres.tv_nsec == 10_000_000
+        && cres.tv_nsec == expected_res
     {
         crate::drivers::serial::println("[PASSED]");
     } else {

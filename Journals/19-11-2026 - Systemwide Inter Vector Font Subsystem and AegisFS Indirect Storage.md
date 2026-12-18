@@ -1,4 +1,4 @@
-# Engineering Journal: Systemwide Inter Vector Font Subsystem and PurpleFS Indirect Storage
+# Engineering Journal: Systemwide Inter Vector Font Subsystem and AegisFS Indirect Storage
 
 **Date:** 19-11-2026  
 **Target:** PurpleOS / Aegis64 Pure Bare-Metal Rust Kernel (`x86_64-unknown-none`)  
@@ -14,7 +14,7 @@ Per user request:
 The modern neo-grotesque font **Inter (v4.1)** by Rasmus Andersson—located in the workspace at `Inter-4.1`—has been comprehensively integrated **systemwide** into PurpleOS / Aegis64.
 
 To support high-resolution TrueType vector font files (~420 KiB each) without compromise or hardcoding:
-1. **PurpleFS v2 Storage Engine** was upgraded with singly-indirect block pointers, scaling maximum file sizes from 48 KiB to 4.14 MiB.
+1. **AegisFS v2 Storage Engine** was upgraded with singly-indirect block pointers, scaling maximum file sizes from 48 KiB to 4.14 MiB.
 2. **Canonical VFS Hierarchy** was updated to expose `/System/Resources/Fonts/` with dynamic directory enumeration and offset-based streaming.
 3. **Pure Rust TrueType SFNT Parser** ([`src/drivers/font_ttf.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/drivers/font_ttf.rs)) was built from scratch with zero external dependencies to parse TrueType tables (`name`, `head`, `hhea`, `maxp`, `cmap`) directly from VFS.
 4. **Native Inter Font Subsystem** ([`src/drivers/font.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/drivers/font.rs) and [`src/drivers/inter_font.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/drivers/inter_font.rs)) was deployed with subpixel 8-bit anti-aliased alpha blending for both Regular and Bold weights.
@@ -24,13 +24,13 @@ To support high-resolution TrueType vector font files (~420 KiB each) without co
 
 ## 2. Technical Architecture & Modifications
 
-### A. PurpleFS v2 Singly-Indirect Block Storage ([`src/fs/purplefs_v2.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/fs/purplefs_v2.rs) & [`build/mkpfs2_disk`](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkpfs2_disk))
+### A. AegisFS v2 Singly-Indirect Block Storage ([`src/fs/aegisfs_v2.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/fs/aegisfs_v2.rs) & [`build/mkaegisfs_disk`](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkaegisfs_disk))
 - **Previous Constraint:** Inodes only tracked 12 direct block pointers (`12 * 4096 = 48 KiB`), truncating large binary assets.
 - **Singly-Indirect Architecture:**
   - Inode offset `0x2C..0x5C`: 12 direct blocks.
   - Inode offset `0x5C..0x60`: 1 singly-indirect block pointer (`indirect_block`), referencing a 4096-byte block containing up to 1024 direct block indices (`u32`).
   - Total file capacity: `(12 + 1024) * 4096 = 4,243,456 bytes` (~4.14 MiB).
-- **Disk Seeding:** `build/mkpfs2_disk` formats large files by allocating the indirect block in the block allocation bitmap and indexing remaining blocks.
+- **Disk Seeding:** `build/mkaegisfs_disk` formats large files by allocating the indirect block in the block allocation bitmap and indexing remaining blocks.
 - **Data Integrity:** Byte-for-byte SHA-256 verification confirmed 100% fidelity on multi-block files on disk.
 
 ### B. VFS Canonical Hierarchy ([`src/fs/vfs.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/fs/vfs.rs))

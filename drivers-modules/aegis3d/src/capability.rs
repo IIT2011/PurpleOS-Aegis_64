@@ -240,7 +240,7 @@ impl Capabilities {
         if self.supports(feature::MULTI_QUEUE) && self.queue_count < 2 {
             return Err("multi-queue without two queues");
         }
-        if self.queue_count > self.max_queues && self.max_queues != 0 {
+        if self.queue_count > self.max_queues {
             return Err("queue count exceeds maximum");
         }
         if self.supports(feature::VIRTIO_VIRGL) && !matches!(self.identity.vendor, Vendor::Virtio) {
@@ -289,6 +289,15 @@ mod tests {
         let caps = Capabilities::virtio_2d(0);
         assert!(caps.supports(feature::PRESENT_2D));
         assert!(!caps.supports(feature::PRESENT_3D));
+        assert_eq!(caps.validate(), Ok(()));
+    }
+
+    #[test]
+    fn queue_count_is_checked_even_without_a_declared_maximum() {
+        let mut caps = Capabilities::unverified(DeviceIdentity::software());
+        caps.queue_count = 1;
+        assert_eq!(caps.validate(), Err("queue count exceeds maximum"));
+        caps.queue_count = 0;
         assert_eq!(caps.validate(), Ok(()));
     }
 }

@@ -313,8 +313,11 @@ pub fn parse(text: &str) -> Result<ParsedDb, String> {
     let mut declared_checksum: Option<String> = None;
     let mut body_start = text.len();
     let mut offset = 0usize;
-    for line in text.lines() {
-        let line_len = line.len() + 1;
+    // Walk inclusive line chunks so offsets stay exact for CRLF files and
+    // for a final line without a newline (line.len() + 1 drifts/can slice
+    // past a multibyte header on a non-char boundary).
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\n', '\r']);
         if let Some(rest) = line.strip_prefix("# CHECKSUM:") {
             declared_checksum = Some(rest.trim().to_string());
         }
@@ -325,11 +328,11 @@ pub fn parse(text: &str) -> Result<ParsedDb, String> {
             body_start = offset;
             break;
         }
-        offset += line_len;
+        offset += chunk.len();
     }
     let body = &text[body_start..];
     let checksum_ok = match &declared_checksum {
-        Some(expected) => sha256_hex(body.as_bytes()) == *expected,
+        Some(expected) => sha256_hex(body.as_bytes()) == expected.trim().to_lowercase(),
         None => false,
     };
     let mut entries: Vec<ParsedEntry> = Vec::new();
@@ -431,6 +434,19 @@ mod tests {
         assert_eq!(parsed.declared_count, Some(COMMANDS.len()));
         assert_eq!(parsed.entries.len(), COMMANDS.len());
         assert_eq!(parsed.entries[0].name, COMMANDS[0].name);
+    }
+
+    #[test]
+    fn parse_handles_crlf_and_missing_final_newline() {
+        let payload = "[cmd:doctor]\r\ncat=Diag\r\ntarget=aegis:doctor\r\ndesc=Diagnose env\r\nusage=aegis doctor";
+        let checksum = sha256_hex(payload.as_bytes());
+        let text = format!(
+            "# AEGIS64 SDK COMMAND DATABASE\r\n# CHECKSUM: {checksum}\r\n# COMMAND COUNT: 1\r\n\r\n{payload}"
+        );
+        let parsed = parse(&text).unwrap();
+        assert!(parsed.checksum_ok, "CRLF checksum must verify");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].desc, "Diagnose env");
     }
 
     #[test]

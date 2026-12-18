@@ -10,7 +10,7 @@ planned, not implemented. See the status notes in `docs/DRIVER_ABI.md`.
 **Branch:** `Aegis_Purple`
 **Decision record:** Option A is locked — the kernel keeps a minimal **boot core** only; every actual driver ships as a signed APDRV module on the system volume. The expansion goal is **full coverage for all device classes, including real hardware**, with verification status tracked honestly per driver.
 
-Related documents: [DRIVER_ABI](DRIVER_ABI.md), [APDRVB format](APDRVB_FORMAT_SPECIFICATION.md), [Driver support matrix](PURPLE_OS_DRIVER_SUPPORT_MATRIX.md), [Driver categories](DRIVER_CATEGORIES.md), [Security model](SECURITY_MODEL.md), [PurpleFS contract](PURPLEFS_V3_CONTRACT.md).
+Related documents: [DRIVER_ABI](DRIVER_ABI.md), [APDRVB format](APDRVB_FORMAT_SPECIFICATION.md), [Driver support matrix](PURPLE_OS_DRIVER_SUPPORT_MATRIX.md), [Driver categories](DRIVER_CATEGORIES.md), [Security model](SECURITY_MODEL.md), [AegisFS contract](AEGISFS_V3_CONTRACT.md).
 
 ---
 
@@ -58,7 +58,7 @@ Facts confirmed in the tree, to keep the plan grounded:
 | Area | Current state | Evidence |
 |---|---|---|
 | Loader | Data-driven discovery of every `*.apdrvb` / standalone `*.apdrv` in `/System/Drivers`, name order; bundle-then-member RSA-2048 verification; W^X mapping; specificity-ordered PCI probing | `src/kernel/apdrv.rs`, `docs/DRIVER_ABI.md`, `docs/APDRVB_FORMAT_SPECIFICATION.md` |
-| ABI | ABI major 0 (legacy fixtures) and 2 (caps + named exports) accepted; 4 capability bits (`DMA_COHERENT`, `PCI`, `MMIO`, `NET_EXPORTS`) enforced at import/export resolution | `src/kernel/apdrv.rs:44-56`, `docs/DRIVER_ABI.md` |
+| ABI | ABI major 0 (legacy fixtures; retirement tracked, still accepted), 2 (caps + named exports) and 3 (current: metadata descriptor, match table, device handles, lifecycle) accepted; capability bits are enforced at import/export resolution | `src/kernel/apdrv.rs`, `docs/DRIVER_ABI.md` |
 | Kernel service imports | 24-slot ksym driver contract (`ksym.rs`) | `src/kernel/ksym.rs`, `docs/DRIVER_ABI.md` |
 | Module workspace | `drivers-modules/e1000`, `drivers-modules/rtl8139`; built by `scripts/build_driver_apdrv.py` | `drivers-modules/`, `scripts/build_driver_apdrv.py` |
 | Categories | 1113 registry entries; bundles staged for CPU/RAM/GPU/Storage/Network/Input/Audio/USB/Filesystems/ME | `docs/DRIVER_CATEGORIES.md`, `docs/APDRVB_FORMAT_SPECIFICATION.md` |
@@ -85,7 +85,7 @@ Compiled-in, polled, single-device, no IRQ, no hotplug, no recovery beyond timeo
 | `bootcore_usb.rs` | xHCI first, EHCI second; root hub + one hub level; USB BOT mass storage + SCSI READ(10) | live only |
 | `src/drivers/bootcore_fb.rs` | Linear framebuffer init (Bochs/VGA/simpledrm) | installed, live |
 | `src/drivers/serial.rs`, `keyboard.rs` (existing) | Early serial + PS/2 console | installed, live |
-| Kernel core services (not drivers) | PMM/VMM, GDT/IDT, APIC/IOAPIC/PIT, PCI enumeration, ACPI table scan, PurpleFS engine | existing |
+| Kernel core services (not drivers) | PMM/VMM, GDT/IDT, APIC/IOAPIC/PIT, PCI enumeration, ACPI table scan, AegisFS engine | existing |
 
 Rules:
 
@@ -155,20 +155,24 @@ ApdrvMetaV3 (64 bytes, native-endian, no relocations/pointers):
 
 Loader checks for `abi_major == 3`: rodata exists, `size >= 64`, magic/version match, match table inside rodata, every op offset inside text, `caps_hi` supported. Failure rejects the module.
 
-**Match table entry** (`ApdrvMatchV3`, 32 bytes):
+**Match table entry** (`ApdrvMatchV3`, 24 bytes, `#[repr(C)]`):
 
 ```
-bus: u8        1=PCI, 2=USB, 3=ACPI/platform, 4=virtio-mmio, 5=I2C/SMBus
-flags: u8      bit0 exact, bit1 class, bit2 any, bit3 acpi-hid
+bus: u32       1=PCI (APDRV_MATCH_BUS_PCI); other bus kinds are design-only
+flags: u32     bit0 any, bit1 vendor, bit2 device, bit3 class, bit4 subclass,
+               bit5 prog_if, bit6 acpi-hid
 vendor: u16
 device: u16
 class: u8
 subclass: u8
 prog_if: u8
-_pad: u8
+pad: u8
 acpi_hid: u32  4 chars packed
-_reserved: [u32; 2]
+reserved: u32
 ```
+
+The field order, types and 24-byte size match `src/kernel/apdrv.rs`
+(`ApdrvMatchV3`) and `drivers-modules/sdk/src/lib.rs`.
 
 **Device handles:** the kernel's bus model (§4.3) exposes an opaque `u32` handle. New accessor imports (`dev_get_bar`, `dev_get_irq`, `dev_get_id`, `dev_get_usb_info`) let a module query its device without passing kernel structs across the ABI.
 
@@ -179,7 +183,7 @@ _reserved: [u32; 2]
 - `handoff(handle)` for boot-core takeover (§3.3).
 - **Unload contract:** kernel refuses unload while a module owns IRQs, DMA mappings, or bound devices; it calls `remove` per device and requires successful quiesce before `fini` and page release.
 
-**Compatibility policy:** ABI v2 stays accepted through Wave 2; ABI major 0 (legacy fixtures) is retired in Phase 0 and listed as removed in `docs/DRIVER_ABI.md`.
+**Compatibility policy:** ABI v2 stays accepted through Wave 2; ABI major 0 (legacy fixtures) is still accepted by the loader today, and its retirement remains tracked residual work (see `docs/DRIVER_ABI.md`).
 
 ### 4.2 Capability matrix and import gating
 
@@ -488,14 +492,14 @@ QEMU configuration targets (minimum): `q35` AHCI root, `nvme` root, `ide` root, 
 ### 10.1 ABI policy
 
 - Major versions are additive within a release cycle; older accepted majors stay loadable until the deprecation note is published one release ahead.
-- ABI major 0 (legacy fixtures) is retired in Phase 0.
+- ABI major 0 (legacy fixtures) retirement is tracked residual work; the loader still accepts it today.
 - ABI v2 accepted through Wave 2; v3 is the target for all new drivers.
 - Any ksym add/remove/rename is an ABI change and documented in `docs/DRIVER_ABI.md`.
 
 ### 10.2 Category registry
 
 - Existing 1113-entry registry stays; new IDs appended by `scripts/apdrvb_registry.py`, never reused.
-- Bundle staging (`build/mkpfs2_disk`) picks up new category bundles automatically; no kernel boot table.
+- Bundle staging (`build/mkaegisfs_disk`) picks up new category bundles automatically; no kernel boot table.
 - Driver bundles remain the unit of packing/signing; the bundle signature covers members.
 
 ### 10.3 Command and policy surface
@@ -517,7 +521,7 @@ Drivers are original Rust implementations from public specifications/datasheets.
 
 | Milestone | Content | Acceptance |
 |---|---|---|
-| **M0 — ABI v3 + SDK** | ABI v3 descriptor, cap matrix, device handles, IRQ/MSI, DMA map, firmware loader stub, SDK crate, matrix harness | Two signed v3 modules load, bind, take an IRQ, do DMA, unload cleanly in QEMU; negative tests pass; ABI 0 retired |
+| **M0 — ABI v3 + SDK** | ABI v3 descriptor, cap matrix, device handles, IRQ/MSI, DMA map, firmware loader stub, SDK crate, matrix harness | Two signed v3 modules load, bind, take an IRQ, do DMA, unload cleanly in QEMU; negative tests pass; ABI 0 retirement tracked (not yet removed) |
 | **M1 — Boot core + handoff** | `bootcore_*` units, block ops vtable, handoff, residency CI check, `installed` profile | QEMU boots from AHCI, NVMe, IDE roots via boot core; `virtio-blk`/AHCI module takeover passes; failed-handoff test passes |
 | **M2 — Virtio wave** | All Wave 1 drivers | All QEMU smoke tests green; boot from virtio-blk |
 | **M3 — Live USB** | `bootcore_usb` (xHCI, EHCI, hub, BOT), `live` profile; full USB storage + xHCI stack | QEMU live boot from USB stick; handoff to USB module; xHCI keyboard works after handoff |

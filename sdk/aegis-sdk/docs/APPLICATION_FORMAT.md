@@ -22,7 +22,7 @@ the developer-facing view.
 ```
 
 Text fields: UTF-8 + NUL + zero padding, no control chars. App id: ≤21
-bytes in practice (PurpleFS path limit), lowercase dotted segments.
+bytes in practice (AegisFS path limit), lowercase dotted segments.
 Filename must be `<id>.apapplication`.
 
 `0x0E0`/`0x0E4` are reserved and must be zero; nonzero values are rejected

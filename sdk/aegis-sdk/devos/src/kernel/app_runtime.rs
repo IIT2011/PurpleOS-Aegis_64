@@ -11,7 +11,7 @@ const POLICY_LIMIT: usize = 16 * 1024;
 const BUNDLE_LIMIT: usize = apapplication::MAX_BUNDLE_BYTES;
 const CONSOLE: u32 = 1;
 const SHELL: u32 = 4;
-const ALLOWED_CAPABILITIES: u32 = apapplication::GUI | CONSOLE | SHELL;
+const ALLOWED_CAPABILITIES: u32 = apapplication::GUI | CONSOLE | SHELL | apapplication::NETWORK;
 const MAX_PRIORITY: u32 = task::TaskPriority::Normal as u32;
 const PAGE: u64 = crate::mm::pmm::PAGE_SIZE as u64;
 const STARTUP_ADDRESS: u64 = apexec::RESOURCE_BASE;
@@ -63,8 +63,12 @@ pub const SYS_SLEEP_TICKS: u64 = 0x111b;
 pub const SYS_SPAWN_APP: u64 = 0x111c;
 pub const SYS_DNS_RESOLVE: u64 = 0x111d;
 pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
+pub const SYS_ZYRIX_DISPATCH: u64 = 0x111f;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
+/// Boot-scoped trust-policy epoch: 0 = no valid snapshot this boot,
+/// incremented on every successful (re)load in `init()`.
+static POLICY_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const MAX_LAUNCHERS: usize = 32;
 static LAUNCHERS: Spinlock<[Option<AppId>; MAX_LAUNCHERS]> = Spinlock::new([None; MAX_LAUNCHERS]);
 static USER_APPLICATIONS: Spinlock<[UserApplication; MAX_USER_APPS]> =
@@ -128,7 +132,7 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     }
     let size = crate::fs::vfs::file_size(source_path)?;
     if size == 0 || size > BUNDLE_LIMIT {
-        return Err("Application bundle exceeds the PurpleFS volume capacity");
+        return Err("Application bundle exceeds the AegisFS volume capacity");
     }
     let bytes = snapshot(source_path, BUNDLE_LIMIT)?;
     let limits = {
@@ -141,19 +145,25 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
         return Err("Application ID exceeds the catalog limit");
     }
     let id = bundle.id;
+    // U-01: reserved privileged identities are System-placement only;
+    // they can never enter a per-user app store (kernel-enforced, not
+    // signer-provisioning discipline).
+    if apapplication::is_reserved_system_id(id) {
+        return Err("Reserved system applications cannot be installed per-user");
+    }
     let (key, mask, priority) =
         signer(id, bundle.key_id).ok_or("Publisher is not authorized by APTRUST1")?;
     let policy = [AppSigner {
         public_key: &key,
         app_id: id,
-        scope: apapplication::Scope::System,
+        scope: apapplication::Scope::User,
         capability_ceiling: mask,
         priority_ceiling: priority,
     }];
     aegis_detect::verify_application(
         &bytes,
         id,
-        apapplication::Scope::System,
+        apapplication::Scope::User,
         &policy,
         (ALLOWED_CAPABILITIES, MAX_PRIORITY),
         BUNDLE_LIMIT,
@@ -163,7 +173,11 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     if bundle.capabilities & apapplication::GUI == 0 {
         return Err("Only GUI application bundles can be installed here");
     }
-    let mut entries = *USER_APPLICATIONS.lock();
+    // Hold the catalog lock for the whole reserve/write/persist sequence:
+    // the free-slot scan, file-slot selection and index update must not
+    // interleave with another install (or removal) or two callers can pick
+    // the same entry/file slot and one silently overwrites the other.
+    let mut entries = USER_APPLICATIONS.lock();
     let existing = entries.iter().position(|entry| entry.matches(id));
     let old_slot = existing.map(|index| entries[index].slot);
     let already_listed = LAUNCHERS
@@ -200,7 +214,8 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     let clean_destination = destination.trim_start_matches('/');
     let account = super::accounts::local();
     let write_result = crate::kernel::storage::with_fs(|fs| {
-        let written = fs.write_file_at_owned(clean_destination, 0, &bytes, account.uid, account.gid)?;
+        let written =
+            fs.write_file_at_owned(clean_destination, 0, &bytes, account.uid, account.gid)?;
         if written != bytes.len() {
             return Err("Incomplete application bundle write");
         }
@@ -217,13 +232,14 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     new_entry.id[..id.len()].copy_from_slice(id.as_bytes());
     new_entry.id_len = id.len();
     new_entry.slot = slot;
+    let old_entry = entries[entry_index];
     entries[entry_index] = new_entry;
 
-    if let Err(error) = persist_user_application_index(&entries) {
+    if let Err(error) = persist_user_application_index(&*entries) {
+        entries[entry_index] = old_entry;
         let _ = crate::fs::vfs::delete(&destination);
         return Err(error);
     }
-    *USER_APPLICATIONS.lock() = entries;
     if let Some(old_slot) = old_slot {
         if old_slot != slot {
             if let Ok(old_path) = user_application_path(old_slot) {
@@ -238,7 +254,11 @@ pub fn install_user_application(source_path: &str) -> Result<(), &'static str> {
     };
     app_id.bytes[..id.len()].copy_from_slice(id.as_bytes());
     let mut launchers = LAUNCHERS.lock();
-    if !launchers.iter().flatten().any(|installed| *installed == app_id) {
+    if !launchers
+        .iter()
+        .flatten()
+        .any(|installed| *installed == app_id)
+    {
         if let Some(slot) = launchers.iter_mut().find(|entry| entry.is_none()) {
             *slot = Some(app_id);
         }
@@ -265,8 +285,9 @@ fn persist_user_application_index(
     let clean_index = index_path.trim_start_matches('/');
     let account = super::accounts::local();
     let result = crate::kernel::storage::with_fs(|fs| {
-        let written = fs.write_file_at_owned(clean_index, 0, &index, account.uid, account.gid)?;
-        if written != index.len() {
+        let written =
+            fs.write_file_at_owned(clean_index, 0, &index[..position], account.uid, account.gid)?;
+        if written != position {
             return Err("Incomplete application catalog write");
         }
         fs.set_mode(clean_index, 0o600)?;
@@ -282,7 +303,9 @@ pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
     if !super::posix::normal_home_child(path) || path.len() > 55 {
         return Err("Choose an app installed in this user's home folder");
     }
-    let mut entries = *USER_APPLICATIONS.lock();
+    // Same serialization as install: the catalog must not change between
+    // the lookup, the persisted removal and the launcher update.
+    let mut entries = USER_APPLICATIONS.lock();
     let Some(index) = entries.iter().position(|entry| {
         if entry.slot == 0 {
             return false;
@@ -304,10 +327,12 @@ pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
     }
 
     entries[index] = UserApplication::EMPTY;
-    persist_user_application_index(&entries)?;
+    if let Err(error) = persist_user_application_index(&*entries) {
+        entries[index] = removed;
+        return Err(error);
+    }
     crate::fs::vfs::delete(path)?;
     crate::kernel::storage::sync()?;
-    *USER_APPLICATIONS.lock() = entries;
 
     let mut system_path = alloc::string::String::new();
     system_path
@@ -332,7 +357,9 @@ pub fn remove_user_application(path: &str) -> Result<(), &'static str> {
 }
 
 fn append_index(output: &mut [u8], position: &mut usize, value: &[u8]) -> Result<(), &'static str> {
-    let end = position.checked_add(value.len()).ok_or("Catalog size overflow")?;
+    let end = position
+        .checked_add(value.len())
+        .ok_or("Catalog size overflow")?;
     if end > output.len() {
         return Err("User application catalog is full");
     }
@@ -399,18 +426,28 @@ fn policy_entry(line: &str) -> Option<(&str, [u8; 32], u32, u32)> {
     Some((id, public_key, capabilities, priority))
 }
 
+/// Fail closed: forget any previously authenticated trust snapshot so
+/// `signer()`, `classify_package()` and ZYRIX verification stop trusting a
+/// stale policy after a failed reload. Resetting the epoch to zero marks
+/// the snapshot as unavailable for the rest of this boot.
+fn disable_trust() {
+    *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+    *POLICY.lock() = None;
+    POLICY_EPOCH.store(0, core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Load a boot-scoped trust snapshot. Missing or invalid policy disables
 /// launch (no exceptions).
 pub fn init() {
     load_user_applications();
     let Ok(bytes) = snapshot(POLICY_PATH, POLICY_LIMIT) else {
-        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        disable_trust();
         #[cfg(feature = "dev-os")]
         merge_dev_launchers();
         return;
     };
     let Ok(text) = core::str::from_utf8(&bytes) else {
-        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        disable_trust();
         #[cfg(feature = "dev-os")]
         merge_dev_launchers();
         return;
@@ -421,7 +458,7 @@ pub fn init() {
         || !aegis_detect::verify_control_file(POLICY_PATH, POLICY_TAG, &bytes)
     {
         crate::drivers::serial::println("AegisDetect: GUI application trust policy rejected");
-        *LAUNCHERS.lock() = [None; MAX_LAUNCHERS];
+        disable_trust();
         #[cfg(feature = "dev-os")]
         merge_dev_launchers();
         return;
@@ -463,6 +500,7 @@ pub fn init() {
     });
     *LAUNCHERS.lock() = catalog;
     *POLICY.lock() = Some(bytes);
+    POLICY_EPOCH.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     #[cfg(feature = "dev-os")]
     merge_dev_launchers();
     crate::drivers::serial::println("AegisDetect: GUI application trust policy authenticated");
@@ -483,19 +521,27 @@ fn signer(id: &str, key_id: &[u8; 32]) -> Option<([u8; 32], u32, u32)> {
     Some((first.1, first.2, first.3))
 }
 
-fn application_path(id: &str) -> Result<alloc::string::String, &'static str> {
+/// Resolution with placement scope (U-01). Reserved privileged IDs
+/// never resolve to a per-user slot: scope is proven by where the
+/// bundle lives, so a user-store copy of a reserved identity cannot
+/// be launched even if a publisher key were delegated for it.
+fn application_path_scoped(
+    id: &str,
+) -> Result<(alloc::string::String, apapplication::Scope), &'static str> {
     if !apapplication::valid_id(id) || id.len() > MAX_ID {
         return Err("Invalid application ID");
     }
-    if let Some(slot) = USER_APPLICATIONS
-        .lock()
-        .iter()
-        .find(|entry| entry.matches(id))
-        .map(|entry| entry.slot)
-    {
-        if let Ok(path) = user_application_path(slot) {
-            if crate::fs::vfs::file_size(&path).is_ok() {
-                return Ok(path);
+    if !apapplication::is_reserved_system_id(id) {
+        if let Some(slot) = USER_APPLICATIONS
+            .lock()
+            .iter()
+            .find(|entry| entry.matches(id))
+            .map(|entry| entry.slot)
+        {
+            if let Ok(path) = user_application_path(slot) {
+                if crate::fs::vfs::file_size(&path).is_ok() {
+                    return Ok((path, apapplication::Scope::User));
+                }
             }
         }
     }
@@ -507,10 +553,14 @@ fn application_path(id: &str) -> Result<alloc::string::String, &'static str> {
     system_path.push_str(id);
     system_path.push_str(APP_EXT);
     if crate::fs::vfs::file_size(&system_path).is_ok() {
-        Ok(system_path)
+        Ok((system_path, apapplication::Scope::System))
     } else {
         Err("Application is not installed")
     }
+}
+
+fn application_path(id: &str) -> Result<alloc::string::String, &'static str> {
+    application_path_scoped(id).map(|(path, _)| path)
 }
 
 fn user_application_directory() -> Result<alloc::string::String, &'static str> {
@@ -578,7 +628,10 @@ fn load_user_applications() {
     let Ok(length) = crate::fs::vfs::read(&index_path, &mut bytes) else {
         return;
     };
-    let parsed_len = bytes[..length.min(size)].iter().position(|byte| *byte == 0).unwrap_or(length.min(size));
+    let parsed_len = bytes[..length.min(size)]
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(length.min(size));
     let Ok(text) = core::str::from_utf8(&bytes[..parsed_len]) else {
         return;
     };
@@ -618,110 +671,6 @@ fn load_user_applications() {
 /// Build the Linux x86-64 initial process stack (argc, argv, envp, auxv)
 /// for an ABI v2 image at the top of its mapped stack, returning the
 /// initial rsp. musl's `_start`/`__libc_start_main` parses this layout;
-/// AT_PHDR points at the ELF program headers preserved by the packer so
-/// static TLS initialization finds PT_TLS. The whole blob fits in the
-/// top stack page, which is remapped with its contents.
-fn linux_initial_stack(
-    space: &apexec::AddressSpace,
-    image: &apexec::Image<'_>,
-    argv0: &str,
-) -> Option<u64> {
-    const AT_PHDR: u64 = 3;
-    const AT_PHENT: u64 = 4;
-    const AT_PHNUM: u64 = 5;
-    const AT_PAGESZ: u64 = 6;
-    const AT_FLAGS: u64 = 8;
-    const AT_ENTRY: u64 = 9;
-    const AT_UID: u64 = 11;
-    const AT_EUID: u64 = 12;
-    const AT_GID: u64 = 13;
-    const AT_EGID: u64 = 14;
-    const AT_HWCAP: u64 = 16;
-    const AT_CLKTCK: u64 = 17;
-    const AT_SECURE: u64 = 23;
-    const AT_RANDOM: u64 = 25;
-    const AT_EXECFN: u64 = 31;
-    const AT_NULL: u64 = 0;
-
-    let top_page = apexec::STACK_TOP - PAGE;
-    let mut page = [0u8; PAGE as usize];
-    let slot = |addr: u64| -> usize { (addr - top_page) as usize };
-    let mut put_word = |page: &mut [u8; PAGE as usize], addr: u64, value: u64| {
-        let at = slot(addr);
-        page[at..at + 8].copy_from_slice(&value.to_le_bytes());
-    };
-
-    let mut cursor = apexec::STACK_TOP;
-    // AT_RANDOM bytes.
-    cursor -= 16;
-    let random_addr = cursor;
-    let mut seed = task::get_ticks() ^ image.entry.rotate_left(7) ^ image.phdr ^ 0x9e37_79b9_7f4a_7c15;
-    {
-        let at = slot(random_addr);
-        for chunk in page[at..at + 16].chunks_exact_mut(8) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            chunk.copy_from_slice(&seed.to_le_bytes());
-        }
-    }
-    // argv[0] string.
-    cursor -= (argv0.len() + 1) as u64;
-    if cursor < top_page {
-        return None;
-    }
-    let argv0_addr = cursor;
-    {
-        let at = slot(argv0_addr);
-        page[at..at + argv0.len()].copy_from_slice(argv0.as_bytes());
-    }
-    // Align down to 16 bytes for the vector block.
-    cursor &= !0xfu64;
-    // Words: argc, argv[0], NULL, envp NULL, auxv pairs, AT_NULL pair.
-    let aux: [(u64, u64); 15] = [
-        (AT_PHDR, image.phdr),
-        (AT_PHENT, 56),
-        (AT_PHNUM, image.phnum),
-        (AT_PAGESZ, PAGE),
-        (AT_ENTRY, image.entry),
-        (AT_FLAGS, 0),
-        (AT_HWCAP, 0),
-        (AT_CLKTCK, 100),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_SECURE, 0),
-        (AT_EXECFN, argv0_addr),
-        (AT_RANDOM, random_addr),
-    ];
-    let words = 1 + 2 + 1 + (aux.len() + 1) * 2;
-    cursor -= (words * 8) as u64;
-    if cursor < top_page {
-        return None;
-    }
-    let rsp = cursor;
-    put_word(&mut page, rsp, 1);
-    put_word(&mut page, rsp + 8, argv0_addr);
-    put_word(&mut page, rsp + 16, 0);
-    put_word(&mut page, rsp + 24, 0);
-    let mut at = rsp + 32;
-    for (kind, value) in aux {
-        put_word(&mut page, at, kind);
-        put_word(&mut page, at + 8, value);
-        at += 16;
-    }
-    put_word(&mut page, at, AT_NULL);
-    put_word(&mut page, at + 8, 0);
-
-    space.map_data(top_page, PAGE, &page, PAGE_WRITABLE | PAGE_NO_EXECUTE)?;
-    Some(rsp)
-}
-
-pub fn launch(id: &str) -> Result<u32, &'static str> {
-    launch_with_parent(id, 0, None)
-}
-
 /// DEV-OS ONLY: unsigned embedded bundles are ALLOWED without a
 /// runtime confirmation prompt. The old serial prompt busy-waited up
 /// to 60 s on a GUI launch (the user sees a frozen first app — the
@@ -796,6 +745,10 @@ pub fn dev_register(id: &str) -> bool {
     true
 }
 
+pub fn launch(id: &str) -> Result<u32, &'static str> {
+    launch_with_parent(id, 0, None)
+}
+
 pub fn launch_with_parent(
     id: &str,
     parent_pid: u32,
@@ -814,12 +767,12 @@ pub fn launch_with_parent(
     if dev_embedded.is_some() && !dev_is_registered(id) {
         return Err("dev app not installed - run `zyrix install <id>` first");
     }
-    let path = match application_path(id) {
-        Ok(path) => path,
+    let (path, scope) = match application_path_scoped(id) {
+        Ok(found) => found,
         Err(err) => {
             #[cfg(feature = "dev-os")]
             if dev_embedded.is_some() {
-                alloc::string::String::new()
+                (alloc::string::String::new(), apapplication::Scope::System)
             } else {
                 return Err(err);
             }
@@ -877,18 +830,19 @@ pub fn launch_with_parent(
                 unreachable!()
             }
         } else {
-            let (key, mask, priority) = trusted.ok_or("Application signer is not trusted")?;
+            let (key, mask, priority) =
+                trusted.ok_or("Application signer is not trusted")?;
             let policy = [AppSigner {
                 public_key: &key,
                 app_id: id,
-                scope: apapplication::Scope::System,
+                scope,
                 capability_ceiling: mask,
                 priority_ceiling: priority,
             }];
             let app = aegis_detect::verify_application(
                 &bytes,
                 id,
-                apapplication::Scope::System,
+                scope,
                 &policy,
                 (ALLOWED_CAPABILITIES, MAX_PRIORITY),
                 BUNDLE_LIMIT,
@@ -948,11 +902,7 @@ pub fn launch_with_parent(
             is_csd,
         )
         .ok_or("Unable to allocate initial window")?;
-    let rsp = if image.abi == 2 {
-        linux_initial_stack(&space, &image, id).ok_or("Unable to build guest initial stack")?
-    } else {
-        apexec::STACK_TOP - 16
-    };
+    let rsp = apexec::STACK_TOP - 16;
     let committed = (|| {
         let fields = [
             ABI_VERSION,
@@ -976,6 +926,7 @@ pub fn launch_with_parent(
             task::NativeContext {
                 capabilities: bundle.capabilities,
                 app_id,
+                scope,
             },
             parent_pid,
             stdio,
@@ -1052,9 +1003,39 @@ pub fn dispatch(
     c: u64,
 ) -> i64 {
     use crate::compositor::client;
-    if native.capabilities & apapplication::GUI == 0 {
+    // GUI is required only by the window/desktop service calls; console-only
+    // tasks must still be able to exit, yield, get their pid, map memory and
+    // write to the console. Each arm below keeps its own capability checks.
+    if native.capabilities & apapplication::GUI == 0
+        && matches!(
+            number,
+            SYS_WINDOW_CREATE
+                | SYS_WINDOW_CLOSE
+                | SYS_WINDOW_PRESENT
+                | SYS_WINDOW_POLL
+                | SYS_WINDOW_SIZE
+                | SYS_WINDOW_GLASS
+                | SYS_PREFERENCE_GET
+                | SYS_PREFERENCE_SET
+                | SYS_DESKTOP_PIN_SET
+                | SYS_ACCOUNT_PROFILE_INFO
+                | SYS_ACCOUNT_PROFILE_SWITCH
+                | SYS_MONITOR_SNAPSHOT
+                | SYS_TASK_CONTROL
+                | SYS_SPAWN_APP
+                | SYS_NOTIFICATION_SEND
+                | SYS_CLIPBOARD_PUSH
+                | SYS_CLIPBOARD_GET
+                | SYS_INSTALL_APP
+                | SYS_REMOVE_APP
+        )
+    {
         return -posix::EPERM;
     }
+    // U-01: privileged identities only exercise their arms from proven
+    // System placement; a user-scope task carrying the same app_id
+    // (e.g. via a delegated key) gets -EPERM like any other app.
+    let system_scope = native.scope == apapplication::Scope::System;
     let result = match number {
         crate::kernel::syscall::SYS_EXIT | crate::kernel::syscall::SYS_EXIT_GROUP => {
             let mut engine = COMPOSITOR.lock();
@@ -1086,11 +1067,14 @@ pub fn dispatch(
         SYS_WINDOW_SIZE => client::size(owner, a),
         SYS_WINDOW_GLASS => client::set_glass(owner, a, b),
         SYS_PREFERENCE_GET => preference_get(a, b, c),
-        SYS_PREFERENCE_SET if native.app_id.as_str() == "purple.settings" => {
+        SYS_PREFERENCE_SET
+            if native.app_id.as_str() == "purple.settings" && system_scope =>
+        {
             preference_set(a, b, c)
         }
         SYS_DESKTOP_PIN_SET => {
             if native.app_id.as_str() != "purple.settings"
+                || !system_scope
                 || crate::kernel::desktop_lock::is_locked()
             {
                 Err(-posix::EPERM)
@@ -1101,7 +1085,9 @@ pub fn dispatch(
                 if !(4..=12).contains(&length) {
                     Err(-posix::EINVAL)
                 } else if let Err(error) = uaccess::copy_from_user(a, &mut pin[..length]) {
-                    crate::drivers::serial::println("Desktop PIN update rejected: invalid app memory");
+                    crate::drivers::serial::println(
+                        "Desktop PIN update rejected: invalid app memory",
+                    );
                     Err(error)
                 } else {
                     let res = crate::kernel::desktop_lock::configure(&pin[..length]);
@@ -1120,24 +1106,44 @@ pub fn dispatch(
                 }
             }
         }
-        SYS_ACCOUNT_PROFILE_INFO if native.app_id.as_str() == "purple.settings" => {
+        SYS_ACCOUNT_PROFILE_INFO
+            if native.app_id.as_str() == "purple.settings" && system_scope =>
+        {
             Ok(((crate::kernel::accounts::profile_count() as u64) << 32
                 | crate::kernel::accounts::active_profile() as u64) as i64)
         }
-        SYS_ACCOUNT_PROFILE_SWITCH if native.app_id.as_str() == "purple.settings" => {
+        SYS_ACCOUNT_PROFILE_SWITCH
+            if native.app_id.as_str() == "purple.settings" && system_scope =>
+        {
             switch_account_profile(owner, a as usize)
         }
         SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
-        SYS_MONITOR_SNAPSHOT => monitor_snapshot(a, b),
-        SYS_TASK_CONTROL if native.app_id.as_str() == "purple.monitor" => {
+        // K-03: global RAM/heap/CPU snapshot is for proven System-scope
+        // apps (Settings/Monitor), not every GUI-capable user app.
+        SYS_MONITOR_SNAPSHOT if system_scope => monitor_snapshot(a, b),
+        SYS_TASK_CONTROL
+            if native.app_id.as_str() == "purple.monitor" && system_scope =>
+        {
             task_control(owner, a, b)
         }
         SYS_SLEEP_TICKS => {
             task::sleep(a.clamp(1, 100));
             Ok(0)
         }
-        SYS_SPAWN_APP => spawn_app_sys(owner, a, b, c),
-        SYS_DNS_RESOLVE => dns_resolve_sys(a, b, c),
+        // Spawn policy: only the app owning the focused window (the one the
+        // user is interacting with) or a proven System-scope app may launch
+        // another application. Signed-bundle verification still decides
+        // what can actually run.
+        SYS_SPAWN_APP => {
+            if system_scope || crate::compositor::focused_owner_tid() == Some(owner) {
+                spawn_app_sys(owner, a, b, c)
+            } else {
+                Err(-posix::EPERM)
+            }
+        }
+        SYS_DNS_RESOLVE if native.capabilities & apapplication::NETWORK != 0 => {
+            dns_resolve_sys(a, b, c)
+        }
         SYS_HTTPS_ROOTS => https_roots_sys(a, b),
         SYS_NOTIFICATION_SEND => notification_send(a, b, c),
         SYS_CLIPBOARD_PUSH => clipboard_push(a, b),
@@ -1145,9 +1151,17 @@ pub fn dispatch(
         #[cfg(feature = "dev-os")]
         SYS_INSTALL_APP | SYS_REMOVE_APP => Err(-posix::EPERM),
         #[cfg(not(feature = "dev-os"))]
-        SYS_INSTALL_APP if native.app_id.as_str() == "purple.files" => install_app(a),
+        SYS_INSTALL_APP
+            if native.app_id.as_str() == "purple.files" && system_scope =>
+        {
+            install_app(a)
+        }
         #[cfg(not(feature = "dev-os"))]
-        SYS_REMOVE_APP if native.app_id.as_str() == "purple.files" => remove_app(a),
+        SYS_REMOVE_APP
+            if native.app_id.as_str() == "purple.files" && system_scope =>
+        {
+            remove_app(a)
+        }
         SYS_CONSOLE_WRITE if native.capabilities & CONSOLE != 0 => write_console(a, b),
         SYS_MEMORY_MAP => map_memory(a),
         SYS_MEMORY_UNMAP => unmap_memory(a),
@@ -1189,7 +1203,9 @@ fn spawn_app_sys(owner: u32, id_ptr: u64, id_len: u64, stdio_ptr: u64) -> Result
     };
     match launch_with_parent(id_str, owner, stdio) {
         Ok(child_pid) => Ok(child_pid as i64),
-        Err("Application signer is not trusted") | Err("Invalid application ID") => Err(-posix::EACCES),
+        Err("Application signer is not trusted") | Err("Invalid application ID") => {
+            Err(-posix::EACCES)
+        }
         Err(_) => Err(-posix::ENOENT),
     }
 }
@@ -1346,57 +1362,112 @@ fn map_memory(length: u64) -> Result<i64, i64> {
         return Err(-posix::EINVAL);
     }
     let length = length.next_multiple_of(PAGE);
-    let mut scheduler = task::SCHED.lock();
-    let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
-    let target_cr3 = scheduler.tasks[cur_idx].cr3;
-    let owner_idx = scheduler
-        .tasks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
-        })
-        .min_by_key(|(_, t)| t.id)
-        .map(|(i, _)| i)
-        .unwrap_or(cur_idx);
-    if scheduler.tasks[owner_idx].native_heap.len() >= task::NATIVE_MAPPINGS {
-        return Err(-posix::ENOSPC);
-    }
-    scheduler.tasks[owner_idx]
-        .native_heap
-        .try_reserve(1)
-        .map_err(|_| -posix::ENOMEM)?;
-    let limit = apexec::HEAP_BASE + apexec::HEAP_SIZE;
-    let mut address = apexec::HEAP_BASE;
-    loop {
-        let end = address + length;
-        if end > limit {
-            return Err(-posix::ENOMEM);
+    // Select and reserve the address range under the scheduler lock, then
+    // drop it before allocating frames / touching page tables.
+    let (target_cr3, address) = {
+        let mut scheduler = task::SCHED.lock();
+        let cur_idx = scheduler.current[task::get_current_cpu()].ok_or(-posix::ESRCH)?;
+        let target_cr3 = scheduler.tasks[cur_idx].cr3;
+        // Account and reserve on the calling task: it cannot be reaped while
+        // executing this call, whereas the lowest-id thread sharing the CR3
+        // could disappear between dropping the lock and mapping.
+        if scheduler.tasks[cur_idx].native_heap.len() >= task::NATIVE_MAPPINGS {
+            return Err(-posix::ENOSPC);
         }
-        // Check across all tasks sharing this CR3 (including unreaped threads) so
-        // concurrent or exited threads never cause HEAP_BASE address reuse.
-        let overlap = scheduler
-            .tasks
-            .iter()
-            .filter(|t| t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused))
-            .flat_map(|t| t.native_heap.iter())
-            .filter(|&&(base, size)| address < base + size && base < end)
-            .map(|&(base, size)| base + size)
-            .max();
-        let Some(after) = overlap else {
-            break;
-        };
-        address = after;
-    }
-    apexec::map_private(
+        // U-02: native heap charges count against the per-uid quota.
+        {
+            let uid = scheduler.tasks[cur_idx].uid;
+            if uid != 0 {
+                let used: u64 = scheduler
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.uid == uid
+                            && !matches!(
+                                t.state,
+                                task::TaskState::Unused | task::TaskState::Terminated
+                            )
+                    })
+                    .fold(0u64, |a, t| a.saturating_add(t.user_mem_bytes));
+                let projected = used.checked_add(length).ok_or(-posix::ENOMEM)?;
+                if projected > task::PER_UID_MEM_LIMIT {
+                    return Err(-posix::ENOMEM);
+                }
+            }
+        }
+        scheduler.tasks[cur_idx]
+            .native_heap
+            .try_reserve(1)
+            .map_err(|_| -posix::ENOMEM)?;
+        let limit = apexec::HEAP_BASE
+            .checked_add(apexec::HEAP_SIZE)
+            .ok_or(-posix::ENOMEM)?;
+        let mut address = apexec::HEAP_BASE;
+        loop {
+            let end = address.checked_add(length).ok_or(-posix::ENOMEM)?;
+            if end > limit {
+                return Err(-posix::ENOMEM);
+            }
+            // Check across all tasks sharing this CR3 (including unreaped threads) so
+            // concurrent or exited threads never cause HEAP_BASE address reuse.
+            let mut next: Option<u64> = None;
+            for t in scheduler
+                .tasks
+                .iter()
+                .filter(|t| t.cr3 == target_cr3 && !matches!(t.state, task::TaskState::Unused))
+            {
+                for &(base, size) in t.native_heap.iter() {
+                    let Some(entry_end) = base.checked_add(size) else {
+                        continue;
+                    };
+                    if address < entry_end && base < end {
+                        next = Some(match next {
+                            Some(previous) => previous.max(entry_end),
+                            None => entry_end,
+                        });
+                    }
+                }
+            }
+            match next {
+                Some(after) => address = after,
+                None => break,
+            }
+        }
+        // Reserve the range in the shared heap table before releasing the
+        // lock so a concurrent map for the same CR3 cannot pick it too.
+        scheduler.tasks[cur_idx].native_heap.push((address, length));
+        scheduler.tasks[cur_idx].user_mem_bytes =
+            scheduler.tasks[cur_idx].user_mem_bytes.saturating_add(length);
+        (target_cr3, address)
+    };
+    if apexec::map_private(
         target_cr3 as *mut _,
         address,
         length,
         &[],
         PAGE_WRITABLE | PAGE_NO_EXECUTE,
     )
-    .ok_or(-posix::ENOMEM)?;
-    scheduler.tasks[owner_idx].native_heap.push((address, length));
+    .is_none()
+    {
+        // Roll the reservation back; map_private already freed any pages
+        // it managed to map before failing.
+        let mut scheduler = task::SCHED.lock();
+        for t in scheduler.tasks.iter_mut() {
+            if t.cr3 != target_cr3 {
+                continue;
+            }
+            if let Some(pos) = t
+                .native_heap
+                .iter()
+                .position(|&mapping| mapping == (address, length))
+            {
+                t.native_heap.swap_remove(pos);
+                t.user_mem_bytes = t.user_mem_bytes.saturating_sub(length);
+                break;
+            }
+        }
+        return Err(-posix::ENOMEM);
+    }
     Ok(address as i64)
 }
 
@@ -1406,12 +1477,16 @@ fn unmap_memory(address: u64) -> Result<i64, i64> {
     let target_cr3 = scheduler.tasks[cur_idx].cr3;
     for t in scheduler.tasks.iter_mut() {
         if t.cr3 != target_cr3
-            || matches!(t.state, task::TaskState::Unused | task::TaskState::Terminated)
+            || matches!(
+                t.state,
+                task::TaskState::Unused | task::TaskState::Terminated
+            )
         {
             continue;
         }
         if let Some(pos) = t.native_heap.iter().position(|&(base, _)| base == address) {
             let (_, length) = t.native_heap.swap_remove(pos);
+            t.user_mem_bytes = t.user_mem_bytes.saturating_sub(length);
             crate::mm::vmm::free_user_range(target_cr3 as *mut _, address, address + length);
             return Ok(0);
         }
@@ -1694,7 +1769,11 @@ fn task_control(owner: u32, op: u64, target: u64) -> Result<i64, i64> {
     // owned by the caller's user (op 4 is the global scheduler policy and
     // remains gated by the purple.monitor app identity at dispatch).
     if op <= 3 {
-        let caller_uid = task::task_uid_by_id(owner).unwrap_or(0);
+        // Fail closed: an unknown caller task is never treated as root.
+        let caller_uid = match task::task_uid_by_id(owner) {
+            Some(u) => u,
+            None => return Err(-posix::ESRCH),
+        };
         if caller_uid != 0 {
             match task::task_uid_by_id(target_id) {
                 Some(tuid) if tuid == caller_uid => {}

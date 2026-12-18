@@ -16,8 +16,8 @@ Audit of PurpleOS-Aegis_64 (kernel) as used by this SDK. Sources:
 | `.apapplication` | APAPP200 v2: 336-byte manifest + contiguous APEXEC/resources/metadata, Ed25519-signed (domain `PurpleOS/APAPPLICATION/v2`), key-id = SHA-256(pubkey). Kernel parser rejects v1/unknown, gaps, trailing bytes, unknown cap bits (mask 0x1F). |
 | Trust policy | Creator-signed `APTRUST1` (per-app pubkey + caps ceiling hex + priority ceiling). Boot-scoped snapshot. Revocation = re-sign policy + rebuild image + reboot. Single root; no expiry/multi-root/rollback counter. |
 | `.apdrv` | APDRV100 v3: 240-byte header, imports/relocs/sections, CRC-32, 512-hex RSA-2048 trailer verified by AegisDetect `verify_driver`. Loader checks ABI major (0 legacy / 2 current), caps subset, bounds/overlap, entries in `.text`, W^X flag. GPU bundles (`APDRVGPU`) carry two signed images. |
-| PurpleFS | v2 on current images: ≤128 MiB, ≤256 inodes, 55-byte paths; `/System/Applications/`, user `<home>/A/` slots. Metadata journal only (no snapshots/atomic rename). |
-| Existing tools | Kernel `package_gui_app.py` (ELF→APEXEC→signed bundle, canonical), `build_apdrv.py` (fixture builder, optional RSA signing), `mkpfs2_disk` (signed image), this repo's `ap-pack`. |
+| AegisFS | v2 on current images: ≤128 MiB, ≤256 inodes, 55-byte paths; `/System/Applications/`, user `<home>/A/` slots. Metadata journal only (no snapshots/atomic rename). |
+| Existing tools | Kernel `package_gui_app.py` (ELF→APEXEC→signed bundle, canonical), `build_apdrv.py` (fixture builder, optional RSA signing), `mkaegisfs_disk` (signed image), this repo's `ap-pack`. |
 
 ## Partial / experimental
 

@@ -1271,6 +1271,9 @@ impl Context {
     /// channel, and returns its id. Draw it with [`Ui::image`](crate::Ui::image)
     /// or [`Painter::image`](crate::Painter::image).
     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> ImageId {
+        assert!(width > 0 && height > 0, "image must have a non-zero size");
+        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+        assert_eq!(expected, Some(rgba.len()), "image data does not match its size");
         let id = ImageId(self.next_image);
         self.next_image += 1;
         self.uploads.push(ImageUpload { id, w: width, h: height, rgba });

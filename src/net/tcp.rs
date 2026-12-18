@@ -174,15 +174,28 @@ struct ActiveTcpSession {
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
     snd_nxt: u32,
+    /// Oldest sequence number the peer has not acknowledged yet (RTO
+    /// retransmission and stop-and-wait sends rely on it).
+    snd_una: u32,
     rcv_nxt: u32,
     state: TcpState,
     rst_received: bool,
     fin_received: bool,
+    /// Non-zero while a locally closed session guards its tuple in
+    /// TIME_WAIT (tick deadline). Such a session is not usable by its
+    /// (already closed) handle.
+    time_wait_until: u64,
     rx_buf: [u8; 4096],
     rx_len: usize,
 }
 
 pub const MAX_TCP_SESSIONS: usize = 4;
+/// Initial retransmission timeout (ms) for SYN and outstanding data.
+const TCP_RTO_MS: u64 = 500;
+/// Retransmission attempts per segment before giving up (best effort).
+const TCP_MAX_RETRIES: u32 = 3;
+/// How long a closed stream keeps its 4-tuple reserved (2 s at 100 Hz).
+const TCP_TIME_WAIT_TICKS: u64 = 200;
 static TCP_SESSIONS: crate::sync::Spinlock<[Option<ActiveTcpSession>; MAX_TCP_SESSIONS]> =
     crate::sync::Spinlock::new([None, None, None, None]);
 static TCP_SESSION_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -209,9 +222,32 @@ fn alloc_session(
     isn: u32,
 ) -> Result<(usize, u64), &'static str> {
     let mut guard = TCP_SESSIONS.lock();
-    let Some(slot) = guard.iter().position(|s| s.is_none()) else {
-        return Err("Too many concurrent TCP sessions");
-    };
+    // Reclaim expired TIME_WAIT slots first; under pressure a closed
+    // session may be evicted so TIME_WAIT can never exhaust the table.
+    let now = crate::drivers::pit::get_ticks();
+    for slot in guard.iter_mut() {
+        let expired = slot
+            .as_ref()
+            .is_some_and(|s| s.time_wait_until != 0 && now >= s.time_wait_until);
+        if expired {
+            *slot = None;
+        }
+    }
+    let mut slot = guard.iter().position(|s| s.is_none());
+    if slot.is_none() {
+        // Reuse the oldest TIME_WAIT entry rather than failing. Sessions
+        // with unread data are never evicted.
+        let mut oldest = u64::MAX;
+        for (i, s) in guard.iter().enumerate() {
+            if let Some(sess) = s {
+                if sess.time_wait_until != 0 && sess.time_wait_until < oldest {
+                    oldest = sess.time_wait_until;
+                    slot = Some(i);
+                }
+            }
+        }
+    }
+    let slot = slot.ok_or("Too many concurrent TCP sessions")?;
     let id = next_session_id();
     guard[slot] = Some(ActiveTcpSession {
         id,
@@ -222,25 +258,27 @@ fn alloc_session(
         src_mac,
         dst_mac,
         snd_nxt: isn.wrapping_add(1),
+        snd_una: isn.wrapping_add(1),
         rcv_nxt: 0,
         state: TcpState::SynSent,
         rst_received: false,
         fin_received: false,
+        time_wait_until: 0,
         rx_buf: [0; 4096],
         rx_len: 0,
     });
     Ok((slot, id))
 }
 
-fn session_matches(guard: &[Option<ActiveTcpSession>; MAX_TCP_SESSIONS], h: TcpStream) -> bool {
-    matches!(guard.get(h.slot), Some(Some(s)) if s.id == h.id)
-}
 static TCP_TOTAL_TX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TCP_TOTAL_RX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn get_stats() -> TcpStats {
     let guard = TCP_SESSIONS.lock();
-    let first = guard.iter().flatten().next();
+    let first = guard
+        .iter()
+        .flatten()
+        .find(|s| s.time_wait_until == 0);
     let (active_port, remote_ip, remote_port, state) = match first {
         Some(s) => (
             s.local_port,
@@ -374,6 +412,17 @@ pub(super) fn receive(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
     };
 
     let flags = hdr.data_offset_flags;
+    // Track the peer's acknowledgment of our data (used by the bounded
+    // RTO retransmission in the send paths).
+    if (flags & TCP_FLAG_ACK) != 0
+        && !matches!(sess.state, TcpState::SynSent)
+        && !sess.rst_received
+        && sess.time_wait_until == 0
+        && hdr.ack_num.wrapping_sub(sess.snd_una) as i32 > 0
+        && hdr.ack_num.wrapping_sub(sess.snd_nxt) as i32 <= 0
+    {
+        sess.snd_una = hdr.ack_num;
+    }
     if (flags & TCP_FLAG_RST) != 0 {
         let valid_rst = match sess.state {
             TcpState::SynSent => (flags & TCP_FLAG_ACK) != 0 && hdr.ack_num == sess.snd_nxt,
@@ -397,21 +446,119 @@ pub(super) fn receive(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
             }
         }
         TcpState::Established | TcpState::FinWait => {
-            if !payload.is_empty() && hdr.seq_num == sess.rcv_nxt {
-                let space = sess.rx_buf.len().saturating_sub(sess.rx_len);
-                let take = payload.len().min(space);
-                sess.rx_buf[sess.rx_len..sess.rx_len + take].copy_from_slice(&payload[..take]);
-                sess.rx_len += take;
-                sess.rcv_nxt = sess.rcv_nxt.wrapping_add(take as u32);
-                TCP_TOTAL_RX.fetch_add(take as u64, core::sync::atomic::Ordering::Relaxed);
+            if hdr.seq_num != sess.rcv_nxt {
+                return; // duplicate or out-of-order: let the peer retransmit
             }
-            if (flags & TCP_FLAG_FIN) != 0 && hdr.seq_num == sess.rcv_nxt {
+            // Accept a segment only when it fits entirely. Copying just the
+            // fitting part would advance rcv_nxt past the dropped tail while
+            // the peer considers the whole segment delivered, leaving a
+            // permanent sequence gap. The peer retransmits after we drain.
+            let space = sess.rx_buf.len().saturating_sub(sess.rx_len);
+            if payload.len() > space {
+                return;
+            }
+            if !payload.is_empty() {
+                sess.rx_buf[sess.rx_len..sess.rx_len + payload.len()].copy_from_slice(payload);
+                sess.rx_len += payload.len();
+                sess.rcv_nxt = sess.rcv_nxt.wrapping_add(payload.len() as u32);
+                TCP_TOTAL_RX.fetch_add(payload.len() as u64, core::sync::atomic::Ordering::Relaxed);
+            }
+            // FIN occupies the sequence number after the payload, so it is
+            // checked/consumed relative to the advanced rcv_nxt.
+            if (flags & TCP_FLAG_FIN) != 0 {
                 sess.fin_received = true;
                 sess.rcv_nxt = sess.rcv_nxt.wrapping_add(1);
                 sess.state = TcpState::Closed;
             }
         }
         TcpState::Closed => {}
+    }
+}
+
+/// Send one data segment and wait (bounded) for its acknowledgment,
+/// retransmitting on RTO. `Ok(false)` means the retry budget was exhausted
+/// without an ACK (best effort, the caller decides whether to continue).
+fn send_data_segment_reliable(
+    slot: usize,
+    id: u64,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    local_port: u16,
+    remote_port: u16,
+    seq: u32,
+    rcv: u32,
+    payload: &[u8],
+) -> Result<bool, &'static str> {
+    let end = seq.wrapping_add(payload.len() as u32);
+    {
+        // Publish the segment as outstanding before it can be acknowledged.
+        let mut guard = TCP_SESSIONS.lock();
+        let Some(s) = guard[slot].as_mut() else {
+            return Err("TCP stream closed");
+        };
+        if s.id != id || s.time_wait_until != 0 {
+            return Err("TCP stream closed");
+        }
+        s.snd_nxt = end;
+    }
+    send_tcp_segment(
+        src_ip,
+        dst_ip,
+        dst_mac,
+        src_mac,
+        local_port,
+        remote_port,
+        seq,
+        rcv,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        payload,
+    )?;
+    let mut retries = 0u32;
+    let mut sent_at = crate::drivers::pit::get_ticks();
+    loop {
+        super::poll();
+        let cur_rcv;
+        {
+            let guard = TCP_SESSIONS.lock();
+            let Some(s) = guard[slot].as_ref() else {
+                return Err("TCP stream closed");
+            };
+            if s.id != id || s.time_wait_until != 0 {
+                return Err("TCP stream closed");
+            }
+            if s.rst_received {
+                return Err("TCP connection reset");
+            }
+            if s.snd_una.wrapping_sub(end) as i32 >= 0 {
+                return Ok(true);
+            }
+            cur_rcv = s.rcv_nxt;
+        }
+        if crate::drivers::pit::ticks_to_millis(
+            crate::drivers::pit::get_ticks().saturating_sub(sent_at),
+        ) >= TCP_RTO_MS
+        {
+            if retries >= TCP_MAX_RETRIES {
+                return Ok(false);
+            }
+            retries += 1;
+            sent_at = crate::drivers::pit::get_ticks();
+            send_tcp_segment(
+                src_ip,
+                dst_ip,
+                dst_mac,
+                src_mac,
+                local_port,
+                remote_port,
+                seq,
+                cur_rcv,
+                TCP_FLAG_PSH | TCP_FLAG_ACK,
+                payload,
+            )?;
+        }
+        crate::drivers::pit::delay_ms(2);
     }
 }
 
@@ -528,8 +675,11 @@ pub fn tcp_exchange_addr(
         &[],
     )?;
 
-    // 2. Wait for SYN+ACK
+    // 2. Wait for SYN+ACK, retransmitting the SYN on RTO until the
+    // caller's timeout expires.
     let t0 = crate::drivers::pit::get_ticks();
+    let mut syn_sent_at = t0;
+    let mut syn_retries = 0u32;
     let rcv_nxt = loop {
         super::poll();
         {
@@ -543,10 +693,27 @@ pub fn tcp_exchange_addr(
                 }
             }
         }
-        if crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks().saturating_sub(t0))
-            >= timeout_ms
-        {
+        let now = crate::drivers::pit::get_ticks();
+        if crate::drivers::pit::ticks_to_millis(now.saturating_sub(t0)) >= timeout_ms {
             return Err("TCP handshake timed out");
+        }
+        if crate::drivers::pit::ticks_to_millis(now.saturating_sub(syn_sent_at)) >= TCP_RTO_MS
+            && syn_retries < TCP_MAX_RETRIES * 2
+        {
+            syn_retries += 1;
+            syn_sent_at = now;
+            let _ = send_tcp_segment(
+                src_ip,
+                target_ip,
+                dst_mac,
+                my_mac,
+                local_port,
+                target_port,
+                isn,
+                0,
+                TCP_FLAG_SYN,
+                &[],
+            );
         }
         crate::drivers::pit::delay_ms(2);
     };
@@ -566,11 +733,18 @@ pub fn tcp_exchange_addr(
         &[],
     )?;
 
-    // 4. Send request payload (PSH+ACK) in 1400-byte segments
+    // 4. Send request payload (PSH+ACK) in 1400-byte segments, each with
+    // RTO retransmission until acknowledged (bounded).
     let mut sent = 0usize;
     while sent < tx_payload.len() {
         let send_len = (tx_payload.len() - sent).min(1400);
-        send_tcp_segment(
+        let peer_rcv = {
+            let guard = TCP_SESSIONS.lock();
+            guard[slot].as_ref().map_or(rcv_nxt, |s| s.rcv_nxt)
+        };
+        send_data_segment_reliable(
+            slot,
+            session_id,
             src_ip,
             target_ip,
             dst_mac,
@@ -578,16 +752,12 @@ pub fn tcp_exchange_addr(
             local_port,
             target_port,
             seq_now,
-            rcv_nxt,
-            TCP_FLAG_PSH | TCP_FLAG_ACK,
+            peer_rcv,
             &tx_payload[sent..sent + send_len],
         )?;
         sent += send_len;
         seq_now = seq_now.wrapping_add(send_len as u32);
         TCP_TOTAL_TX.fetch_add(send_len as u64, core::sync::atomic::Ordering::Relaxed);
-        if let Some(s) = TCP_SESSIONS.lock()[slot].as_mut() {
-            s.snd_nxt = seq_now;
-        }
     }
 
     // 5. Receive data and send ACKs until FIN or idle/full
@@ -740,7 +910,12 @@ pub fn stream_connect_addr(
             continue;
         }
         let t0 = crate::drivers::pit::get_ticks();
+        let mut syn_sent_at = t0;
+        let mut syn_retries = 0u32;
         let mut rcv_nxt = 0u32;
+        // Explicit success flag: rcv_nxt == 0 is a valid sequence number
+        // after a wrap and must not be used as the failure sentinel.
+        let mut established = false;
         let mut refused = false;
         loop {
             super::poll();
@@ -753,6 +928,7 @@ pub fn stream_connect_addr(
                     }
                     if s.state == TcpState::Established {
                         rcv_nxt = s.rcv_nxt;
+                        established = true;
                         break;
                     }
                 } else {
@@ -760,15 +936,31 @@ pub fn stream_connect_addr(
                     break;
                 }
             }
-            if crate::drivers::pit::ticks_to_millis(
-                crate::drivers::pit::get_ticks().saturating_sub(t0),
-            ) >= timeout_ms
-            {
+            let now = crate::drivers::pit::get_ticks();
+            if crate::drivers::pit::ticks_to_millis(now.saturating_sub(t0)) >= timeout_ms {
                 break;
+            }
+            if crate::drivers::pit::ticks_to_millis(now.saturating_sub(syn_sent_at)) >= TCP_RTO_MS
+                && syn_retries < TCP_MAX_RETRIES * 2
+            {
+                syn_retries += 1;
+                syn_sent_at = now;
+                let _ = send_tcp_segment(
+                    src_ip,
+                    target_ip,
+                    dst_mac,
+                    my_mac,
+                    local_port,
+                    target_port,
+                    isn,
+                    0,
+                    TCP_FLAG_SYN,
+                    &[],
+                );
             }
             crate::drivers::pit::delay_ms(2);
         }
-        if rcv_nxt == 0 {
+        if !established {
             cleanup(handle);
             last_err = if refused {
                 "TCP connection refused (RST)"
@@ -801,7 +993,7 @@ fn stream_tuple(
     let s = guard
         .get(h.slot)
         .and_then(|o| o.as_ref())
-        .filter(|s| s.id == h.id)
+        .filter(|s| s.id == h.id && s.time_wait_until == 0)
         .ok_or("TCP stream closed")?;
     Ok((
         s.src_ip,
@@ -816,13 +1008,19 @@ fn stream_tuple(
 }
 
 pub fn stream_send(h: TcpStream, data: &[u8]) -> Result<usize, &'static str> {
-    let (src_ip, src_mac, dst_mac, local_port, remote_ip, remote_port, _, _) = stream_tuple(h)?;
-    let mut seq_now = stream_tuple(h)?.6;
+    let (src_ip, src_mac, dst_mac, local_port, remote_ip, remote_port, mut seq_now, _) =
+        stream_tuple(h)?;
     let mut sent = 0usize;
     while sent < data.len() {
         let send_len = (data.len() - sent).min(1400);
         let rcv = stream_tuple(h)?.7;
-        send_tcp_segment(
+        // Stop-and-wait per segment with bounded RTO retransmission: a lost
+        // request segment is retried instead of stalling until the app
+        // timeout. Exhausting the budget stays best effort (fire and
+        // forget), preserving the existing non-failing contract.
+        send_data_segment_reliable(
+            h.slot,
+            h.id,
             src_ip,
             remote_ip,
             dst_mac,
@@ -831,20 +1029,11 @@ pub fn stream_send(h: TcpStream, data: &[u8]) -> Result<usize, &'static str> {
             remote_port,
             seq_now,
             rcv,
-            TCP_FLAG_PSH | TCP_FLAG_ACK,
             &data[sent..sent + send_len],
         )?;
         sent += send_len;
         seq_now = seq_now.wrapping_add(send_len as u32);
         TCP_TOTAL_TX.fetch_add(send_len as u64, core::sync::atomic::Ordering::Relaxed);
-        let mut guard = TCP_SESSIONS.lock();
-        if session_matches(&guard, h) {
-            if let Some(s) = guard[h.slot].as_mut() {
-                s.snd_nxt = seq_now;
-            }
-        } else {
-            return Err("TCP stream closed");
-        }
     }
     Ok(sent)
 }
@@ -859,7 +1048,7 @@ pub fn stream_recv(h: TcpStream, out: &mut [u8], timeout_ms: u64) -> Result<usiz
             let Some(s) = guard.get_mut(h.slot).and_then(|o| o.as_mut()) else {
                 return Err("TCP stream closed");
             };
-            if s.id != h.id {
+            if s.id != h.id || s.time_wait_until != 0 {
                 return Err("TCP stream closed");
             }
             if s.rst_received {
@@ -929,6 +1118,16 @@ pub fn stream_close(h: TcpStream) {
     }
     let mut guard = TCP_SESSIONS.lock();
     if matches!(guard.get(h.slot), Some(Some(s)) if s.id == h.id) {
-        guard[h.slot] = None;
+        // Keep the 4-tuple reserved for a short TIME_WAIT instead of
+        // freeing the slot immediately: retransmitted segments from the
+        // peer must not be delivered to a fresh session reusing the slot.
+        // alloc_session reclaims the entry when it expires (or evicts a
+        // closed session under pressure, trading protection for liveness).
+        let now = crate::drivers::pit::get_ticks();
+        if let Some(s) = guard[h.slot].as_mut() {
+            s.state = TcpState::Closed;
+            s.time_wait_until = now.saturating_add(TCP_TIME_WAIT_TICKS);
+            s.rx_len = 0;
+        }
     }
 }

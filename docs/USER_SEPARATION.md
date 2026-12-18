@@ -27,7 +27,7 @@ kernel on every access path — not by convention in applications.
 | Domain | Rule | Where |
 |---|---|---|
 | Filesystem namespace | `/Users/<other>/**` denied outright (open/stat/access/list), even before mode bits are consulted | `fs::vfs::check_path_access` via per-task home |
-| File mode bits | Owner/group/other class of the *caller* evaluated against inode uid/gid/mode (PurpleFS metadata) | `check_path_access`; POSIX `access` re-evaluates with the same classes |
+| File mode bits | Owner/group/other class of the *caller* evaluated against inode uid/gid/mode (AegisFS metadata) | `check_path_access`; POSIX `access` re-evaluates with the same classes |
 | `/tmp` | Shared creation; **sticky** delete/rename — only the file owner (or root) may remove or rename over another user's file | `TmpEntry.owner_uid` in `fs::vfs` delete/rename |
 | Writes outside home | Non-root writes restricted to the caller's home or `/tmp` (system areas read-only) | `posix::require_writable_path` (task-home based) |
 | Signals | `kill` requires same uid or root (all signals incl. 0-probe) | `posix::posix_kill` |
@@ -89,7 +89,7 @@ An adversarial audit of this feature found and this change fixes:
   mkdir/rmdir/unlink home gates, and `chmod`/`access` denials now
   record `UserSepDenied` like the VFS wrapper does; `posix_kill`
   audit records now carry the caller pid (previously the uid).
-- **Stat coherence:** `posix_stat` reports real PurpleFS inode
+- **Stat coherence:** `posix_stat` reports real AegisFS inode
   modes and real `/tmp` owner uid/gid/mode (TmpEntry gained an
   owner gid), so `access()` evaluates the caller's true class and
   owners can `chmod` their own `/tmp` files.
@@ -104,8 +104,10 @@ An adversarial audit of this feature found and this change fixes:
   the VFS layer; the audit ring grew to 128 entries and now counts
   `UserSepDenied` in denial totals.
 
-Verified in QEMU (2026-12-15): `usersep test` 12/12 (incl. raw-device
-cap denial and audit-record checks) and POSIX core suite 12/12 pass. One pre-existing unrelated failure remains:
+Verified in QEMU (2026-12-15, before the 2026-12-16 hardening): `usersep test` 12/12
+(incl. raw-device cap denial and audit-record checks) and POSIX core suite 12/12 passed.
+The suite now runs **22 checks** (`run_user_separation_tests`, `src/kernel/posix.rs`;
+checks 17–22 cover the hardening below), so the 12/12 figure is historical, not the current count.
 
 ## Post-audit corrections (2026-12-16 isolation hardening)
 

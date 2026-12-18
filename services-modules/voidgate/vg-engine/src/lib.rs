@@ -380,10 +380,10 @@ impl Engine {
     /// Prepare the inactive slot's text for PERSIST (hash-chained).
     /// Returns (inactive slot, canonical text, source generation): the
     /// commit step only clears `dirty` if the generation is unchanged.
-    pub fn persist_prepare(&self) -> (usize, String, u64) {
+    pub fn persist_prepare(&self) -> Result<(usize, String, u64), &'static str> {
         let inactive = if self.active_slot == 0 { 1 } else { 0 };
-        let text = vg_persist::encode(self.store.snapshot(), &self.active_text_sha);
-        (inactive, text, self.store.snapshot().generation)
+        let text = vg_persist::encode(self.store.snapshot(), &self.active_text_sha)?;
+        Ok((inactive, text, self.store.snapshot().generation))
     }
 
     /// Mark a slot write committed. `src_generation` is the generation
@@ -529,7 +529,10 @@ impl Engine {
                 "voidgate: conntrack + log flushed\n".to_string()
             }
             "save" | "persist" => {
-                let (_slot, text, _gen) = self.persist_prepare();
+                let (_slot, text, _gen) = match self.persist_prepare() {
+                    Ok(v) => v,
+                    Err(e) => return format!("voidgate: {e}\n"),
+                };
                 // Target entrypoint performs the VFS write for OP_PERSIST;
                 // shell save goes through control_op path in the kernel
                 // glue below, which is intercepted identically. Here we
@@ -606,7 +609,8 @@ pub fn control_op(eng: &mut Engine, op: u32, buf: &mut [u8]) -> i64 {
             (36 + n) as i64
         }
         OP_SET_PROFILE => {
-            let name = match core::str::from_utf8(&buf[8..cap]) {
+            let Some(payload) = buf.get(8..cap) else { return EINVAL };
+            let name = match core::str::from_utf8(payload) {
                 Ok(s) => s.trim().to_string(),
                 Err(_) => return EINVAL,
             };
@@ -616,7 +620,12 @@ pub fn control_op(eng: &mut Engine, op: u32, buf: &mut [u8]) -> i64 {
             }
         }
         OP_ADD_RULE => {
-            let text = match core::str::from_utf8(&buf[8..cap]) {
+            // The reply carries the new rule id at offset 8.
+            if cap < 16 {
+                return EINVAL;
+            }
+            let Some(payload) = buf.get(8..cap) else { return EINVAL };
+            let text = match core::str::from_utf8(payload) {
                 Ok(s) => s.to_string(),
                 Err(_) => return EINVAL,
             };
@@ -641,6 +650,9 @@ pub fn control_op(eng: &mut Engine, op: u32, buf: &mut [u8]) -> i64 {
         OP_LIST_RULES => {
             let text = eng.shell_text("rules");
             let end = cap.min(buf.len());
+            if end < 8 {
+                return EINVAL;
+            }
             let out = &mut buf[8..end];
             let n = text.len().min(out.len());
             out[..n].copy_from_slice(&text.as_bytes()[..n]);
@@ -695,6 +707,9 @@ pub fn control_op(eng: &mut Engine, op: u32, buf: &mut [u8]) -> i64 {
             // Pure part: report generation. The target entrypoint
             // intercepts OP_PERSIST to perform the actual VFS write
             // via persist_prepare/persist_commit.
+            if cap < 16 {
+                return EINVAL;
+            }
             let gen = eng.store.snapshot().generation;
             wr_u64(buf, 8, gen);
             16
@@ -893,7 +908,8 @@ mod entrypoints {
             None => None,
         };
         unlock();
-        let Some((slot, text, src_gen)) = prepared else { return ENOSYS };
+        let Some(prepared) = prepared else { return ENOSYS };
+        let Ok((slot, text, src_gen)) = prepared else { return EINVAL };
         let path: &[u8] = if slot == 0 { POLICY_A } else { POLICY_B };
         let n = unsafe {
             vg_vfs_write(path.as_ptr(), path.len() as u32, text.as_ptr(), text.len() as u32)
@@ -932,7 +948,9 @@ mod entrypoints {
                 let text = unsafe { core::slice::from_raw_parts(arg.add(12), tlen) };
                 if let Ok(s) = core::str::from_utf8(text) {
                     if s.trim() == "save" || s.trim() == "persist" {
-                        let (slot, ptext, src_gen) = eng.persist_prepare();
+                        let Ok((slot, ptext, src_gen)) = eng.persist_prepare() else {
+                            return EINVAL;
+                        };
                         let path: &[u8] = if slot == 0 { POLICY_A } else { POLICY_B };
                         let n = unsafe {
                             vg_vfs_write(
@@ -1166,14 +1184,14 @@ mod tests {
     fn persist_roundtrip_via_slots() {
         let mut eng = Engine::load_slots(None, None);
         eng.set_profile("lockdown").unwrap();
-        let (slot, text, gen) = eng.persist_prepare();
+        let (slot, text, gen) = eng.persist_prepare().unwrap();
         assert_eq!(slot, 0);
         eng.persist_commit(slot, &text, gen);
         let mut loaded = Engine::load_slots(Some(&text), None);
         assert_eq!(loaded.snapshot().profile, "lockdown");
         assert!(!loaded.snapshot().default_out_drop == false);
         // Second persist writes the other slot with chain link.
-        let (slot2, text2, gen2) = loaded.persist_prepare();
+        let (slot2, text2, gen2) = loaded.persist_prepare().unwrap();
         assert_eq!(slot2, 1);
         loaded.persist_commit(slot2, &text2, gen2);
         let again = Engine::load_slots(Some(&text), Some(&text2));
@@ -1192,6 +1210,27 @@ mod tests {
         assert!(out.contains("READY"), "{out}");
         let out = eng.shell_text("rules");
         assert!(out.contains("ping-in"), "{out}");
+    }
+
+    #[test]
+    fn control_op_rejects_short_declared_lengths() {
+        let mut eng = Engine::load_slots(None, None);
+        // Header declares an empty payload: every op must return EINVAL
+        // instead of slicing buf[8..cap] with cap < 8.
+        for op in [OP_SET_PROFILE, OP_ADD_RULE, OP_LIST_RULES, OP_PERSIST] {
+            let mut buf = alloc::vec![0u8; 8];
+            wr_u32(&mut buf, 0, 1);
+            wr_u32(&mut buf, 4, 0);
+            assert_eq!(control_op(&mut eng, op, &mut buf), EINVAL, "op {op}");
+        }
+        // 8-byte buffer with a consistent declared length: ops whose
+        // reply is written at offset 8..16 must still refuse.
+        for op in [OP_ADD_RULE, OP_PERSIST] {
+            let mut buf = alloc::vec![0u8; 8];
+            wr_u32(&mut buf, 0, 1);
+            wr_u32(&mut buf, 4, 8);
+            assert_eq!(control_op(&mut eng, op, &mut buf), EINVAL, "op {op}");
+        }
     }
 
     #[test]
@@ -1225,7 +1264,7 @@ mod tests {
     fn builtin_profiles_encode_decode() {
         for name in ["desktop", "server", "lockdown", "developer", "off"] {
             let snap = builtin_profile(name).unwrap();
-            let text = vg_persist::encode(&snap, vg_persist::GENESIS_PREV_HEX);
+            let text = vg_persist::encode(&snap, vg_persist::GENESIS_PREV_HEX).unwrap();
             let dec = vg_persist::decode(&text).unwrap();
             assert_eq!(dec.snapshot.profile, name, "{name}");
             assert_eq!(dec.snapshot.rules.len(), snap.rules.len(), "{name}");

@@ -175,11 +175,18 @@ impl Snapshot {
 
     /// First-match evaluation of one user chain (design §12.1 conjunction).
     /// Returns (verdict, rule_id) — rule_id 0 = default policy applied.
+    ///
+    /// Master-off (`enabled == false`, design §13): rules are bypassed
+    /// but the per-chain defaults still apply. Turning the engine fully
+    /// off is a privileged control-plane transition (NET_ADMIN-gated
+    /// syscall or the Creator-signed `off` profile), never an implicit
+    /// "allow everything" reached by merely editing a mutable policy file.
     pub fn evaluate_chain(&self, ctx: &PacketCtx, class: PktClass) -> (u32, u64) {
-        if !self.enabled {
-            return (VERDICT_ALLOW, 0);
-        }
         let want_output = ctx.hook == voidgate_abi::HOOK_LOCAL_OUT;
+        if !self.enabled {
+            let drop = if want_output { self.default_out_drop } else { self.default_in_drop };
+            return (if drop { VERDICT_DROP } else { VERDICT_ALLOW }, 0);
+        }
         let state_bit = match class {
             PktClass::New => STATE_NEW,
             PktClass::Established => STATE_ESTABLISHED,
@@ -484,6 +491,25 @@ mod tests {
         snap.rules.push(rule(2, false, PROTO_TCP, AddrMatch::Any, PortMatch::Any, Action::Allow));
         let (v, id) = snap.evaluate_chain(&ctx_in(PROTO_TCP, [1, 1, 1, 1], 80), PktClass::New);
         assert_eq!((v, id), (VERDICT_ALLOW, 2));
+    }
+
+    #[test]
+    fn disabled_keeps_chain_defaults_never_blanket_allow() {
+        // Master-off bypasses rules but not the defaults: flipping
+        // enabled=0 in a mutable policy file must not open a
+        // default-deny inbound chain by itself.
+        let mut snap = Snapshot::empty(); // default_in_drop = true
+        snap.enabled = false;
+        assert_eq!(
+            snap.evaluate_chain(&ctx_in(PROTO_TCP, [1, 2, 3, 4], 22), PktClass::New).0,
+            VERDICT_DROP
+        );
+        // The signed `off` profile records allow defaults, so it opens.
+        snap.default_in_drop = false;
+        assert_eq!(
+            snap.evaluate_chain(&ctx_in(PROTO_TCP, [1, 2, 3, 4], 22), PktClass::New).0,
+            VERDICT_ALLOW
+        );
     }
 
     #[test]

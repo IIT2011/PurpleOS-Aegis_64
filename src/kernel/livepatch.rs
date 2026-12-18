@@ -27,39 +27,15 @@ static PATCHES: Spinlock<[LivePatch; MAX_LIVE_PATCHES]> =
     Spinlock::new([LivePatch::EMPTY; MAX_LIVE_PATCHES]);
 
 /// Applies an atomic 12-byte `movabs rax, replacement; jmp rax` live patch in kernel memory.
-pub unsafe fn apply_patch(target_addr: u64, replacement_addr: u64) -> Result<usize, &'static str> {
-    if target_addr < 0x100000 || replacement_addr < 0x100000 {
-        return Err("Invalid kernel patch address");
-    }
-    let mut patches = PATCHES.lock();
-    let idx = patches
-        .iter()
-        .position(|p| !p.active)
-        .ok_or("Live patch table full")?;
-
-    let target = target_addr as *mut u8;
-    let mut saved = [0u8; 12];
-    core::ptr::copy_nonoverlapping(target, saved.as_mut_ptr(), 12);
-
-    let mut tramp = [0u8; 12];
-    tramp[0] = 0x48; // movabs rax, imm64
-    tramp[1] = 0xB8;
-    tramp[2..10].copy_from_slice(&replacement_addr.to_le_bytes());
-    tramp[10] = 0xFF; // jmp rax
-    tramp[11] = 0xE0;
-
-    let cr0 = read_cr0();
-    write_cr0(cr0 & !(1 << 16)); // Temporarily clear CR0.WP
-    core::ptr::copy_nonoverlapping(tramp.as_ptr(), target, 12);
-    write_cr0(cr0);
-
-    patches[idx] = LivePatch {
-        active: true,
-        target_addr,
-        replacement_addr,
-        saved_bytes: saved,
-    };
-    Ok(idx)
+///
+/// Refused today: a safe live patch needs to stop every other CPU (or IPI
+/// them into a rendezvous), disable interrupts on the patching CPU, verify
+/// the target is kernel text, and flush the instruction cache. None of
+/// those facilities exist here, so a plain memcpy could leave another CPU
+/// executing a torn instruction. There are no callers; fail closed instead
+/// of corrupting the kernel.
+pub unsafe fn apply_patch(_target_addr: u64, _replacement_addr: u64) -> Result<usize, &'static str> {
+    Err("Live patching is unsupported without stop_machine, text validation and icache flush")
 }
 
 pub unsafe fn rollback_patch(id: usize) -> Result<(), &'static str> {
@@ -155,7 +131,12 @@ pub fn record_kdump(cpu_id: u32, vector: u64, err_code: u64, rip: u64, rsp: u64,
     let total = crate::drivers::serial::kmsg_len();
     let start = total.saturating_sub(dump.kmsg_tail.len());
     dump.kmsg_len = crate::drivers::serial::read_kmsg(start, &mut dump.kmsg_tail);
-    *LAST_KDUMP.lock() = dump;
+    // This runs in the fault/panic path: never spin on a lock another CPU
+    // (or this one, if it faulted while holding it) may never release.
+    // Losing a dump is preferable to hanging the panic.
+    if let Some(mut last) = LAST_KDUMP.try_lock() {
+        *last = dump;
+    }
 }
 
 pub fn last_kdump() -> CrashDump {

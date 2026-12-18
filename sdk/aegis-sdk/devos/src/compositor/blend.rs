@@ -42,7 +42,7 @@ pub fn blend_pixels_coverage(src: u32, dst: u32) -> u32 {
     let out_r = (rr + 1 + (rr >> 8)) >> 8;
     let out_g = (gg + 1 + (gg >> 8)) >> 8;
     let out_b = (bb + 1 + (bb >> 8)) >> 8;
-    let out_a = src_a + ((aa + 1 + (aa >> 8)) >> 8);
+    let out_a = (src_a + ((aa + 1 + (aa >> 8)) >> 8)).min(255);
 
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
 }

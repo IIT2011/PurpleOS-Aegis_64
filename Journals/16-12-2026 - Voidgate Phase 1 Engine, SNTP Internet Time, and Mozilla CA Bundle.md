@@ -35,11 +35,11 @@ explicit instruction).
   CRC32, regions, entries, imports = the 9 kernel service symbols).
   Unsigned staging tree at `build/services_voidgate/` (module +
   5 profiles + schemas + license + signed-ready manifest).
-- **Image pipeline**: `mkpfs2_disk --voidgate-services` stages
+- **Image pipeline**: `mkaegisfs_disk --voidgate-services` stages
   `/System/Services/Voidgate/`; mutable `policy-a/b` slots are
   excluded from `components.manifest` (self-verifying). The signed
   pipeline (`scripts/purpleos-aegis64`) builds+signs Voidgate and
-  passes the tree automatically. PurpleFS v4 path limit (55 chars)
+  passes the tree automatically. AegisFS v4 path limit (55 chars)
   respected by staged filenames.
 - **Internet time**: `src/net/sntp.rs` SNTP client (3 servers, hourly
   resync, sanity cap) disciplining the clock used by TLS validity
@@ -57,7 +57,7 @@ explicit instruction).
   default and `--features signed-components`.
 - `.apsvc` container re-parsed independently: header/CRC/regions/
   reloc bounds all satisfy the loader contract; size 143,400 bytes.
-- `mkpfs2_disk` smoke build with `--voidgate-services` +
+- `mkaegisfs_disk` smoke build with `--voidgate-services` +
   `--https-roots`: image builds; Voidgate tree, manifest, and CA
   bundle paths present in the image.
 

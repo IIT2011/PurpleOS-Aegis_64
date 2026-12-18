@@ -258,6 +258,10 @@ pub struct LoadedModule {
     pub fn_resume: Option<extern "C" fn(u32) -> i32>,
     pub fn_shutdown: Option<extern "C" fn(u32) -> i32>,
     pub fn_handoff: Option<extern "C" fn(u32) -> i32>,
+    /// Number of kernel call paths currently executing module code
+    /// without holding MODULE_REGISTRY. `unload_module` refuses while
+    /// non-zero so module text cannot be freed under a live call.
+    pub callers: u32,
 }
 
 impl LoadedModule {
@@ -293,7 +297,27 @@ impl LoadedModule {
             fn_resume: None,
             fn_shutdown: None,
             fn_handoff: None,
+            callers: 0,
         }
+    }
+}
+
+/// Pin a running module for the duration of a call into its text.
+/// Returns false when the slot is not running (e.g. unloaded in the
+/// meantime). `unload_module` observes the pin and refuses to free.
+fn module_pin(idx: usize) -> bool {
+    let mut mods = MODULE_REGISTRY.lock();
+    if idx >= APDRV_MAX_MODULES || mods[idx].state != ModuleState::Running {
+        return false;
+    }
+    mods[idx].callers = mods[idx].callers.saturating_add(1);
+    true
+}
+
+fn module_unpin(idx: usize) {
+    let mut mods = MODULE_REGISTRY.lock();
+    if idx < APDRV_MAX_MODULES && mods[idx].callers > 0 {
+        mods[idx].callers -= 1;
     }
 }
 
@@ -1228,6 +1252,9 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                 slot.fn_resume = fn_resume;
                 slot.fn_shutdown = fn_shutdown;
                 slot.fn_handoff = fn_handoff;
+                // Pin across the init callback below, which runs after
+                // the registry lock is released.
+                slot.callers = 1;
                 chosen_idx = Some(idx);
                 break;
             }
@@ -1235,6 +1262,7 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
     }
 
     let Some(idx) = chosen_idx else {
+        restore_default_perms(pml4, base_addr as u64, total_pages);
         let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
         return Err("Module registry full");
     };
@@ -1255,6 +1283,7 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
     if init_succeeded {
         let mut mods = MODULE_REGISTRY.lock();
         mods[idx].state = ModuleState::Running;
+        mods[idx].callers = 0;
         drop(mods);
         if let Some(source) = source {
             crate::kprintln!("APDRV: loaded module {} from {}", name_str, source);
@@ -1307,7 +1336,8 @@ impl NetOps {
     pub fn recv(&self, buf: &mut [u8]) -> usize {
         let n = (self.recv)(buf.as_mut_ptr(), buf.len());
         if n > 0 {
-            n as usize
+            // Never trust a driver's count beyond the caller's buffer.
+            (n as usize).min(buf.len())
         } else {
             0
         }
@@ -1351,19 +1381,39 @@ pub fn probe_pci_device(vendor: u16, device: u16) -> bool {
         }
         Some((v_exact as u8) * 2 + (d_exact as u8))
     }
-    let mut mods = MODULE_REGISTRY.lock();
-    for tier in (0u8..=3).rev() {
-        for slot in mods.iter_mut() {
-            if slot.state == ModuleState::Running
-                && specificity(slot, vendor, device) == Some(tier)
-            {
-                if let Some(probe_fn) = slot.fn_probe {
-                    if probe_fn(vendor as u32, device as u32) == 0 {
-                        slot.bound_devices += 1;
-                        return true;
-                    }
+    // Snapshot candidates under the lock, then call module code with it
+    // released (a probe callback may re-enter the driver registry).
+    let mut candidates: alloc::vec::Vec<(u8, usize)> = alloc::vec::Vec::new();
+    {
+        let mods = MODULE_REGISTRY.lock();
+        for (idx, slot) in mods.iter().enumerate() {
+            if slot.state == ModuleState::Running && slot.fn_probe.is_some() {
+                if let Some(tier) = specificity(slot, vendor, device) {
+                    candidates.push((tier, idx));
                 }
             }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, idx) in candidates {
+        if !module_pin(idx) {
+            continue;
+        }
+        let probe_fn = {
+            let mods = MODULE_REGISTRY.lock();
+            mods[idx].fn_probe
+        };
+        let ok = match probe_fn {
+            Some(probe_fn) => probe_fn(vendor as u32, device as u32) == 0,
+            None => false,
+        };
+        module_unpin(idx);
+        if ok {
+            let mut mods = MODULE_REGISTRY.lock();
+            if mods[idx].state == ModuleState::Running {
+                mods[idx].bound_devices += 1;
+            }
+            return true;
         }
     }
     false
@@ -1502,12 +1552,15 @@ pub fn probe_device(handle: u32, dev: &crate::kernel::driver_model::DeviceRecord
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
     for (_, idx) in candidates {
+        // Pin the slot before copying its entry points: without this a
+        // concurrent unload could free the module text while probe or
+        // handoff runs outside the registry lock.
+        if !module_pin(idx) {
+            continue;
+        }
         let (abi_major, fn_probe, probe_v3_raw, meta_flags, fn_handoff) = {
             let mods = MODULE_REGISTRY.lock();
             let slot = &mods[idx];
-            if slot.state != ModuleState::Running {
-                continue;
-            }
             (
                 slot.abi_major,
                 slot.fn_probe,
@@ -1517,6 +1570,7 @@ pub fn probe_device(handle: u32, dev: &crate::kernel::driver_model::DeviceRecord
             )
         };
         let Some(probe_fn) = fn_probe else {
+            module_unpin(idx);
             continue;
         };
         let result: i32 = if abi_major >= 3 {
@@ -1526,11 +1580,27 @@ pub fn probe_device(handle: u32, dev: &crate::kernel::driver_model::DeviceRecord
                         unsafe { core::mem::transmute::<usize, extern "C" fn(u32) -> i32>(addr) };
                     f(handle)
                 }
-                None => continue,
+                None => {
+                    module_unpin(idx);
+                    continue;
+                }
             }
         } else {
             probe_fn(dev.vendor as u32, dev.device as u32)
         };
+        let takeover_eligible = result == APDRV_PROBE_TAKEOVER
+            && abi_major >= 3
+            && (meta_flags & APDRV_META_FLAG_TAKEOVER) != 0
+            && dev.boot_core;
+        let handoff_ok = if takeover_eligible {
+            match fn_handoff {
+                Some(f) => f(handle) == 0,
+                None => true,
+            }
+        } else {
+            false
+        };
+        module_unpin(idx);
 
         if result == APDRV_PROBE_OK {
             if crate::kernel::driver_model::bind_device(handle, idx as u32) {
@@ -1543,25 +1613,18 @@ pub fn probe_device(handle: u32, dev: &crate::kernel::driver_model::DeviceRecord
                 crate::drivers::serial::println(" bound");
                 return true;
             }
-        } else if result == APDRV_PROBE_TAKEOVER
-            && abi_major >= 3
-            && (meta_flags & APDRV_META_FLAG_TAKEOVER) != 0
-            && dev.boot_core
+        } else if takeover_eligible
+            && handoff_ok
+            && crate::kernel::driver_model::takeover_device(handle, idx as u32)
         {
-            let handoff_ok = match fn_handoff {
-                Some(f) => f(handle) == 0,
-                None => true,
-            };
-            if handoff_ok && crate::kernel::driver_model::takeover_device(handle, idx as u32) {
-                let mut mods = MODULE_REGISTRY.lock();
-                if mods[idx].state == ModuleState::Running {
-                    mods[idx].bound_devices += 1;
-                }
-                crate::drivers::serial::print("APDRV: device handle ");
-                crate::drivers::serial::print_u64(handle as u64);
-                crate::drivers::serial::println(" taken over from boot core");
-                return true;
+            let mut mods = MODULE_REGISTRY.lock();
+            if mods[idx].state == ModuleState::Running {
+                mods[idx].bound_devices += 1;
             }
+            crate::drivers::serial::print("APDRV: device handle ");
+            crate::drivers::serial::print_u64(handle as u64);
+            crate::drivers::serial::println(" taken over from boot core");
+            return true;
         }
     }
     false
@@ -1751,9 +1814,17 @@ pub fn unload_module(name: &str) -> Result<(), &'static str> {
                 if slot.bound_devices > 0 {
                     return Err("Module has bound devices; unload refused");
                 }
+                // A probe/handoff/ioctl call may be executing module
+                // text outside the registry lock. Never free it under
+                // such a call.
+                if slot.callers > 0 {
+                    return Err("Module has active callers; unload refused");
+                }
                 let fini = slot.fn_fini;
                 let base = slot.base_addr;
                 let pages = slot.total_pages;
+                // Teardown pin: a second unload cannot enter the same slot.
+                slot.callers = 1;
                 slot.state = ModuleState::Loaded;
                 found = Some((idx, fini, base, pages));
                 break;
@@ -1767,6 +1838,7 @@ pub fn unload_module(name: &str) -> Result<(), &'static str> {
         if rc != 0 {
             let mut mods = MODULE_REGISTRY.lock();
             mods[slot_idx].state = ModuleState::Error;
+            mods[slot_idx].callers = 0;
             return Err("Module fini() refused unload");
         }
     }

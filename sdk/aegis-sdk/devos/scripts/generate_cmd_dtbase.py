@@ -220,8 +220,13 @@ def get_openssl_bin() -> str:
 
 def get_creator_private_key():
     configured_key = os.environ.get("AEGIS_CREATOR_PRIVATE_KEY")
-    if configured_key and Path(configured_key).is_file():
-        return str(Path(configured_key).resolve())
+    if configured_key:
+        configured_path = Path(configured_key)
+        if not configured_path.is_file():
+            raise RuntimeError(
+                f"Creator RSA private key not found at explicitly supplied path: {configured_key}"
+            )
+        return str(configured_path.resolve())
     key_path = REPOSITORY_ROOT / "keys" / "creator_private_key.pem"
     if key_path.is_file():
         return str(key_path.resolve())

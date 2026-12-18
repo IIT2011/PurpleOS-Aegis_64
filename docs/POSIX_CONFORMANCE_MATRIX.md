@@ -5,8 +5,9 @@ The recent GUI and GPU work adds no POSIX conformance claims. The native GUI ABI
 > **2026-12-16 update:** syscall surface is now **203 defined /
 > 202 dispatched / 201 functional** (was the table below's snapshot):
 > real `fork` (deep `clone_pml4`, child resumes at parent's
-> post-syscall RIP/RSP) and `execve` (APEX, ABI v1 startup record +
-> ABI v2 Linux initial stack, CLOEXEC close, capability-preserving),
+> post-syscall RIP/RSP) and `execve` (APEX, ABI v1 native startup
+> record only, CLOEXEC close; the capability mask and native app
+> identity are dropped),
 > full socket suite incl. `SCM_RIGHTS` over loopback, `epoll`
 > (level/edge + `EPOLLONESHOT`), `eventfd2`, `timerfd_*`, `ppoll`,
 > `pselect6`, `openat`/`faccessat`/`newfstatat`/`statx` (ns timestamps),
@@ -28,10 +29,10 @@ The recent GUI and GPU work adds no POSIX conformance claims. The native GUI ABI
 
 | Status Category | Count | Definition |
 | :--- | :---: | :--- |
-| **Fully Compliant** | 28 | Implemented with complete semantics, error handling, reference counting, and validation tests. |
-| **Compliant with Documented Limits** | 6 | Compliant POSIX behavior bounded by documented system resources (e.g. static max descriptors, max VMAs). |
+| **Fully Compliant** | 35 | Implemented with complete semantics, error handling, reference counting, and validation tests (POS-001–POS-023, POS-026–POS-037). |
+| **Implemented with Documented Limits** | 15 | Implemented but bounded or partial semantics (POS-024/025 fork/execve; POS-038–POS-050 networking, clocks, descriptors, timers). |
 | **Partially Implemented** | 0 | Subsystems undergoing active architectural transition. |
-| **Explicitly Unsupported (-ENOSYS)** | 0 | Any unmapped syscall vector strictly returns `-ENOSYS`. |
+| **Explicitly Unsupported (-ENOSYS)** | 1 | `rt_sigreturn` (15) returns `-ENOSYS` (signal-delivery frames are not implemented). It is not one of the 50 matrix rows below. |
 
 ---
 
@@ -63,7 +64,7 @@ The recent GUI and GPU work adds no POSIX conformance claims. The native GUI ABI
 | **POS-022** | `getpid` | IEEE Std 1003.1-2024 §getpid | Fully Compliant | `src/kernel/posix.rs:1278`, `src/kernel/syscall.rs:462` | Retrieves unique process identifier of current task. | None | `TEST-9` |
 | **POS-023** | `getppid` | IEEE Std 1003.1-2024 §getppid | Fully Compliant | `src/kernel/posix.rs:1285`, `src/kernel/syscall.rs:564` | Retrieves parent process identifier. | None | `TEST-9` |
 | **POS-024** | `fork` | IEEE Std 1003.1-2024 §fork | Implemented | `src/kernel/posix.rs`, `src/kernel/syscall.rs`, `src/kernel/task.rs`, `src/kernel/switch.s` | Deep-clones the address space (`clone_pml4`) and process state; the child resumes at the parent's post-syscall RIP/RSP (captured at syscall entry) with callee-saved registers preserved and RAX = 0. | `EAGAIN`, `ENOMEM`, `EINVAL` | Manual QEMU fork test |
-| **POS-025** | `execve` | IEEE Std 1003.1-2024 §execve | Implemented (APEX images) | `src/kernel/posix.rs`, `src/kernel/syscall.rs`, `src/kernel/apexec.rs` | Loads an APEX image into a fresh address space, builds the ABI v1 startup record or ABI v2 Linux initial stack (argc/argv/envp/auxv) from the caller's vectors, resets handlers/brk/VMAs, closes CLOEXEC descriptors, and enters ring 3 at the image entry. Capability mask is preserved (exec grants no new privileges). | `ENOENT`, `ENOEXEC`, `E2BIG`, `ENOMEM`, `EPERM` | Manual QEMU exec test |
+| **POS-025** | `execve` | IEEE Std 1003.1-2024 §execve | Implemented (APEX images) | `src/kernel/posix.rs`, `src/kernel/syscall.rs`, `src/kernel/apexec.rs` | Loads an APEX image into a fresh address space, maps a native ABI v1 startup-record page (version only; the former ABI v2 Linux initial stack is retired and `argv`/`envp` are currently ignored), resets handlers/brk/VMAs, closes CLOEXEC descriptors, drops the capability mask and native identity (the new image is unverified and inherits no privileges), and enters ring 3 at the image entry. | `ENOENT`, `ENOEXEC`, `E2BIG`, `ENOMEM`, `EPERM` | Manual QEMU exec test |
 | **POS-026** | `exit` | IEEE Std 1003.1-2024 §_Exit | Fully Compliant | `src/kernel/task.rs:322`, `src/kernel/syscall.rs:491` | Transitions task state to `Terminated` / zombie; stores exit status; closes all open descriptors; triggers parent notification. | None | `TEST-9` |
 | **POS-027** | `wait4` | IEEE Std 1003.1-2024 §waitpid | Fully Compliant | `src/kernel/posix.rs:1100`, `src/kernel/syscall.rs:496` | Waits for child process termination; copies exit status via `copy_to_user`; reclaims child PML4, stack, and PCB resources; supports `WNOHANG`. | `ECHILD`, `EINTR`, `EFAULT` | `TEST-9` |
 | **POS-028** | `kill` | IEEE Std 1003.1-2024 §kill | Fully Compliant | `src/kernel/posix.rs:1132`, `src/kernel/syscall.rs:506` | Signal delivery: `sig == 0` probes existence; `SIGKILL/SIGTERM` terminates target; other signals set pending mask. | `ESRCH`, `EINVAL` | `TEST-9` |
@@ -80,7 +81,7 @@ The recent GUI and GPU work adds no POSIX conformance claims. The native GUI ABI
 | **POS-039** | `sendto` / `recvfrom` | Linux x86-64 ABI / POSIX | Implemented | `src/kernel/posix.rs`, `src/net/socket.rs` | Datagram send/receive with explicit destinations; connected-stream dest validation; `MSG_DONTWAIT` honored on loopback peer sends (`-EAGAIN` when full). | `EBADF`, `EINVAL`, `EISCONN`, `ENOTCONN` | Guest `ring3 test` (`[SOCKET-OK]`, `[DONTWAIT-OK]`) |
 | **POS-040** | `sendmsg` / `recvmsg` + `SCM_RIGHTS` | Linux x86-64 ABI / POSIX | Implemented (loopback) | `src/kernel/posix.rs`, `src/kernel/syscall.rs`, `src/net/socket.rs` | msghdr/iovec transfer; `SOL_SOCKET`/`SCM_RIGHTS` descriptors are collected from the sender, queued on the receiving peer, installed as new fds in the receiver, and reported in a cmsg (controllen written back). Other control types are ignored; non-loopback transports do not carry fds. | `EBADF`, `EINVAL`, `EFAULT` | Guest `ring3 test` (`[SCM-OK]`) |
 | **POS-041** | `shutdown` / `setsockopt` / `getsockopt` | Linux x86-64 ABI / POSIX | Implemented | `src/kernel/posix.rs`, `src/net/socket.rs` | Half-close flags (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`, peer sees EOF after draining); `SO_REUSEADDR`, `SO_KEEPALIVE`, `TCP_NODELAY` booleans and `SO_RCVTIMEO`/`SO_SNDTIMEO` timevals (receive timeout honored with `-EAGAIN`). | `EBADF`, `EINVAL`, `ENOPROTOOPT` | Guest `ring3 test` (`[SOCKOPT-OK]`, `[SHUTDOWN-OK]`) |
-| **POS-042** | `fsync` / `fdatasync` | IEEE Std 1003.1-2024 §fsync | Implemented | `src/kernel/posix.rs`, `src/kernel/storage.rs` | Regular files sync the PurpleFS journal (`storage::sync`); non-file descriptors return `EINVAL`. | `EBADF`, `EINVAL`, `EIO` | Manual |
+| **POS-042** | `fsync` / `fdatasync` | IEEE Std 1003.1-2024 §fsync | Implemented | `src/kernel/posix.rs`, `src/kernel/storage.rs` | Regular files sync the AegisFS journal (`storage::sync`); non-file descriptors return `EINVAL`. | `EBADF`, `EINVAL`, `EIO` | Manual |
 | **POS-043** | `gettid` / `set_tid_address` | Linux x86-64 ABI | Implemented | `src/kernel/posix.rs` | TID equals task ID (tasks are threads/processes); `set_tid_address` records the clear-child-tid pointer (validated writable). | `EFAULT` | Manual |
 | **POS-044** | `sched_setaffinity` / `sched_getaffinity` | Linux x86-64 ABI | Implemented | `src/kernel/posix.rs` | POSIX-numbered (203/204) affinity over an 8-byte cpu mask, online-CPU validated; cross-task changes require ownership or root. (Purple-native equivalents remain at `0x1042/0x1043`.) | `EINVAL`, `ESRCH`, `EPERM`, `EFAULT` | Manual |
 | **POS-045** | `openat` / `faccessat` / `newfstatat` / `statx` | Linux x86-64 ABI / POSIX | Implemented | `src/kernel/posix.rs` | dirfd-relative resolution (`AT_FDCWD`, `AT_EMPTY_PATH` dup/fstat semantics); `statx` fills the 256-byte struct with nanosecond timestamps and a basic-stats mask. | `EBADF`, `ENOTDIR`, `ENOENT`, `EFAULT` | Guest `ring3 test` (`[AT-OK]`) |

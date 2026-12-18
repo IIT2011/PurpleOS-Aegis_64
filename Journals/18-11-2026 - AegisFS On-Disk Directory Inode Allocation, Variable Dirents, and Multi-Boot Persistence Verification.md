@@ -1,4 +1,4 @@
-# Engineering Journal: PurpleFS On-Disk Directory Inode Allocation, Variable Dirents, and Multi-Boot Persistence Verification
+# Engineering Journal: AegisFS On-Disk Directory Inode Allocation, Variable Dirents, and Multi-Boot Persistence Verification
 
 **Date:** 18-11-2026  
 **System:** PurpleOS / Aegis64 (x86_64, `#![no_std]`, Pure Rust Edition)  
@@ -9,20 +9,20 @@
 
 ## 1. Problem Statement
 
-Previously, `mkdir()` and `rmdir()` only updated an ephemeral, in-memory array (`VFS_DIRS`) with a capacity of 32 entries. While this allowed directory traversal in an active session, directories were not stored on the physical PurpleFS v2 partition. Consequently, custom directories and files created within them vanished across system reboot cycles.
+Previously, `mkdir()` and `rmdir()` only updated an ephemeral, in-memory array (`VFS_DIRS`) with a capacity of 32 entries. While this allowed directory traversal in an active session, directories were not stored on the physical AegisFS v2 partition. Consequently, custom directories and files created within them vanished across system reboot cycles.
 
 ---
 
 ## 2. Technical Solution & Architecture
 
-### 2.1 On-Disk Directory Inode Allocation (`src/fs/purplefs_v2.rs`)
-- **`PurpleFsV2::mkdir(&mut self, dirname: &str) -> Result<u32, &'static str>`:**
+### 2.1 On-Disk Directory Inode Allocation (`src/fs/aegisfs_v2.rs`)
+- **`AegisFsV2::mkdir(&mut self, dirname: &str) -> Result<u32, &'static str>`:**
   - Scans inode table blocks (blocks 2..9) for a free inode (2..255).
   - Initializes the inode as a directory: `mode = 0x41ED` (`S_IFDIR | 0755`), `links = 2`, `size = 4096`.
   - Scans root directory block (block 10) for a free dirent slot.
   - Dynamically packages directory record with `file_type = 2` (Directory type) and `rec_len = 32` or `64`.
   - Commits both the inode block and directory block directly to disk.
-- **`PurpleFsV2::rmdir(&mut self, dirname: &str) -> Result<(), &'static str>`:**
+- **`AegisFsV2::rmdir(&mut self, dirname: &str) -> Result<(), &'static str>`:**
   - Locates directory inode and verifies `mode & 0xF000 == 0x4000`.
   - Enforces directory emptiness check (verifies no children match `dirname/`).
   - Zeros out the inode and clears the dirent in block 10.
@@ -31,7 +31,7 @@ Previously, `mkdir()` and `rmdir()` only updated an ephemeral, in-memory array (
 - Added regular status register reads (`inb(self.io_base + 7)`) following PIO read, write, and cache flush commands to clear the ATA interrupt line and acknowledge command completion, preventing controller lockup.
 
 ### 2.3 Unified VFS Layer Integration (`src/fs/vfs.rs`)
-- Updated `vfs::mkdir` to directly invoke `fs.mkdir(p)` on the persistent PurpleFS partition.
+- Updated `vfs::mkdir` to directly invoke `fs.mkdir(p)` on the persistent AegisFS partition.
 - Added deduplication between persistent on-disk entries and in-memory virtual tables so entries are never duplicated in `dir` or `ls`.
 - Maintained fallback to in-memory `VFS_DIRS` during early read-only boot testing.
 

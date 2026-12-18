@@ -334,7 +334,10 @@ impl<'a> H2Client<'a> {
                 let mut start = 0usize;
                 let mut end = frame.payload.len();
                 if frame.flags & 0x8 != 0 {
-                    let pad = frame.payload[0] as usize;
+                    let pad = *frame
+                        .payload
+                        .first()
+                        .ok_or(H2Error::Protocol("bad padding"))? as usize;
                     start += 1;
                     end = end.checked_sub(pad).ok_or(H2Error::Protocol("bad padding"))?;
                 }
@@ -389,7 +392,7 @@ impl<'a> H2Client<'a> {
                     .ok_or(H2Error::Protocol("DATA on unknown stream"))?;
                 let mut payload = &frame.payload[..];
                 if frame.flags & 0x8 != 0 {
-                    let pad = payload[0] as usize;
+                    let pad = *payload.first().ok_or(H2Error::Protocol("bad padding"))? as usize;
                     payload = payload
                         .get(1..payload.len().checked_sub(pad).ok_or(H2Error::Protocol("bad padding"))?)
                         .ok_or(H2Error::Protocol("bad padding"))?;

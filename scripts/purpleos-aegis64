@@ -2,16 +2,66 @@
 """Build, Creator-sign, verify, and package a PurpleOS development UEFI image."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = ROOT / "target/x86_64-unknown-none/debug/aegis64"
+
+ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
+APP_MANIFEST_SIZE = 336
+APP_DOMAIN = b"PurpleOS/APAPPLICATION/v2\0"
+# Variables that carry signing authority and must not leak into ordinary
+# (non-signing) child processes such as third-party application builds.
+SIGNING_ENV_VARS = (
+    "AEGIS_CREATOR_KEY_PASSPHRASE",
+    "AEGIS_CREATOR_PRIVATE_KEY",
+    "CREATOR_KEY",
+    "PUBLISHER_KEY",
+)
+
+
+def ed25519_public_key(pem_path):
+    der = subprocess.check_output(
+        ["openssl", "pkey", "-in", str(pem_path), "-pubout", "-outform", "DER"])
+    if len(der) != len(ED25519_SPKI) + 32 or not der.startswith(ED25519_SPKI):
+        raise ValueError(f"{pem_path}: expected an Ed25519 key")
+    return der[len(ED25519_SPKI):]
+
+
+def resign_application(bundle, key):
+    """Replace a built .apapplication's key id and signature.
+
+    Build scripts only ever see a throwaway signing key, so the real
+    publisher key is applied here, after the build, using the same
+    domain/message layout as package_gui_app.pack().
+    """
+    data = Path(bundle).read_bytes()
+    if len(data) < APP_MANIFEST_SIZE or data[:8] != b"APAPP200":
+        raise ValueError(f"{bundle}: not an APAPP200 application bundle")
+    header = bytearray(data[:APP_MANIFEST_SIZE])
+    payload = data[APP_MANIFEST_SIZE:]
+    if struct.unpack_from("<I", header, 12)[0] != APP_MANIFEST_SIZE:
+        raise ValueError(f"{bundle}: unexpected manifest size")
+    header[240:272] = hashlib.sha256(ed25519_public_key(key)).digest()
+    header[272:] = b"\0" * 64
+    with tempfile.NamedTemporaryFile() as message:
+        message.write(APP_DOMAIN + bytes(header) + payload)
+        message.flush()
+        signature = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", message.name])
+    if len(signature) != 64:
+        raise ValueError("Unexpected Ed25519 signature size")
+    header[272:] = signature
+    Path(bundle).write_bytes(bytes(header) + payload)
 
 
 def run_step(label, command, env, cwd=ROOT):
@@ -129,6 +179,10 @@ def main():
                 return 1
             env["AEGIS_CREATOR_KEY_PASSPHRASE"] = pw
 
+    # Signing authority stays in `env`; ordinary children (application
+    # build scripts, disk packaging) get a scrubbed copy instead.
+    build_env = {name: value for name, value in env.items() if name not in SIGNING_ENV_VARS}
+
     def find_pub_key(names):
         for name in names:
             for d in [key.parent, Path.home() / ".purpleos-keys", ROOT / ".purpleos-keys", ROOT / "keys"]:
@@ -138,8 +192,7 @@ def main():
         return None
 
     def pub_hex(pem_path):
-        der = subprocess.check_output(["openssl", "pkey", "-in", str(pem_path), "-pubout", "-outform", "DER"])
-        return der[-32:].hex()
+        return ed25519_public_key(pem_path).hex()
 
     # Application sources live in the dedicated applications repository
     # (sibling checkout by default; override with PURPLE_APPS_DIR).
@@ -156,33 +209,43 @@ def main():
 
     try:
         policy_lines = ["APTRUST1"]
-        for dir_name, bundle_name, app_id, key_names, caps in app_specs:
-            app_source = apps_root / dir_name
-            build_sh = app_source / "build.sh"
-            if not build_sh.is_file():
-                continue
-            pub_key = publisher_key if app_id == "purple.settings" else find_pub_key(key_names)
-            if pub_key is None:
-                continue
-            app_env = env.copy()
-            app_env["PURPLE_OS_ROOT"] = str(ROOT)
-            app_env["PUBLISHER_KEY"] = str(pub_key)
-            if app_id == "purple.settings":
-                out_dir = ROOT / "target/generated-purple-settings"
-                app_env["OUT_DIR"] = str(out_dir)
-            else:
-                out_dir = app_source / "build"
-            run_step(f"Build application: {dir_name}", [
-                "bash", build_sh,
-            ], app_env, cwd=app_source)
-            built_bundle = out_dir / bundle_name
-            if built_bundle.is_file():
+        with tempfile.TemporaryDirectory(prefix="purple-app-build-") as scratch:
+            # Build scripts only ever see a throwaway signing key. The real
+            # publisher private key stays in this process and each bundle is
+            # re-signed after the build.
+            ephemeral_key = Path(scratch) / "ephemeral_publisher.pem"
+            subprocess.run(
+                ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(ephemeral_key)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            for dir_name, bundle_name, app_id, key_names, caps in app_specs:
+                app_source = apps_root / dir_name
+                build_sh = app_source / "build.sh"
+                if not build_sh.is_file():
+                    continue
+                pub_key = publisher_key if app_id == "purple.settings" else find_pub_key(key_names)
+                if pub_key is None:
+                    continue
+                app_env = build_env.copy()
+                app_env["PURPLE_OS_ROOT"] = str(ROOT)
+                app_env["PUBLISHER_KEY"] = str(ephemeral_key)
                 if app_id == "purple.settings":
-                    (app_source / "build").mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(built_bundle, app_source / "build" / bundle_name)
-                applications.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(built_bundle, applications / bundle_name)
-                policy_lines.append(f"{app_id} {pub_hex(pub_key)} {caps}")
+                    out_dir = ROOT / "target/generated-purple-settings"
+                    app_env["OUT_DIR"] = str(out_dir)
+                else:
+                    out_dir = app_source / "build"
+                run_step(f"Build application: {dir_name}", [
+                    "bash", build_sh,
+                ], app_env, cwd=app_source)
+                built_bundle = out_dir / bundle_name
+                if built_bundle.is_file():
+                    resign_application(built_bundle, pub_key)
+                    if app_id == "purple.settings":
+                        (app_source / "build").mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(built_bundle, app_source / "build" / bundle_name)
+                    applications.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(built_bundle, applications / bundle_name)
+                    policy_lines.append(f"{app_id} {pub_hex(pub_key)} {caps}")
 
         trust_policy.write_text("\n".join(policy_lines) + "\n", encoding="ascii")
         run_step("Sign applications trust.policy", [
@@ -238,7 +301,7 @@ def main():
         ], env)
 
         mkpfs_cmd = [
-            python, ROOT / "build/mkpfs2_disk", system_image,
+            python, ROOT / "build/mkaegisfs_disk", system_image,
             "--format", "v4",
             "--signing-key", key,
             "--applications-dir", applications,
@@ -254,7 +317,7 @@ def main():
             str(uefi_image), str(esp_image), "--development",
             "--loader", ROOT / "target/Aegisx64.efi",
             "--system-disk", system_image,
-        ], env)
+        ], build_env)
     except subprocess.CalledProcessError as exc:
         print(f"\n[FAILED] Step exited with status {exc.returncode}; no success is reported.", file=sys.stderr)
         return exc.returncode or 1

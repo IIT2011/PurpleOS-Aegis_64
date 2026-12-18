@@ -41,18 +41,26 @@ def assemble_text(vendor, device):
     text[4:8] = bytearray([0x31, 0xC0, 0xC3, 0x90])
 
     # 3. probe(edi = vendor, esi = device) at offset 8
-    # Compares PCI vendor and device ID against target_vendor and target_device
+    # Compares PCI vendor and device ID against target_vendor and target_device.
+    # Jump displacements are patched once the failure label is known: the
+    # distance depends on which comparisons were emitted.
     probe_code = bytearray()
+    probe_jne = []
     if vendor != 0xFFFF:
         probe_code += bytearray([0x81, 0xFF, vendor & 0xFF, (vendor >> 8) & 0xFF, 0x00, 0x00]) # cmp edi, vendor
-        probe_code += bytearray([0x75, 0x0E]) # jne fail (+14 bytes)
+        probe_jne.append(len(probe_code) + 1)
+        probe_code += bytearray([0x75, 0x00]) # jne fail (patched)
     if device != 0xFFFF:
         probe_code += bytearray([0x81, 0xFE, device & 0xFF, (device >> 8) & 0xFF, 0x00, 0x00]) # cmp esi, device
-        probe_code += bytearray([0x75, 0x06]) # jne fail (+6 bytes)
+        probe_jne.append(len(probe_code) + 1)
+        probe_code += bytearray([0x75, 0x00]) # jne fail (patched)
     # Success: return 0
     probe_code += bytearray([0x31, 0xC0, 0xC3]) # xor eax, eax; ret
-    # Failure: return -1
-    probe_code += bytearray([0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3]) # mov eax, -1; ret
+    # Failure: return -1 (xor+not keeps this within the 24-byte probe slot)
+    probe_fail = len(probe_code)
+    probe_code += bytearray([0x31, 0xC0, 0xF7, 0xD0, 0xC3]) # xor eax, eax; not eax; ret
+    for rel in probe_jne:
+        probe_code[rel] = probe_fail - (rel + 1)
 
     text[8:8+len(probe_code)] = probe_code
 
@@ -60,24 +68,35 @@ def assemble_text(vendor, device):
     # cmd == 0x1001: IOCTL_GET_STATUS -> write status struct (state=1, vendor|device<<16), ret 0
     # cmd == 0x1002: IOCTL_RESET      -> ret 0
     # default: return -1
-    ioctl_code = bytearray([
-        0x48, 0x85, 0xF6,                         # test rsi, rsi
-        0x74, 0x1F,                               # jz .err (+31)
-        0x81, 0xFF, 0x01, 0x10, 0x00, 0x00,       # cmp edi, 0x1001 (GET_STATUS)
-        0x75, 0x11,                               # jne .check_reset (+17)
-        0xC7, 0x06, 0x01, 0x00, 0x00, 0x00,       # mov DWORD PTR [rsi], 1 (Running)
-        0xC7, 0x46, 0x04, vendor & 0xFF, (vendor >> 8) & 0xFF, device & 0xFF, (device >> 8) & 0xFF, # mov DWORD PTR [rsi+4], hw_id
-        0x31, 0xC0,                               # xor eax, eax
-        0xC3,                                     # ret
-        # .check_reset:
-        0x81, 0xFF, 0x02, 0x10, 0x00, 0x00,       # cmp edi, 0x1002 (RESET)
-        0x75, 0x03,                               # jne .err (+3)
-        0x31, 0xC0,                               # xor eax, eax
-        0xC3,                                     # ret
-        # .err:
-        0xB8, 0xFF, 0xFF, 0xFF, 0xFF,             # mov eax, -1
-        0xC3                                      # ret
-    ])
+    ioctl_code = bytearray()
+    ioctl_code += bytearray([0x48, 0x85, 0xF6])                 # test rsi, rsi
+    ioctl_jz = len(ioctl_code) + 1
+    ioctl_code += bytearray([0x74, 0x00])                       # jz .err (patched)
+    ioctl_code += bytearray([0x81, 0xFF, 0x01, 0x10, 0x00, 0x00]) # cmp edi, 0x1001 (GET_STATUS)
+    ioctl_jne_status = len(ioctl_code) + 1
+    ioctl_code += bytearray([0x75, 0x00])                       # jne .check_reset (patched)
+    ioctl_code += bytearray([0xC7, 0x06, 0x01, 0x00, 0x00, 0x00]) # mov DWORD PTR [rsi], 1 (Running)
+    ioctl_code += bytearray([0xC7, 0x46, 0x04, vendor & 0xFF, (vendor >> 8) & 0xFF,
+                             device & 0xFF, (device >> 8) & 0xFF]) # mov DWORD PTR [rsi+4], hw_id
+    ioctl_code += bytearray([0x31, 0xC0])                       # xor eax, eax
+    ioctl_code += bytearray([0xC3])                             # ret
+    # .check_reset:
+    ioctl_check_reset = len(ioctl_code)
+    ioctl_code += bytearray([0x81, 0xFF, 0x02, 0x10, 0x00, 0x00]) # cmp edi, 0x1002 (RESET)
+    ioctl_jne_reset = len(ioctl_code) + 1
+    ioctl_code += bytearray([0x75, 0x00])                       # jne .err (patched)
+    ioctl_code += bytearray([0x31, 0xC0])                       # xor eax, eax
+    ioctl_code += bytearray([0xC3])                             # ret
+    # .err:
+    ioctl_err = len(ioctl_code)
+    ioctl_code += bytearray([0xB8, 0xFF, 0xFF, 0xFF, 0xFF])     # mov eax, -1
+    ioctl_code += bytearray([0xC3])                             # ret
+    for rel, target in ((ioctl_jz, ioctl_err),
+                        (ioctl_jne_status, ioctl_check_reset),
+                        (ioctl_jne_reset, ioctl_err)):
+        displacement = target - (rel + 1)
+        assert -128 <= displacement <= 127, "ioctl jump out of rel8 range"
+        ioctl_code[rel] = displacement & 0xFF
 
     text[32:32+len(ioctl_code)] = ioctl_code
 
@@ -190,32 +209,30 @@ def build_module(filename, name, desc, author, vendor, device, imports, signing_
 
     print(f"[OK] Generated APDRV module: {filename} ({len(full_binary)} bytes)")
 
-def build_gpu_bundle(output, intel_path, amd_path):
-    members = []
-    for path, name, vendor in ((intel_path, b"igd", 0x8086), (amd_path, b"amdrdn", 0x1002)):
-        image = Path(path).read_bytes()
-        if len(image) < HEADER_SIZE:
-            raise ValueError(f"{path}: truncated APDRV module")
-        header = struct.unpack_from(HEADER_FMT, image)
-        if (header[:4] != (b"APDRV100", 3, HEADER_SIZE, b"AEGISMOD")
-                or header[4].rstrip(b"\0") != name or header[-5] != vendor):
-            raise ValueError(f"{path}: expected an APDRV member named {name.decode()}")
-        members.append(image)
+def build_gpu_bundle(output, intel_path, amd_path, signing_key=None):
+    """Pack the Intel (igd) and AMD (radeongd) modules into a GPU.apdrvb.
 
-    header = struct.pack("<8sII", b"APDRVGPU", *map(len, members))
-    if len(header) + sum(map(len, members)) > 256 * 1024:
-        raise ValueError("GPU bundle exceeds the 256 KiB boot module limit")
-    destination = Path(output)
-    if destination.resolve() in (Path(intel_path).resolve(), Path(amd_path).resolve()):
+    The legacy APDRVGPU concatenation is retired and rejected by the
+    loader; GPU drivers travel as ordinary APDRVB members.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from apdrvb import member_info, pack as pack_bundle
+
+    if Path(output).resolve() in (Path(intel_path).resolve(), Path(amd_path).resolve()):
         raise ValueError("GPU bundle output would overwrite an input member")
-    destination.write_bytes(header + b"".join(members))
+    for path, expected in ((intel_path, "igd"), (amd_path, "radeongd")):
+        with open(path, "rb") as member_file:
+            name = member_info(member_file.read())[0]
+        if name != expected:
+            raise ValueError(f"{path}: expected APDRV member {expected!r}, got {name!r}")
+    return pack_bundle("GPU", [intel_path, amd_path], output, signing_key)
 
 
 def main():
     global SIGNING_KEY
     if sys.argv[1:2] == ["--gpu-bundle"]:
-        if len(sys.argv) != 5:
-            raise SystemExit("Usage: build_apdrv.py --gpu-bundle OUTPUT IGD_APDRV AMDRDN_APDRV")
+        if len(sys.argv) not in (5, 6):
+            raise SystemExit("Usage: build_apdrv.py --gpu-bundle OUTPUT IGD_APDRV RADEONGD_APDRV [SIGNING_KEY]")
         build_gpu_bundle(*sys.argv[2:])
         return
     out_dir = "build/drivers_apdrv"
@@ -326,7 +343,7 @@ def main():
     build_module(
         os.path.join(out_dir, "filesystems.apdrv"),
         "filesystems",
-        "Unified Filesystem Drivers (PurpleFS v2/v3, FAT32, Ext4, ISO9660, RAMFS)",
+        "Unified Filesystem Drivers (AegisFS v2/v3, FAT32, Ext4, ISO9660, RAMFS)",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
         ["kinfo", "vfs_register_fs", "block_dev_get"], signing_key
@@ -497,11 +514,11 @@ def main():
         ["kinfo", "gpu_register", "pci_enable_bus_mastering"], signing_key
     )
 
-    # 17. purplefs.apdrv (PurpleFS v2/v3 Native Journaled Filesystem Driver)
+    # 17. aegisfs.apdrv (AegisFS v2/v3 Native Journaled Filesystem Driver)
     build_module(
-        os.path.join(out_dir, "purplefs.apdrv"),
-        "purplefs",
-        "PurpleFS v2/v3 Native 64-bit Journaled Filesystem Driver",
+        os.path.join(out_dir, "aegisfs.apdrv"),
+        "aegisfs",
+        "AegisFS v2/v3 Native 64-bit Journaled Filesystem Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
         ["kinfo", "vfs_register_fs"], signing_key
@@ -587,7 +604,7 @@ def main():
             ("INPUT", "Input.apdrvb", ["input.apdrv"]),
             ("AUDIO", "Audio.apdrvb", ["audio.apdrv"]),
             ("USB", "USB.apdrvb", ["usb.apdrv"]),
-            ("FS", "Filesystems.apdrvb", ["filesystems.apdrv", "purplefs.apdrv",
+            ("FS", "Filesystems.apdrvb", ["filesystems.apdrv", "aegisfs.apdrv",
                                            "fat32.apdrv", "ext4.apdrv",
                                            "iso9660.apdrv", "ramfs.apdrv"]),
             ("ME", "ME.apdrvb", []),
@@ -606,7 +623,7 @@ def main():
     for extra in [
         "cpu.apdrv", "ram.apdrv", "gpu.apdrv", "storage.apdrv", "network.apdrv",
         "audio.apdrv", "usb.apdrv", "input.apdrv", "filesystems.apdrv",
-        "purplefs.apdrv", "fat32.apdrv", "ext4.apdrv", "iso9660.apdrv", "ramfs.apdrv",
+        "aegisfs.apdrv", "fat32.apdrv", "ext4.apdrv", "iso9660.apdrv", "ramfs.apdrv",
         "Filesystems.apdrv",
         "Graphics.apdrv", "bochs_gpu.apdrv", "r8139.apdrv", "e1000.apdrv",
         "igd.apdrv", "radeongd.apdrv", "nvgd.apdrv",

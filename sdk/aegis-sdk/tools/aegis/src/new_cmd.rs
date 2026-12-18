@@ -1,7 +1,40 @@
 //! `aegis new app|driver`: generate a project from an SDK template.
 
 use crate::cli::{sdk_root, templates_dir, Args, CliError, CliResult};
+use crate::manifest;
 use std::path::{Path, PathBuf};
+
+/// Template names select a direct child of the templates directory; allow
+/// only a plain directory-name component (no separators or `..`).
+fn validate_template_name(template: &str) -> CliResult<()> {
+    if template.is_empty()
+        || !template
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CliError::usage(format!(
+            "invalid template name {template:?} (expected a single template directory name)"
+        )));
+    }
+    Ok(())
+}
+
+/// Values are substituted verbatim into TOML and Rust string literals:
+/// reject anything that could escape the literal or inject a placeholder.
+fn validate_sub_value(label: &str, value: &str) -> CliResult<()> {
+    if value
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control())
+        || value.contains("{{")
+        || value.contains("}}")
+    {
+        return Err(CliError::usage(format!(
+            "{label} {value:?} contains characters unsafe for template substitution \
+             (quotes, backslashes, control characters or braces)"
+        )));
+    }
+    Ok(())
+}
 
 fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
     // Both paths are made absolute by callers; compute a lexical relative path.
@@ -92,6 +125,7 @@ pub fn run_app(args: &Args) -> CliResult<()> {
             )
         })?;
     let template = args.get("template").unwrap_or("ui");
+    validate_template_name(template)?;
     let root = sdk_root()
         .ok_or_else(|| CliError::environment("SDK root not found (set AEGIS_SDK_ROOT)"))?;
     let src_tpl = templates_dir(&root).join(format!("app-{template}"));
@@ -110,26 +144,31 @@ pub fn run_app(args: &Args) -> CliResult<()> {
             dest.display()
         )));
     }
-    let app_id = app_id_for(&name);
-    if !apapplication::valid_id(&app_id) || app_id.len() > 21 {
-        return Err(CliError::usage(format!("derived app id {app_id:?} invalid (lowercase segments, <=21 bytes); pass --id to override")));
-    }
-    let explicit_id = args.get("id").map(|s| s.to_string()).unwrap_or(app_id);
+    let explicit_id = match args.get("id") {
+        Some(id) => id.to_string(),
+        None => app_id_for(&name),
+    };
+    manifest::validate_id(&explicit_id)
+        .map_err(|e| CliError::usage(format!("{e}; pass --id to override")))?;
     let dest_abs = if dest.is_absolute() {
         dest.clone()
     } else {
         std::env::current_dir().unwrap_or_default().join(&dest)
     };
     let api_rel = relative_path(&dest_abs, &root.join("libraries/purple-application-api"));
+    let title = title_for(&name);
+    let version = args.get("version").unwrap_or("0.1.0").to_string();
+    let api_path = api_rel.display().to_string();
+    validate_sub_value("name", &name)?;
+    validate_sub_value("--id", &explicit_id)?;
+    validate_sub_value("--version", &version)?;
+    validate_sub_value("SDK API path", &api_path)?;
     let subs: Vec<(&str, String)> = vec![
         ("{{APP_NAME}}", name.clone()),
         ("{{APP_ID}}", explicit_id.clone()),
-        ("{{APP_TITLE}}", title_for(&name)),
-        (
-            "{{VERSION}}",
-            args.get("version").unwrap_or("0.1.0").to_string(),
-        ),
-        ("__AEGIS_SDK_API__", api_rel.display().to_string()),
+        ("{{APP_TITLE}}", title),
+        ("{{VERSION}}", version),
+        ("__AEGIS_SDK_API__", api_path),
     ];
     let mut log = Vec::new();
     if args.dry_run {

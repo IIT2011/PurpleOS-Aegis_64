@@ -27,7 +27,7 @@ The current renderer is CPU-based. Mode changes, damage-based presentation, and 
 
 ### Clean-Room & Licensing Integrity
 - **Zero Copied Code:** All components are written from scratch in pure Rust (`#![no_std]`, zero external dependencies).
-- **Architecture:** Unlike Looking Glass's Java 3D/X11 runtime, Purple Desktop UI runs bare-metal over the kernel's linear framebuffer (`/dev/fb0`) with real-time Porter-Duff alpha composition, damage tracking, and 60 Hz hardware double-buffering.
+- **Architecture:** Unlike Looking Glass's Java 3D/X11 runtime, Purple Desktop UI runs bare-metal over the kernel's linear framebuffer (`/dev/fb0`) with real-time Porter-Duff alpha composition, damage tracking, and a 60 Hz animation cadence. (Design-history claim: presentation is a CPU-composited framebuffer copy, with virtio-gpu scanout when available. The VBE hardware page flip exists only as an explicit framebuffer-flip call in `purple_abi`; it is not the desktop present path.)
 
 ---
 
@@ -113,7 +113,7 @@ The rendering pipeline executes within `src/compositor/pipeline.rs`:
 3. **Pass 3 — Window Z-Stack:** Sort active windows by ascending Z-order; blit drop shadows, window borders, titlebars, and client surfaces using Porter-Duff `SourceOver` alpha blending.
 4. **Pass 4 — Desktop Shell (Front):** Render floating **Aegis Bar** (top) and **Purple Flow Dock** (bottom) with active application indicator dots.
 5. **Pass 5 — Software Pointer:** Render anti-aliased cursor with zero flicker.
-6. **Pass 6 — Presentation:** Zero-copy hardware VBE page flip (`drivers::gpu::flip_page()`) or coherent linear framebuffer copy at 60 Hz.
+6. **Pass 6 — Presentation:** CPU-composited framebuffer copy of damaged regions (virtio-gpu scanout when a device is present). The design-history option is a zero-copy hardware VBE page flip (`drivers::gpu::flip_page()`), which exists as an explicit call but is not used by the compositor's present path; animation cadence is 60 Hz.
 
 ---
 

@@ -42,6 +42,10 @@ fn load() -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+pub fn bundle_bytes() -> Option<alloc::vec::Vec<u8>> {
+    AUTHENTICATED_BUNDLE.lock().as_ref().cloned()
+}
+
 pub fn bundle_len() -> Option<usize> {
     AUTHENTICATED_BUNDLE.lock().as_ref().map(|b| b.len())
 }

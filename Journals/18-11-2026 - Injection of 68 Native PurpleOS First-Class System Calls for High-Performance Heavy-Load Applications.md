@@ -144,7 +144,7 @@ All automated verification test suites passed with 100% success rate:
 3. **POSIX.1-2024 Test Suite (`scripts/test_qemu_posix.py`):**
    - 12/12 test suites, 19/19 assertions passed (100%).
 
-4. **Storage & PurpleFS Integration (`scripts/test_qemu_storage.py`):**
+4. **Storage & AegisFS Integration (`scripts/test_qemu_storage.py`):**
    - 38/38 assertions passed (100%).
 
 5. **Modern Storage AHCI & NVMe (`scripts/test_qemu_ahci_nvme.py`):**

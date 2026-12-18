@@ -97,7 +97,7 @@ No external display server, Wayland, X11, Java runtime, or new crate dependency 
 | `src/drivers/keyboard.rs` | Character-oriented input ring | Add GUI key/modifier events while preserving shell input |
 | `src/kernel/shell.rs` | Serial and keyboard command shell | Explicitly route keyboard to desktop when active; retain serial diagnostics |
 | `src/kernel/apexec.rs` | Image validation and private address-space construction | Launch consumes a verified bundle and the GUI runtime ABI |
-| `build/mkpfs2_disk` | Seeds configuration and system files | Define and implement a parser/consumer, or document defaults as authoritative |
+| `build/mkaegisfs_disk` | Seeds configuration and system files | Define and implement a parser/consumer, or document defaults as authoritative |
 
 ### Current display truth
 

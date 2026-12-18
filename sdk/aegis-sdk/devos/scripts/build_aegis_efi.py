@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the AegisX64 loader and sign the kernel for PurpleFS staging."""
+"""Build the AegisX64 loader and sign the kernel for AegisFS staging."""
 
 import argparse
 import getpass

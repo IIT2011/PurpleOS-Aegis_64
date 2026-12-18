@@ -50,8 +50,8 @@ docs/*ACCEPTANCE*.md
 docs/*FORENSIC*.md
 docs/*VERIFICATION*.md
 docs/*REGRESSION*.md
-/docs/PURPLEFS_V3_ARCHITECTURE_EXPLANATION.md
-PURPLEFS_V4_ADVERSARIAL_AUDIT.md
+/docs/AEGISFS_V3_ARCHITECTURE_EXPLANATION.md
+AEGISFS_V4_ADVERSARIAL_AUDIT.md
 checkpoints/**/*AUDIT*.md
 checkpoints/**/*audit*.md
 checkpoints/**/*REPORT*.md

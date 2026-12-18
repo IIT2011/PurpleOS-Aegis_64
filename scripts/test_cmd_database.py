@@ -18,7 +18,7 @@ def main():
 
     with tempfile.TemporaryDirectory(dir="build") as tmpdir:
         disk_path = os.path.join(tmpdir, "cmddb_test_disk.img")
-        subprocess.check_call([sys.executable, "build/mkpfs2_disk", disk_path])
+        subprocess.check_call([sys.executable, "build/mkaegisfs_disk", disk_path])
 
         cmd = [
             "qemu-system-x86_64",

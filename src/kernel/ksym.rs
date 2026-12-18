@@ -168,7 +168,7 @@ static SYMBOLS: Spinlock<[Symbol; 66]> = Spinlock::new([
         addr: 0,
     },
     Symbol {
-        name: "purplefs_sync",
+        name: "aegisfs_sync",
         addr: 0,
     },
     Symbol {

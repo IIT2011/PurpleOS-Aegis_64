@@ -3,7 +3,7 @@
 //! `PackageId` mirrors the bundle-id rules enforced by the kernel today
 //! (`apapplication::valid_id`): dot-separated, non-empty segments of
 //! lowercase ASCII letters/digits. The length cap derives from the
-//! PurpleFS 55-byte path limit minus `System/Applications/` (20) and
+//! AegisFS 55-byte path limit minus `System/Applications/` (20) and
 //! `.apapplication` (13), matching `app_runtime::MAX_ID`.
 
 use super::error::ZyrixError;

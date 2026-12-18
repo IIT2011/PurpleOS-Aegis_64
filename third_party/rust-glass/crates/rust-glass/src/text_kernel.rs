@@ -465,6 +465,7 @@ impl TextEngine {
                             let brk = last_space.unwrap_or(p_start + i);
                             rows.push((line_start, brk));
                             line_start = brk;
+                            last_space = None;
                             // Re-measure from the break to here.
                             width = 0.0;
                             for c2 in text[line_start..p_start + i].chars() {

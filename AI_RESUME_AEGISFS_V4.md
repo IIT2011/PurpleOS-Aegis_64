@@ -1,21 +1,21 @@
-# AI Resume — PurpleFS v4 (read this first for filesystem work)
+# AI Resume — AegisFS v4 (read this first for filesystem work)
 
 Last updated: 2026-12-14. Branch `Aegis_Purple`. This file is the
-handoff for any AI/human session touching PurpleFS. Gecko/Firefox
+handoff for any AI/human session touching AegisFS. Gecko/Firefox
 handoff lives in the applications repo (`applications/firefox/AI_RESUME.md`);
 repository separation policy in `docs/APP_REPOSITORY_SEPARATION.md`.
 
 ## Status in one paragraph
 
-PurpleFS v4 is **Locked In** (architecture/format finalized after
+AegisFS v4 is **Locked In** (architecture/format finalized after
 adversarial review; does not mean immutable or proven bug-free).
-The unified driver `src/fs/purplefs_v4.rs` implements on-disk
+The unified driver `src/fs/aegisfs_v4.rs` implements on-disk
 v2/v3/v4 (builder default v3, `--format v4` explicit; no in-place
 v2/v3→v4 converter, per-file copy migration only). Application
 sources live in the sibling **Aegis_Purple-Applications** repo —
 this repo holds OS + interfaces + packaged artifacts only.
 
-## What has been done (all in `src/fs/purplefs_v4.rs` unless noted)
+## What has been done (all in `src/fs/aegisfs_v4.rs` unless noted)
 
 1. **v2 hardening**: inode CRCs, journal preflight, durable-flush
    gating, atomic truncate/replace, read-only integrity checker.
@@ -50,10 +50,15 @@ this repo holds OS + interfaces + packaged artifacts only.
 
 ## Known remaining defects
 
-None known. The former legacy-mapped v3 indirect-table defect is
-fixed (item 8 above, case #40). Publish, truncate and compressed
-splice paths were already safe (whole-file publish / inode-only
-mutation with frozen inode copies).
+None known in the paths exercised by the test suite. This is not a claim
+that the filesystem is defect-free: the documented design limitations in
+`docs/AEGISFS_V3_CONTRACT.md` §Known limitations remain (per-block rather
+than whole-write atomicity, pre-existing duplicate references detected
+only on truncate/check, no v2/v3→v4 in-place converter, unproven physical
+power-loss behavior, and the rest). The former legacy-mapped v3
+indirect-table defect is fixed (item 8 above, case #40). Publish, truncate
+and compressed splice paths were already safe (whole-file publish /
+inode-only mutation with frozen inode copies).
 
 ## Tests
 
@@ -80,7 +85,7 @@ Kernel builds require `assets/branding/purple-os-logo.rgba`
 3. Patch the CREATOR_RSA_MODULUS in `creator.rs` to the new key.
 4. `AEGIS_CREATOR_PRIVATE_KEY=$PWD/target/ci-creator.pem python3 scripts/generate_cmd_dtbase.py build/cmd.dtbase`
 5. `python3 scripts/build_aegis_efi.py --build-kernel --development --signing-key target/ci-creator.pem`
-6. `python3 build/mkpfs2_disk <img> [--format v4] --signing-key target/ci-creator.pem --kernel target/x86_64-unknown-none/debug/aegis64 --kernel-signature target/kernel.sig`
+6. `python3 build/mkaegisfs_disk <img> [--format v4] --signing-key target/ci-creator.pem --kernel target/x86_64-unknown-none/debug/aegis64 --kernel-signature target/kernel.sig`
 7. `python3 scripts/build_uefi_disk.py --development --loader target/Aegisx64.efi --system-disk <img> <uefi.img> <esp.img>`
 8. Boot QEMU (OVMF, snapshot mode), send `native test`, expect
    `24/25` with test 21 PASSED (network 6/10 pre-existing failure).
@@ -97,16 +102,16 @@ Kernel builds require `assets/branding/purple-os-logo.rgba`
   (`$PURPLE_APPS_DIR`, sibling applications repo).
 - Preserve unrelated work; do not touch Firefox/Gecko trees or
   signing artifacts outside the ephemeral test workflow above.
-- `src/fs/purplefs_v4.rs` has pre-existing rustfmt drift — do not
+- `src/fs/aegisfs_v4.rs` has pre-existing rustfmt drift — do not
   run formatting sweeps.
 
 ## Key files
 
 | File | Role |
 |---|---|
-| `src/fs/purplefs_v4.rs` | Unified v2/v3/v4 driver + tests #1–#40 |
+| `src/fs/aegisfs_v4.rs` | Unified v2/v3/v4 driver + tests #1–#40 |
 | `boot/uefi/system_disk.rs` | Loader parser (v2/v3/v4, tree boot files) |
-| `build/mkpfs2_disk` | Image builder (`--format v2\|v3\|v4`, sparse v4) |
-| `docs/PURPLEFS_V3_CONTRACT.md` | Format/compatibility contract (authoritative) |
-| `docs/PURPLEFS_DESIGN.md` | Historical v2-only design (superseded banner) |
+| `build/mkaegisfs_disk` | Image builder (`--format v2\|v3\|v4`, sparse v4) |
+| `docs/AEGISFS_V3_CONTRACT.md` | Format/compatibility contract (authoritative) |
+| `docs/AEGISFS_DESIGN.md` | Historical v2-only design (superseded banner) |
 | `docs/APP_REPOSITORY_SEPARATION.md` | OS/apps repository ownership |

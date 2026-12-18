@@ -15,7 +15,6 @@ static CACHED_VARIANT: AtomicU8 = AtomicU8::new(u8::MAX);
 pub struct Wallpaper;
 
 impl Wallpaper {
-
     /// Render the wallpaper at the target surface's active display dimensions.
     pub fn render_to_surface(target: &mut Surface) {
         if !target.is_valid() {

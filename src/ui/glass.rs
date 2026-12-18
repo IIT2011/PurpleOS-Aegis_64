@@ -88,7 +88,10 @@ pub(crate) fn rounded_glass(
         host.renderer_mut().set_full_redraw(true);
         PrimHost { host }
     });
-    let pixels = unsafe { core::slice::from_raw_parts_mut(target.pixels.add(y0 * stride + x0), stride * ch) };
+    // The slice starts at x0, so the last row only has cw pixels left before
+    // the end of the framebuffer: stride * ch would run x0 pixels past it.
+    let length = (ch - 1) * stride + cw;
+    let pixels = unsafe { core::slice::from_raw_parts_mut(target.pixels.add(y0 * stride + x0), length) };
     let mut soft = SoftTarget { pixels, width: cw, height: ch, stride };
     entry.host.frame(&mut soft, time, |ctx| draw(ctx, r, fill_color, border_color));
 }

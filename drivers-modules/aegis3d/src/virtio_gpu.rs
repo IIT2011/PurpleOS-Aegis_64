@@ -363,6 +363,8 @@ pub struct SplitQueue {
     desc: [Descriptor; QUEUE_SIZE_MAX as usize],
     avail: [u16; QUEUE_SIZE_MAX as usize],
     used: [UsedElem; QUEUE_SIZE_MAX as usize],
+    in_use: [bool; QUEUE_SIZE_MAX as usize],
+    chain_head: [bool; QUEUE_SIZE_MAX as usize],
     avail_idx: u16,
     used_idx: u16,
     consumed_idx: u16,
@@ -372,22 +374,37 @@ pub struct SplitQueue {
 }
 
 impl SplitQueue {
+    /// Build a queue with its descriptor free list already linked.  An
+    /// invalid size yields an empty queue that `init` can still configure.
     pub const fn new(size: u16) -> Self {
+        let valid = size != 0 && size <= QUEUE_SIZE_MAX && (size & (size - 1)) == 0;
+        let mut desc = [Descriptor {
+            addr: 0,
+            len: 0,
+            flags: 0,
+            next: 0,
+        }; QUEUE_SIZE_MAX as usize];
+        let mut index = 0;
+        while index < QUEUE_SIZE_MAX as usize {
+            desc[index].next = if valid && index < size as usize {
+                (index as u16 + 1) % size
+            } else {
+                0
+            };
+            index += 1;
+        }
         Self {
-            desc: [Descriptor {
-                addr: 0,
-                len: 0,
-                flags: 0,
-                next: 0,
-            }; QUEUE_SIZE_MAX as usize],
+            desc,
             avail: [0; QUEUE_SIZE_MAX as usize],
             used: [UsedElem { id: 0, len: 0 }; QUEUE_SIZE_MAX as usize],
+            in_use: [false; QUEUE_SIZE_MAX as usize],
+            chain_head: [false; QUEUE_SIZE_MAX as usize],
             avail_idx: 0,
             used_idx: 0,
             consumed_idx: 0,
             free_head: 0,
-            num_free: size,
-            size,
+            num_free: if valid { size } else { 0 },
+            size: if valid { size } else { 0 },
         }
     }
 
@@ -401,6 +418,8 @@ impl SplitQueue {
         self.avail_idx = 0;
         self.used_idx = 0;
         self.consumed_idx = 0;
+        self.in_use = [false; QUEUE_SIZE_MAX as usize];
+        self.chain_head = [false; QUEUE_SIZE_MAX as usize];
         for (index, descriptor) in self.desc[..size as usize].iter_mut().enumerate() {
             descriptor.next = (index as u16 + 1) % size;
             descriptor.flags = 0;
@@ -469,6 +488,10 @@ impl SplitQueue {
             } else {
                 DESC_F_NEXT
             };
+            self.in_use[index as usize] = true;
+            if position == 0 {
+                self.chain_head[index as usize] = true;
+            }
             let next = descriptor.next;
             if position + 1 == buffers.len() {
                 self.free_head = next;
@@ -484,9 +507,10 @@ impl SplitQueue {
     }
 
     /// Consume one device-used element.  The descriptor chain is returned to
-    /// the free list only after the device has published it.
+    /// the free list only after the device has published it, and only if the
+    /// reported id still names an allocated chain head.
     pub fn pop_used(&mut self) -> Result<(u32, u32), QueueError> {
-        if self.consumed_idx == self.used_idx {
+        if self.size == 0 || self.consumed_idx == self.used_idx {
             return Err(QueueError::NotReady);
         }
         let slot = (self.consumed_idx % self.size) as usize;
@@ -494,12 +518,34 @@ impl SplitQueue {
         if element.id >= self.size as u32 {
             return Err(QueueError::InvalidDescriptor);
         }
+        let head = element.id as u16;
+        if !self.in_use[head as usize] || !self.chain_head[head as usize] {
+            return Err(QueueError::InvalidDescriptor);
+        }
+        // Validate the whole chain before mutating anything, so a corrupt
+        // device report cannot partially free a chain.
+        let mut index = head;
+        let mut steps = 0u16;
+        loop {
+            if !self.in_use[index as usize] || steps >= self.size {
+                return Err(QueueError::InvalidDescriptor);
+            }
+            steps += 1;
+            if self.desc[index as usize].flags & DESC_F_NEXT == 0 {
+                break;
+            }
+            index = self.desc[index as usize].next;
+            if index >= self.size {
+                return Err(QueueError::InvalidDescriptor);
+            }
+        }
         self.consumed_idx = self.consumed_idx.wrapping_add(1);
         // Reclaim the whole chain.
-        let mut index = element.id as u16;
-        for _ in 0..self.size {
+        let mut index = head;
+        loop {
             let next = self.desc[index as usize].next;
             let has_next = self.desc[index as usize].flags & DESC_F_NEXT != 0;
+            self.in_use[index as usize] = false;
             self.desc[index as usize].flags = 0;
             self.desc[index as usize].addr = 0;
             self.desc[index as usize].len = 0;
@@ -511,17 +557,29 @@ impl SplitQueue {
             }
             index = next;
         }
+        self.chain_head[head as usize] = false;
         Ok((element.id, element.len))
     }
 
     /// Device-side completion hook used by the transport when the used ring
-    /// was updated in DMA memory.  It records the element in this model.
+    /// was updated in DMA memory.  It records the element in this model, but
+    /// only for a chain head that is allocated and not already completed.
     pub fn complete_used(&mut self, id: u32, len: u32) -> Result<(), QueueError> {
-        if id >= self.size as u32 {
+        if id >= self.size as u32 || self.size == 0 {
+            return Err(QueueError::InvalidDescriptor);
+        }
+        if !self.in_use[id as usize] || !self.chain_head[id as usize] {
             return Err(QueueError::InvalidDescriptor);
         }
         if self.used_idx.wrapping_sub(self.consumed_idx) >= self.size {
             return Err(QueueError::NotReady);
+        }
+        let outstanding = self.used_idx.wrapping_sub(self.consumed_idx);
+        for step in 0..outstanding {
+            let slot = (self.consumed_idx.wrapping_add(step) % self.size) as usize;
+            if self.used[slot].id == id {
+                return Err(QueueError::InvalidDescriptor);
+            }
         }
         let slot = (self.used_idx % self.size) as usize;
         self.used[slot] = UsedElem { id, len };
@@ -987,8 +1045,12 @@ impl<M: VirtioMmio> VirtioPciModern<M> {
     }
 
     /// Reset the device and wait, with a bounded poll, for status zero.
+    /// Queues and negotiated features are invalidated: the device forgets
+    /// them on reset, so the driver must too.
     pub fn reset(&mut self, poll_limit: u32) -> Result<(), TransportError> {
         self.ready = false;
+        self.queues = [QueueConfig::default(); 2];
+        self.negotiated = GpuFeatures(0);
         self.write_status(0)?;
         for _ in 0..poll_limit {
             if self.status()? == 0 {
@@ -1013,6 +1075,16 @@ impl<M: VirtioMmio> VirtioPciModern<M> {
         self.read16_common(COMMON_NUM_QUEUES)
     }
 
+    /// Put the device into the FAILED state while preserving the status bits
+    /// already acknowledged, and drop all local state derived from it.
+    fn fail(&mut self) {
+        let status = self.status().unwrap_or(0) | VIRTIO_PCI_STATUS_FAILED;
+        let _ = self.write_status(status);
+        self.ready = false;
+        self.queues = [QueueConfig::default(); 2];
+        self.negotiated = GpuFeatures(0);
+    }
+
     /// Full modern initialization.  The caller supplies DMA-visible queue
     /// addresses; this method never allocates or guesses addresses.
     pub fn initialize(
@@ -1029,7 +1101,7 @@ impl<M: VirtioMmio> VirtioPciModern<M> {
         let negotiated = match negotiate(device_features, wanted, true) {
             Ok(features) => features,
             Err(_) => {
-                let _ = self.write_status(VIRTIO_PCI_STATUS_FAILED);
+                self.fail();
                 return Err(TransportError::FeatureNegotiation);
             }
         };
@@ -1041,22 +1113,29 @@ impl<M: VirtioMmio> VirtioPciModern<M> {
         let status = self.status()? | VIRTIO_PCI_STATUS_FEATURES_OK;
         self.write_status(status)?;
         if self.status()? & VIRTIO_PCI_STATUS_FEATURES_OK == 0 {
-            let _ = self.write_status(VIRTIO_PCI_STATUS_FAILED);
+            self.fail();
             return Err(TransportError::FeatureNegotiation);
         }
 
         let available = self.num_queues()?;
         for request in queues {
             if request.index >= available || request.index as usize >= self.queues.len() {
-                let _ = self.write_status(VIRTIO_PCI_STATUS_FAILED);
+                self.fail();
                 return Err(TransportError::QueueUnavailable);
             }
-            self.configure_queue(*request)?;
+            if let Err(error) = self.configure_queue(*request) {
+                self.fail();
+                return Err(error);
+            }
         }
 
         let ready_status = self.status()? | VIRTIO_PCI_STATUS_DRIVER_OK;
         self.write_status(ready_status)?;
-        if self.status()? & VIRTIO_PCI_STATUS_FAILED != 0 {
+        let final_status = self.status()?;
+        if final_status & (VIRTIO_PCI_STATUS_FAILED | VIRTIO_PCI_STATUS_NEEDS_RESET) != 0 {
+            self.ready = false;
+            self.queues = [QueueConfig::default(); 2];
+            self.negotiated = GpuFeatures(0);
             return Err(TransportError::DeviceFailed);
         }
         self.negotiated = negotiated;
@@ -1122,6 +1201,16 @@ impl<M: VirtioMmio> VirtioPciModern<M> {
             + (queue.notify_offset as u64)
                 .checked_mul(self.layout.notify_off_multiplier as u64)
                 .ok_or(TransportError::QueueInvalid)?;
+        let end = (notify.offset as u64)
+            .checked_add(notify.length as u64)
+            .ok_or(TransportError::QueueInvalid)?;
+        if offset < notify.offset as u64
+            || offset
+                .checked_add(2)
+                .is_none_or(|write_end| write_end > end)
+        {
+            return Err(TransportError::QueueInvalid);
+        }
         self.mmio.write16(notify.bar, offset, index);
         Ok(())
     }
@@ -1318,7 +1407,11 @@ mod transport_tests {
             t.initialize(1 << 7, &[], 4),
             Err(TransportError::FeatureNegotiation)
         );
-        assert_eq!(t.status().unwrap(), VIRTIO_PCI_STATUS_FAILED);
+        // FAILED is added to the acknowledged bits, never written alone.
+        assert_eq!(
+            t.status().unwrap(),
+            VIRTIO_PCI_STATUS_ACKNOWLEDGE | VIRTIO_PCI_STATUS_DRIVER | VIRTIO_PCI_STATUS_FAILED
+        );
     }
 
     #[test]

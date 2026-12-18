@@ -1,7 +1,7 @@
 # PURPLE OS / AEGIS64 — FILESYSTEM DIRECTORY STRUCTURE (actual image)
 
 > **2026-12-16 correction:** the tree in §2 below is the *original
-> design*. The shipped image (ground truth: `build/mkpfs2_disk`
+> design*. The shipped image (ground truth: `build/mkaegisfs_disk`
 > staging) differs in the ways listed in the delta table at the end
 > of this file. Read the delta table as normative.
 
@@ -11,7 +11,7 @@ as signed APDRVB category bundles (`/System/Drivers/<Category>.apdrvb`,
 e.g. `GPU.apdrvb`, `Network.apdrvb`) with standalone `.apdrv` members
 only as dev fallback — the old `gpu.apdrv` concatenation is retired.
 
-The current bootable image uses PurpleFS (builder default v3; v4 via
+The current bootable image uses AegisFS (builder default v3; v4 via
 `--format v4`, the validated format). The guest system volume holds
 `/System/Kernel/kernel.elf` and `/System/Kernel/kernel.sig`. The
 separate FAT EFI System Partition holds AegisX64. See
@@ -22,7 +22,7 @@ system map see `docs/SYSTEM_OVERVIEW.md`.
 **Document Version:** 1.1.0 (2026-12-16)
 **Status:** Design (§1–2) + normative actual-image delta (§3)
 **Kernel:** Aegis64 Native 64-bit Kernel (Pure Rust)
-**Filesystem:** PurpleFS v2/v3/v4 (current format v4) / GPT Partition Hierarchy
+**Filesystem:** AegisFS v2/v3/v4 (current format v4) / GPT Partition Hierarchy
 
 ---
 
@@ -87,7 +87,7 @@ Purple OS establishes a secure, human-readable, single-root hierarchical directo
 │   │
 |── Users/                                     # User Accounts & Profiles
 │   │   ├── <Username>/                        # Default Interactive User
-│   │   │   ├── Applications/                  # User-Installed .apapplication Bundles
+│   │   │   ├── A/                             # User-installed .apapplication slots + USERAPPS1 index
 │   │   │   ├── Desktop/                       # User desktop shortcuts & documents
 │   │   │   ├── Documents/                     # User files & project files
 │   │   │   ├── Downloads/                     # Downloaded artifacts
@@ -99,7 +99,7 @@ Purple OS establishes a secure, human-readable, single-root hierarchical directo
 │   │   │   └── Trash/                         # Soft-deleted files
 │   │   │
 │   │   └── Admin/                             # System Administrator Profile
-│   │       ├── Applications/                  # Administrator-only utilities
+│   │       ├── A/                             # Administrator-installed app slots + index
 │   │       ├── Desktop/
 │   │       └── Documents/
 │   │
@@ -115,20 +115,21 @@ Purple OS establishes a secure, human-readable, single-root hierarchical directo
 
 When the shell or desktop launcher attempts to launch an application by ID (e.g. `launch PurpleTerminal` or `launch VLC`):
 
-1. **System Core Search:** `/System/Applications/<name>.apapplication`
-2. **User Local Search:** `/System/Users/<active_user>/Applications/<name>.apapplication`
-3. **Fail-Closed Enforcement:** AegisDetect verifies the complete [application bundle](APAPPLICATION_SPECIFICATION.md) and authorizes its requested capabilities before launch. If an existing system candidate fails verification, launch fails without searching for a user copy.
-4. **Invalid Locations:** Any path referencing `/System/Kernel/Applications` is rejected immediately with an invalid path error (`PFS3_ERR_INVALID_PATH`).
+1. **Per-user Application Store (non-reserved IDs):** `/Users/<active_user>/A/<slot>.apapplication`, resolved through the `USERAPPS1` index.
+2. **ZYRIX System Store:** the active system path supplied by the ZYRIX coordinator (non-critical system apps).
+3. **System Core Search:** `/System/Applications/<name>.apapplication`
+4. **Fail-Closed Enforcement:** AegisDetect verifies the complete [application bundle](APAPPLICATION_SPECIFICATION.md) and authorizes its requested capabilities before launch. Once a candidate path is chosen, a verification failure fails the launch without searching for another copy.
+5. **Invalid Locations:** Any path referencing `/System/Kernel/Applications` is rejected immediately with an invalid path error (`AFS3_ERR_INVALID_PATH`).
 
 ---
 
 ## 4. Actual shipped image — normative delta (2026-12-16)
 
-Ground truth: `build/mkpfs2_disk` staging + `build_uefi_disk.py` GPT
-assembly. Root of the PurpleFS system volume:
+Ground truth: `build/mkaegisfs_disk` staging + `build_uefi_disk.py` GPT
+assembly. Root of the AegisFS system volume:
 
 ```
-/  (PurpleFS "PurpleSystem", GPT partition 2; partition 1 = FAT ESP)
+/  (AegisFS "PurpleSystem", GPT partition 2; partition 1 = FAT ESP)
 ├── motd
 ├── System/
 │   ├── Kernel/{kernel.elf, kernel.sig}

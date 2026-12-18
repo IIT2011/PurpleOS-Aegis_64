@@ -6,18 +6,18 @@ import os
 import sys
 
 def main():
-    print("=== Launching Aegis64 QEMU Writable Storage & PurpleFS Test ===")
+    print("=== Launching Aegis64 QEMU Writable Storage & AegisFS Test ===")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         disk_path = os.path.join(tmpdir, "disposable_rw_disk.img")
         print(f"Creating disposable GPT test disk in temporary directory: {disk_path}")
 
         # 1. Build test disk using host-side tool
-        mk_res = subprocess.run(["./build/mkpfs2_disk", disk_path], capture_output=True, text=True)
+        mk_res = subprocess.run(["./build/mkaegisfs_disk", disk_path], capture_output=True, text=True)
         if mk_res.returncode != 0:
-            print(f"[FAIL] mkpfs2_disk failed:\n{mk_res.stderr}")
+            print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Disposable GPT disk image prepared with PurpleFS v2 partition")
+        print("[OK] Disposable GPT disk image prepared with AegisFS v2 partition")
 
         # 2. Launch QEMU with disposable disk attached to IDE controller (index 1 = Primary Slave)
         cmd = [
@@ -73,14 +73,14 @@ def main():
         # 4. Mandatory Assertions
         required_assertions = [
             ("Initial Read-Only Status", "Mount State:   MOUNTED (Read-Only Kernel Mode)"),
-            ("Remount Read-Write", "PurpleFS volume remounted READ-WRITE."),
+            ("Remount Read-Write", "AegisFS volume remounted READ-WRITE."),
             ("Read-Write Status", "Mount State:   MOUNTED (Read-Write Kernel Mode)"),
             ("Create File", "Successfully created file 'newnote.txt'"),
             ("Write File", "Successfully wrote"),
             ("Filesystem Sync", "Filesystem transactions committed and cache flushed to disk."),
             ("List Files with New Note", "newnote.txt"),
             ("Peek New Note", "PurpleOS Stage 7 Writable Filesystem Active!"),
-            ("Remount Read-Only", "PurpleFS volume remounted READ-ONLY."),
+            ("Remount Read-Only", "AegisFS volume remounted READ-ONLY."),
             ("Final Read-Only Status", "Mount State:   MOUNTED (Read-Only Kernel Mode)")
         ]
 
@@ -94,7 +94,7 @@ def main():
                 passed = False
 
         if passed:
-            print("\n>>> ALL STAGE 7 WRITABLE STORAGE & PURPLEFS INTEGRATION TESTS PASSED! <<<")
+            print("\n>>> ALL STAGE 7 WRITABLE STORAGE & AEGISFS INTEGRATION TESTS PASSED! <<<")
             return 0
         else:
             print("\n>>> STAGE 7 WRITABLE STORAGE INTEGRATION TESTS FAILED! <<<")

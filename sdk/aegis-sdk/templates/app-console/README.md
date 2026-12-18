@@ -29,6 +29,6 @@ unless the bundle was packed with `--resources`/`--metadata` payloads.
   in GUI ABI v1 for apps.
 - The startup record's window fields are meaningful for GUI tasks; this
   template deliberately requests no GUI capability.
-- Reading arbitrary PurpleFS files is not available through the GUI ABI
+- Reading arbitrary AegisFS files is not available through the GUI ABI
   (see `SDK/docs/PURPLE_OS_AND_ABI.md`); bundle resources/metadata are
   the supported way to ship read-only data with an app.

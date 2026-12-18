@@ -82,7 +82,7 @@ KERNEL=target/x86_64-unknown-none/debug/aegis64
 python3 scripts/build_aegis_efi.py --development --build-kernel --signing-key "$CREATOR_KEY" "$@"
 
 echo "Rebuilding build/disk.img with the signed /System/Kernel files..."
-python3 build/mkpfs2_disk build/disk.img --applications-dir build/applications \
+python3 build/mkaegisfs_disk build/disk.img --applications-dir build/applications \
     --kernel "$KERNEL" --kernel-signature target/kernel.sig
 
 echo "Rebuilding build/aegis64-uefi.img..."

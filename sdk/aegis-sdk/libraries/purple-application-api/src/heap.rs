@@ -149,7 +149,10 @@ unsafe impl GlobalAlloc for KernelHeap {
         if layout.align() > MAX_ALIGN {
             return ptr::null_mut();
         }
-        let need = (layout.size() + HEADER + MAX_ALIGN - 1) & !(MAX_ALIGN - 1);
+        let need = match layout.size().checked_add(HEADER + MAX_ALIGN - 1) {
+            Some(n) => n & !(MAX_ALIGN - 1),
+            None => return ptr::null_mut(),
+        };
         self.lock();
         let p = self.alloc_locked(need);
         self.unlock();

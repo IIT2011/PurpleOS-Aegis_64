@@ -19,7 +19,7 @@ const SS: u32 = 4;
 
 /// Coverage mask of `px` by `px` pixels.
 pub(crate) fn rasterize(icon: Icon, px: u32) -> (Vec<u8>, u32, u32) {
-    let n = px.max(1);
+    let n = px.clamp(1, Icon::MAX_RASTER_PX);
     let mut out = vec![0u8; (n * n) as usize];
     let scale = n as f32 / 24.0;
     for part in icon.parts() {

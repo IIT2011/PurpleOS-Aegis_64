@@ -66,8 +66,8 @@ A line-by-line, multi-pass security and logic audit was performed across all 60+
 - **Vulnerability / Bug:** `copy_str_from_user` called `get_mapping` (which acquires `VMM_LOCK`) for every single byte of a path string.
 - **Remediation:** Only checks page table mapping on start (`copied == 0`) or when crossing 4 KiB page boundaries (`(curr_ptr & 0xFFF) == 0`).
 
-### Flaw 10: PurpleFS v2 4 KiB Single-Block File Limit
-- **File:** [`src/fs/purplefs_v2.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/fs/purplefs_v2.rs#L340-L420)
+### Flaw 10: AegisFS v2 4 KiB Single-Block File Limit
+- **File:** [`src/fs/aegisfs_v2.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/fs/aegisfs_v2.rs#L340-L420)
 - **Vulnerability / Bug:** `write_file` and `write_file_at` only supported writing to direct block 0, truncating any write > 4096 bytes and ignoring direct blocks 1..11.
 - **Remediation:** Implemented multi-block allocation and writing across all 12 direct blocks (up to 48 KiB capacity), dynamically updating bitmap 1 and writing arbitrary offsets.
 
@@ -131,7 +131,7 @@ All automated test suites were compiled and executed against QEMU:
 |---|---|---|---|
 | `scripts/test_qemu_smp.py` | 4-Core SMP Concurrency & IPI Reschedule | 10 Verification Assertions | **PASSED (100%)** |
 | `scripts/test_qemu_posix.py` | POSIX.1-2024 Hardening & Syscall ABI | 12 Tests / 19 Assertions | **PASSED (100%)** |
-| `scripts/test_qemu_storage.py` | ATA / GPT / PurpleFS v2 Hierarchy | 38 Verification Assertions | **PASSED (100%)** |
+| `scripts/test_qemu_storage.py` | ATA / GPT / AegisFS v2 Hierarchy | 38 Verification Assertions | **PASSED (100%)** |
 | `scripts/test_qemu_ahci_nvme.py` | PCIe AHCI SATA & NVMe Storage | 16 Verification Assertions | **PASSED (100%)** |
 | `scripts/test_qemu_writable_storage.py` | Remount RW, File Creation, Sync, RO | 10 Verification Assertions | **PASSED (100%)** |
 | `scripts/test_qemu_persistence.py` | Multi-Boot Persistence & GPT Integrity | 10 Verification Assertions | **PASSED (100%)** |

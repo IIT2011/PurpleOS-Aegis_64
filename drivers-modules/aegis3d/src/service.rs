@@ -204,10 +204,16 @@ impl GraphicsService {
     }
 
     /// Tear down a context and every resource that names it.  Queues must be
-    /// idle or lost first; a live submitted fence causes `Busy`.
+    /// idle or lost first; a live submitted fence causes `Busy`.  When DMA
+    /// backings are still attached the context is left intact with `Busy`:
+    /// the trusted adapter owns those pages, so they must be collected with
+    /// [`Self::destroy_context_collecting`] instead of being dropped here.
     pub fn destroy_context(&mut self, owner: ContextId) -> Result<u32, StatusCode> {
         self.context(owner)?;
         if self.submissions.iter().flatten().any(|s| s.owner == owner) {
+            return Err(StatusCode::Busy);
+        }
+        if self.memory.owner_backing_count(owner) != 0 {
             return Err(StatusCode::Busy);
         }
         let mut released = self.memory.release_owner(owner);
@@ -233,6 +239,7 @@ impl GraphicsService {
                 released += 1;
             }
         }
+        released = released.saturating_add(self.fences.release_owner(owner));
         if let Some(slot) = self
             .contexts
             .iter()
@@ -405,7 +412,7 @@ impl GraphicsService {
         features: u64,
         shader_checksum: u64,
     ) -> Result<PipelineId, StatusCode> {
-        self.require_active(owner)?;
+        let context = self.require_active(owner)?;
         if stages == 0
             || stages & !(stage::DRAW | stage::COMPUTE) != 0
             || features & !self.backend.capabilities.features != 0
@@ -433,14 +440,16 @@ impl GraphicsService {
             .position(|p| p.is_none())
             .ok_or(StatusCode::OutOfMemory)?;
         let id = Handle(self.allocate_handle()?);
-        self.pipelines[slot] = Some(Pipeline {
+        let pipeline = Pipeline {
             id,
             owner,
             stages,
             features,
             shader_checksum,
             state: PipelineState::Ready,
-        });
+        };
+        pipeline.validate_in(&context)?;
+        self.pipelines[slot] = Some(pipeline);
         Ok(id)
     }
 
@@ -660,6 +669,9 @@ impl GraphicsService {
                             || command.a > SOFTWARE_MAX_VERTICES
                             || command.d as u64 != SOFTWARE_VERTEX_STRIDE
                             || command.length != (command.a as u64) * SOFTWARE_VERTEX_STRIDE
+                            || !command
+                                .offset
+                                .is_multiple_of(core::mem::align_of::<RasterVertex>() as u64)
                         {
                             return Err(StatusCode::InvalidArgument);
                         }
@@ -710,23 +722,43 @@ impl GraphicsService {
                         {
                             return Err(StatusCode::OutOfRange);
                         }
-
                         let vertex_address = vertex_backing
                             .cpu_addr
                             .checked_add(command.offset)
                             .ok_or(StatusCode::OutOfRange)?;
+                        // Distinct BufferIds are not enough: the two backings
+                        // must also cover disjoint memory or the immutable
+                        // vertex slice and the mutable pixel slice would
+                        // alias.
+                        let vertex_view = Backing {
+                            cpu_addr: vertex_address,
+                            dma_addr: vertex_backing
+                                .dma_addr
+                                .checked_add(command.offset)
+                                .ok_or(StatusCode::OutOfRange)?,
+                            bytes: command.length,
+                        };
+                        let target_view = Backing {
+                            cpu_addr: target_backing.cpu_addr,
+                            dma_addr: target_backing.dma_addr,
+                            bytes: target_bytes,
+                        };
+                        if vertex_view.overlaps(&target_view) {
+                            return Err(StatusCode::InvalidArgument);
+                        }
                         // SAFETY: the memory manager validated the owner and
                         // the complete range; the backing is kernel-owned DMA
                         // memory; RasterVertex is repr(C) and contains only
-                        // i32 fields, so every bit pattern is valid.
+                        // i32 fields, so every bit pattern is valid, and the
+                        // offset is aligned for RasterVertex.
                         let vertices = unsafe {
                             core::slice::from_raw_parts(
                                 vertex_address as *const RasterVertex,
                                 command.a as usize,
                             )
                         };
-                        // SAFETY: distinct buffer from the vertex buffer was
-                        // enforced above, the range is validated writable and
+                        // SAFETY: the target backing is disjoint from the
+                        // vertex range, the range is validated writable and
                         // covers byte_stride*height bytes, i.e.
                         // pixel_stride*height u32 pixels.
                         let pixels = unsafe {
@@ -797,7 +829,12 @@ impl GraphicsService {
 
         match result {
             Ok(()) => {
+                // The batch has run to completion on this backend; advance the
+                // command buffer so it can never be executed or presented a
+                // second time.  Fence completion stays with `complete`.
+                let marked = cb.mark_completed(owner);
                 self.command_buffers[slot] = Some(cb);
+                marked?;
                 Ok(stats)
             }
             Err(error) => {
@@ -890,6 +927,7 @@ impl GraphicsService {
                         }
                         if command.a == 0
                             || command.d as u64 != SOFTWARE_VERTEX_STRIDE
+                            || command.length != (command.a as u64) * SOFTWARE_VERTEX_STRIDE
                             || command.offset > u32::MAX as u64
                             || command.offset % 4 != 0
                         {
@@ -924,6 +962,25 @@ impl GraphicsService {
                             || target_backing.bytes < target_bytes
                         {
                             return Err(StatusCode::OutOfRange);
+                        }
+                        let vertex_view = Backing {
+                            cpu_addr: vertex_backing
+                                .cpu_addr
+                                .checked_add(command.offset)
+                                .ok_or(StatusCode::OutOfRange)?,
+                            dma_addr: vertex_backing
+                                .dma_addr
+                                .checked_add(command.offset)
+                                .ok_or(StatusCode::OutOfRange)?,
+                            bytes: command.length,
+                        };
+                        let target_view = Backing {
+                            cpu_addr: target_backing.cpu_addr,
+                            dma_addr: target_backing.dma_addr,
+                            bytes: target_bytes,
+                        };
+                        if vertex_view.overlaps(&target_view) {
+                            return Err(StatusCode::InvalidArgument);
                         }
                         let vertex_resource = sink.resource(
                             owner,
@@ -1008,7 +1065,12 @@ impl GraphicsService {
 
         match result {
             Ok(()) => {
+                // The batch has run to completion on this backend; advance the
+                // command buffer so it can never be executed or presented a
+                // second time.  Fence completion stays with `complete`.
+                let marked = cb.mark_completed(owner);
                 self.command_buffers[slot] = Some(cb);
+                marked?;
                 Ok(stats)
             }
             Err(error) => {
@@ -1026,25 +1088,35 @@ impl GraphicsService {
         tick: u64,
     ) -> Result<(), StatusCode> {
         self.fences.complete(owner, fence.0, tick)?;
+        let mut outcome = Ok(());
         if let Some(index) = self
             .submissions
             .iter()
             .position(|s| s.is_some_and(|s| s.fence == fence.0 && s.owner == owner))
         {
-            let submission = self.submissions[index].ok_or(StatusCode::InvalidHandle)?;
-            if let Some(cb) = self
-                .command_buffers
-                .get_mut(submission.command_buffer as usize)
-                .and_then(|c| c.as_mut())
-            {
-                cb.mark_completed(owner)?;
+            // Always finalize the submission entry, even when the command
+            // buffer rejects the transition: leaving it live would strand the
+            // slot forever.
+            if let Some(submission) = self.submissions[index] {
+                if let Some(cb) = self
+                    .command_buffers
+                    .get_mut(submission.command_buffer as usize)
+                    .and_then(|c| c.as_mut())
+                {
+                    outcome = match cb.state() {
+                        BufferState::Submitted => cb.mark_completed(owner),
+                        // Execution already completed the batch.
+                        BufferState::Completed => Ok(()),
+                        _ => Err(StatusCode::InvalidState),
+                    };
+                }
             }
             self.submissions[index] = None;
             if let Ok(context) = self.context_mut(owner) {
                 context.completed = context.completed.saturating_add(1);
             }
         }
-        Ok(())
+        outcome
     }
 
     pub fn poll(
@@ -1053,8 +1125,11 @@ impl GraphicsService {
         fence: FenceId,
         tick: u64,
     ) -> Result<FenceState, StatusCode> {
+        let previous = self.fences.get(owner, fence.0)?.state;
         let state = self.fences.poll(owner, fence.0, tick)?;
-        if state == FenceState::TimedOut {
+        // Only the Pending -> TimedOut transition faults the batch; polling an
+        // already timed-out fence must not append a new fault every time.
+        if state == FenceState::TimedOut && previous == FenceState::Pending {
             self.fail_fence(owner, fence.0);
         }
         Ok(state)
@@ -1613,6 +1688,8 @@ mod tests {
         assert_eq!(stats.draws, 1);
         assert_eq!(stats.triangles, 1);
         assert!(stats.pixels > 0);
+        // A batch that already executed cannot run (or present) again.
+        assert_eq!(s.execute_software(c, cb), Err(StatusCode::InvalidState));
         s.complete(c, fence, 1).unwrap();
         let center = (16 * 32 + 16) * 4;
         let pixel = u32::from_le_bytes([
@@ -1893,5 +1970,131 @@ mod tests {
         assert!(lowered.bytes().len() > 2);
         assert!(lowered.as_str().contains("ABS TEMP[32]"));
         assert!(lowered.as_str().trim_end_matches('\0').ends_with("END\n"));
+    }
+
+    #[test]
+    fn two_buffers_cannot_share_one_dma_backing() {
+        let mut s = service();
+        let c = context(&mut s);
+        let mut memory = Aligned::<4096>([0; 4096]);
+        let backing = Backing {
+            cpu_addr: memory.0.as_mut_ptr() as u64,
+            dma_addr: memory.0.as_mut_ptr() as u64,
+            bytes: 4096,
+        };
+        let first = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(4096, usage::VERTEX, crate::memory::MemoryClass::Shared),
+            )
+            .unwrap();
+        let second = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(4096, usage::VERTEX, crate::memory::MemoryClass::Shared),
+            )
+            .unwrap();
+        s.bind_buffer_backing(c, first, backing).unwrap();
+        assert_eq!(
+            s.bind_buffer_backing(c, second, backing),
+            Err(StatusCode::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn destroy_context_does_not_drop_dma_backings() {
+        let mut s = service();
+        let c = context(&mut s);
+        let mut memory = Aligned::<4096>([0; 4096]);
+        let backing = Backing {
+            cpu_addr: memory.0.as_mut_ptr() as u64,
+            dma_addr: memory.0.as_mut_ptr() as u64,
+            bytes: 4096,
+        };
+        let buffer = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(4096, usage::VERTEX, crate::memory::MemoryClass::Shared),
+            )
+            .unwrap();
+        s.bind_buffer_backing(c, buffer, backing).unwrap();
+        assert_eq!(s.destroy_context(c), Err(StatusCode::Busy));
+        let mut out = [Backing::default(); 4];
+        let (_, collected) = s.destroy_context_collecting(c, &mut out).unwrap();
+        assert_eq!(collected, 1);
+        assert_eq!(out[0], backing);
+    }
+
+    #[test]
+    fn polling_a_timed_out_fence_faults_once() {
+        let mut s = service();
+        let c = context(&mut s);
+        let cb = s.create_command_buffer(c).unwrap();
+        s.push_command(c, cb, Command::signal()).unwrap();
+        s.validate_command_buffer(c, cb).unwrap();
+        let fence = s.submit(c, cb, 0, 5).unwrap();
+        assert_eq!(s.poll(c, fence, 10), Ok(FenceState::TimedOut));
+        assert_eq!(s.poll(c, fence, 20), Ok(FenceState::TimedOut));
+        assert_eq!(s.fault_count(), 1);
+    }
+
+    #[test]
+    fn unaligned_vertex_offsets_are_rejected() {
+        let mut s = service();
+        let features = s.capabilities().features;
+        let c = s
+            .create_context(7, 1000, features, 8 * 1024 * 1024, 0)
+            .unwrap();
+        let vertices = vertex_data(3);
+        let mut target_memory = Aligned::<16384>([0; 16384]);
+        let vertex = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(16384, usage::VERTEX, crate::memory::MemoryClass::Shared),
+            )
+            .unwrap();
+        let target = s
+            .allocate_buffer(
+                c,
+                BufferDesc::new(
+                    16384,
+                    usage::RENDER_TARGET | usage::TRANSFER_DST,
+                    crate::memory::MemoryClass::Shared,
+                ),
+            )
+            .unwrap();
+        s.bind_buffer_backing(
+            c,
+            vertex,
+            Backing {
+                cpu_addr: vertices.0.as_ptr() as u64,
+                dma_addr: vertices.0.as_ptr() as u64,
+                bytes: 16384,
+            },
+        )
+        .unwrap();
+        s.bind_buffer_backing(
+            c,
+            target,
+            Backing {
+                cpu_addr: target_memory.0.as_mut_ptr() as u64,
+                dma_addr: target_memory.0.as_mut_ptr() as u64,
+                bytes: 16384,
+            },
+        )
+        .unwrap();
+        let surface = s
+            .create_surface(c, target, 32, 32, 128, PixelFormat::Rgba8Unorm)
+            .unwrap();
+        let pipeline = s.create_pipeline(c, stage::DRAW, 0, 1).unwrap();
+        let cb = s.create_command_buffer(c).unwrap();
+        s.push_command(c, cb, Command::set_pipeline(pipeline))
+            .unwrap();
+        let mut draw = Command::draw(vertex, 0, 3, 1, surface);
+        draw.offset = 2;
+        s.push_command(c, cb, draw).unwrap();
+        s.validate_command_buffer(c, cb).unwrap();
+        s.submit(c, cb, 0, 100).unwrap();
+        assert_eq!(s.execute_software(c, cb), Err(StatusCode::InvalidArgument));
     }
 }

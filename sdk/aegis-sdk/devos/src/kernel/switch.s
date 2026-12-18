@@ -8,6 +8,16 @@
  * rdi = old_sp (pointer to current task's saved rsp field)
  * rsi = new_sp (new task's rsp value to restore)
  * rdx = lock_to_release (optional spinlock pointer to release after stack switch)
+ *
+ * Interrupt-state contract:
+ *   The outgoing task's RFLAGS are pushed on its stack (pushfq) and the lock
+ *   is released with a raw byte store, bypassing SpinlockGuard::drop. The
+ *   saved RFLAGS therefore reflect the held lock (IF=0), not the state from
+ *   before the lock was acquired. On resume, popfq restores those IF=0 flags.
+ *   Callers that abandon the guard (schedule) must capture their pre-lock
+ *   RFLAGS and restore them after switch_context returns. Brand-new task
+ *   frames are built with an explicit RFLAGS word (e.g. 0x202, IF=1), which
+ *   popfq loads on first entry.
  */
 switch_context:
     // Push callee-saved registers

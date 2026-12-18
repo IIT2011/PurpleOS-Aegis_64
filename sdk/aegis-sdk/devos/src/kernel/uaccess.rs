@@ -5,7 +5,25 @@
 //! before copying data between kernel buffers and userspace virtual addresses.
 //! Zero unchecked raw user pointer dereferencing.
 
-use crate::arch::x86_64::cpu::read_cr3;
+use crate::arch::x86_64::cpu::{clac, read_cr3, stac};
+
+/// SMAP guard (K-01): AC is set only for the validated copy itself and
+/// cleared on every exit path, so no other ring-0 code runs with
+/// supervisor user-access enabled. No-op on CPUs without SMAP.
+struct AcGuard;
+
+impl AcGuard {
+    fn new() -> Self {
+        stac();
+        AcGuard
+    }
+}
+
+impl Drop for AcGuard {
+    fn drop(&mut self) {
+        clac();
+    }
+}
 use crate::kernel::posix::{EFAULT, ENAMETOOLONG};
 use crate::mm::vmm::{self, PageTable, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
 
@@ -28,6 +46,21 @@ pub fn get_active_pml4() -> *mut PageTable {
 /// within canonical user space and that all spanned pages are mapped with PAGE_USER,
 /// and optionally PAGE_WRITABLE when `write` is true.
 pub fn validate_user_range(start: u64, len: usize, write: bool) -> Result<(), i64> {
+    validate_user_range_inner(start, len, write, false)
+}
+
+/// Like validate_user_range, but the caller must hold vmm::vm_lock();
+/// page walks use the lockless mapping getter to avoid self-deadlock.
+fn validate_user_range_locked(start: u64, len: usize, write: bool) -> Result<(), i64> {
+    validate_user_range_inner(start, len, write, true)
+}
+
+fn validate_user_range_inner(
+    start: u64,
+    len: usize,
+    write: bool,
+    assume_locked: bool,
+) -> Result<(), i64> {
     if len == 0 {
         if start < USER_SPACE_MIN || start >= USER_SPACE_MAX {
             return Err(-EFAULT);
@@ -54,7 +87,12 @@ pub fn validate_user_range(start: u64, len: usize, write: bool) -> Result<(), i6
     let mut curr_page = page_start;
 
     while curr_page < page_end {
-        match vmm::get_mapping(pml4, curr_page) {
+        let mapping = if assume_locked {
+            vmm::get_mapping_assume_locked(pml4, curr_page)
+        } else {
+            vmm::get_mapping(pml4, curr_page)
+        };
+        match mapping {
             Some((_paddr, flags)) => {
                 if (flags & PAGE_PRESENT) == 0 || (flags & PAGE_USER) == 0 {
                     return Err(-EFAULT);
@@ -80,7 +118,23 @@ pub fn copy_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<(), i64> {
     if kernel_dst.is_empty() {
         return Ok(());
     }
-    validate_user_range(user_src, kernel_dst.len(), false)?;
+    // Hold VMM_LOCK across validate+copy: prevents another core from
+    // unmapping/remapping the validated pages mid-copy (SMP TOCTOU).
+    //
+    // Deadlock analysis: VMM_LOCK disables interrupts, so no IRQ handler
+    // can re-enter it on this CPU. The only way the copy itself faults is
+    // a kernel bug: every spanned page was just walked and is present
+    // with PAGE_USER (and PAGE_WRITABLE for stores), there is no demand
+    // paging or swapping, SMAP is handled by AcGuard's STAC/CLAC, and
+    // SMEP/NX do not apply to data accesses. This kernel has no exception
+    // fixup table, so a ring-0 #PF goes straight to the panic path
+    // (idt::interrupt_dispatch), which never takes VMM_LOCK. A fault
+    // therefore cannot deadlock against this lock; if fixup/demand paging
+    // is ever added, revisit this (the lock would have to be dropped
+    // around the copy, with the fault-safe copy returning EFAULT).
+    let _vm_guard = vmm::vm_lock();
+    validate_user_range_locked(user_src, kernel_dst.len(), false)?;
+    let _ac = AcGuard::new();
     unsafe {
         core::ptr::copy_nonoverlapping(
             user_src as *const u8,
@@ -96,7 +150,10 @@ pub fn copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
     if kernel_src.is_empty() {
         return Ok(());
     }
-    validate_user_range(user_dst, kernel_src.len(), true)?;
+    // Same lock/TOCTOU/fault analysis as copy_from_user.
+    let _vm_guard = vmm::vm_lock();
+    validate_user_range_locked(user_dst, kernel_src.len(), true)?;
+    let _ac = AcGuard::new();
     unsafe {
         core::ptr::copy_nonoverlapping(kernel_src.as_ptr(), user_dst as *mut u8, kernel_src.len());
     }
@@ -114,6 +171,9 @@ pub fn copy_str_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<usize,
     if pml4.is_null() {
         return Err(-EFAULT);
     }
+    // Hold VMM_LOCK for the whole byte-wise copy (see copy_from_user).
+    let _vm_guard = vmm::vm_lock();
+    let _ac = AcGuard::new();
 
     let mut copied = 0usize;
     let max_len = kernel_dst.len();
@@ -125,7 +185,7 @@ pub fn copy_str_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<usize,
         }
         if copied == 0 || (curr_ptr & 0xFFF) == 0 {
             let page = curr_ptr & !0xFFF;
-            match vmm::get_mapping(pml4, page) {
+            match vmm::get_mapping_assume_locked(pml4, page) {
                 Some((_paddr, flags)) => {
                     if (flags & PAGE_PRESENT) == 0 || (flags & PAGE_USER) == 0 {
                         return Err(-EFAULT);

@@ -43,12 +43,17 @@ pub fn decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<usize,
         let b = *buf.get(*pos).ok_or(HpackError::Truncated)?;
         *pos += 1;
         let part = (b & 0x7F) as usize;
-        if shift >= usize::BITS as u32 - 7 || part.checked_shl(shift).is_none() {
+        if shift >= usize::BITS as u32 {
             return Err(HpackError::BadInteger);
         }
-        value = value
-            .checked_add(part << shift)
-            .ok_or(HpackError::BadInteger)?;
+        // `checked_shl` only validates the shift amount; the shift itself
+        // can still drop high bits. Round-trip to prove nothing was lost
+        // before adding it to the accumulated value.
+        let shifted = part.checked_shl(shift).ok_or(HpackError::BadInteger)?;
+        if shifted >> shift != part {
+            return Err(HpackError::BadInteger);
+        }
+        value = value.checked_add(shifted).ok_or(HpackError::BadInteger)?;
         shift += 7;
         if b & 0x80 == 0 {
             return Ok(value);

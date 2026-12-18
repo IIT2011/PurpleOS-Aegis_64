@@ -13,6 +13,7 @@
 //! DCL OUT[0], POSITION[0]
 //! DCL IN[0]                          (vertex inputs carry no semantic)
 //! DCL IN[0], GENERIC[0], PERSPECTIVE  (fragment inputs)
+//! DCL SAMP[0]                        (one per declared texture)
 //! IMM[0] FLT32 { 1.0, 0.5, 0.0, 1.0 }
 //! MOV OUT[0], TEMP[1].xxxx
 //! TEX TEMP[0], IN[1], SAMP[0], 2D
@@ -614,6 +615,16 @@ pub fn lower(program: &ShaderProgram) -> Result<Program, TgsiError> {
             _ => lowerer.program.declaration("IN", index, index, None, None)?,
         }
     }
+    // TEX names SAMP[slot]; the sampler file must be declared like any other.
+    if program.texture_count > 0 {
+        lowerer.program.declaration(
+            "SAMP",
+            0,
+            program.texture_count as u32 - 1,
+            None,
+            None,
+        )?;
+    }
     match lowerer.stage {
         ShaderStage::Vertex => {
             lowerer
@@ -686,12 +697,11 @@ pub fn default_vertex() -> Result<Program, TgsiError> {
         0,
         Vec4::splat(crate::shader::Fixed::from_ratio(1, 65536)),
     )?;
-    // The framebuffer is y-down while the GL viewport is y-up, so the clip
-    // space position is flipped on y to keep the Aegis3D orientation.
-    program.immediate(
-        1,
-        Vec4::new(1 << 16, -(1 << 16), 1 << 16, 1 << 16),
-    )?;
+    // The position is Q16.16 like every other attribute, so it needs the same
+    // 1/65536 conversion to clip space.  The framebuffer is y-down while the
+    // GL viewport is y-up, so y is additionally negated.  `Fixed(1)` is
+    // exactly 1/65536.
+    program.immediate(1, Vec4::new(1, -1, 1, 1))?;
     for attribute in 0..3u32 {
         program.instruction("I2F", Some((File::Temp, attribute, None)), &[input(attribute)], None)?;
         program.instruction(
@@ -727,6 +737,7 @@ pub fn default_fragment(sample_texture: bool) -> Result<Program, TgsiError> {
     program.declaration("OUT", 0, 0, Some((semantic::COLOR, 0)), None)?;
     program.declaration("TEMP", 0, 0, None, None)?;
     if sample_texture {
+        program.declaration("SAMP", 0, 0, None, None)?;
         program.instruction("TEX", Some((File::Temp, 0, None)), &[input(1), sampler(0)], Some("2D"))?;
         program.instruction("MUL", Some((File::Output, 0, None)), &[temp(0), input(0)], None)?;
     } else {
@@ -912,6 +923,7 @@ mod tests {
         assert!(lowered
             .as_str()
             .contains("TEX TEMP[1], IN[0], SAMP[0], 2D"));
+        assert!(lowered.as_str().contains("DCL SAMP[0]\n"));
     }
 
     #[test]
@@ -937,7 +949,23 @@ mod tests {
         let fragment = default_fragment(false).unwrap();
         assert!(fragment.as_str().contains("MOV OUT[0], IN[0]"));
         let textured = default_fragment(true).unwrap();
+        assert!(textured.as_str().contains("DCL SAMP[0]\n"));
         assert!(textured.as_str().contains("TEX TEMP[0], IN[1], SAMP[0], 2D"));
+    }
+
+    #[test]
+    fn default_vertex_scales_position_from_q16_to_clip_space() {
+        let vertex = default_vertex().unwrap();
+        let line = lines(&vertex)
+            .into_iter()
+            .find(|line| line.starts_with("IMM[1]"))
+            .unwrap();
+        let body = line
+            .trim_start_matches("IMM[1] FLT32 { ")
+            .trim_end_matches(" }");
+        let values: Vec<f32> = body.split(", ").map(|value| value.parse().unwrap()).collect();
+        let scale = 1.0 / 65536.0;
+        assert_eq!(values, [scale, -scale, scale, scale]);
     }
 
     #[test]

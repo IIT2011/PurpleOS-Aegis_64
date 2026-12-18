@@ -63,21 +63,42 @@ fn rdtsc_now() -> u64 {
 
 fn calibrate_tsc() {
     use crate::arch::x86_64::cpu;
-    cpu::sti();
+    // Only enable interrupts for the calibration window if they were off;
+    // restore the caller's state instead of unconditionally clearing IF.
+    let if_was_set = cpu::read_rflags() & (1 << 9) != 0;
+    if !if_was_set {
+        cpu::sti();
+    }
+    const CAL_TIMEOUT: u32 = 100_000_000;
     // Bracket a 20-tick window between tick boundaries for accuracy.
     let t0 = get_ticks();
-    while get_ticks() == t0 {
+    let mut timeout = CAL_TIMEOUT;
+    while get_ticks() == t0 && timeout > 0 {
+        timeout -= 1;
         core::hint::spin_loop();
+    }
+    if timeout == 0 {
+        if !if_was_set {
+            cpu::cli();
+        }
+        return;
     }
     let base_tsc = rdtsc_now();
     let base_ticks = get_ticks();
     let target = base_ticks + 20;
-    while get_ticks() < target {
+    timeout = CAL_TIMEOUT;
+    while get_ticks() < target && timeout > 0 {
+        timeout -= 1;
         core::hint::spin_loop();
     }
     let end_tsc = rdtsc_now();
     let end_ticks = get_ticks();
-    cpu::cli();
+    if !if_was_set {
+        cpu::cli();
+    }
+    if timeout == 0 {
+        return;
+    }
     let dticks = end_ticks.saturating_sub(base_ticks);
     if dticks == 0 {
         return;
@@ -112,9 +133,16 @@ pub fn tsc_clock_ready() -> bool {
     TSC_READY.load(Ordering::Acquire) != 0
 }
 
-fn on_tick(_frame: &mut crate::arch::x86_64::idt::InterruptFrame) {
+/// Advance the single system tick source and run the scheduler hook.
+/// Called by whichever timer IRQ is currently authoritative (PIT IRQ0 or
+/// the BSP LAPIC timer) - never by more than one source at a time.
+pub fn notify_tick() {
     SYSTEM_TICKS.fetch_add(1, Ordering::Relaxed);
     crate::kernel::task::timer_tick();
+}
+
+fn on_tick(_frame: &mut crate::arch::x86_64::idt::InterruptFrame) {
+    notify_tick();
 }
 
 pub fn get_ticks() -> u64 {

@@ -13,8 +13,8 @@ def main():
 
     disk_path = "build/disk.img"
     if not os.path.exists(disk_path):
-        print(f"Generating PurpleFS GPT disk at {disk_path}...")
-        subprocess.check_call([sys.executable, "build/mkpfs2_disk", disk_path])
+        print(f"Generating AegisFS GPT disk at {disk_path}...")
+        subprocess.check_call([sys.executable, "build/mkaegisfs_disk", disk_path])
 
     qemu_bin = os.environ.get("QEMU_BIN", "qemu-system-x86_64")
     qmp_port = 4455

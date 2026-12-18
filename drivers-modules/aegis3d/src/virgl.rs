@@ -1005,7 +1005,7 @@ impl DrawInfo {
             primitive_restart: false,
             restart_index: 0,
             min_index: 0,
-            max_index: count,
+            max_index: count.saturating_sub(1),
             count_from_stream_output: 0,
         }
     }
@@ -1103,9 +1103,16 @@ impl HandleAllocator {
         Self { next: 1 }
     }
 
+    /// Allocate the next handle.  Once the 32-bit space is exhausted this
+    /// returns 0 (never a live handle) instead of wrapping back to 1 and
+    /// aliasing an object created earlier in the stream.
     pub fn allocate(&mut self) -> u32 {
         let handle = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
+        self.next = if handle == 0 || handle == u32::MAX {
+            0
+        } else {
+            handle + 1
+        };
         handle
     }
 

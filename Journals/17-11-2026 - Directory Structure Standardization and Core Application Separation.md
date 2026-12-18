@@ -1,7 +1,7 @@
 # Engineering Journal: Directory Structure Standardization and Application Isolation
 
 **Date:** November 17, 2026  
-**Subsystems Affected:** PurpleFS Inode Routing (`purplefs_v3.rs`), System Documentation (`APAPPLICATION_SPECIFICATION.md`, `PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md`, `PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md`, `PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md`).
+**Subsystems Affected:** AegisFS Inode Routing (`aegisfs_v3.rs`), System Documentation (`APAPPLICATION_SPECIFICATION.md`, `PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md`, `AEGISFS_V3_64BIT_ADDRESSING_REVIEW.md`, `PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md`).
 
 ---
 
@@ -14,7 +14,7 @@
 3. **User-Installed Application Placement:**
    - Userland applications installed by interactive users reside in `/System/Users/<user>/Applications/` (e.g. `/System/Users/aegis/Applications/`).
 4. **Filesystem Lookup Normalization:**
-   - Updated `src/fs/purplefs_v3.rs` path lookup logic to transparently recognize `/System/Users/aegis/welcome.txt` alongside legacy flat aliases.
+   - Updated `src/fs/aegisfs_v3.rs` path lookup logic to transparently recognize `/System/Users/aegis/welcome.txt` alongside legacy flat aliases.
 
 ---
 
@@ -23,7 +23,7 @@
 * **New Specification:** `docs/PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md` defining the complete on-disk directory tree, application discovery rules, and GPT partition bindings.
 * **Updated Documentation:**
   - `docs/APAPPLICATION_SPECIFICATION.md`: Application discovery search order and permissions model.
-  - `docs/PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md`: Multi-file coexistence and block consumption across `/System/Applications` and `/System/Users`.
+  - `docs/AEGISFS_V3_64BIT_ADDRESSING_REVIEW.md`: Multi-file coexistence and block consumption across `/System/Applications` and `/System/Users`.
   - `docs/PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md`: System layout consistency.
 * **Commits:**
   - `15723ff`: Multi-core TSS, SMP scheduler, MMIO caching, fast video console, and AegisDetect SHA-256 verification.

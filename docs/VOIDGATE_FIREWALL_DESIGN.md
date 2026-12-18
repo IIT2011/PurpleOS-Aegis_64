@@ -11,7 +11,7 @@
 > stubs `0x10C0..0x10CD` gated by `PURPLE_CAP_NET_ADMIN`, shell
 > `ring0:voidgate` binding) and the engine (`services-modules/voidgate/`,
 > packaged by `scripts/build_voidgate_services.py --all`, staged by
-> `build/mkpfs2_disk --voidgate-services` in the signed pipeline) are
+> `build/mkaegisfs_disk --voidgate-services` in the signed pipeline) are
 > implemented and host-tested (39 unit tests). **Recorded deviation:**
 > the Phase-1 logic crates are composed into ONE loadable module
 > (`vg-engine`, registry name `voidgate.core`) instead of 13 separate
@@ -123,7 +123,7 @@
 
 **Voidgate is the firewall of Purple OS / Aegis64, implemented as a signed system-service engine stored in `/System/Services/Voidgate/` — not as code compiled into the kernel.** It is a stateful IPv4 packet filter with connection tracking, per-user/per-app outbound policy, rate-limited drop logging, signed preset profiles and persistent policy files, a Purple-native syscall control plane, an AegisShell `voidgate` command, and (in a later phase) a desktop settings UI plus a small Ring-3 manager service for app prompts.
 
-The engine is **numerous files**, not one file: a dozen independently-built, independently-signed kernel service modules (`.apsvc`), signed profile/policy/schema data files, a signed load manifest, and (Phase 4) one system-scope application bundle. Each module does one job (§9.3) and registers its operations with the kernel service registry at boot; the core module composes them into the evaluator. Removing, replacing, or updating any single service file restages the disk image — **no kernel rebuild** — exactly like swapping a driver in `/System/Drivers/` today.
+The engine is **numerous files**, not one file: a dozen independently-built, independently-signed kernel service modules (`.apsvc`), signed profile/policy/schema data files, a signed load manifest, and (Phase 4) one system-scope application bundle. Each module does one job (§9.3) and registers its operations with the kernel service registry at boot; the core module composes them into the evaluator. Removing, replacing, or updating any single service file restages the disk image — **no kernel rebuild** — exactly like swapping a driver in `/System/Drivers/` today. **Phase-1 recorded deviation:** the logic crates currently ship composed into one loadable module, `vg-engine` (registry name `voidgate.core`), because the kernel registry passes untyped ops pointers with no inter-module symbol binding; the multi-module layout below remains the design target and the separate crates remain the unit-tested logic source.
 
 The kernel's share is deliberately minimal and generic: the system-service loader (sibling of the APDRV loader), AegisDetect verification, a hook-operation registry, packet-path call sites that dispatch through registered operations, and syscall/shell delegation stubs. If no voidgate engine is present, those call sites fall back to a fixed emergency posture (§6.3) — deny inbound, essentially everything else denied except DHCP bootstrap — which contains **no policy, no rules, and no voidgate logic**; it is the loader's fail-safe, comparable to the network stack running without a bound NIC module.
 
@@ -152,7 +152,7 @@ Voidgate is a **host firewall for locally-originated and locally-destined traffi
 ### 2.2 Explicitly out of scope (not claimed anywhere in UI or docs)
 
 - **Any voidgate code compiled into the kernel image.** This is a hard architectural constraint, not a preference (§4.1). Kernel changes are limited to the generic loader/registry/dispatch/delegation plumbing listed in §35.1. A reviewer must be able to grep `src/` for rule/profile/conntrack/policy logic and find none.
-- **IPv6.** There is no IPv6 code in `src/net/` today (Ethernet II + ARP + IPv4 only). Voidgate v1 is IPv4-only; the matcher design reserves an IPv6 variant (§33.1) but v1 rejects IPv6 rules at validation.
+- **IPv6 firewall policy.** IPv6 code now exists in `src/net/` (`ipv6.rs`, `icmpv6.rs`, `ndp.rs`, dual-stack addressing), but Voidgate v1 is IPv4-only: kernel dispatch treats IPv6 ethertype `0x86DD` as non-IP and drops it, and the matcher design reserves an IPv6 variant (§33.1) that v1 rejects at validation. IPv6 firewall support arrives only with the §33.1 stack project.
 - **Forwarding / routing.** The stack has no IP forwarding; `resolve_next_hop` (`src/net/mod.rs:74`) only distinguishes local-subnet vs default gateway. `FORWARD` hook is reserved, never evaluated in v1.
 - **NAT / SNAT / DNAT / REDIRECT / port-forwarding.** No NAT exists in the stack. Hooks reserved for a future routing project (§33.2).
 - **Deep packet inspection.** No payload inspection beyond TCP flags, ICMP type/code, packet length, ports, addresses, owner, state. TLS is encrypted; voidgate does not promise SNI/Host filtering.
@@ -214,7 +214,7 @@ Defined defects to eliminate: (a) either-port matching, (b) single-address match
 - **One NIC in practice:** APDRV e1000 preferred, RTL8139 compiled fallback (`mod.rs:225-249`). Interface matcher has only `Any`/`Lo` meanings in v1 (§11).
 - **Polling stack:** RX happens inside `poll()` loops from many contexts. Evaluation therefore runs in arbitrary task context; current-task identity is meaningless inbound (§19.3). **No engine lock may be held across `poll()`, `send_raw()`, VFS I/O, or sleeps** (§29).
 - **Loadable-module platform already exists (the precedent voidgate follows):** APDRV v3 modules (240-byte header, W^X section mapping, relocations against `ksym`, `entry_init/fini/probe/ioctl`, ABI v2 `reserved` = ABI-major | capability-bits, RSA-2048 tail signature via `verify_driver`) staged as signed bundles in `/System/Drivers/*.apdrvb`, loaded at boot by `apdrv::load_matching_drivers()` (`apdrv.rs:232`), with named-export function tables consumed by the kernel (`net_ops()`, `apdrv.rs:966-1013`). Voidgate services reuse this container/loader machinery with a service type instead of a driver type (§10). Modules execute in Ring 0 with W^X; signing-key custody = kernel-code custody (existing warning, applies unchanged).
-- **KSYM today:** fixed table of **24** symbols (`ksym.rs:97`): `kprintf, serial_write, pmm_alloc/free_frame, vmm_map_page, task_create/yield, pit_get_ticks, pci_enable_bus_mastering, purplefs_sync, pci_find_bar0, mmio_map_range, dma_alloc/free_coherent, log_str, memcpy/memset/memmove, port_read/write_u8/16/32`. Several voidgate services need more (§10.5) — growing the table is a kernel change, listed in §35.1.
+- **KSYM today:** fixed table of **24** symbols (`ksym.rs:97`): `kprintf, serial_write, pmm_alloc/free_frame, vmm_map_page, task_create/yield, pit_get_ticks, pci_enable_bus_mastering, aegisfs_sync, pci_find_bar0, mmio_map_range, dma_alloc/free_coherent, log_str, memcpy/memset/memmove, port_read/write_u8/16/32`. Several voidgate services need more (§10.5) — growing the table is a kernel change, listed in §35.1.
 - **AegisDetect today** (`aegis_detect.rs`): Creator RSA-2048 anchor (`CREATOR_RSA_MODULUS`); `verify_driver` (512-hex-char RSA tail over all preceding bytes, `:220`); `verify_bundle_signature` for APDRVB (`:194`); `verify_control_file(path, purpose, payload)` with `<path>.sig` sidecar, domain-separated by a purpose tag (`:167`); `verify_repo_index` domain `PurpleOS/ZYRIX-REPO/v1\0` (`:207`); component manifest `/System/components.manifest` (≤16 KiB, lines `<sha256hex>␣␣<path>`, strictly sorted paths, verified in full by `verify_component_manifest`, `:49-112`); boot policy `enforce_boot_policy()` halts boot on manifest failure when a manifest exists or `signed-components` is set (`:28-47`); Ed25519 `verify_application` for `.apapplication` bundles against `trust.policy` (`:334-378`), with `SYSADMIN` capability only for `Scope::System` (`:371`). §21 builds every voidgate check on these primitives — voidgate adds **no** new cryptographic authority.
 - **Identity available:** `Task { uid, gid, cap_mask, native: Option<NativeContext{capabilities, app_id}>, name[16], id, ppid }` (`task.rs:87-143`); `AppId` bounded string (`app_runtime.rs:20,78`). The engine stores only a 64-bit hash of `AppId` (§11.6) — the string itself never enters service modules.
 - **Audit/events:** `crypto/audit.rs` ring of 128, kinds `1..=6` today; `kernel/events.rs` ring of 64, kinds as bits `1<<0..1<<7`. Voidgate appends values (§28); it does not redesign either.
@@ -273,13 +273,13 @@ Voidgate does not defend against a compromised kernel/APDRV module, physical acc
 ### 6.1 The split
 
 ```text
- DISK (PurpleFS system volume)                KERNEL IMAGE (this repo, src/)
+ DISK (AegisFS system volume)                KERNEL IMAGE (this repo, src/)
  ─────────────────────────────                ───────────────────────────────
  /System/Services/Voidgate/                   AegisDetect (existing trust root)
  ├── manifest.voidgate (+.sig)  ──verify──►    system-service loader (generic)
  ├── VERSION                                  service registry (generic slots)
- ├── modules/vg-*.apsvc (×12)   ──verify──►    hook dispatch: svc_hooks::*
- │     core · conntrack · policy · …           syscall stubs Category 12
+ ├── modules/*.apsvc          ──verify──►    hook dispatch: svc_hooks::*
+ │     (one combined voidgate.core today;  core · conntrack · policy · … in the design)           syscall stubs Category 12
  ├── profiles/*.rules (+.sig)                shell voidgate cmd (delegates)
  ├── policy/voidgate.rules.{a,b}             ks​ym imports for services (§10.5)
  ├── schemas/* · licenses/*                  emergency fail-safe (§6.3)
@@ -397,7 +397,16 @@ Defined by the **kernel service ABI** (§10.3 — the frozen struct layout share
 
 ## 9. Service engine structure — `/System/Services/Voidgate/`
 
-### 9.1 Staged on-disk tree (exact; every file listed is shipped, signed per §21)
+### 9.1 Staged on-disk tree (design target; Phase-1 shipped subset noted)
+
+> **Phase-1 implementation note (2026-12-16):** the current `build_voidgate_services.py --all`
+> stages **one** module, `modules/00-vg-engine.apsvc` (registry `voidgate.core`),
+> plus `VERSION`, the five `profiles/*.rules`, the two schemas and the licence
+> (10 files, plus the signed manifest when a signing key is supplied). The other
+> twelve `vg-*.apsvc` modules shown below are the design target and are **not staged
+> today** (splitting them out needs the shared-ABI redesign described above); the
+> `bin/voidgate-manager.apapplication` is Phase 4, and dnsfilter/appolicy/ebpf are
+> Phase 4/5. `policy/` is runtime data, not a build artifact.
 
 ```text
 /System/Services/Voidgate/
@@ -453,7 +462,7 @@ Defined by the **kernel service ABI** (§10.3 — the frozen struct layout share
     └── LICENSE.txt          Engine licence/notices (hashed in manifest)
 ```
 
-That is 13 module files + manager bundle + manifest(+sig) + VERSION + 5 profiles(+sigs) + 2 policy slots + 2 schemas + licence = **27 staged files**, each with a job. There is deliberately **no single "voidgate.apdrv" monolith**: the point of the layout is that conntrack, policy, persistence, logging, etc. are separate signed services that compose through the registry (§10.4) and can be restaged independently.
+That is the **design total**: 13 module files + manager bundle + manifest(+sig) + VERSION + 5 profiles(+sigs) + 2 policy slots + 2 schemas + licence = **27 staged files**. **Shipped Phase 1** is the subset in the note above (one combined module + data files). There is deliberately **no single "voidgate.apdrv" monolith** in the design: the point of the layout is that conntrack, policy, persistence, logging, etc. are separate signed services that compose through the registry (§10.4) and can be restaged independently. The current single `voidgate.core` module is the recorded Phase-1 deviation, not a change to that goal.
 
 ### 9.2 What is *not* in the folder
 
@@ -578,7 +587,7 @@ Kernel dispatch never caches raw pointers across a possible unregister: it loads
 
 ### 10.5 Kernel service imports (ksym additions required)
 
-Existing imports available today (§3.4): `pit_get_ticks` (time), `log_str`/`serial_write`/`kprintf` (diagnostics), `pmm_alloc_frame`/`pmm_free_frame`, `vmm_map_page`, `memcpy/memset/memmove`, `purplefs_sync`. Voidgate additionally requires these **new generic imports** (kernel change, §35.1; each is a thin wrapper over existing kernel facilities so no voidgate logic enters the kernel):
+Existing imports available today (§3.4): `pit_get_ticks` (time), `log_str`/`serial_write`/`kprintf` (diagnostics), `pmm_alloc_frame`/`pmm_free_frame`, `vmm_map_page`, `memcpy/memset/memmove`, `aegisfs_sync`. Voidgate additionally requires these **new generic imports** (kernel change, §35.1; each is a thin wrapper over existing kernel facilities so no voidgate logic enters the kernel):
 
 | Import | Wraps | Used by |
 |---|---|---|
@@ -586,7 +595,7 @@ Existing imports available today (§3.4): `pit_get_ticks` (time), `log_str`/`ser
 | `svc_set_voidgate_ready` | registry READY flag for the `voidgate.core` slot | vg-core |
 | `svc_lock_acquire(*mut u8)` / `svc_lock_release(*mut u8)` | pushfq/cli spinlock byte (module-owned lock storage in its `.data`) | conntrack, policy, logging, ratelimit |
 | `vg_vfs_read(path,len,out,cap) -> isize` / `vg_vfs_write(path,len,data,len) -> isize` / `vg_vfs_file_size(path,len) -> isize` | `fs::vfs::read/write/file_size` with resolved paths | vg-persist (fixed paths only, §9.1 — no directory listing import needed) |
-| `vg_vfs_sync() -> i32` | `purplefs_sync` (already exported; listed for completeness) | vg-persist |
+| `vg_vfs_sync() -> i32` | `aegisfs_sync` (already exported; listed for completeness) | vg-persist |
 | `vg_audit_record(kind:u8, pid:u32, code:u64, detail:*const u8, len:usize)` | `crypto/audit.rs::record` (§28.1 kinds) | policy, persist, logging(mirror) |
 | `vg_event_emit(kind:u32, pid:u32, a0:u64, a1:u64, label, len)` | `kernel/events.rs::emit` | logging, appolicy, core |
 | `vg_current_identity(uid_out:*mut u16, app_hash_out:*mut u64, pid_out:*mut u32)` | current-task snapshot (uid + AppId hash computed kernel-side) | control paths only (§19.1) |
@@ -857,7 +866,7 @@ Existing domains: `PurpleOS/COMPONENTS/v1` (manifest), `PurpleOS/ZYRIX-REPO/v1`,
 
 ### 21.3 Component-manifest integration
 
-The disk builder (`mkpfs2_disk`, §35.3) lists **every immutable file** under `/System/Services/Voidgate/` (modules, manifest, VERSION, profiles+sigs, schemas, licence — everything except `policy/`) in `/System/components.manifest` in the existing strict format (`<sha256hex>␣␣<path>`, sorted ascending, `aegis_detect.rs:68-105`). Consequences, all inherited for free: full-content hashing at boot when a manifest exists or `signed-components` is set; tamper with any immutable voidgate file ⇒ verification failure ⇒ `halt_boot("native component manifest failed verification")` before the service loader even runs. Mutable `policy/` files are excluded by design (§21.1) — their integrity model is §21.4.
+The disk builder (`mkaegisfs_disk`, §35.3) lists **every immutable file** under `/System/Services/Voidgate/` (modules, manifest, VERSION, profiles+sigs, schemas, licence — everything except `policy/`) in `/System/components.manifest` in the existing strict format (`<sha256hex>␣␣<path>`, sorted ascending, `aegis_detect.rs:68-105`). Consequences, all inherited for free: full-content hashing at boot when a manifest exists or `signed-components` is set; tamper with any immutable voidgate file ⇒ verification failure ⇒ `halt_boot("native component manifest failed verification")` before the service loader even runs. Mutable `policy/` files are excluded by design (§21.1) — their integrity model is §21.4.
 
 ### 21.4 Mutable policy trust model (stated residual risk)
 
@@ -1174,7 +1183,7 @@ Hook in resolver (`dns::resolve_auto`): suffix list ≤64×64 B (file `policy/dn
 
 ### 35.2 Engine sources (new)
 
-`services-modules/voidgate/` per §9.4 (`voidgate-abi` + 13 service crates + `profiles/`, `schemas/`, `licenses/`). Each crate builds standalone (`x86_64-unknown-none`), APDRV-crate style.
+`services-modules/voidgate/` per §9.4 (`voidgate-abi` + the vg-* logic crates + `profiles/`, `schemas/`, `licenses/`). Each crate builds standalone (`x86_64-unknown-none`), APDRV-crate style; the 13 designed services are composed by `vg-engine` into the single shipped `voidgate.core` module (§9.1 note).
 
 ### 35.3 Build & staging
 
@@ -1182,7 +1191,7 @@ Hook in resolver (`dns::resolve_auto`): suffix list ≤64×64 B (file `policy/dn
 |---|---|
 | `scripts/build_voidgate_services.py` (new) | Build crates → pack `.apsvc` (APDRV packager reuse, §10.1) → Creator-sign (external key, env passphrase) → sign profiles/manifest sidecars → emit `manifest.voidgate` with hashes → stage to `build/services_voidgate/` |
 | `scripts/verify_voidgate_services.py` (new) | Host mirror of §21 checks (CI gate; no QEMU needed for signature/hash/grammar failures) |
-| `build/mkpfs2_disk` (via its staging code) | Stage `build/services_voidgate/` → `/System/Services/Voidgate/`; add immutable files to `components.manifest` (sorted, §21.3); exclude `policy/` |
+| `build/mkaegisfs_disk` (via its staging code) | Stage `build/services_voidgate/` → `/System/Services/Voidgate/`; add immutable files to `components.manifest` (sorted, §21.3); exclude `policy/` |
 | `scripts/test_qemu_voidgate.py` (new) | §36.3 scenarios |
 
 ### 35.4 Docs & apps repo
@@ -1208,7 +1217,7 @@ Deterministic fake-clock cases (minimum): CIDR boundaries; port src/dst independ
 
 ### 36.3 QEMU integration (`scripts/test_qemu_voidgate.py`)
 
-Boot signed image; serial-drive shell. Scenarios: (1) boot ⇒ `voidgate status` READY/desktop, `voidgate services` lists 13 services; (2) ping-in allowed desktop, denied after deleting ping rule; outbound works desktop, `-EPERM` under lockdown while DHCP still acquires (bootstrap proof); (3) **restage-without-kernel-rebuild:** rebuild only `vg-policy`, restage image, assert kernel hash unchanged + new behaviour live (the §4.1 proof); (4) tamper one module byte ⇒ boot halts with AegisDetect/voidgate reason marker; tamper `policy/` slot ⇒ boots on other slot/profile with audit trail; (5) missing engine (image built without services) ⇒ emergency posture: shell up, network inbound dead, DHCP works, banner/audit say so; with `signed-components` ⇒ halt; (6) persistence across reboot (add→save→reboot→same ids); (7) raw-send bypass attempt denied under lockdown; POSIX guest outbound `-EPERM`; (8) 256-rule + 60 s scan soak, `syshealth` HEALTHY, no panic markers. Inbound TCP *delivery* remains expected-pending (§2.2) — verdicts asserted via counters/`TEST_PACKET`.
+Boot signed image; serial-drive shell. Scenarios: (1) boot ⇒ `voidgate status` READY/desktop, `voidgate services` lists the registered engine (`voidgate.core` today; the 13-service layout is the design target); (2) ping-in allowed desktop, denied after deleting ping rule; outbound works desktop, `-EPERM` under lockdown while DHCP still acquires (bootstrap proof); (3) **restage-without-kernel-rebuild:** rebuild only `vg-policy`, restage image, assert kernel hash unchanged + new behaviour live (the §4.1 proof); (4) tamper one module byte ⇒ boot halts with AegisDetect/voidgate reason marker; tamper `policy/` slot ⇒ boots on other slot/profile with audit trail; (5) missing engine (image built without services) ⇒ emergency posture: shell up, network inbound dead, DHCP works, banner/audit say so; with `signed-components` ⇒ halt; (6) persistence across reboot (add→save→reboot→same ids); (7) raw-send bypass attempt denied under lockdown; POSIX guest outbound `-EPERM`; (8) 256-rule + 60 s scan soak, `syshealth` HEALTHY, no panic markers. Inbound TCP *delivery* remains expected-pending (§2.2) — verdicts asserted via counters/`TEST_PACKET`.
 
 ## 37. Phased implementation plan with exit gates
 
@@ -1280,7 +1289,7 @@ Frozen; changing any of these requires a document revision in the same change:
 | Constant | Value | § |
 |---|---|---|
 | Kernel voidgate-code budget | **0** (dispatch/loader statics <8 KiB) | 4.1, 30 |
-| Staged engine files | 27 (13 modules + manager + manifest/sig/VERSION + 5 profiles×2 + 2 policy + 2 schemas + licence) | 9.1 |
+| Staged engine files | Design: 27 (13 modules + manager + manifest/sig/VERSION + 5 profiles×2 + 2 policy + 2 schemas + licence). Phase-1 shipped: 1 module + 5 profiles + 2 schemas + licence + VERSION (+ manifest/sig) | 9.1 |
 | `.apsvc` file cap / manifest cap | 1 MiB / 16 KiB | 10.1, 9.5 |
 | Max rules / sets / flows / log entries | 256 / 8×32 / 128 / 64 | 11, 15 |
 | TCP timeouts / UDP / ICMP | 30 s / 300 s / 10 s · 30 s · 5 s | 15.6 |

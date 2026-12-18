@@ -42,7 +42,7 @@ fd14bc560976e73d9ebf7906bac9a006386ade6e8aa65462c333b4c99841f609  Journals/18-11
 b2b4c6df4ae6c04085253079a42fe8b7c4194557a24fbdbc4c7b2b4899d33dbe  Journals/18-11-2026 - Pure Rust Ring 3 Userland Architecture, Privilege Drop, Hardware SYSCALL-SYSRET ABI, and Fault Isolation.md
 64ffebde7224720b6deca75d1513eba0fb5ebc492bfb078713b42fc5b03e8dc9  Journals/18-11-2026 - Purple Desktop UI Concept, Looking Glass Modernization, and Final Specification.md
 1c89c8180d29eb09577c9df538c3caa864137974536edb41620b3ed0ec13cbad  Journals/18-11-2026 - PurpleDetect Hardware-Driven APDRV Bundle Matching and Auto-Loading.md
-1da770022346b91f2ed46f07a1b08f33f41d3f6e41cd61f6703fdc54b2d13a46  Journals/18-11-2026 - PurpleFS On-Disk Directory Inode Allocation, Variable Dirents, and Multi-Boot Persistence Verification.md
+1da770022346b91f2ed46f07a1b08f33f41d3f6e41cd61f6703fdc54b2d13a46  Journals/18-11-2026 - AegisFS On-Disk Directory Inode Allocation, Variable Dirents, and Multi-Boot Persistence Verification.md
 9b7ceb996dadd6f61b2bbad1fc947bf57b64d6a31ba74c95cabc2576c1bc5658  Journals/18-11-2026 - PurpleOS Native Visual Text Editor, Shell Job Control, Themes, Benchmarks, and Clean-Room CLI Engine.md
 824b657336e6502c59aa986d3601bab11910528e485d161abc8f403d75d4f917  Journals/18-11-2026 - Separation of Path Database (path.dtbase) and Cryptographic Creator Signing of cmd.dtbase.md
 203afa22fc4e0ba1f80334ac83f334bbb90d81f15318d8497d69634ad6681afc  Journals/18-11-2026 - Unification of GPU Drivers under gpu.apdrv Category.md
@@ -50,7 +50,7 @@ b2b4c6df4ae6c04085253079a42fe8b7c4194557a24fbdbc4c7b2b4899d33dbe  Journals/18-11
 a7de2bbc59b8894d8bf393b042fb8dc5b33aea8c53c48e83954be8d2b559b399  Journals/19-11-2026 - Native Purple Desktop UI Implementation in Compositor.md
 853a01bebe3f982248ae90fccdf7ecfd8024562d6d024ffc33ea2469d44e3989  Journals/19-11-2026 - Purple Bar Visual Design and 60Hz Animations.md
 2141eda4a87166349ae29db06b22c62f9dd3cb5e5f283028b0f748d19f6698c0  Journals/19-11-2026 - Stylish Brand Logo, Centered Digital Clock, and Systemwide Vector Icon Integration.md
-c0cf1786a18f98e2247afd0e2886df8026c0508d957694909a1da3be3b307269  Journals/19-11-2026 - Systemwide Inter Vector Font Subsystem and PurpleFS Indirect Storage.md
+c0cf1786a18f98e2247afd0e2886df8026c0508d957694909a1da3be3b307269  Journals/19-11-2026 - Systemwide Inter Vector Font Subsystem and AegisFS Indirect Storage.md
 ee7118d380dd001c56ced9b6d94c94958aa19c6fe3065f5bab70ccf5346bd712  Journals/20-11-2026 - Native VLC Media Player Port and Syscall Integration.md
 0e9460c2773ac423dc91baaab87ad75d588f89ed28f91bc9e54117f51649cc28  Journals/21-11-2026 - Hardware Video and 2D-3D GPU Acceleration Integration in VLC Architecture.md
 b5f633388bd8e88f99cf6cd79c56bfd4918fcb9b3c2da82c3f95ee0bb0f1b3d6  Journals/21-11-2026 - Official VLC Media Player UI, Logos, and Controls Integration.md
@@ -69,8 +69,8 @@ f6499e3200a2b853b1ff88e79c5a906ac6687913302f3f837d8cc982e868b7aa  docs/APAPPLICA
 a3d82bc0824d958e67d0e74641d78ae5cb740c717c1651f3ba397d4035452c7e  docs/APDRV_FORMAT_SPECIFICATION.md
 3c9c1e0d0b5177fc5c480f98ddaedcbe6ff83e2b0cb809058234f5eace769bb7  docs/APEXEC_FORMAT_SPECIFICATION.md
 1e290f2e42795541f2c25be94e15fa5ac1bda0eeb2312e479110ce331dddc773  docs/POSIX_CONFORMANCE_MATRIX.md
-ac105bded408c6471281ed581c073aba2fef7b6f87534bc23bc4ba8a3f400abf  docs/PURPLEFS_DESIGN.md
-2362fe424dfa289a6a2c1e7afb67479ac50a4b0b82a00debd8f9d250ef1bbe34  docs/PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md
+ac105bded408c6471281ed581c073aba2fef7b6f87534bc23bc4ba8a3f400abf  docs/AEGISFS_DESIGN.md
+2362fe424dfa289a6a2c1e7afb67479ac50a4b0b82a00debd8f9d250ef1bbe34  docs/AEGISFS_V3_64BIT_ADDRESSING_REVIEW.md
 874d841e76488e1aee31a7fa7b02b0845a2eb0215f028eeb3c43a11d8c14e6cc  docs/PURPLE_DESKTOP_IMPLEMENTATION_BLUEPRINT.md
 9079ac914adafecb14ebed5fd6284eadc2e37b183444ecefce14daa24c50aa32  docs/PURPLE_DESKTOP_UI_SPECIFICATION.md
 e0ab3591d4e9f6949d4a2b35681d0bdd4b84128c89b322e7fdebeb88b145e6e8  docs/PURPLE_GUI_ABI.md

@@ -926,6 +926,40 @@ fn ipv6_reply_source(dst: &[u8; 16]) -> Option<[u8; 16]> {
     }
 }
 
+/// Validate a Prefix Information option carried by a raw RA body: the
+/// option must describe `prefix`, carry the on-link flag, a non-zero valid
+/// lifetime, and a prefix that is neither multicast nor link-local.
+fn ra_prefix_valid(body: &[u8], prefix: &[u8; 16], prefix_len: u8) -> bool {
+    if prefix_len == 0
+        || prefix_len > 128
+        || ipv6::is_multicast(prefix)
+        || ipv6::is_link_local(prefix)
+        || ipv6::is_unspecified(prefix)
+    {
+        return false;
+    }
+    let mut at = 16usize; // RA fixed part before options
+    while at + 2 <= body.len() {
+        let opt_type = body[at];
+        let opt_len = body[at + 1] as usize * 8;
+        if opt_len == 0 || at + opt_len > body.len() {
+            break;
+        }
+        if opt_type == icmpv6::OPT_PREFIX_INFO && opt_len >= 32 {
+            let on_link = body[at + 3] & icmpv6::PREFIX_FLAG_ON_LINK != 0;
+            let valid = u32::from_be_bytes([
+                body[at + 4],
+                body[at + 5],
+                body[at + 6],
+                body[at + 7],
+            ]);
+            return on_link && valid > 0 && &body[at + 16..at + 32] == &prefix[..];
+        }
+        at += opt_len;
+    }
+    false
+}
+
 fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
     ndp::ensure_init();
     let Some((hdr, body, next_header)) = ipv6::Ipv6Header::parse(payload) else {
@@ -993,7 +1027,13 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                     }
                     let mut pending = PENDING_PING6.lock();
                     if let Some(p) = pending.as_mut() {
-                        if !p.received && p.identifier == id && p.seq_no == seq {
+                        // Match the source like the IPv4 path: a spoofed
+                        // echo reply from another host must not count.
+                        if !p.received
+                            && p.target_ip == hdr.src_ip
+                            && p.identifier == id
+                            && p.seq_no == seq
+                        {
                             p.received = true;
                             p.reply_time_ticks = crate::drivers::pit::get_ticks();
                         }
@@ -1080,8 +1120,30 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                     }
                 }
                 Some(icmpv6::Parsed::RouterAdvert(ra)) => {
-                    if hdr.hop_limit != 255 || !ipv6::is_link_local(&hdr.src_ip) {
-                        return; // ND requires hop limit 255 (RFC 4861)
+                    if hdr.hop_limit != 255
+                        || !ipv6::is_link_local(&hdr.src_ip)
+                        || ndp::is_ours(&hdr.src_ip)
+                    {
+                        return; // ND requires hop limit 255 and a link-local router
+                    }
+                    // The advertised source MAC must agree with the frame.
+                    if ra.source_mac.is_some_and(|mac| mac != eth_hdr.src_mac) {
+                        return;
+                    }
+                    // Router Lifetime is 0 or within [MaxRtrAdvInterval,
+                    // 9000] seconds (RFC 4861 §6.1.2 / §6.3.4).
+                    if ra.router_lifetime != 0 && !(4..=9000).contains(&ra.router_lifetime) {
+                        return;
+                    }
+                    let mut ra = ra;
+                    // Apply a prefix only when its raw option says on-link,
+                    // is still valid, and is not link-local/multicast: a
+                    // bogus RA must not rewrite our global address.
+                    if let Some((prefix, prefix_len)) = ra.prefix {
+                        if !ra_prefix_valid(body, &prefix, prefix_len) {
+                            ra.prefix = None;
+                            ra.prefix_autonomous = false;
+                        }
                     }
                     crate::drivers::serial::println("IPv6: router advertisement received");
                     if let Some(mac) = ra.source_mac {

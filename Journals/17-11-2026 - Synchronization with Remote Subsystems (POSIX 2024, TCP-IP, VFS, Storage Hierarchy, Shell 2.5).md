@@ -13,7 +13,7 @@
    - Signals 1..31 (`posix_kill`, `sys_kill`).
    - Dynamic user process heap expansion (`sys_brk`).
 2. **Virtual File System (VFS) Layer (`src/fs/vfs.rs`):**
-   - Single-root path abstraction routing lookups across memory mounts, block devices, and PurpleFS partitions.
+   - Single-root path abstraction routing lookups across memory mounts, block devices, and AegisFS partitions.
 3. **Pure Rust L2/L3/L4 TCP/IP Stack (`src/net/`):**
    - Ethernet frame parsing (`eth.rs`).
    - ARP table discovery and resolution (`arp.rs`).

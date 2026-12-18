@@ -106,7 +106,10 @@ pub fn render(target: &mut Surface) -> bool {
     let entry = guard.get_or_insert_with(|| {
         let mut host = PurpleGlass::new(CARD_W, CARD_H);
         // The card floats over an animated wallpaper, so its backdrop can
-        // change without the card's own draw list changing.
+        // change without the card's own draw list changing. Overlay mode
+        // keeps that backdrop: without it a full redraw clears the whole
+        // stride-wide band starting at the card's x offset.
+        host.renderer_mut().set_overlay(true);
         host.renderer_mut().set_full_redraw(true);
         host.context_mut().clear_color = Color { r: 0.055, g: 0.039, b: 0.078, a: 1.0 };
         CardHost { host }

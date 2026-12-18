@@ -11,7 +11,7 @@ pub struct KernelFacts {
     pub apexec_abi: u32,
     /// Current native kernel interface version (e.g. SYS_ABI_VERSION).
     pub kernel_iface: u32,
-    /// Mounted PurpleFS format version (4 for ZYRIX-managed storage).
+    /// Mounted AegisFS format version (4 for ZYRIX-managed storage).
     pub fs_format: u8,
     pub caps_ceiling: u32,
     pub priority_ceiling: u32,

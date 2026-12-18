@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "aegis3d"
+version = "0.1.0"
+
+[[package]]
 name = "aegis64"
 version = "0.5.0"
 dependencies = [
+ "aegis3d",
  "ed25519-dalek",
  "ttf-parser",
 ]
