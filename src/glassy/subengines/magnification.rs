@@ -245,6 +245,7 @@ impl Subengine for MagnificationEngine {
         SubengineRequirements {
             surfaces: true,
             shared_state: true,
+            optional: true,
             ..SubengineRequirements::default()
         }
     }

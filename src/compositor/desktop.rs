@@ -146,6 +146,19 @@ pub fn set_refresh_hz(hz: u64) {
     DISPLAY_REFRESH_HZ.store(hz.clamp(30, 240), core::sync::atomic::Ordering::Release);
 }
 pub const DOCK_LIFT: u8 = 8;
+/// Vertical extent a dock icon can be lifted above its resting position once
+/// Glassy drives the dock.
+///
+/// Glassy composes the lift from magnification, hover and the launch bounce
+/// (`glassy::subengines::dock`). With the shipped configuration this is at
+/// most:
+/// - magnification at `max_scale = 1.45`: `(1.45 - 1) * DOCK_ICON_SIZE / 2`
+///   = 9 px above the icon centre,
+/// - hover lift: 8 px,
+/// - launch bounce: clamped to one icon extent, `DOCK_ICON_SIZE` = 40 px.
+/// The 57 px sum is rounded up to 64 px so spring overshoot stays inside the
+/// damage region.
+const DOCK_MAX_LIFT: usize = 64;
 pub(crate) const EDGE_MARGIN: usize = 20;
 pub(crate) const REFLECTION_HEIGHT: usize = 18;
 fn bar_rect(width: usize) -> Rect {
@@ -157,7 +170,7 @@ fn logo_rect(_bar: Rect) -> Rect {
     Rect::new(0, 0, 36, BAR_HEIGHT)
 }
 
-fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
+pub fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
     if count == 0 {
         return None;
     }
@@ -209,7 +222,7 @@ pub fn animated_regions(width: usize, height: usize, layout: &Dock) -> [Rect; 2]
     let bottom = dock_rect(width, height, layout.len).map_or(Rect::new(0, 0, 0, 0), |dock| {
         let margin = 2;
         let label_margin = 120;
-        let above = DESKTOP_HEIGHT + DOCK_LIFT as usize + 12;
+        let above = DESKTOP_HEIGHT + DOCK_MAX_LIFT + 12;
         Rect::new(
             dock.x - label_margin,
             dock.y - above as i32,

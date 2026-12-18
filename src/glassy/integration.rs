@@ -1,12 +1,23 @@
 //! Host integration boundary.
 //!
-//! The compositor (or any future host) implements [`GlassyHost`] to feed the
-//! engine and receive its render list. This keeps Glassy Engine independent
-//! of framebuffer details: the engine never touches a `Surface`, a GPU queue
-//! or a window manager directly.
+//! Two embedding styles are supported, and both share the same frame
+//! pipeline and render-list contract:
 //!
-//! [`GlassySession`] owns the engine plus session bookkeeping and is the
-//! value a host embeds in its own state.
+//! - **Direct engine driving** (what the compositor bridge does): build a
+//!   [`FrameInput`] from host state, call [`GlassyEngine::frame`], then submit
+//!   [`GlassyEngine::render_list`] through a [`RenderBackend`]. This is the
+//!   minimal path for hosts that already own their frame loop and need
+//!   per-surface control.
+//! - **Session driving**: [`GlassySession`] owns the engine plus
+//!   start/present bookkeeping and drives it from a [`GlassyHost`]. It is the
+//!   reference embedder API for hosts that want lifecycle, event draining and
+//!   error counters handled for them (and for headless diagnostics through
+//!   [`HeadlessHost`]).
+//!
+//! The session is a convenience layer over the same engine; it is not
+//! required by the compositor, which drives [`GlassyEngine`] directly. The
+//! engine never touches a `Surface`, a GPU queue or a window manager directly:
+//! framebuffer details stay on the host side of this boundary.
 
 use super::config::GlassyConfig;
 use super::events::EngineEvent;
@@ -17,6 +28,9 @@ use super::render::{RecordingBackend, RenderBackend, RenderCapabilities, RenderE
 use super::{EngineError, FrameSummary, GlassyEngine};
 
 /// Everything the engine needs from its host for one frame.
+///
+/// Used by [`GlassySession`]; a host driving [`GlassyEngine`] directly builds
+/// [`FrameInput`] itself.
 pub trait GlassyHost {
     /// Monotonic time in milliseconds.
     fn now_ms(&self) -> u64;
@@ -58,6 +72,10 @@ pub struct SessionStats {
 }
 
 /// Owns a [`GlassyEngine`] and drives it from a [`GlassyHost`].
+///
+/// This is the reference embedder API, not a requirement: the compositor
+/// drives [`GlassyEngine`] directly because it configures dock/focus surfaces
+/// between frames. See the module documentation for both paths.
 pub struct GlassySession {
     engine: GlassyEngine,
     started: bool,
@@ -164,11 +182,9 @@ impl GlassySession {
     }
 
     /// Drains engine events into `output`, returning how many were copied.
+    /// Events that do not fit stay queued for the next call.
     pub fn drain_events(&mut self, output: &mut [EngineEvent]) -> usize {
-        let events = self.engine.events().as_slice();
-        let count = events.len().min(output.len());
-        output[..count].copy_from_slice(&events[..count]);
-        count
+        self.engine.drain_events(output)
     }
 
     /// Suspends animation without tearing down surfaces.

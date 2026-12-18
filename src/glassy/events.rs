@@ -133,8 +133,13 @@ impl EventQueue {
         self.dropped
     }
 
-    /// Removes and returns all events, transferring ownership to the host.
-    pub fn drain(&mut self) -> Vec<EngineEvent> {
-        core::mem::take(&mut self.events)
+    /// Copies up to `output.len()` events into `output` and removes the copied
+    /// events from the queue. The queue keeps its allocation for the next
+    /// frame. Returns the number of events copied; any remainder stays queued.
+    pub fn drain_into(&mut self, output: &mut [EngineEvent]) -> usize {
+        let count = self.events.len().min(output.len());
+        output[..count].copy_from_slice(&self.events[..count]);
+        self.events.drain(..count);
+        count
     }
 }

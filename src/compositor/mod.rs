@@ -160,6 +160,9 @@ pub struct CompositorEngine {
     client_dirty_multi: bool,
     scene_dirty: bool,
     preference_generation: u64,
+    /// Accessibility flags seen by the last draw pass, so a change re-opens
+    /// the Glassy frame gate and refreshes reduced-motion/high-contrast styling.
+    last_accessibility: Option<(bool, bool)>,
     present_damage: Option<Rect>,
     last_cursor: (i32, i32, bool, bool),
     hovered_dock_icon: Option<usize>,
@@ -227,6 +230,7 @@ impl CompositorEngine {
             client_dirty_multi: false,
             scene_dirty: true,
             preference_generation: 0,
+            last_accessibility: None,
             present_damage: None,
             last_cursor: (0, 0, false, false),
             hovered_dock_icon: None,
@@ -534,6 +538,9 @@ impl CompositorEngine {
             }
             if self.dragging_window_id == Some(id) {
                 self.dragging_window_id = None;
+                if let Some(glassy) = self.glassy.as_mut() {
+                    glassy.window_drag_end(id);
+                }
             }
             if self.resize_gesture.is_some_and(|g| g.id == id) {
                 self.resize_gesture = None;
@@ -1346,6 +1353,9 @@ impl CompositorEngine {
 
                 match hit_area {
                     WindowHitArea::CloseButton => {
+                        if let Some(glassy) = self.glassy.as_mut() {
+                            glassy.window_drag_end(win_id);
+                        }
                         self.dragging_window_id = None;
                         self.resize_gesture = None;
                         if let Some(owner_id) = self.get_window_mut(win_id).and_then(|w| w.owner) {
@@ -1496,29 +1506,53 @@ impl CompositorEngine {
         let now_pit = crate::drivers::pit::get_ticks();
         let now_ms = crate::drivers::pit::ticks_to_millis(now_pit);
         let (reduce_motion, high_contrast) = crate::kernel::preferences::accessibility_flags();
+        let accessibility = (reduce_motion, high_contrast);
+        let accessibility_changed = self.last_accessibility != Some(accessibility);
+        self.last_accessibility = Some(accessibility);
+        // Glassy only feeds the dock lift/bounce and dock chrome here, so do
+        // not run its full subengine frame for a pass that cannot affect
+        // them. The gate stays open while the pointer is in the dock's
+        // animated region, the lift/bounce is still settling, a window drag
+        // is active, the dock layout changed, or accessibility styling did.
+        let pointer_near_dock = desktop::animated_regions(self.width, self.height, &self.dock)[1]
+            .contains(self.cursor.x, self.cursor.y);
+        let lift_settling = self.dock_lift.iter().any(|&value| value != 0)
+            || self.dock_bounce.iter().any(|&value| value != 0)
+            || self
+                .glassy
+                .as_ref()
+                .is_some_and(|glassy| glassy.dock_is_bouncing());
+        let glassy_needed = pointer_near_dock
+            || lift_settling
+            || self.dragging_window_id.is_some()
+            || dock_layout_changed
+            || accessibility_changed;
         if let Some(glassy) = self.glassy.as_mut() {
-            if let Some(lift) = glassy.frame(
-                self.width,
-                self.height,
-                &self.cursor,
-                &self.dock,
-                &self.windows,
-                self.focused_window_id,
-                self.mouse_buttons,
-                now_ms,
-                reduce_motion,
-                high_contrast,
-            ) {
-                self.dock_lift.copy_from_slice(lift);
-            } else {
-                desktop::update_dock_lift(
+            if glassy_needed {
+                if let Some(lift) = glassy.frame(
                     self.width,
                     self.height,
                     &self.cursor,
                     &self.dock,
-                    &mut self.dock_lift,
-                    elapsed,
-                );
+                    &self.windows,
+                    &self.dock_pins[..self.dock_pin_count],
+                    self.focused_window_id,
+                    self.mouse_buttons,
+                    now_ms,
+                    reduce_motion,
+                    high_contrast,
+                ) {
+                    self.dock_lift.copy_from_slice(lift);
+                } else {
+                    desktop::update_dock_lift(
+                        self.width,
+                        self.height,
+                        &self.cursor,
+                        &self.dock,
+                        &mut self.dock_lift,
+                        elapsed,
+                    );
+                }
             }
         } else {
             desktop::update_dock_lift(

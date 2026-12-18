@@ -196,7 +196,10 @@ impl SubenginePhase {
     }
 }
 
-/// What a subengine needs from the engine.
+/// What a subengine needs from the engine, and how its failure should be
+/// treated. The coordinator consults this during initialization: required
+/// services are checked before the subengine runs, and `optional` decides
+/// whether a failure is an expected skip or a degraded pipeline.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubengineRequirements {
     pub surfaces: bool,
@@ -253,6 +256,16 @@ pub trait Subengine {
         self.id().phase()
     }
 
+    /// Declares the engine services this subengine uses and whether it is
+    /// optional.
+    ///
+    /// The coordinator validates these flags before initialization: a
+    /// required service that is unavailable records a diagnostic and skips
+    /// the subengine. `optional` then decides the severity - an expected skip
+    /// is logged as info, a required failure as a warning that degrades the
+    /// pipeline. [`EngineContext`] always exposes every service; the flags
+    /// describe what the subengine actually touches so degradation can be
+    /// reasoned about.
     fn requirements(&self) -> SubengineRequirements {
         SubengineRequirements::default()
     }
@@ -355,17 +368,21 @@ pub struct FrameSummary {
 }
 
 impl FrameSummary {
+    /// Neutral summary used before the first frame and whenever the engine is
+    /// not running. Nothing has been reduced or fallen back yet, so the
+    /// accessibility flags stay clear and the fallback reports the baseline
+    /// tier instead of a degraded one.
     pub const EMPTY: Self = Self {
         frame_index: 0,
         delta_ms: 0.0,
-        reduced_motion: true,
+        reduced_motion: false,
         high_contrast: false,
         dock_hovered: None,
         dock_item_count: 0,
         focus_surface: None,
         render_commands: 0,
         estimated_cost: 0,
-        fallback: FallbackLevel::ReducedEffects,
+        fallback: FallbackLevel::StandardGlass,
         degraded: false,
     };
 }
@@ -383,6 +400,9 @@ pub struct GlassyEngine {
     diagnostics: Diagnostics,
     capabilities: RenderCapabilities,
     frame_index: u64,
+    /// Whether the render list is assembled each frame. Hosts with no backend
+    /// consuming it can turn this off.
+    render_enabled: bool,
     degraded: [bool; SUBENGINE_COUNT],
     display: DisplayInfo,
     reduced_motion: bool,
@@ -427,6 +447,7 @@ impl GlassyEngine {
             diagnostics: Diagnostics::new(),
             capabilities: RenderCapabilities::SOFTWARE,
             frame_index: 0,
+            render_enabled: true,
             degraded: [false; SUBENGINE_COUNT],
             display: DisplayInfo::FALLBACK,
             reduced_motion: false,
@@ -480,6 +501,18 @@ impl GlassyEngine {
         self.capabilities
     }
 
+    /// Enables or disables per-frame render-list assembly. A host that has no
+    /// [`RenderBackend`] consuming the list can disable it to avoid the work;
+    /// material resolution, subengine state and the frame summary do not
+    /// depend on it.
+    pub fn set_render_enabled(&mut self, enabled: bool) {
+        self.render_enabled = enabled;
+    }
+
+    pub fn render_enabled(&self) -> bool {
+        self.render_enabled
+    }
+
     pub fn frame_index(&self) -> u64 {
         self.frame_index
     }
@@ -514,6 +547,13 @@ impl GlassyEngine {
 
     pub fn events(&self) -> &EventQueue {
         &self.events
+    }
+
+    /// Copies pending events into `output` and removes the copied events from
+    /// the queue, keeping its allocation. Returns how many were copied; events
+    /// that do not fit stay queued for the next call.
+    pub fn drain_events(&mut self, output: &mut [EngineEvent]) -> usize {
+        self.events.drain_into(output)
     }
 
     pub fn diagnostics(&self) -> &Diagnostics {
@@ -718,10 +758,8 @@ impl GlassyEngine {
             EngineState::Ready | EngineState::Suspended => {
                 self.state = EngineState::Recovering;
                 for id in SubengineId::ALL {
-                    if self.degraded[id.index()] {
-                        if self.init_one(id).is_ok() {
-                            self.degraded[id.index()] = false;
-                        }
+                    if self.degraded[id.index()] && self.init_and_report(id) {
+                        self.degraded[id.index()] = false;
                     }
                 }
                 self.state = EngineState::Ready;
@@ -860,8 +898,16 @@ impl GlassyEngine {
         };
 
         self.begin_frame_books();
+        let started_ns = crate::drivers::pit::monotonic_nanos();
         self.run_pipeline(&frame);
-        self.assemble_render(&frame);
+        if self.render_enabled {
+            self.assemble_render(&frame);
+        }
+        // Bounded conversion: monotonic_nanos is u64, the diagnostics counter
+        // is u32 microseconds.
+        let elapsed_us = (crate::drivers::pit::monotonic_nanos().saturating_sub(started_ns) / 1_000)
+            .min(u32::MAX as u64) as u32;
+        self.diagnostics.record_frame_time_us(elapsed_us);
         self.finish_frame_books();
 
         let summary = FrameSummary {
@@ -1143,15 +1189,76 @@ impl GlassyEngine {
 
     fn init_subengines(&mut self) {
         for id in SubengineId::ALL {
-            if let Err(error) = self.init_one(id) {
+            if !self.init_and_report(id) {
                 self.degraded[id.index()] = true;
-                self.diagnostics.warn("init", error);
                 self.events.push(EngineEvent::SubengineDegraded(id.as_str()));
             }
         }
     }
 
+    /// Initializes one subengine and records the outcome. Optional subengines
+    /// that fail are logged as an expected skip; required ones as a warning.
+    fn init_and_report(&mut self, id: SubengineId) -> bool {
+        match self.init_one(id) {
+            Ok(()) => true,
+            Err(error) => {
+                if self.requirements(id).optional {
+                    self.diagnostics.info("init", error);
+                } else {
+                    self.diagnostics.warn("init", error);
+                }
+                false
+            }
+        }
+    }
+
+    /// Service requirements declared by one built-in subengine.
+    fn requirements(&self, id: SubengineId) -> SubengineRequirements {
+        macro_rules! requirements {
+            ($field:ident) => {
+                self.$field.requirements()
+            };
+        }
+        match id {
+            SubengineId::Pointer => requirements!(pointer),
+            SubengineId::Focus => requirements!(focus),
+            SubengineId::Dock => requirements!(dock),
+            SubengineId::Magnification => requirements!(magnification),
+            SubengineId::Spring => requirements!(spring),
+            SubengineId::Motion => requirements!(motion),
+            SubengineId::WindowPhysics => requirements!(window_physics),
+            SubengineId::Transition => requirements!(transition),
+            SubengineId::Morphing => requirements!(morphing),
+            SubengineId::Material => requirements!(material_engine),
+            SubengineId::Refraction => requirements!(refraction),
+            SubengineId::Lighting => requirements!(lighting),
+            SubengineId::Reflection => requirements!(reflection),
+            SubengineId::Idle => requirements!(idle),
+            SubengineId::Particle => requirements!(particle),
+            SubengineId::Accessibility => requirements!(accessibility),
+        }
+    }
+
+    /// Checks a subengine's declared requirements against the services this
+    /// engine currently provides, returning a static reason on the first
+    /// missing one.
+    fn check_requirements(&self, id: SubengineId) -> Result<(), &'static str> {
+        let requirements = self.requirements(id);
+        if requirements.surfaces && self.surfaces.capacity() == 0 {
+            return Err("surface store is unavailable");
+        }
+        if requirements.materials && self.materials.get(self.materials.fallback()).is_none() {
+            return Err("material registry has no usable fallback");
+        }
+        if requirements.render && !self.capabilities.compositing {
+            return Err("render backend cannot composite");
+        }
+        // `shared_state` is always provided by `EngineContext`.
+        Ok(())
+    }
+
     fn init_one(&mut self, id: SubengineId) -> Result<(), &'static str> {
+        self.check_requirements(id)?;
         macro_rules! init {
             ($field:ident) => {{
                 let mut ctx = EngineContext {

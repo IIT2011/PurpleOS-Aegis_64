@@ -12,9 +12,7 @@
 //! focus subengine has a real subject; the resolved focus emphasis is exposed
 //! for the window chrome to consume.
 
-use super::desktop::{
-    Dock, DOCK_CAPACITY, DOCK_ICON_SIZE, DOCK_ICON_SPACING, DOCK_PADDING_H,
-};
+use super::desktop::{Dock, DOCK_CAPACITY, DOCK_ICON_SIZE, DOCK_ICON_SPACING};
 use super::window::{Window, MAX_WINDOWS};
 use super::Cursor;
 use crate::glassy::config::GlassyConfig;
@@ -95,6 +93,11 @@ impl GlassyDesktop {
     pub fn new() -> Self {
         let mut engine = GlassyEngine::new(load_system_config());
         let _ = engine.init(RenderCapabilities::SOFTWARE);
+        // The compositor still draws the desktop chrome with rust-glass: it
+        // consumes the dock lift, launch bounce and resolved dock colors, not
+        // the backend-neutral command list. Do not assemble a render list that
+        // nothing submits; a future Glassy backend re-enables this.
+        engine.set_render_enabled(false);
         Self {
             engine,
             started: false,
@@ -141,6 +144,7 @@ impl GlassyDesktop {
         cursor: &Cursor,
         dock: &Dock,
         windows: &[Option<Window>; MAX_WINDOWS],
+        pins: &[Option<crate::kernel::app_runtime::AppId>],
         focused_window: Option<usize>,
         buttons: u8,
         now_ms: u64,
@@ -176,20 +180,37 @@ impl GlassyDesktop {
         // Dock configuration and items. The dock's own rectangle is the
         // layout region so the engine's item centers line up with the real
         // dock; the full display is used when the dock is hidden.
+        //
+        // The engine centers its band at `rect.bottom() - base_size * 0.2 -
+        // base_size * 0.5` = dock.bottom() - 28, while the renderer centers
+        // the 40 px icons at `dock.y + (62 - 40) / 2 + 20` = dock.y + 31.
+        // Handing it a rect 3 px higher aligns the band, the glyphs and the
+        // hit region.
+        let layout_rect = dock_rect.map_or(display_rect, |rect| {
+            Rect::new(rect.x, rect.y - 3.0, rect.w, rect.h)
+        });
         self.engine.dock_mut().configure(
-            dock_rect.unwrap_or(display_rect),
+            layout_rect,
             Orientation::Horizontal,
             DockPosition::Bottom,
             DOCK_ICON_SIZE as f32,
             DOCK_ICON_SPACING as f32,
         );
         let count = dock.len.min(crate::glassy::limits::MAX_DOCK_ITEMS);
+        let slots = dock_slots(dock, count);
         let specs: [DockItemSpec; crate::glassy::limits::MAX_DOCK_ITEMS] =
-            core::array::from_fn(|index| DockItemSpec {
-                slot: index.min(u16::MAX as usize) as u16,
-                pinned: false,
-                running: index < count
-                    && dock.items[index].windows(windows).next().is_some(),
+            core::array::from_fn(|index| {
+                let app_id = dock.items[index].app_id();
+                DockItemSpec {
+                    slot: slots[index],
+                    pinned: index < count
+                        && pins
+                            .iter()
+                            .flatten()
+                            .any(|pin| app_id == Some(pin.as_str())),
+                    running: index < count
+                        && dock.items[index].windows(windows).next().is_some(),
+                }
             });
         self.engine.dock_mut().set_items(&specs[..count]);
         self.engine.dock_mut().set_pointer(pointer, inside);
@@ -226,6 +247,9 @@ impl GlassyDesktop {
             });
         input.reduced_motion_override = Some(reduced_motion);
         input.high_contrast = high_contrast;
+        // The desktop is not visible behind the session lock, so Glassy may
+        // suspend background animation and idle work for this frame.
+        input.background = crate::kernel::desktop_lock::is_locked();
         self.last_summary = self.engine.frame(&input);
         self.frames = self.frames.saturating_add(1);
         publish_dock_chrome(&self.engine, self.dock_surface);
@@ -370,10 +394,10 @@ impl GlassyDesktop {
             return;
         }
         let geometry = Rect::new(
-            window.x as f32,
-            window.y as f32,
+            (window.x + window.anim_x_offset()) as f32,
+            (window.y + window.anim_y_offset()) as f32,
             (window.client_w + super::window::BORDER_WIDTH * 2) as f32,
-            (window.client_h + super::window::TITLEBAR_HEIGHT) as f32,
+            (window.client_h + window.titlebar_height() + super::window::BORDER_WIDTH * 2) as f32,
         );
         match self.focus_surface {
             Some(id) => {
@@ -512,26 +536,43 @@ pub fn query(
 }
 
 /// The dock rectangle in compositor coordinates, matching the renderer's
-/// layout (the renderer's helper is private to `desktop`).
+/// layout. Thin adapter from the compositor's integer `Rect` to the engine's
+/// floating-point one.
 fn dock_geometry(width: usize, height: usize, count: usize) -> Option<Rect> {
-    if count == 0 {
-        return None;
+    super::desktop::dock_rect(width, height, count).map(|rect| {
+        Rect::new(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
+    })
+}
+
+/// Stable dock slot identities for the entries of one frame.
+///
+/// `DockItemSpec::slot` keys the dock engine's per-item spring state, which is
+/// preserved by slot while the entry's index can change on reorder or unpin.
+/// Hashing the application id keeps hover and bounce with their icon instead
+/// of handing them to whatever entry moved into the old index. Collisions
+/// within one frame are resolved by probing the next free slot.
+fn dock_slots(dock: &Dock, count: usize) -> [u16; crate::glassy::limits::MAX_DOCK_ITEMS] {
+    let mut slots = [0u16; crate::glassy::limits::MAX_DOCK_ITEMS];
+    let mut index = 0;
+    while index < count {
+        let app_id = dock.items[index].app_id().unwrap_or("dock.overflow");
+        let mut slot = fnv1a_u16(app_id.as_bytes());
+        while slots[..index].contains(&slot) {
+            slot = slot.wrapping_add(1).max(1);
+        }
+        slots[index] = slot;
+        index += 1;
     }
-    let dock_width =
-        DOCK_PADDING_H * 2 + count * DOCK_ICON_SIZE + (count.saturating_sub(1)) * DOCK_ICON_SPACING;
-    if width < dock_width + super::desktop::EDGE_MARGIN * 2
-        || height
-            < super::desktop::BAR_HEIGHT
-                + super::desktop::DOCK_HEIGHT
-                + super::desktop::REFLECTION_HEIGHT
-                + super::desktop::EDGE_MARGIN * 2
-    {
-        return None;
+    slots
+}
+
+/// FNV-1a (32-bit) of `bytes`, truncated to a non-zero `u16` (`0` is the
+/// engine's neutral/empty slot).
+fn fnv1a_u16(bytes: &[u8]) -> u16 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for &byte in bytes {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
     }
-    Some(Rect::new(
-        ((width - dock_width) / 2) as f32,
-        (height - super::desktop::DOCK_HEIGHT - super::desktop::REFLECTION_HEIGHT) as f32,
-        dock_width as f32,
-        super::desktop::DOCK_HEIGHT as f32,
-    ))
+    (hash as u16).max(1)
 }

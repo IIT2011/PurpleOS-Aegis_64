@@ -162,12 +162,12 @@ impl LightingEngine {
             .count()
     }
 
-    /// Advances intensities toward their targets and compacts dead slots.
+    /// Advances intensities toward their targets in place. Slots are never
+    /// moved: a removed light fades out where it is, then becomes reusable.
     fn advance_lights(&mut self, dt: f32) {
         let fade = smoothing_alpha(LIGHT_FADE_RATE, dt);
-        let mut write = 0;
-        for read in 0..self.count {
-            let mut light = self.lights[read];
+        let count = self.count;
+        for light in &mut self.lights[..count] {
             let target = if light.active {
                 clamp01(light.target_intensity)
             } else {
@@ -181,15 +181,9 @@ impl LightingEngine {
             );
             light.radius = clamp(finite_or(light.radius, 0.0), 0.0, MAX_LIGHT_RADIUS);
             if !light.active && light.intensity <= LIGHT_MIN_INTENSITY {
-                continue;
+                *light = LightSource::OFF;
             }
-            self.lights[write] = light;
-            write += 1;
         }
-        for slot in write..self.count {
-            self.lights[slot] = LightSource::OFF;
-        }
-        self.count = write;
     }
 }
 
@@ -252,7 +246,7 @@ impl Subengine for LightingEngine {
         let specular_strength = clamp01(settings.specular_strength);
         let pointer_influence = clamp01(settings.pointer_influence);
         let coherence = clamp01(settings.coherence);
-        let max_lights = settings.max_lights.min(MAX_LIGHTS).min(self.count);
+        let max_lights = settings.max_lights.min(MAX_LIGHTS);
 
         let global = self.global_direction.normalize_or_zero();
         let global = if global.length_sq() > 0.0 {
@@ -273,10 +267,11 @@ impl Subengine for LightingEngine {
             let center = surface.geometry.center();
             let mut direction_sum = Vec2::ZERO;
             let mut intensity_sum = 0.0;
-            for light in &self.lights[..max_lights] {
-                if !light.active {
-                    continue;
-                }
+            for light in self.lights[..self.count]
+                .iter()
+                .filter(|light| light.active)
+                .take(max_lights)
+            {
                 let to_light = center - light.position;
                 let distance = to_light.length();
                 let attenuation =

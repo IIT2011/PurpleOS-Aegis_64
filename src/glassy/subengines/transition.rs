@@ -461,11 +461,18 @@ impl TransitionEngine {
         if self.active.len() >= self.max_active {
             return None;
         }
-        let id = TransitionId(self.next_id.max(1));
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
+        // Probe for a free id: among active.len() + 1 consecutive candidates
+        // at least one is unused, even after the counter wraps.
+        let mut raw = self.next_id.max(1);
+        let mut attempts = 0usize;
+        while self.active.iter().any(|transition| transition.id.0 == raw)
+            && attempts <= self.active.len()
+        {
+            raw = raw.wrapping_add(1).max(1);
+            attempts += 1;
         }
+        self.next_id = raw.wrapping_add(1).max(1);
+        let id = TransitionId(raw);
         self.active.push(Transition {
             id,
             kind,

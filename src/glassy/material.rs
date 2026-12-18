@@ -615,9 +615,18 @@ impl MaterialRegistry {
         if self.entries.len() >= MAX_MATERIALS {
             return None;
         }
-        let id = self.next;
-        self.next = self.next.checked_add(1).unwrap_or(1);
-        Some(id)
+        // Entries are capped at MAX_MATERIALS, so among MAX_MATERIALS + 1
+        // consecutive candidates at least one is free - also after the
+        // counter wraps around. Never hand out an id that is still in use.
+        let mut id = self.next.max(1);
+        for _ in 0..=MAX_MATERIALS {
+            if !self.entries.contains_key(&id) {
+                self.next = id.checked_add(1).unwrap_or(1);
+                return Some(id);
+            }
+            id = id.checked_add(1).unwrap_or(1);
+        }
+        None
     }
 
     /// Registers a material under a name. Built-ins are registered during
