@@ -20,6 +20,11 @@ audio operation table in the driver ABI (tracked below).
 | Virtio-Sound | QEMU `virtio-snd` (1AF4:1059) | `src/drivers/audio_virtio_snd.rs` | Implemented (modern virtio transport, S16 48 kHz stereo PCM via TX queue); compiles; runtime proof pending |
 | Ensoniq AudioPCI | ES1370 (1274:5000), Sound Blaster PCI 64/128 | `src/drivers/audio_es1370.rs` | Implemented (DAC2 engine, AK4531 codec, coherent ring); compiles; runtime proof pending |
 | Sound Blaster 16 | ISA SB16 at 0x220, 8237 DMA ch 5 | `src/drivers/audio_sb16.rs` | Implemented (DSP 0xB0 16-bit single-cycle, polled refill); compiles; runtime proof pending |
+| Crystal CS4231A | WSS codec at 0x534, DMA 3 | `src/drivers/audio_cs4231a.rs` | Implemented (mode 2, 16-bit stereo, 8237 ch3); compiles; runtime proof pending |
+| Gravis Ultrasound | GF1 at 0x220, DMA 3 | `src/drivers/audio_gus.rs` | Implemented (GF1 voices, DRAM upload, mixer); compiles; runtime proof pending |
+| Adlib / OPL2 | YM3812 at 0x388 | `src/drivers/audio_adlib.rs` | Implemented FM synthesizer (9 channels, operator registers); not a PCM sink by design; compiles |
+| PC speaker | 8254 ch2 + port 0x61 | `src/drivers/audio_pcspk.rs` | Implemented (tone/beep, gate-only volume); compiles |
+| USB Audio Class 1 | UAC1 over xHCI isochronous | `src/drivers/audio_usb.rs` | Implemented with xHCI isochronous support; compiles; runtime proof pending |
 
 ## Planned, by dependency
 

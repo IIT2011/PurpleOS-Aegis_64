@@ -33,7 +33,28 @@ enum purple_gui_call {
     PURPLE_GUI_REMOVE_APP = 0x1114,
     PURPLE_GUI_DESKTOP_PIN_SET = 0x1115,
     PURPLE_GUI_ACCOUNT_PROFILE_INFO = 0x1116,
-    PURPLE_GUI_ACCOUNT_PROFILE_SWITCH = 0x1117
+    PURPLE_GUI_ACCOUNT_PROFILE_SWITCH = 0x1117,
+    PURPLE_GUI_GLASSY_QUERY = 0x1120
+};
+
+/* Glassy Engine read-only query operations (PURPLE_GUI_GLASSY_QUERY).
+ * The request is {op, arg}; the response is little-endian uint32 words.
+ *  CAPABILITIES: profile, fallback tier, capability mask, max blur (f32 bits),
+ *                max layers.
+ *  MATERIAL:     arg = preset index; tint ARGB then f32 bits for opacity,
+ *                blur, refraction, curvature, highlight, reflection,
+ *                specular, saturation, brightness, edge, fresnel, shadow.
+ *  PROFILE:      profile, motion scale (f32 bits), packed quality levels,
+ *                reduced-motion request, high-contrast override. */
+enum purple_glassy_query {
+    PURPLE_GLASSY_CAPABILITIES = 0,
+    PURPLE_GLASSY_MATERIAL = 1,
+    PURPLE_GLASSY_PROFILE = 2
+};
+
+struct purple_glassy_request {
+    uint32_t op;
+    uint32_t arg;
 };
 
 enum purple_gui_notification_level {
@@ -167,6 +188,15 @@ static inline int64_t purple_gui_account_profile_switch(uint64_t index)
 static inline int64_t purple_gui_poll(uint64_t window, struct purple_gui_event *event)
 {
     return purple_gui_syscall(PURPLE_GUI_POLL, window, (uintptr_t)event, 0);
+}
+
+/* Read-only Glassy Engine query; returns bytes written or a negative errno. */
+static inline int64_t purple_gui_glassy_query(uint32_t op, uint32_t arg,
+                                              uint32_t *response, size_t capacity)
+{
+    struct purple_glassy_request request = { op, arg };
+    return purple_gui_syscall(PURPLE_GUI_GLASSY_QUERY,
+                              (uintptr_t)&request, (uintptr_t)response, capacity);
 }
 
 static inline void purple_gui_yield(void)

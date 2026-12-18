@@ -29,6 +29,10 @@ default = ["zyrix-kernel"]
 zyrix-kernel = []
 signed-components = []
 development-sudo = []
+# Opt-in: program VT-d and enable translation at boot (identity domain for
+# every enumerated PCI master). Off by default until a QEMU hardware run
+# proves the full device inventory is covered.
+iommu-enforce = []
 
 [dependencies]
 aegis3d = { path = "drivers-modules/aegis3d" }

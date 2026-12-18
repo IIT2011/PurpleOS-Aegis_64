@@ -478,6 +478,15 @@ Library = libcompositor.a
         ),
     }
 
+    # Glassy Engine runtime data: system configuration, quality profiles and
+    # the material catalog, installed under /System/Core/GlassyEngine.
+    glassy_assets = Path(os.path.dirname(__file__)).parent / "assets" / "glassy"
+    if glassy_assets.is_dir():
+        for source in sorted(glassy_assets.rglob("*")):
+            if source.is_file():
+                relative = source.relative_to(glassy_assets).as_posix()
+                files[f"System/Core/GlassyEngine/{relative}"] = source.read_bytes()
+
     # Seed APDRVB category bundles (canonical format). When bundles
     # are present they are staged INSTEAD of individual .apdrv files
     # (staging both would let legacy fixtures shadow bundle members).

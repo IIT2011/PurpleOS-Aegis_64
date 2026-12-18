@@ -183,6 +183,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     let _ = kernel::acpi::init(mbi);
     let madt = kernel::acpi::get_madt_info();
     let _ = drivers::apic::init(madt.lapic_phys_addr);
+    drivers::hpet::init();
 
     // 9. AegisSched_64 Scheduler
     kernel::task::init();
@@ -197,6 +198,10 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 12. Storage Subsystem & AegisFS Auto-Mount
     kernel::storage::init();
+    drivers::storage::virtio_scsi::init();
+    drivers::storage::floppy::init();
+    drivers::storage::atapi::init();
+    drivers::storage::sdhci::init();
     fs::fs_registry::init();
     if kernel::storage::is_mounted() {
         kernel::health::mark_boot_phase(kernel::health::BootPhase::StorageMount);
@@ -227,9 +232,26 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     net::init();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::NetworkInit);
     drivers::usb::init();
+    drivers::usb_uhci::init();
+    drivers::usb_ehci::init();
+    drivers::usb_hid::init();
+    drivers::usb_serial::init();
     drivers::rtl8139::init();
+    drivers::e1000e::init();
+    drivers::pcnet::init();
+    drivers::ne2k::init();
+    drivers::virtio_rng::init();
+    drivers::virtio_input::init();
+    drivers::virtio_serial::init();
+    drivers::virtio_9p::init();
+    drivers::virtio_balloon::init();
+    drivers::virtio_vsock::init();
+    drivers::virtio_iommu::init();
     drivers::audio::init();
     drivers::battery::init();
+    drivers::smbus::init();
+    drivers::tpm::init();
+    drivers::ramfb::init();
     if !mbi.is_some_and(drivers::video::has_boot_framebuffer) {
         drivers::gpu::init();
     }
@@ -242,6 +264,9 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 16. Linear Framebuffer Driver Initialization
     drivers::font::init_desktop();
+    drivers::qxl::init();
+    drivers::vmware_svga::init();
+    drivers::cirrus::init();
     drivers::video::init(mbi);
 
     // Leave the firmware logo in the upper framebuffer and show Purple OS below.

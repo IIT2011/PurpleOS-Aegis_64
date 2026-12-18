@@ -64,6 +64,8 @@ pub const SYS_SPAWN_APP: u64 = 0x111c;
 pub const SYS_DNS_RESOLVE: u64 = 0x111d;
 pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
 pub const SYS_ZYRIX_DISPATCH: u64 = 0x111f;
+/// Read-only Glassy Engine query: request `{op, arg}`, response words.
+pub const SYS_GLASSY_QUERY: u64 = 0x1120;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
 /// Boot-scoped trust-policy epoch: 0 = no valid snapshot this boot,
@@ -1120,6 +1122,7 @@ pub fn dispatch(
             switch_account_profile(owner, a as usize)
         }
         SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
+        SYS_GLASSY_QUERY => glassy_query(a, b, c),
         // K-03: global RAM/heap/CPU snapshot is for proven System-scope
         // apps (Settings/Monitor), not every GUI-capable user app.
         SYS_MONITOR_SNAPSHOT if system_scope => monitor_snapshot(a, b),
@@ -1637,6 +1640,32 @@ struct MonitorSnapshot {
     core_kinds: [u8; 16],
     core_busy_ticks: [u64; 16],
     tasks: [MonitorTaskEntry; 32],
+}
+
+/// `0x1120`: read-only Glassy Engine query.
+///
+/// `request` points to `{ u32 op, u32 arg }`, `response` receives
+/// little-endian u32 words and `capacity` is its byte size. Returns the number
+/// of bytes written. No engine resource is exposed and nothing is mutated.
+fn glassy_query(request: u64, response: u64, capacity: u64) -> Result<i64, i64> {
+    let mut raw = [0u8; 8];
+    uaccess::copy_from_user(request, &mut raw)?;
+    let op = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let arg = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if capacity < 4 {
+        return Err(-posix::EINVAL);
+    }
+    let mut words = [0u32; crate::compositor::glassy_bridge::GLASSY_RESPONSE_WORDS];
+    let bytes =
+        crate::compositor::glassy_query(op, arg, &mut words).map_err(|_| -posix::EINVAL)?;
+    let mut out = [0u8; crate::compositor::glassy_bridge::GLASSY_RESPONSE_WORDS * 4];
+    let words_used = (bytes / 4).min(words.len());
+    for (index, word) in words[..words_used].iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let length = (capacity as usize).min(bytes).min(out.len());
+    uaccess::copy_to_user(&out[..length], response)?;
+    Ok(length as i64)
 }
 
 fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {

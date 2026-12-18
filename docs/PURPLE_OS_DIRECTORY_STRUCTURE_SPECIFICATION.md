@@ -134,6 +134,7 @@ assembly. Root of the AegisFS system volume:
 ├── System/
 │   ├── Kernel/{kernel.elf, kernel.sig}
 │   ├── CLI/{cmd.dtbase, path.dtbase}        ← path.dtbase unsigned by design
+│   ├── Core/GlassyEngine/{Configuration, Profiles, Materials}  ← Glassy runtime data
 │   ├── Configuration/{desktop.cfg, account.conf(+sig, optional),
 │   │                  <pin verifier, mode 0600, runtime>}
 │   ├── Services/

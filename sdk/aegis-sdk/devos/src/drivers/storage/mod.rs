@@ -3,6 +3,7 @@ pub mod ata_pio;
 pub mod nvme;
 pub mod sd;
 pub mod usb;
+pub mod virtio_scsi;
 
 use crate::drivers::block_dev::BLOCK_DEV_ERR_BOUNDS;
 use core::hint::spin_loop;
@@ -112,3 +113,6 @@ fn map_bar(low: u32, high: u32, bytes: usize) -> Result<usize, &'static str> {
     crate::mm::vmm::map_mmio_range(addr, bytes)?;
     Ok(addr as usize)
 }
+pub mod atapi;
+pub mod floppy;
+pub mod sdhci;
