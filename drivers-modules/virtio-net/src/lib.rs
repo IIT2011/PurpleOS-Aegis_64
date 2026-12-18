@@ -11,7 +11,7 @@
 use aegis_driver_sdk::*;
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 const DEV_MODERN_NET: u16 = 0x1041;
@@ -28,11 +28,20 @@ const DESC_F_WRITE: u16 = 2;
 const NET_MAX_FRAME: usize = 1536;
 const RX_BUF_SIZE: usize = 2048;
 const TX_REQ_SIZE: u64 = 4096;
+// virtio_net_hdr prepended by the device to every received frame.
+const NET_HDR_LEN: usize = 12;
 
-static IRQ_HITS: AtomicU32 = AtomicU32::new(0);
+// ISR status MMIO base (virtio-pci ISR capability). Reading the status byte
+// acknowledges the device's pending interrupt; without this the level-style
+// legacy ISR would keep firing. The local APIC EOI is issued by the kernel's
+// interrupt exit path for MSI/MSI-X, so no controller ack is needed here.
+static ISR_BASE: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn on_irq(_ctx: *mut c_void) {
-    IRQ_HITS.fetch_add(1, Ordering::Relaxed);
+    let base = ISR_BASE.load(Ordering::Acquire);
+    if base != 0 {
+        unsafe { ptr::read_volatile(base as *const u8) };
+    }
 }
 
 struct Queue {
@@ -71,6 +80,7 @@ struct Dev {
     tx: Queue,
     rx_buf: *mut u8,
     rx_phys: u64,
+    rx_outstanding: bool,
     tx_buf: *mut u8,
     tx_phys: u64,
     mac: [u8; 6],
@@ -89,6 +99,7 @@ const EMPTY_DEV: Dev = Dev {
     tx: EMPTY_QUEUE,
     rx_buf: ptr::null_mut(),
     rx_phys: 0,
+    rx_outstanding: false,
     tx_buf: ptr::null_mut(),
     tx_phys: 0,
     mac: [0; 6],
@@ -101,6 +112,32 @@ static mut DEV: Dev = EMPTY_DEV;
 
 fn dev() -> *mut Dev {
     &raw mut DEV
+}
+
+// Serializes all access to the shared queues, buffers and indices.
+static LOCK: AtomicBool = AtomicBool::new(false);
+
+struct DevGuard;
+
+impl Drop for DevGuard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release);
+    }
+}
+
+fn lock_dev() -> DevGuard {
+    while LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    DevGuard
+}
+
+fn disable_bus_mastering(loc: u32) {
+    let cmd = cfg_read_u32(loc, 0x04) & 0xFFFF;
+    cfg_write_u32(loc, 0x04, cmd & !0x4);
 }
 
 #[repr(C)]
@@ -232,11 +269,14 @@ unsafe fn init_queue(d: &Dev, qidx: u16, vec: u16, msix: bool) -> Queue {
     let desc_phys = phys;
     let avail = dma_alloc(avail_bytes, &mut phys);
     if avail.is_null() {
+        dma_free(desc, desc_bytes);
         return EMPTY_QUEUE;
     }
     let avail_phys = phys;
     let used = dma_alloc(used_bytes, &mut phys);
     if used.is_null() {
+        dma_free(avail, avail_bytes);
+        dma_free(desc, desc_bytes);
         return EMPTY_QUEUE;
     }
     let used_phys = phys;
@@ -262,6 +302,53 @@ unsafe fn init_queue(d: &Dev, qidx: u16, vec: u16, msix: bool) -> Queue {
     }
 }
 
+unsafe fn free_queue(q: &mut Queue) {
+    if !q.desc.is_null() {
+        dma_free(q.desc, (q.qsize as u64) * 16);
+    }
+    if !q.avail.is_null() {
+        dma_free(q.avail, 4 + (q.qsize as u64) * 2 + 2);
+    }
+    if !q.used.is_null() {
+        dma_free(q.used, 4 + (q.qsize as u64) * 8 + 2);
+    }
+    *q = EMPTY_QUEUE;
+}
+
+/// Stop the device and release every DMA allocation owned by `Dev`.
+unsafe fn release_dev(d: &mut Dev) {
+    if d.common.valid() {
+        common_w8(d, 0x14, 0); // device_status = reset (clears DRIVER_OK)
+        // Wait (bounded) for the reset to take effect before freeing DMA the
+        // device could still be writing to.
+        for _ in 0..100_000 {
+            if common_r8(d, 0x14) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    free_queue(&mut d.rx);
+    free_queue(&mut d.tx);
+    if !d.rx_buf.is_null() {
+        dma_free(d.rx_buf, RX_BUF_SIZE as u64);
+        d.rx_buf = ptr::null_mut();
+        d.rx_phys = 0;
+    }
+    if !d.tx_buf.is_null() {
+        dma_free(d.tx_buf, TX_REQ_SIZE);
+        d.tx_buf = ptr::null_mut();
+        d.tx_phys = 0;
+    }
+    if d.irq_vector != 0 {
+        let _ = irq_clear_handler(d.irq_vector);
+        d.irq_vector = 0;
+    }
+    ISR_BASE.store(0, Ordering::Release);
+    d.rx_outstanding = false;
+    d.ready = false;
+}
+
 unsafe fn notify_addr(base: usize, mult: u32, off: u16) {
     let addr = base as u64 + (off as u64) * (mult as u64);
     ptr::write_volatile(addr as *mut u16, 0u16);
@@ -269,6 +356,11 @@ unsafe fn notify_addr(base: usize, mult: u32, off: u16) {
 }
 
 unsafe fn post_rx(d: &mut Dev) {
+    // Only one RX buffer exists, so never hand it to the device twice: the
+    // next post happens after the used entry has been consumed and copied.
+    if d.rx_outstanding {
+        return;
+    }
     let nbase = d.notify.base;
     let nmult = d.notify_mult;
     let q = &mut d.rx;
@@ -287,6 +379,7 @@ unsafe fn post_rx(d: &mut Dev) {
     ptr::write_volatile(q.avail.add(2) as *mut u16, q.avail_idx);
     fence(Ordering::SeqCst);
     notify_addr(nbase, nmult, q.notify_off);
+    d.rx_outstanding = true;
 }
 
 unsafe fn do_send(d: &mut Dev, data: *const u8, len: usize) -> i32 {
@@ -334,6 +427,7 @@ unsafe fn do_send(d: &mut Dev, data: *const u8, len: usize) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn net_ready() -> i32 {
+    let _guard = lock_dev();
     unsafe { (*dev()).ready as i32 }
 }
 
@@ -342,6 +436,7 @@ pub extern "C" fn net_mac(out: *mut u8) -> i32 {
     if out.is_null() {
         return -1;
     }
+    let _guard = lock_dev();
     let mac = unsafe { (*dev()).mac };
     unsafe { ptr::copy_nonoverlapping(mac.as_ptr(), out, 6) };
     0
@@ -349,6 +444,7 @@ pub extern "C" fn net_mac(out: *mut u8) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn net_send(data: *const u8, len: usize) -> i32 {
+    let _guard = lock_dev();
     unsafe { do_send(&mut *dev(), data, len) }
 }
 
@@ -357,6 +453,7 @@ pub extern "C" fn net_recv(out: *mut u8, cap: usize) -> i32 {
     if out.is_null() || cap == 0 {
         return 0;
     }
+    let _guard = lock_dev();
     unsafe {
         let d = &mut *dev();
         let q = &mut d.rx;
@@ -367,11 +464,20 @@ pub extern "C" fn net_recv(out: *mut u8, cap: usize) -> i32 {
         if used_idx == q.last_used {
             return 0;
         }
+        fence(Ordering::Acquire);
         let slot = (q.last_used & (q.qsize - 1)) as usize;
+        let id = ptr::read_volatile(q.used.add(4 + slot * 8) as *const u32);
         let len = ptr::read_volatile(q.used.add(4 + slot * 8 + 4) as *const u32) as usize;
         q.last_used = q.last_used.wrapping_add(1);
-        let n = len.min(RX_BUF_SIZE).min(cap);
-        ptr::copy_nonoverlapping(d.rx_buf, out, n);
+        // The descriptor is back in driver ownership now; only mark it free
+        // after the used entry has been consumed.
+        d.rx_outstanding = false;
+        let mut n = 0usize;
+        if id == 0 && len >= NET_HDR_LEN {
+            let payload = len - NET_HDR_LEN;
+            n = payload.min(RX_BUF_SIZE - NET_HDR_LEN).min(cap);
+            ptr::copy_nonoverlapping(d.rx_buf.add(NET_HDR_LEN), out, n);
+        }
         // Re-post the RX buffer for the next frame.
         post_rx(d);
         n as i32
@@ -428,24 +534,33 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         return -19;
     }
     enable_bus_mastering(loc);
-    let Some((common_cap, notify_cap, _isr_cap, device_cap)) =
+    let _guard = lock_dev();
+    let Some((common_cap, notify_cap, isr_cap, device_cap)) =
         (unsafe { parse_virtio_caps(loc) })
     else {
         log("VNET: missing modern virtio PCI capabilities\n");
+        disable_bus_mastering(loc);
         return -19;
     };
     let Some(common) = map_cap(handle, &common_cap) else {
         log("VNET: common config map failed\n");
+        disable_bus_mastering(loc);
         return -12;
     };
     let Some(notify) = map_cap(handle, &notify_cap) else {
         log("VNET: notify map failed\n");
+        disable_bus_mastering(loc);
         return -12;
     };
     let Some(device_cfg) = map_cap(handle, &device_cap) else {
         log("VNET: device config map failed\n");
+        disable_bus_mastering(loc);
         return -12;
     };
+    // ISR status is read (and thereby acknowledged) by the IRQ handler.
+    if let Some(isr) = map_cap(handle, &isr_cap) {
+        ISR_BASE.store(isr.base, Ordering::Release);
+    }
 
     let d = unsafe { &mut *dev() };
     *d = EMPTY_DEV;
@@ -456,13 +571,16 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
     d.notify_mult = notify_cap.mult;
 
     // Attempt MSI-X (single vector) then MSI; polling remains the fallback.
+    // Only request interrupts when we have an ISR aperture to acknowledge.
     let mut vec = 0u16;
-    if let Some(v) = irq_msix(handle, 1) {
-        vec = v;
-        d.msix = true;
-    } else if let Some(v) = irq_msi(handle, 1) {
-        vec = v;
-        d.msix = false;
+    if ISR_BASE.load(Ordering::Acquire) != 0 {
+        if let Some(v) = irq_msix(handle, 1) {
+            vec = v;
+            d.msix = true;
+        } else if let Some(v) = irq_msi(handle, 1) {
+            vec = v;
+            d.msix = false;
+        }
     }
     if vec != 0 && irq_set_handler(vec, on_irq, ptr::null_mut()) == 0 {
         d.irq_vector = vec;
@@ -479,6 +597,8 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         let high = common_r32(d, 0x04);
         if high & 1 == 0 {
             log("VNET: device lacks VIRTIO_F_VERSION_1\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -95;
         }
         common_w32(d, 0x00, 0);
@@ -493,20 +613,30 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         common_w8(d, 0x14, status);
         if common_r8(d, 0x14) & STATUS_FEATURES_OK == 0 {
             log("VNET: FEATURES_OK rejected\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -95;
         }
-        let vec_u16 = d.irq_vector;
-        let msix = d.msix;
+        let vec_u16 = if d.irq_vector != 0 {
+            d.irq_vector
+        } else {
+            0xFFFF
+        };
+        let msix = d.msix && d.irq_vector != 0;
         d.rx = init_queue(d, 0, vec_u16, msix);
         d.tx = init_queue(d, 1, vec_u16, msix);
         if d.rx.qsize == 0 || d.tx.qsize == 0 {
             log("VNET: queue setup failed\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -12;
         }
         let mut phys = 0u64;
         let rx_buf = dma_alloc(RX_BUF_SIZE as u64, &mut phys);
         if rx_buf.is_null() {
             log("VNET: rx buffer alloc failed\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -12;
         }
         d.rx_buf = rx_buf;
@@ -514,6 +644,8 @@ pub extern "C" fn driver_probe(handle: u32) -> i32 {
         let tx_buf = dma_alloc(TX_REQ_SIZE, &mut phys);
         if tx_buf.is_null() {
             log("VNET: tx buffer alloc failed\n");
+            release_dev(d);
+            disable_bus_mastering(loc);
             return -12;
         }
         d.tx_buf = tx_buf;
@@ -542,13 +674,9 @@ pub extern "C" fn driver_init() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn driver_fini() -> i32 {
+    let _guard = lock_dev();
     unsafe {
-        let d = &mut *dev();
-        if d.irq_vector != 0 {
-            let _ = irq_clear_handler(d.irq_vector);
-            d.irq_vector = 0;
-        }
-        d.ready = false;
+        release_dev(&mut *dev());
     }
     0
 }

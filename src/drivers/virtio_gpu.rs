@@ -34,7 +34,16 @@ const QUEUE_PAGES_BYTES: usize = 4096;
 /// DMA page split at the response offset.
 const CONTROL_BUFFER_BYTES: usize = 128 * 1024;
 const CONTROL_RESPONSE_OFFSET: u64 = 64 * 1024;
-const SUBMIT_TIMEOUT_TICKS: u64 = 100;
+/// Bring-up runs with interrupts disabled, so the submission timeout must not
+/// depend on the IRQ-driven PIT tick counter.  Bound it with the TSC instead;
+/// at ~2-3 GHz this is roughly one second.
+const SUBMIT_TIMEOUT_CYCLES: u64 = 2_000_000_000;
+
+#[inline]
+fn timestamp() -> u64 {
+    // SAFETY: RDTSC is available on every x86_64 CPU this kernel targets.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct DmaPage {
@@ -130,6 +139,20 @@ fn read_pci_config(device: &pci::PciDevice) -> [u8; 256] {
     config
 }
 
+/// Clear PCI bus-master enable after a failed bring-up.  Only the command
+/// word is written (status is written as zero) so error status bits are not
+/// accidentally cleared.
+fn disable_bus_mastering(device: &pci::PciDevice) {
+    let command = pci::read_config_u32(device.bus, device.slot, device.func, 0x04) as u16;
+    pci::write_config_u32(
+        device.bus,
+        device.slot,
+        device.func,
+        0x04,
+        u32::from(command & !0x0004),
+    );
+}
+
 fn raw_bar(device: &pci::PciDevice, index: usize) -> u32 {
     match index {
         0 => device.bar0,
@@ -184,6 +207,35 @@ fn free_dma(page: DmaPage, bytes: usize) {
         // SAFETY: page was returned by allocate_dma and is freed once after
         // the queue using it is gone.
         unsafe { dma::free_coherent(page.cpu as *mut u8, bytes) };
+    }
+}
+
+/// Frees a DMA allocation on every error path unless explicitly disarmed.
+struct BackingDma {
+    page: DmaPage,
+    bytes: usize,
+    armed: bool,
+}
+
+impl BackingDma {
+    fn new(page: DmaPage, bytes: usize) -> Self {
+        Self {
+            page,
+            bytes,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BackingDma {
+    fn drop(&mut self) {
+        if self.armed {
+            free_dma(self.page, self.bytes);
+        }
     }
 }
 
@@ -250,6 +302,18 @@ impl KernelControlQueue {
     }
 }
 
+impl Drop for KernelControlQueue {
+    fn drop(&mut self) {
+        // Stop the device before returning queue memory to the allocator: a
+        // device that still owns the queue could DMA into freed pages.
+        let _ = self.transport.reset(100_000);
+        free_dma(self.desc, QUEUE_PAGES_BYTES);
+        free_dma(self.avail, QUEUE_PAGES_BYTES);
+        free_dma(self.used, QUEUE_PAGES_BYTES);
+        free_dma(self.control, CONTROL_BUFFER_BYTES);
+    }
+}
+
 impl ControlQueue for KernelControlQueue {
     fn submit_control(
         &mut self,
@@ -296,10 +360,13 @@ impl ControlQueue for KernelControlQueue {
             .notify_queue(CONTROL_QUEUE)
             .map_err(|_| VirtioGpuError::Queue)?;
 
-        let start = crate::drivers::pit::get_ticks();
+        let start = timestamp();
         loop {
             let used_index = read_u16(self.used.cpu + 2);
             if used_index != self.used_seen {
+                // The device wrote the used entry before publishing the
+                // index; order our reads after observing it.
+                fence(Ordering::SeqCst);
                 let slot = (self.used_seen % self.size) as u64;
                 let id = read_u32(self.used.cpu + 4 + slot * 8);
                 let length = read_u32(self.used.cpu + 8 + slot * 8) as usize;
@@ -319,7 +386,7 @@ impl ControlQueue for KernelControlQueue {
                 }
                 return Ok(copied);
             }
-            if crate::drivers::pit::get_ticks().saturating_sub(start) > SUBMIT_TIMEOUT_TICKS {
+            if timestamp().wrapping_sub(start) > SUBMIT_TIMEOUT_CYCLES {
                 return Err(VirtioGpuError::Queue);
             }
             core::hint::spin_loop();
@@ -354,29 +421,24 @@ impl VirtioDisplay {
         if self.virgl.is_some() {
             return self.gpu.capabilities();
         }
+        // 2D-only mode: only claim what the verified resource scanout path
+        // actually provides.  Shader, render-target, blending and other 3D
+        // features are software-rasterizer features, not device features.
         let mut caps = Capabilities::unverified(DeviceIdentity::virtio(VIRTIO_GPU_DEVICE));
         caps.features = feature::PRESENT_2D
             | feature::SHARED_MEMORY
             | feature::TEXTURE_2D
-            | feature::RENDER_TARGET
-            | feature::DEPTH_TEST
-            | feature::ALPHA_BLEND
-            | feature::VERTEX_SHADER
-            | feature::FRAGMENT_SHADER
-            | feature::TEXTURE_SAMPLING
-            | feature::UNIFORM_BUFFER
             | feature::FENCES
-            | feature::BUFFER_OBJECTS
             | feature::SOFTWARE_RASTER
             | feature::BLUR_CHAIN
             | feature::SDF_ROUNDED_RECT;
         caps.max_texture_2d = self.width.max(self.height);
-        caps.max_render_target = self.width.min(u16::MAX as u32) as u16;
-        caps.max_buffer_bytes = self.bytes.max(64 * 1024 * 1024);
+        caps.max_render_target = 0;
+        caps.max_buffer_bytes = self.bytes;
         caps.shared_memory_bytes = self.bytes;
         caps.max_queues = 1;
         caps.queue_count = 1;
-        caps.shader_model = 1;
+        caps.shader_model = 0;
         caps
     }
 
@@ -540,9 +602,18 @@ pub fn readback_virgl_resource(resource: u32, width: u32, height: u32, stride: u
         h: height,
         d: 1,
     };
+    // The transfer size must describe the real box; an overflowing
+    // stride*height would otherwise saturate to u64::MAX and be passed to
+    // the host as the transfer length.
+    let Some(transfer_bytes) = stride.checked_mul(height) else {
+        return false;
+    };
+    if stride < width.saturating_mul(4) {
+        return false;
+    }
     display
         .gpu
-        .transfer_from_host_3d(resource, box_, 0, 0, stride, stride.saturating_mul(height))
+        .transfer_from_host_3d(resource, box_, 0, 0, stride, transfer_bytes)
         .is_ok()
 }
 
@@ -710,6 +781,10 @@ fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglStat
     };
 
     let mut results = [0u32; CLEAR_PROBES.len()];
+    // The probe page backs every probe resource.  Free it only after every
+    // resource has been detached and destroyed; freeing it while the host
+    // still references it would be a DMA use-after-free.
+    let mut probe_backing_released = true;
     for (index, spec) in CLEAR_PROBES.iter().enumerate() {
         let pixel = (|| -> Option<u32> {
             if spec.resource_3d {
@@ -731,7 +806,9 @@ fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglStat
                     && gpu.attach_resource(context, resource).is_ok();
                 log_step(spec.label, attached);
                 if !attached {
-                    let _ = gpu.destroy_resource(resource);
+                    if gpu.destroy_resource(resource).is_err() {
+                        probe_backing_released = false;
+                    }
                     return None;
                 }
                 let pixel = virgl_probe_clear(
@@ -750,6 +827,9 @@ fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglStat
                 serial::print(" destroy=");
                 serial::print(if destroyed.is_ok() { "ok" } else { "err" });
                 serial::println("");
+                if detached.is_err() || destroyed.is_err() {
+                    probe_backing_released = false;
+                }
                 pixel
             } else {
                 let resource = gpu
@@ -760,7 +840,9 @@ fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglStat
                     && gpu.attach_external_resource(context, resource).is_ok();
                 log_step(spec.label, attached);
                 if !attached {
-                    let _ = gpu.base_mut().destroy_resource(resource);
+                    if gpu.base_mut().destroy_resource(resource).is_err() {
+                        probe_backing_released = false;
+                    }
                     return None;
                 }
                 let pixel = virgl_probe_clear(
@@ -779,13 +861,22 @@ fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglStat
                 serial::print(" destroy=");
                 serial::print(if destroyed.is_ok() { "ok" } else { "err" });
                 serial::println("");
+                if detached.is_err() || destroyed.is_err() {
+                    probe_backing_released = false;
+                }
                 pixel
             }
         })()
         .unwrap_or(0);
         results[index] = pixel;
     }
-    free_dma(probe, 64 * 64 * 4);
+    if probe_backing_released {
+        free_dma(probe, 64 * 64 * 4);
+    } else {
+        serial::println(
+            "Virtio-GPU: probe backing kept reserved (resource teardown failed)",
+        );
+    }
 
     let red = |pixel: u32| {
         // Saturated alpha and exactly one saturated color channel (R).
@@ -810,6 +901,19 @@ fn virgl_bring_up(gpu: &mut VirtioGpu3d<KernelControlQueue>) -> Result<VirglStat
 }
 
 fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
+    match bring_up_inner(device) {
+        Ok(display) => Ok(display),
+        Err(reason) => {
+            // Post-transport failures drop the queue (which resets the
+            // device) before returning here.  Also revoke bus-master enable
+            // so a failed probe leaves no DMA-capable owner behind.
+            disable_bus_mastering(device);
+            Err(reason)
+        }
+    }
+}
+
+fn bring_up_inner(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
     pci::enable_bus_mastering(device.bus, device.slot, device.func);
     let config = read_pci_config(device);
     let layout = parse_pci_capabilities(&config);
@@ -907,65 +1011,81 @@ fn bring_up(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str> {
         return Err("Virtio-GPU scanout size unsupported");
     }
 
-    let backing = allocate_dma(bytes as usize)?;
-    paint_test_pattern(backing, width, height);
+    let mut backing = BackingDma::new(allocate_dma(bytes as usize)?, bytes as usize);
+    paint_test_pattern(backing.page, width, height);
+    let backing_dma = backing.page.dma;
 
-    let resource = gpu
-        .base_mut()
-        .create_resource(width, height, format::B8G8R8A8_UNORM)
-        .map_err(|_| "Virtio-GPU resource creation failed")?;
-    let entry = MemEntry {
-        addr: backing.dma,
-        length: bytes as u32,
-        padding: 0,
-    };
-    gpu.base_mut()
-        .attach_backing(resource, &[entry])
-        .map_err(|_| "Virtio-GPU backing attachment failed")?;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
-    gpu.base_mut()
-        .set_scanout(0, resource, rect)
-        .map_err(|_| "Virtio-GPU scanout setup failed")?;
-    gpu.base_mut()
-        .transfer_to_host(resource, rect, 0)
-        .map_err(|_| "Virtio-GPU resource transfer failed")?;
-    gpu.base_mut()
-        .flush(resource, rect)
-        .map_err(|_| "Virtio-GPU resource flush failed")?;
+    // Any failure below must stop the device (dropping `gpu` resets the
+    // queue) before the backing page can be returned to the allocator.
+    let configured = (|| -> Result<(u32, Option<VirglState>), &'static str> {
+        let resource = gpu
+            .base_mut()
+            .create_resource(width, height, format::B8G8R8A8_UNORM)
+            .map_err(|_| "Virtio-GPU resource creation failed")?;
+        let entry = MemEntry {
+            addr: backing_dma,
+            length: bytes as u32,
+            padding: 0,
+        };
+        gpu.base_mut()
+            .attach_backing(resource, &[entry])
+            .map_err(|_| "Virtio-GPU backing attachment failed")?;
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        gpu.base_mut()
+            .set_scanout(0, resource, rect)
+            .map_err(|_| "Virtio-GPU scanout setup failed")?;
+        gpu.base_mut()
+            .transfer_to_host(resource, rect, 0)
+            .map_err(|_| "Virtio-GPU resource transfer failed")?;
+        gpu.base_mut()
+            .flush(resource, rect)
+            .map_err(|_| "Virtio-GPU resource flush failed")?;
 
-    // Probe Virgl after the scanout resource exists so the two resource
-    // id spaces can never collide, even if a probe resource leaks.
-    gpu.reserve_resource_ids(gpu.base().next_resource_id());
-    // A verified Virgl context provides the 3D engine for client draws; the
-    // scanout resource stays on the proven 2D display contract.
-    let virgl = if features.virgl() {
-        match virgl_bring_up(&mut gpu) {
-            Ok(state) => {
-                serial::print("Virtio-GPU: Virgl 3D context online, capset ");
-                serial::print_u64(state.capset_id as u64);
-                serial::println(" (clear/readback verified)");
-                Some(state)
+        // Probe Virgl after the scanout resource exists so the two resource
+        // id spaces can never collide, even if a probe resource leaks.
+        gpu.reserve_resource_ids(gpu.base().next_resource_id());
+        // A verified Virgl context provides the 3D engine for client draws;
+        // the scanout resource stays on the proven 2D display contract.
+        let virgl = if features.virgl() {
+            match virgl_bring_up(&mut gpu) {
+                Ok(state) => {
+                    serial::print("Virtio-GPU: Virgl 3D context online, capset ");
+                    serial::print_u64(state.capset_id as u64);
+                    serial::println(" (clear/readback verified)");
+                    Some(state)
+                }
+                Err(reason) => {
+                    serial::print("Virtio-GPU: Virgl unavailable: ");
+                    serial::println(reason);
+                    None
+                }
             }
-            Err(reason) => {
-                serial::print("Virtio-GPU: Virgl unavailable: ");
-                serial::println(reason);
-                None
-            }
+        } else {
+            None
+        };
+        Ok((resource, virgl))
+    })();
+
+    let (resource, virgl) = match configured {
+        Ok(values) => values,
+        Err(reason) => {
+            // Drop the queue first: its Drop resets the device, after which
+            // the backing guard may safely free the DMA page.
+            drop(gpu);
+            return Err(reason);
         }
-    } else {
-        None
     };
-
+    backing.disarm();
     Ok(VirtioDisplay {
         gpu,
         resource,
-        backing_cpu: backing.cpu,
-        backing_dma: backing.dma,
+        backing_cpu: backing.page.cpu,
+        backing_dma,
         width,
         height,
         bytes,

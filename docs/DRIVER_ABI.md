@@ -2,7 +2,7 @@
 
 Status: implemented 2026-12-15. Kernel contains the loader, device
 discovery, and trust enforcement; hardware-specific implementations
-are independent APDRV modules staged on PurpleFS and loaded at boot.
+are independent APDRV modules staged on AegisFS and loaded at boot.
 No kernel rebuild is required to add, update, or remove a driver
 module (kernel rebuilds are only for kernel/ABI/framework changes).
 
@@ -69,7 +69,7 @@ emitted by the SDK's `apdrv_module!` macro and completed by
 `size` 64, `caps_hi` (must be 0), `match_off`/`match_count`, the five
 lifecycle text offsets (`u32::MAX` = absent), and `flags`
 (bit0 hotplug, bit1 takeover). Match entries (`ApdrvMatchV3`, 24
-bytes) carry `bus` (1 = PCI), `flags` (`any`, `vendor`, `device`,
+bytes) carry `bus` (`u32`; 1 = PCI), `flags` (`any`, `vendor`, `device`,
 `class`, `subclass`, `prog_if`, `acpi_hid`), IDs and class fields.
 The loader validates the descriptor, the match table bounds and every
 entry, and every lifecycle offset before allocating module memory.
@@ -105,7 +105,7 @@ non-GOT (static relocation model, small code model).
 | `mmio_map_range` | `fn(u64, u64) -> u64` | ABI v2; identity map, 0 = failure |
 | `dma_alloc_coherent` | `fn(u64, *mut u64) -> *mut u8` | ABI v2; null = failure, phys via out-param |
 | `dma_free_coherent` | `fn(*mut u8, u64)` | ABI v2 |
-| `purplefs_sync` | storage sync | |
+| `aegisfs_sync` | storage sync | |
 | `memcpy` / `memset` / `memmove` | standard | compiler-rt surface |
 | `port_read_u8/u16/u32`, `port_write_u8/u16/u32` | `fn(u16) -> u{8,16,32}` / `fn(u16, u{8,16,32})` | ABI v2 PIO (RTL8139 module) |
 | `pci_read_config` / `pci_write_config` | `fn(u32, u32) -> u32` / `fn(u32, u32, u32)` | ABI v3; loc = bus<<16\|slot<<8\|func, dword-aligned offset (`CAP_PCI`) |
@@ -168,7 +168,7 @@ compiled-in drivers (currently RTL8139).
 
 ## APDRVB category bundles
 
-Drivers are staged on PurpleFS as signed **category bundles**
+Drivers are staged on AegisFS as signed **category bundles**
 (`/System/Drivers/<Category>.apdrvb`, format in
 `docs/APDRVB_FORMAT_SPECIFICATION.md`, categories in
 `docs/DRIVER_CATEGORIES.md` — 1,113 registered IDs, generated from
@@ -204,7 +204,7 @@ bundle only).
 
 Kernel-resident by necessity: serial console (boot log + loader
 diagnostics before modules load), PCI enumeration/BAR assignment,
-PMM/VMM, scheduler/syscall engine, PurpleFS + VFS, network stack
+PMM/VMM, scheduler/syscall engine, AegisFS + VFS, network stack
 above the NIC, compositor/framebuffer, PS/2 keyboard queue (shell
 input before/without modules), and the APDRV loader/AegisDetect
 trust path itself.
@@ -221,7 +221,7 @@ AEGIS_CREATOR_KEY_PASSPHRASE=… python3 scripts/build_driver_apdrv.py \
   --signing-key keys/creator_private_key.pem
 
 # 2. Restage the system disk (no kernel rebuild):
-python3 build/mkpfs2_disk target/system.img --format v4 \
+python3 build/mkaegisfs_disk target/system.img --format v4 \
   --signing-key keys/creator_private_key.pem \
   --applications-dir build/applications \
   --kernel target/x86_64-unknown-none/debug/aegis64 \
@@ -232,7 +232,7 @@ python3 scripts/build_uefi_disk.py --development \
 ```
 
 `build_apdrv.py` packs category bundles next to the members
-(`scripts/apdrvb.py pack/verify/inspect`); `mkpfs2_disk` stages
+(`scripts/apdrvb.py pack/verify/inspect`); `mkaegisfs_disk` stages
 `build/drivers_apdrv/*.apdrvb` to `/System/Drivers/` when bundles
 exist (legacy `.apdrv` staging only as fallback). Replacing a
 driver = rebuild its `.apdrv`, repack its category bundle, restage;
@@ -259,6 +259,11 @@ file, or empty bundle) / failed with reason).
 - No safe runtime unload yet: `unload_module` runs fini and frees
   pages, but outstanding interrupts/DMA/callbacks are not quiesced.
   Boot-time load is the supported lifecycle.
+- Audio is not yet an APDRV export class: native audio drivers are compiled-in
+  backends behind the single facade in `src/drivers/audio.rs` (see
+  `docs/AUDIO_DRIVERS.md`). Shipping audio drivers as signed modules requires an
+  audio operation table in this ABI, since only network and block exports exist
+  today.
 - Missing/corrupt/unsigned/incompatible modules fail closed at load
   (logged, counted) and never partially register.
 

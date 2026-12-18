@@ -20,12 +20,12 @@ def is_optional_text_component(name: str) -> bool:
         ".txt", ".text", ".md", ".markdown", ".rst"
     }
 
-def format_purplefs_v2(total_blocks, label, files):
+def format_aegisfs_v2(total_blocks, label, files):
     data = bytearray(total_blocks * 4096)
 
     # 1. Superblock at block 0
     sb = bytearray(4096)
-    sig = b"PURPLEFS\x00PFS2\x00\x00\x00"
+    sig = b"AEGISFS\x00PFS2\x00\x00\x00\x00"
     sb[0:16] = sig
 
     journal_start = total_blocks - 8
@@ -64,7 +64,7 @@ def format_purplefs_v2(total_blocks, label, files):
     # Root dir dirents block (block 10)
     names = [name.encode("ascii") for name in files]
     if any(len(name) > 55 for name in names) or 64 + sum(64 if len(name) > 23 else 32 for name in names) > 4096:
-        raise ValueError("System files exceed the PurpleFS v2 root directory limits")
+        raise ValueError("System files exceed the AegisFS v2 root directory limits")
     dir_block = bytearray(4096)
     def pack_dirent(offset, ino, name, ftype):
         name_b = name.encode("ascii")
@@ -103,7 +103,7 @@ def format_purplefs_v2(total_blocks, label, files):
         pointer_blocks = int(nblocks > 12) + leaf_blocks + int(double_blocks > 0)
         if (nblocks > 12 + pointers_per_block + pointers_per_block**2
                 or cur_data_block + nblocks + pointer_blocks > journal_start):
-            raise ValueError(f"File exceeds available PurpleFS capacity: {fname}")
+            raise ValueError(f"File exceeds available AegisFS capacity: {fname}")
         file_blocks = []
         for _ in range(nblocks):
             file_blocks.append(cur_data_block)
@@ -172,7 +172,7 @@ def format_purplefs_v2(total_blocks, label, files):
 
     return data
 
-def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
+def format_aegisfs_v4_sparse(f, base, total_blocks, label, files):
     """Write a v4 image sparsely at byte offset `base` in open file `f`.
 
     Layout: block0 SB (legacy fields clamped + ext3 + ext4), block1
@@ -251,7 +251,7 @@ def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
         write_block(blk, bytes(buf))
         return blk
 
-    # File/dir allocation mirror of format_purplefs_v2, streaming writes.
+    # File/dir allocation mirror of format_aegisfs_v2, streaming writes.
     inodes = bytearray(8 * BS)
     dir_block = bytearray(BS)
     def pack_dirent(offset, ino, name, ftype):
@@ -262,7 +262,7 @@ def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
         return rec_len
 
     if any(len(name) > 55 for name in files):
-        raise ValueError("System files exceed the PurpleFS root directory limits")
+        raise ValueError("System files exceed the AegisFS root directory limits")
     pack_dirent(0, 1, ".", 2)
     pack_dirent(32, 1, "..", 2)
     dirent_offset = 64
@@ -299,7 +299,7 @@ def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
         rec_len = pack_dirent(dirent_offset, file_ino, fname, 1)
         dirent_offset += rec_len
         if dirent_offset > BS:
-            raise ValueError("System files exceed the PurpleFS root directory block")
+            raise ValueError("System files exceed the AegisFS root directory block")
         file_ino += 1
 
     struct.pack_into("<HHHHQQQ", inodes, 128, 0x41ED, 0, 0, 2, BS, 0, 0)
@@ -317,7 +317,7 @@ def format_purplefs_v4_sparse(f, base, total_blocks, label, files):
 
     free_blocks = (journal_start - 11) - allocated_in_range[0]
     sb = bytearray(BS)
-    sb[0:16] = b"PURPLEFS\x00PFS4\x00\x00\x00"
+    sb[0:16] = b"AEGISFS\x00PFS4\x00\x00\x00\x00"
     clamped_total = min(total_blocks, 0xFFFFFFFF)
     clamped_journal = min(journal_start, 0xFFFFFFFF)
     struct.pack_into("<IIIIIIIIIIII", sb, 16,
@@ -382,7 +382,7 @@ def build_gpt_disk(disk_path, total_disk_sectors=2097152, signing_key=None, appl
                    fs_format="v3", v4_total_blocks=32768): # 1024 MiB
     os.makedirs(os.path.dirname(os.path.abspath(disk_path)), exist_ok=True)
     
-    # Files to seed into PurpleFS
+    # Files to seed into AegisFS
     e1000_path = "build/drivers_apdrv/e1000.apdrv"
     if not os.path.exists(e1000_path):
         e1000_path = "build/e1000.apdrv"
@@ -483,7 +483,7 @@ Library = libcompositor.a
         for mod_name in [
             "cpu.apdrv", "ram.apdrv", "gpu.apdrv", "storage.apdrv", "network.apdrv",
             "audio.apdrv", "usb.apdrv", "input.apdrv", "filesystems.apdrv",
-            "purplefs.apdrv", "fat32.apdrv", "ext4.apdrv", "iso9660.apdrv", "ramfs.apdrv"
+            "aegisfs.apdrv", "fat32.apdrv", "ext4.apdrv", "iso9660.apdrv", "ramfs.apdrv"
         ]:
             mod_path = os.path.join("build/drivers_apdrv", mod_name)
             if not os.path.exists(mod_path):
@@ -582,7 +582,7 @@ Library = libcompositor.a
         pfs_data = None
         pfs_sectors = v4_total_blocks * 8
     else:
-        pfs_data = format_purplefs_v2(32768, "PurpleSystem", files)
+        pfs_data = format_aegisfs_v2(32768, "PurpleSystem", files)
         if fs_format == "v3":
             # v3 = v2 geometry + superblock extension at 0x90 (features
             # snapshots|compression, generation 1, no snapshot table yet).
@@ -609,7 +609,7 @@ Library = libcompositor.a
     p1_end = p1_start + pfs_sectors - 1
 
     if p1_end > total_disk_sectors - 34:
-        raise ValueError("Disk is too small for PurpleFS and backup GPT")
+        raise ValueError("Disk is too small for AegisFS and backup GPT")
 
     # Protective MBR at LBA 0
     mbr = bytearray(512)
@@ -667,13 +667,13 @@ Library = libcompositor.a
         f.write(entries)
         f.seek(p1_start * 512)
         if fs_format == "v4":
-            format_purplefs_v4_sparse(f, p1_start * 512, v4_total_blocks, "PurpleSystem", files)
+            format_aegisfs_v4_sparse(f, p1_start * 512, v4_total_blocks, "PurpleSystem", files)
         else:
             f.write(pfs_data)
         f.seek(backup_entries_lba * 512)
         f.write(entries)
         f.write(backup_hdr)
-    print(f"[OK] Formatted GPT disk with PurpleFS v2 at {disk_path}")
+    print(f"[OK] Formatted GPT disk with AegisFS v2 (AegisFS64V4) at {disk_path}")
 
 if __name__ == "__main__":
     import argparse
@@ -686,7 +686,7 @@ if __name__ == "__main__":
     parser.add_argument("--kernel", help="stage the kernel ELF at /System/Kernel/kernel.elf")
     parser.add_argument("--kernel-signature", help="stage the metadata produced by build_aegis_efi.py")
     parser.add_argument("--format", dest="fs_format", choices=["v2", "v3", "v4"], default="v3",
-                        help="PurpleFS format version (default v3; v2 remains mountable)")
+                        help="AegisFS format version (default v3; v2 remains mountable)")
     parser.add_argument("--v4-total-blocks", type=int, default=32768,
                         help="v4 volume size in 4 KiB blocks (max 2^34 = 64 TiB; sparse image)")
     parser.add_argument("--disk-sectors", type=int, default=2097152,

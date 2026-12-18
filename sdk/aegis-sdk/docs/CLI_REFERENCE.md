@@ -43,7 +43,7 @@ Purple GUI `RUSTFLAGS` (linker script: project copy, else
 
 ## check — `aegis check [DIR] [--json]`
 
-Validates `app.toml` (canonical id + 21-byte PurpleFS limit, text-field
+Validates `app.toml` (canonical id + 21-byte AegisFS limit, text-field
 sizes, capability parse mask 0x1F, today's grantable-envelope warning,
 GUI geometry rule, priority) and layout (`Cargo.toml` required;
 `build.sh`/`README.md` warnings). Exit 1 on errors.

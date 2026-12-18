@@ -269,6 +269,47 @@ pub fn lock() -> bool {
     true
 }
 pub fn is_locked() -> bool { STATE.lock().locked }
+
+/// Verify a PIN against the active profile's enrolled credential
+/// without changing lock state. Used for sudo elevation in the GUI
+/// terminal; shares the unlock lockout policy (3 failures → backoff).
+pub fn verify_pin(pin: &[u8]) -> bool {
+    if pin.is_empty() || pin.len() > 12 {
+        return false;
+    }
+    let (salt, expected, expected_len) = {
+        let state = STATE.lock();
+        let now = crate::drivers::pit::get_ticks();
+        if state.mode != AuthMode::Enrolled || state.pin_len == 0 || now < state.blocked_until {
+            return false;
+        }
+        (state.salt, state.digest, state.pin_len)
+    };
+    let digest = derive(pin, &salt);
+    let mut difference = 0u8;
+    for (l, r) in digest.iter().zip(expected.iter()) {
+        difference |= l ^ r;
+    }
+    let valid = pin.len() == expected_len && difference == 0;
+    let mut state = STATE.lock();
+    // Re-check identity of the credential hasn't changed mid-derive.
+    if state.mode != AuthMode::Enrolled || state.salt != salt || state.digest != expected {
+        return false;
+    }
+    if valid {
+        state.failures = 0;
+        state.blocked_until = 0;
+        true
+    } else {
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= 3 {
+            let seconds = (1u64 << (state.failures - 3).min(4)).min(30);
+            state.blocked_until =
+                crate::drivers::pit::get_ticks().saturating_add(seconds * 100);
+        }
+        false
+    }
+}
 pub fn input_len() -> usize { STATE.lock().input_len }
 pub fn ui_snapshot() -> LockUiSnapshot {
     let state = STATE.lock();

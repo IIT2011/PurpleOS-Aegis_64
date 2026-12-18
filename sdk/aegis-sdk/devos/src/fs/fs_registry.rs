@@ -2,7 +2,7 @@
 //!
 //! Maintains registration, capability introspection, partition probing,
 //! and PurpleDetect hardware daemon integration for all supported filesystem drivers:
-//!   - PurpleFS v2 & v3 (Native 64-bit Journaled Engine)
+//!   - AegisFS v2 & v3 (Native 64-bit Journaled Engine)
 //!   - FAT12 / FAT16 / FAT32 (Removable Flash, SDXC, UEFI ESP)
 //!   - Ext2 / Ext3 / Ext4 (Linux Compatibility Stack)
 //!   - ISO9660 / El Torito (Optical CD-ROM / DVD Media)
@@ -18,7 +18,7 @@ use crate::fs::iso9660::Iso9660Driver;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FsDriverId {
-    PurpleFsV4,
+    AegisFsV4,
     Fat12,
     Fat16,
     Fat32,
@@ -45,11 +45,11 @@ pub struct FsDriverEntry {
 
 pub const FS_DRIVERS: &[FsDriverEntry] = &[
     FsDriverEntry {
-        id: FsDriverId::PurpleFsV4,
-        name: "purplefs_v4",
+        id: FsDriverId::AegisFsV4,
+        name: "aegisfs_v4",
         category: "NATIVE",
         vendor: "Purple OS",
-        description: "PurpleFS v2/v3/v4 unified journaled filesystem driver",
+        description: "AegisFS v2/v3/v4 unified journaled filesystem driver",
         version: "4.0.0",
         active: true,
         supports_write: true,
@@ -196,15 +196,15 @@ pub fn register_with_purple_detect() {
 
 /// Identify a filesystem format on a block device; this does not mount it.
 pub fn probe_filesystem(dev: &mut dyn BlockDevice, start_lba: u64) -> Option<&'static str> {
-    // 1. Probe PurpleFS v2 / v3 / v4 (single unified driver)
+    // 1. Probe AegisFS v2 / v3 / v4 (single unified driver)
     let mut sb = [0u8; 512];
     if dev.read_blocks(start_lba, 1, &mut sb) == 0 {
-        if &sb[0..8] == b"PURPLEFS" {
+        if &sb[0..8] == b"AEGISFS" {
             let ver = u32::from_le_bytes([sb[16], sb[17], sb[18], sb[19]]);
             if ver == 2 || ver == 3 || ver == 4 {
-                return Some("purplefs_v4");
+                return Some("aegisfs_v4");
             }
-            return Some("purplefs");
+            return Some("aegisfs");
         }
     }
 

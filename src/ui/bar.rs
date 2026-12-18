@@ -143,6 +143,9 @@ pub fn render(target: &mut Surface, active_app: Option<&str>, quick_open: bool) 
     let entry = guard.get_or_insert_with(|| {
         let mut host = PurpleGlass::new(width, BAR_HEIGHT);
         // The bar sits on a live backdrop, so its strip is redrawn fully.
+        // Overlay mode preserves that backdrop for the blur; a full redraw
+        // without it would clear the strip first and lose the blur.
+        host.renderer_mut().set_overlay(true);
         host.renderer_mut().set_full_redraw(true);
         host.context_mut().clear_color = Color { r: 0.055, g: 0.039, b: 0.078, a: 1.0 };
         BarHost { host }

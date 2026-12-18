@@ -6,18 +6,18 @@ import os
 import sys
 
 def main():
-    print("=== Launching Aegis64 QEMU Storage & PurpleFS Integration Test ===")
+    print("=== Launching Aegis64 QEMU Storage & AegisFS Integration Test ===")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         disk_path = os.path.join(tmpdir, "disposable_test_disk.img")
         print(f"Creating disposable GPT test disk in temporary directory: {disk_path}")
 
         # 1. Build test disk using host-side tool
-        mk_res = subprocess.run(["./build/mkpfs2_disk", disk_path], capture_output=True, text=True)
+        mk_res = subprocess.run(["./build/mkaegisfs_disk", disk_path], capture_output=True, text=True)
         if mk_res.returncode != 0:
-            print(f"[FAIL] mkpfs2_disk failed:\n{mk_res.stderr}")
+            print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Disposable GPT disk image prepared with PurpleFS v2 partition")
+        print("[OK] Disposable GPT disk image prepared with AegisFS v2 partition")
 
         # 2. Launch QEMU with disposable disk attached to IDE controller (index 1 = Primary Slave)
         cmd = [
@@ -83,8 +83,8 @@ def main():
         required_assertions = [
             ("Drive Discovery", "Drive detected: Model="),
             ("GPT Table Validation", "Valid GPT detected with 1 partition(s)"),
-            ("PurpleFS Partition Detection", "Found PurpleFS v2 partition at index 0"),
-            ("PurpleFS Mount Success", "PurpleFS: Mounted volume 'PurpleSystem'"),
+            ("AegisFS Partition Detection", "Found AegisFS v2 partition at index 0"),
+            ("AegisFS Mount Success", "AegisFS: Mounted volume 'PurpleSystem'"),
             ("Disk Status Output", "Storage Devices & GPT Partition Status"),
             ("Partition List in Shell", "PurpleRootFS"),
             ("Filesystem Status Output", "Mount State:   MOUNTED (Read-Only Kernel Mode)"),
@@ -132,7 +132,7 @@ def main():
                 passed = False
 
         if passed:
-            print("\n>>> ALL STAGE 4B STORAGE & PURPLEFS INTEGRATION TESTS PASSED! <<<")
+            print("\n>>> ALL STAGE 4B STORAGE & AEGISFS INTEGRATION TESTS PASSED! <<<")
             return 0
         else:
             print("\n>>> STAGE 4B STORAGE INTEGRATION TESTS FAILED! <<<")

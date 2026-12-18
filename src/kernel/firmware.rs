@@ -9,8 +9,27 @@
 use alloc::alloc::{alloc, dealloc, Layout};
 use core::ptr;
 
+use crate::sync::Spinlock;
+
 const MAX_FIRMWARE_SIZE: usize = 4 * 1024 * 1024;
 const SIGNATURE_HEX: usize = crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE;
+
+/// Outstanding firmware buffers handed to drivers. A fixed table (no
+/// allocation on the release path) is enough for the firmware ABI; a
+/// buffer is only freed when its exact pointer *and* length match.
+const MAX_FW_ALLOCS: usize = 64;
+
+#[derive(Copy, Clone)]
+struct FwAlloc {
+    ptr: usize,
+    len: usize,
+}
+
+impl FwAlloc {
+    const EMPTY: Self = Self { ptr: 0, len: 0 };
+}
+
+static FW_ALLOCS: Spinlock<[FwAlloc; MAX_FW_ALLOCS]> = Spinlock::new([FwAlloc::EMPTY; MAX_FW_ALLOCS]);
 
 pub const FW_OK: i32 = 0;
 pub const FW_ERR_INVALID: i32 = -22;
@@ -83,6 +102,22 @@ pub extern "C" fn driver_request_firmware(
     if copy.is_null() {
         return FW_ERR_NOMEM;
     }
+    // Record the allocation before handing the pointer out so release
+    // can validate pointer and length. A full table fails closed.
+    {
+        let mut table = FW_ALLOCS.lock();
+        match table.iter_mut().find(|entry| entry.ptr == 0) {
+            Some(entry) => {
+                entry.ptr = copy as usize;
+                entry.len = payload_len;
+            }
+            None => {
+                drop(table);
+                unsafe { dealloc(copy, layout) };
+                return FW_ERR_NOMEM;
+            }
+        }
+    }
     unsafe {
         ptr::copy_nonoverlapping(blob.as_ptr(), copy, payload_len);
         out_ptr.write(copy as *const u8);
@@ -92,12 +127,32 @@ pub extern "C" fn driver_request_firmware(
 }
 
 /// `release_firmware(ptr, len)`: free a buffer returned by
-/// `request_firmware`. Invalid pointers/lengths are ignored.
+/// `request_firmware`. Only an exact (pointer, length) pair recorded at
+/// request time is freed; unknown or mismatched releases are ignored,
+/// so a double release or forged length cannot corrupt the heap.
 pub extern "C" fn driver_release_firmware(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    if let Ok(layout) = Layout::from_size_align(len, 8) {
-        unsafe { dealloc(ptr as *mut u8, layout) };
+    let mut found = false;
+    {
+        let mut table = FW_ALLOCS.lock();
+        for entry in table.iter_mut() {
+            if entry.ptr == ptr as usize {
+                if entry.len == len {
+                    entry.ptr = 0;
+                    entry.len = 0;
+                    found = true;
+                }
+                // Mismatched length: keep the record so a correct
+                // release can still succeed later.
+                break;
+            }
+        }
+    }
+    if found {
+        if let Ok(layout) = Layout::from_size_align(len, 8) {
+            unsafe { dealloc(ptr as *mut u8, layout) };
+        }
     }
 }

@@ -50,13 +50,13 @@ Per system design direction, all desktop concepts and graphical window manager c
 
 ## 3. Comprehensive Live Kernel Verification (QEMU 4-Core SMP)
 
-The newly compiled desktop-free kernel was booted in QEMU with 4 SMP cores, an IDE/ATA test disk with a valid GPT partition and PurpleFS v2 filesystem, and a full suite of emulated hardware peripherals.
+The newly compiled desktop-free kernel was booted in QEMU with 4 SMP cores, an IDE/ATA test disk with a valid GPT partition and AegisFS v2 filesystem, and a full suite of emulated hardware peripherals.
 
 ### Verification Results Across All 24 Commands:
 
 | Subsystem | Command Tested | Live Output / Verification Result | Status |
 |---|---|---|---|
-| **System Info** | `sysinfo` | Verified `Purple OS (Aegis64 Kernel)`, AMD64 Long Mode, AegisSched_64, PurpleFS v2/v3, APDRV v3, AegisDetect. | **PASSED** |
+| **System Info** | `sysinfo` | Verified `Purple OS (Aegis64 Kernel)`, AMD64 Long Mode, AegisSched_64, AegisFS v2/v3, APDRV v3, AegisDetect. | **PASSED** |
 | **CPU Architecture** | `cpuinfo` | 64-bit Long Mode enabled, 4-Level Paging (PML4, PDPT, PD, PT), CR0.WP enforced, EFER.NXE enabled ($W \oplus X$), 4 active CPUs. | **PASSED** |
 | **Physical Memory (PMM)** | `mem` | 4 GiB managed physical address space (1,048,576 frames, 4096 B/frame), 61,339 free frames (239 MiB), 0..16 MiB safely reserved. | **PASSED** |
 | **Multiprocessing (SMP)** | `smp` | 4 discovered cores, 4 online cores (BSP CPU #0, AP CPU #1, AP CPU #2, AP CPU #3). | **PASSED** |
@@ -68,7 +68,7 @@ The newly compiled desktop-free kernel was booted in QEMU with 4 SMP cores, an I
 | **Device Inventory** | `devices` | PurpleDetect inventory verified 15 registered devices across ISA, PCI, Serial, and Storage buses. | **PASSED** |
 | **PCI Bus Scan** | `lspci` | 6 PCI devices enumerated: Host Bridge (8086:1237), ISA Bridge (8086:7000), IDE Controller (8086:7010), PCI Bridge (8086:7113), VGA (1234:1111), Ethernet (8086:100e). | **PASSED** |
 | **Block Storage Discovery** | `disks` | ATA storage device `ata1` (32 MiB) detected; valid GPT header with Protective MBR; `PurpleRootFS` partition parsed. | **PASSED** |
-| **Filesystem Status** | `df` | PurpleFS v2 mounted in read-only kernel mode; 4096-byte blocks; journal allocated in blocks 4088..4095. | **PASSED** |
+| **Filesystem Status** | `df` | AegisFS v2 mounted in read-only kernel mode; 4096-byte blocks; journal allocated in blocks 4088..4095. | **PASSED** |
 | **Directory Traversal** | `ls` | Directory listing of `/` root: `welcome.txt`, `version.txt`, `motd`, `e1000.apdrv`, `sysmon.apapplication`. | **PASSED** |
 | **File Read** | `peek welcome.txt` | Direct disk read verified: contents printed accurately without corruption. | **PASSED** |
 | **Dynamic Mount** | `remount rw` | Filesystem state transitioned from Read-Only to Read-Write mode dynamically. | **PASSED** |
@@ -84,8 +84,8 @@ The newly compiled desktop-free kernel was booted in QEMU with 4 SMP cores, an I
 
 In addition to live QEMU execution, all host algorithmic unit test suites were compiled and executed with MSYS2 GCC:
 
-- **`test_purplefs_v2`:** 26/26 tests passed (formatting, indirect blocks, truncation, journal crash recovery, torn write rejection, fault injection).
-- **`test_purplefs_v3`:** 12/12 tests passed (hierarchical directories, backup superblocks, sentinel blocks, persistence).
+- **`test_aegisfs_v2`:** 26/26 tests passed (formatting, indirect blocks, truncation, journal crash recovery, torn write rejection, fault injection).
+- **`test_aegisfs_v3`:** 12/12 tests passed (hierarchical directories, backup superblocks, sentinel blocks, persistence).
 - **`test_storage_gpt`:** 13/13 tests passed (ATA IDENTIFY, sector R/W, GPT CRC32, partition adapter, bounds).
 - **`test_storage_pfs3`:** 5/5 tests passed (directory hierarchy creation, subdirectory readdir, remount persistence).
 - **`test_aegis_detect`:** 10/10 tests passed (NIST SHA-256 test vectors, RFC 2104 HMAC-SHA256, fail-closed quarantine).

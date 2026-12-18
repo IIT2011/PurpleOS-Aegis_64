@@ -103,6 +103,9 @@ struct TrbRing {
     len: usize,
     index: usize,
     cycle: u8,
+    /// TRBs enqueued since the last observed completion. Used to refuse
+    /// pushes that would overwrite an unconsumed entry.
+    pending: usize,
 }
 
 impl TrbRing {
@@ -113,6 +116,7 @@ impl TrbRing {
             len: 0,
             index: 0,
             cycle: 1,
+            pending: 0,
         }
     }
 
@@ -130,14 +134,24 @@ impl TrbRing {
             len: trbs,
             index: 0,
             cycle: 1,
+            pending: 0,
         })
     }
 
-    unsafe fn push(&mut self, param: u64, status: u32, control_no_cycle: u32) {
+    unsafe fn push(
+        &mut self,
+        param: u64,
+        status: u32,
+        control_no_cycle: u32,
+    ) -> Result<(), &'static str> {
+        if self.len < 2 || self.pending >= self.len - 1 {
+            return Err("TRB ring full");
+        }
         let trb = self.ptr.add(self.index);
         (*trb).param = param;
         (*trb).status = status;
         (*trb).control = control_no_cycle | u32::from(self.cycle);
+        self.pending += 1;
         self.index += 1;
         if self.index == self.len - 1 {
             let link = self.ptr.add(self.index);
@@ -145,6 +159,13 @@ impl TrbRing {
             self.cycle ^= 1;
             self.index = 0;
         }
+        Ok(())
+    }
+
+    /// Called once the transfer/command completion for the enqueued TRBs has
+    /// been observed, making the ring's capacity available again.
+    fn on_completion(&mut self) {
+        self.pending = 0;
     }
 }
 
@@ -226,6 +247,11 @@ pub struct XhciController {
     evt_ring_phys: u64,
     evt_index: usize,
     evt_cycle: u8,
+    /// Events that did not match the waiter that popped them. They are kept
+    /// for a later waiter instead of being dropped.
+    pending_events: [XhciTrb; 16],
+    pending_head: usize,
+    pending_len: usize,
     kbd: UsbKbdDevice,
     msc: [UsbMscDevice; MAX_USB_MSC],
 }
@@ -252,6 +278,13 @@ impl XhciController {
             evt_ring_phys: 0,
             evt_index: 0,
             evt_cycle: 1,
+            pending_events: [XhciTrb {
+                param: 0,
+                status: 0,
+                control: 0,
+            }; 16],
+            pending_head: 0,
+            pending_len: 0,
             kbd: UsbKbdDevice::empty(),
             msc: [UsbMscDevice::empty(); MAX_USB_MSC],
         }
@@ -387,6 +420,9 @@ impl XhciController {
                 core::hint::spin_loop();
                 timeout -= 1;
             }
+            if timeout == 0 {
+                return Err("xHCI RS timeout");
+            }
 
             self.is_ready = true;
 
@@ -424,9 +460,64 @@ impl XhciController {
         Some(trb)
     }
 
+    fn push_pending(&mut self, ev: XhciTrb) {
+        if self.pending_len >= self.pending_events.len() {
+            return;
+        }
+        let idx = (self.pending_head + self.pending_len) % self.pending_events.len();
+        self.pending_events[idx] = ev;
+        self.pending_len += 1;
+    }
+
+    fn pop_pending(&mut self) -> Option<XhciTrb> {
+        if self.pending_len == 0 {
+            return None;
+        }
+        let ev = self.pending_events[self.pending_head];
+        self.pending_head = (self.pending_head + 1) % self.pending_events.len();
+        self.pending_len -= 1;
+        Some(ev)
+    }
+
+    /// Handle an asynchronous keyboard transfer completion. Returns true when
+    /// the event belonged to the HID interrupt endpoint (and was consumed).
+    unsafe fn handle_kbd_event(&mut self, ev: &XhciTrb) -> bool {
+        if !self.kbd.active {
+            return false;
+        }
+        if ((ev.control >> 10) & 0x3F) != TRB_TYPE_TRANSFER_EVENT {
+            return false;
+        }
+        let slot = ((ev.control >> 24) & 0xFF) as u8;
+        let ep = ((ev.control >> 16) & 0x1F) as u8;
+        if slot != self.kbd.slot_id || ep != self.kbd.dci {
+            return false;
+        }
+        self.kbd.int_ring.on_completion();
+        let cc = (ev.status >> 24) & 0xFF;
+        if cc == 1 || cc == 13 {
+            let report = core::slice::from_raw_parts(self.kbd.report_buf, 8);
+            self.process_hid_report(report);
+        }
+        self.queue_kbd_transfer();
+        true
+    }
+
     unsafe fn wait_for_event(&mut self, expected_type: u32) -> Result<XhciTrb, &'static str> {
+        // Examine events deferred by earlier waiters exactly once; newly
+        // deferred events are kept for the next waiter.
+        let mut examine_pending = self.pending_len;
         for _ in 0..400_000 {
-            if let Some(ev) = self.pop_event() {
+            let next = if examine_pending > 0 {
+                examine_pending -= 1;
+                self.pop_pending()
+            } else {
+                self.pop_event()
+            };
+            if let Some(ev) = next {
+                if self.handle_kbd_event(&ev) {
+                    continue;
+                }
                 let ev_type = (ev.control >> 10) & 0x3F;
                 if ev_type == expected_type {
                     let cc = (ev.status >> 24) & 0xFF;
@@ -435,6 +526,7 @@ impl XhciController {
                     }
                     return Err("xHCI completion error");
                 }
+                self.push_pending(ev);
             }
             core::hint::spin_loop();
         }
@@ -452,16 +544,18 @@ impl XhciController {
             return Err("xHCI not ready");
         }
         unsafe {
-            self.cmd_ring.push(param, status, control);
+            self.cmd_ring.push(param, status, control)?;
             self.ring_doorbell(0, 0);
         }
         Ok(())
     }
 
     unsafe fn exec_command(&mut self, param: u64, status: u32, control: u32) -> Result<XhciTrb, &'static str> {
-        self.cmd_ring.push(param, status, control);
+        self.cmd_ring.push(param, status, control)?;
         self.ring_doorbell(0, 0);
-        self.wait_for_event(TRB_TYPE_CMD_COMPLETION)
+        let ev = self.wait_for_event(TRB_TYPE_CMD_COMPLETION)?;
+        self.cmd_ring.on_completion();
+        Ok(ev)
     }
 
     unsafe fn control_transfer(
@@ -494,7 +588,7 @@ impl XhciController {
             setup_packet,
             8,
             (trt << 16) | (TRB_TYPE_SETUP_STAGE << 10) | (1 << 6),
-        );
+        )?;
 
         if w_length > 0 {
             let data_dir = if dir_in { 1u32 << 16 } else { 0u32 };
@@ -502,7 +596,7 @@ impl XhciController {
                 data_phys,
                 u32::from(w_length),
                 data_dir | (TRB_TYPE_DATA_STAGE << 10),
-            );
+            )?;
         }
 
         let status_dir = if w_length == 0 || !dir_in { 1u32 << 16 } else { 0u32 };
@@ -510,53 +604,59 @@ impl XhciController {
             0,
             0,
             status_dir | (TRB_TYPE_STATUS_STAGE << 10) | (1 << 5),
-        );
+        )?;
 
         self.ring_doorbell(slot_id, 1);
         let ev = self.wait_for_event(TRB_TYPE_TRANSFER_EVENT)?;
+        ep0.on_completion();
         if ((ev.control >> 24) & 0xFF) as u8 != slot_id {
             return Err("Unexpected slot transfer completion");
         }
         Ok(())
     }
 
-    unsafe fn disable_slot(&mut self, slot_id: u8, out_ctx_ptr: *mut u8) {
-        let _ = self.exec_command(
+    unsafe fn disable_slot(
+        &mut self,
+        slot_id: u8,
+        out_ctx_ptr: *mut u8,
+    ) -> Result<(), &'static str> {
+        self.exec_command(
             0,
             0,
             (u32::from(slot_id) << 24) | (TRB_TYPE_DISABLE_SLOT << 10),
-        );
+        )?;
         core::ptr::write_volatile(self.dcbaa.add(slot_id as usize), 0);
         free_coherent(out_ctx_ptr, 32 * self.ctx_size);
+        Ok(())
     }
 
     unsafe fn wait_for_transfer(&mut self, slot_id: u8, dci: u8) -> Result<u32, ()> {
+        let mut examine_pending = self.pending_len;
         for _ in 0..400_000 {
-            let Some(ev) = self.pop_event() else {
+            let next = if examine_pending > 0 {
+                examine_pending -= 1;
+                self.pop_pending()
+            } else {
+                self.pop_event()
+            };
+            let Some(ev) = next else {
                 core::hint::spin_loop();
                 continue;
             };
-            let ev_type = (ev.control >> 10) & 0x3F;
-            if ev_type != TRB_TYPE_TRANSFER_EVENT {
+            if self.handle_kbd_event(&ev) {
                 continue;
             }
+            let ev_type = (ev.control >> 10) & 0x3F;
             let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
             let ev_ep = ((ev.control >> 16) & 0x1F) as u8;
-            let cc = (ev.status >> 24) & 0xFF;
-            if self.kbd.active && ev_slot == self.kbd.slot_id && ev_ep == self.kbd.dci {
-                if cc == 1 || cc == 13 {
-                    let report = core::slice::from_raw_parts(self.kbd.report_buf, 8);
-                    self.process_hid_report(report);
-                }
-                self.queue_kbd_transfer();
-                continue;
-            }
-            if ev_slot == slot_id && ev_ep == dci {
+            if ev_type == TRB_TYPE_TRANSFER_EVENT && ev_slot == slot_id && ev_ep == dci {
+                let cc = (ev.status >> 24) & 0xFF;
                 if cc == 1 || cc == 13 {
                     return Ok(ev.status & 0x00FF_FFFF);
                 }
                 return Err(());
             }
+            self.push_pending(ev);
         }
         Err(())
     }
@@ -601,18 +701,18 @@ impl XhciController {
         core::ptr::write_volatile(self.dcbaa.add(slot_id as usize), out_ctx_phys);
 
         let Some((in_ctx_ptr, in_ctx_phys)) = alloc_coherent(33 * self.ctx_size) else {
-            self.disable_slot(slot_id, out_ctx_ptr);
+            let _ = self.disable_slot(slot_id, out_ctx_ptr);
             return Err("Failed to alloc in ctx");
         };
         let Ok(mut ep0) = TrbRing::alloc(XFER_RING_TRBS) else {
             free_coherent(in_ctx_ptr, 33 * self.ctx_size);
-            self.disable_slot(slot_id, out_ctx_ptr);
+            let _ = self.disable_slot(slot_id, out_ctx_ptr);
             return Err("Failed to alloc EP0 ring");
         };
         let Some((dma_ptr, dma_phys)) = alloc_coherent(512) else {
             free_coherent(ep0.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
             free_coherent(in_ctx_ptr, 33 * self.ctx_size);
-            self.disable_slot(slot_id, out_ctx_ptr);
+            let _ = self.disable_slot(slot_id, out_ctx_ptr);
             return Err("Failed to alloc USB desc buf");
         };
 
@@ -773,10 +873,14 @@ impl XhciController {
         })();
 
         free_coherent(dma_ptr, 512);
-        free_coherent(ep0.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
         free_coherent(in_ctx_ptr, 33 * self.ctx_size);
         if !keep_slot {
-            self.disable_slot(slot_id, out_ctx_ptr);
+            // The EP0 ring is referenced by the slot's EP0 context, so it may
+            // only be released after the slot has been disabled. When the
+            // slot stays addressed (keyboard/MSC), the ring stays live.
+            if self.disable_slot(slot_id, out_ctx_ptr).is_ok() {
+                free_coherent(ep0.ptr as *mut u8, XFER_RING_TRBS * core::mem::size_of::<XhciTrb>());
+            }
         }
         result
     }
@@ -1007,11 +1111,14 @@ impl XhciController {
         }
         let phys = self.kbd.report_phys;
         let len = u32::from(self.kbd.mps.min(8));
-        self.kbd.int_ring.push(
-            phys,
-            len,
-            (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
-        );
+        if self
+            .kbd
+            .int_ring
+            .push(phys, len, (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2))
+            .is_err()
+        {
+            return;
+        }
         self.ring_doorbell(self.kbd.slot_id, u32::from(self.kbd.dci));
     }
 
@@ -1026,21 +1133,10 @@ impl XhciController {
                     break;
                 };
                 processed += 1;
-                let ev_type = (ev.control >> 10) & 0x3F;
-                if ev_type != TRB_TYPE_TRANSFER_EVENT {
-                    continue;
+                if !self.handle_kbd_event(&ev) {
+                    // Keep completions for other waiters instead of losing them.
+                    self.push_pending(ev);
                 }
-                let slot = ((ev.control >> 24) & 0xFF) as u8;
-                let ep = ((ev.control >> 16) & 0x1F) as u8;
-                if slot != self.kbd.slot_id || ep != self.kbd.dci {
-                    continue;
-                }
-                let cc = (ev.status >> 24) & 0xFF;
-                if cc == 1 || cc == 13 {
-                    let report = core::slice::from_raw_parts(self.kbd.report_buf, 8);
-                    self.process_hid_report(report);
-                }
-                self.queue_kbd_transfer();
             }
         }
     }
@@ -1223,7 +1319,10 @@ pub fn init() {
         } else {
             (dev.bar0 & !0xF) as u64
         };
-        let _ = crate::mm::vmm::map_mmio_range(bar0, 65536);
+        if crate::mm::vmm::map_mmio_range(bar0, 65536).is_err() {
+            crate::drivers::serial::println("USB: failed to map xHCI MMIO BAR");
+            return;
+        }
         let mut xhci = XHCI.lock();
         if xhci.init_hw(bar0).is_ok() {
             crate::drivers::serial::print("USB: xHCI USB 3.0 Host Controller online (Slots: ");
@@ -1261,13 +1360,22 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr().add(offset), dev.dma_buf, chunk);
                 core::arch::x86_64::_mm_mfence();
-                self.xhci.msc[self.msc_idx].bulk_out_ring.push(
-                    dev.dma_phys,
-                    chunk as u32,
-                    (TRB_TYPE_NORMAL << 10) | (1 << 5),
-                );
+                self.xhci.msc[self.msc_idx]
+                    .bulk_out_ring
+                    .push(
+                        dev.dma_phys,
+                        chunk as u32,
+                        (TRB_TYPE_NORMAL << 10) | (1 << 5),
+                    )
+                    .map_err(|_| ())?;
                 self.xhci.ring_doorbell(dev.slot_id, u32::from(dev.bulk_out_dci));
-                self.xhci.wait_for_transfer(dev.slot_id, dev.bulk_out_dci)?;
+                let residue = self.xhci.wait_for_transfer(dev.slot_id, dev.bulk_out_dci)?;
+                self.xhci.msc[self.msc_idx].bulk_out_ring.on_completion();
+                if residue != 0 {
+                    // Short OUT transfer: the device did not consume the whole
+                    // chunk, so the BOT sequence must not be reported as success.
+                    return Err(());
+                }
             }
             offset += chunk;
         }
@@ -1280,13 +1388,18 @@ impl UsbBulkTransport for XhciMscTransport<'_> {
         while offset < data.len() {
             let chunk = (data.len() - offset).min(MSC_DMA_BYTES);
             let residue = unsafe {
-                self.xhci.msc[self.msc_idx].bulk_in_ring.push(
-                    dev.dma_phys,
-                    chunk as u32,
-                    (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
-                );
+                self.xhci.msc[self.msc_idx]
+                    .bulk_in_ring
+                    .push(
+                        dev.dma_phys,
+                        chunk as u32,
+                        (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                    )
+                    .map_err(|_| ())?;
                 self.xhci.ring_doorbell(dev.slot_id, u32::from(dev.bulk_in_dci));
-                self.xhci.wait_for_transfer(dev.slot_id, dev.bulk_in_dci)? as usize
+                let residue = self.xhci.wait_for_transfer(dev.slot_id, dev.bulk_in_dci)? as usize;
+                self.xhci.msc[self.msc_idx].bulk_in_ring.on_completion();
+                residue
             };
             unsafe {
                 core::arch::x86_64::_mm_mfence();

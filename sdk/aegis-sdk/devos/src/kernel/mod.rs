@@ -33,6 +33,7 @@ pub mod screenshot;
 pub mod shell;
 pub mod smp;
 pub mod storage;
+pub mod sys_services;
 pub mod syscall;
 pub mod task;
 pub mod topology_sched;

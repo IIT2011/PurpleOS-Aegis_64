@@ -65,6 +65,23 @@ pub struct Backing {
     pub bytes: u64,
 }
 
+const fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+}
+
+impl Backing {
+    /// True when either the CPU or the DMA range of two backings intersect.
+    /// Two buffer objects must never reference the same physical pages: the
+    /// service would otherwise form aliased `&`/`&mut` views of one allocation.
+    pub const fn overlaps(&self, other: &Self) -> bool {
+        ranges_overlap(self.cpu_addr, self.bytes, other.cpu_addr, other.bytes)
+            || ranges_overlap(self.dma_addr, self.bytes, other.dma_addr, other.bytes)
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BufferObject {
     pub id: BufferId,
@@ -287,6 +304,13 @@ impl GpuMemoryManager {
             self.rejected_quota = self.rejected_quota.saturating_add(1);
             return Err(StatusCode::QuotaExceeded);
         }
+        // The owner table is the accounting that enforces the per-owner
+        // quota.  Never allocate when the usage cannot be recorded: doing so
+        // would let the owner exceed its quota untracked.
+        if usage.buffers == 0 && !self.owners.iter().any(|o| o.buffers == 0) {
+            self.rejected_owner = self.rejected_owner.saturating_add(1);
+            return Err(StatusCode::QuotaExceeded);
+        }
 
         let gpu_address = self.find_free_va(size, alignment).ok_or_else(|| {
             self.rejected_range = self.rejected_range.saturating_add(1);
@@ -351,7 +375,8 @@ impl GpuMemoryManager {
     }
 
     /// Attach kernel-owned DMA memory.  Only the trusted service may call
-    /// this; the addresses must be page aligned and cover the buffer.
+    /// this; the addresses must be page aligned and cover the buffer.  The
+    /// same physical pages may not be attached to two buffer objects.
     pub fn bind_backing(
         &mut self,
         owner: Handle,
@@ -367,12 +392,12 @@ impl GpuMemoryManager {
         {
             return Err(StatusCode::InvalidArgument);
         }
-        let buffer = self
+        let slot = self
             .buffers
-            .iter_mut()
-            .flatten()
-            .find(|b| b.id == id)
+            .iter()
+            .position(|b| b.is_some_and(|b| b.id == id))
             .ok_or(StatusCode::InvalidHandle)?;
+        let buffer = self.buffers[slot].ok_or(StatusCode::InvalidHandle)?;
         if buffer.owner != owner {
             return Err(StatusCode::PermissionDenied);
         }
@@ -385,7 +410,18 @@ impl GpuMemoryManager {
         if backing.bytes < buffer.size {
             return Err(StatusCode::OutOfRange);
         }
-        buffer.backing = Some(backing);
+        if self
+            .buffers
+            .iter()
+            .flatten()
+            .any(|b| b.backing.is_some_and(|other| backing.overlaps(&other)))
+        {
+            return Err(StatusCode::InvalidArgument);
+        }
+        self.buffers[slot]
+            .as_mut()
+            .ok_or(StatusCode::InvalidHandle)?
+            .backing = Some(backing);
         Ok(())
     }
 
@@ -536,6 +572,15 @@ impl GpuMemoryManager {
         buffer.backing.take().ok_or(StatusCode::NotMapped)
     }
 
+    /// Number of DMA backings still attached to buffers of `owner`.
+    pub fn owner_backing_count(&self, owner: Handle) -> usize {
+        self.buffers
+            .iter()
+            .flatten()
+            .filter(|b| b.owner == owner && b.backing.is_some())
+            .count()
+    }
+
     /// Revoke mappings and detach every backing owned by a terminating
     /// context.  The caller must free the returned DMA pages afterwards.
     pub fn collect_owner_backings(
@@ -569,7 +614,10 @@ impl GpuMemoryManager {
 
     /// Forcibly release every buffer owned by a terminating context.
     /// Mappings are revoked first; the caller must have already stopped the
-    /// context's queues.  Returns the number of released buffers.
+    /// context's queues.  Buffers that still carry a DMA backing are kept:
+    /// the physical pages belong to the trusted adapter and are only detached
+    /// by [`Self::collect_owner_backings`], so they can never be dropped
+    /// silently.  Returns the number of released buffers.
     pub fn release_owner(&mut self, owner: Handle) -> u32 {
         let mut released = 0;
         for slot in 0..MAX_BUFFERS {
@@ -579,21 +627,16 @@ impl GpuMemoryManager {
             if buffer.owner != owner {
                 continue;
             }
+            if buffer.backing.is_some() {
+                continue;
+            }
             buffer.map_count = 0;
-            buffer.backing = None;
             self.buffers[slot] = None;
             self.total_bytes = self.total_bytes.saturating_sub(buffer.size);
             self.va_used = self.va_used.saturating_sub(buffer.size);
             self.frees = self.frees.saturating_add(1);
+            self.record_owner(owner, buffer.size, -1);
             released += 1;
-        }
-        if released != 0 {
-            self.record_owner(owner, 0, -1);
-            for usage in &mut self.owners {
-                if usage.owner == owner {
-                    *usage = OwnerUsage::default();
-                }
-            }
         }
         released
     }
@@ -792,5 +835,77 @@ mod tests {
             ..MemoryConfig::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn one_dma_region_cannot_be_bound_twice() {
+        let mut m = manager();
+        let a = m.allocate(A, desc(4096, usage::VERTEX)).unwrap();
+        let b = m.allocate(A, desc(4096, usage::VERTEX)).unwrap();
+        let wide = Backing {
+            cpu_addr: 0x10_0000,
+            dma_addr: 0x20_0000,
+            bytes: 8192,
+        };
+        assert_eq!(m.bind_backing(A, a, wide), Ok(()));
+        assert_eq!(
+            m.bind_backing(
+                A,
+                b,
+                Backing {
+                    cpu_addr: 0x10_1000,
+                    dma_addr: 0x20_1000,
+                    bytes: 4096,
+                }
+            ),
+            Err(StatusCode::InvalidArgument)
+        );
+        assert_eq!(
+            m.bind_backing(
+                A,
+                b,
+                Backing {
+                    cpu_addr: 0x10_2000,
+                    dma_addr: 0x20_2000,
+                    bytes: 4096,
+                }
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn exhausted_owner_table_cannot_bypass_quota() {
+        let mut m = manager();
+        for owner in 1..=MAX_OWNERS as u32 {
+            m.allocate(Handle(owner), desc(4096, usage::VERTEX))
+                .unwrap();
+        }
+        let extra = Handle(MAX_OWNERS as u32 + 1);
+        assert_eq!(
+            m.allocate(extra, desc(4096, usage::VERTEX)),
+            Err(StatusCode::QuotaExceeded)
+        );
+        assert_eq!(m.owner_bytes(extra), 0);
+        assert_eq!(m.owner_buffers(extra), 0);
+    }
+
+    #[test]
+    fn release_owner_keeps_backings_for_collection() {
+        let mut m = manager();
+        let a = m.allocate(A, desc(4096, usage::VERTEX)).unwrap();
+        let backing = Backing {
+            cpu_addr: 0x30_0000,
+            dma_addr: 0x40_0000,
+            bytes: 4096,
+        };
+        m.bind_backing(A, a, backing).unwrap();
+        assert_eq!(m.release_owner(A), 0);
+        assert_eq!(m.owner_backing_count(A), 1);
+        let mut out = [Backing::default(); 2];
+        assert_eq!(m.collect_owner_backings(A, &mut out), Ok(1));
+        assert_eq!(out[0], backing);
+        assert_eq!(m.release_owner(A), 1);
+        assert_eq!(m.stats().buffers, 0);
     }
 }

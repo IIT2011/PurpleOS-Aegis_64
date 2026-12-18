@@ -64,6 +64,9 @@ struct RegisteredDmaBuf {
     phys_addr: usize,
     pages: usize,
     owner_pid: u32,
+    /// Non-zero while a submission is doing I/O into/out of this
+    /// buffer. The buffer cannot be unregistered or reused meanwhile.
+    in_flight: u32,
 }
 
 impl RegisteredDmaBuf {
@@ -72,6 +75,7 @@ impl RegisteredDmaBuf {
         phys_addr: 0,
         pages: 0,
         owner_pid: 0,
+        in_flight: 0,
     };
 }
 
@@ -107,6 +111,16 @@ static IO_RINGS: Spinlock<[IoRing; MAX_IO_RINGS]> = Spinlock::new([IoRing::EMPTY
 static DMA_BUFS: Spinlock<[RegisteredDmaBuf; MAX_DMA_BUFS]> =
     Spinlock::new([RegisteredDmaBuf::EMPTY; MAX_DMA_BUFS]);
 
+/// Caller identity for ring operations. Kernel (ring-0) code is
+/// trusted; user tasks may only operate rings they own.
+fn caller_pid() -> u32 {
+    crate::kernel::posix::posix_getpid() as u32
+}
+
+fn ring_call_allowed(ring: &IoRing) -> bool {
+    !crate::kernel::posix::current_task_is_user() || ring.owner_pid == caller_pid()
+}
+
 pub fn setup(owner_pid: u32) -> Result<usize, &'static str> {
     let mut rings = IO_RINGS.lock();
     let idx = rings
@@ -137,6 +151,7 @@ pub fn register_dma_buf(pages: usize, owner_pid: u32) -> Result<(usize, usize), 
         phys_addr: phys,
         pages,
         owner_pid,
+        in_flight: 0,
     };
     Ok((idx, phys))
 }
@@ -148,6 +163,9 @@ pub fn unregister_dma_buf(buf_idx: usize, owner_pid: u32) -> Result<(), &'static
     }
     if bufs[buf_idx].owner_pid != owner_pid {
         return Err("DMA buffer ownership mismatch");
+    }
+    if bufs[buf_idx].in_flight != 0 {
+        return Err("DMA buffer has in-flight I/O");
     }
     let phys = bufs[buf_idx].phys_addr;
     let pages = bufs[buf_idx].pages;
@@ -177,6 +195,9 @@ pub fn push_sqe(ring_id: usize, sqe: IoSqe) -> Result<(), &'static str> {
         return Err("Invalid io_ring ID");
     }
     let ring = &mut rings[ring_id];
+    if !ring_call_allowed(ring) {
+        return Err("io_ring ownership mismatch");
+    }
     let tail = ring.sq_tail.load(Ordering::Relaxed);
     let head = ring.sq_head.load(Ordering::Acquire);
     if tail.wrapping_sub(head) as usize >= IO_RING_DEPTH {
@@ -198,6 +219,9 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
             if ring_id >= MAX_IO_RINGS || !rings[ring_id].active {
                 return Err("Invalid io_ring ID");
             }
+            if !ring_call_allowed(&rings[ring_id]) {
+                return Err("io_ring ownership mismatch");
+            }
             let ring = &mut rings[ring_id];
             let head = ring.sq_head.load(Ordering::Relaxed);
             let tail = ring.sq_tail.load(Ordering::Acquire);
@@ -215,53 +239,100 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
             1 => {
                 // ReadVfs using registered DMA buffer index in sqe.addr
                 let buf_idx = sqe.addr as usize;
-                let bufs = DMA_BUFS.lock();
                 if sqe.fd < 0 {
                     -9 // -EBADF
-                } else if buf_idx < MAX_DMA_BUFS
-                    && bufs[buf_idx].in_use
-                    && bufs[buf_idx].owner_pid == ring_owner_pid
-                {
-                    let cap = bufs[buf_idx].pages * 4096;
-                    let len = sqe.len as usize;
-                    if len > cap {
-                        -14 // -EFAULT
-                    } else {
-                        let dst = unsafe {
-                            core::slice::from_raw_parts_mut(bufs[buf_idx].phys_addr as *mut u8, len)
-                        };
-                        crate::kernel::posix::posix_pread64(sqe.fd as usize, dst, sqe.offset as i64)
-                            .map(|n| n as i64)
-                            .unwrap_or_else(|e| e)
-                    }
                 } else {
-                    -14 // -EFAULT
+                    // Pin the buffer under DMA_BUFS, then run the blocking
+                    // VFS I/O after dropping the lock. The pin keeps a
+                    // concurrent unregister from freeing the pages, and a
+                    // second submission using the same buffer is rejected
+                    // instead of aliasing it.
+                    let (pinned, busy) = {
+                        let mut bufs = DMA_BUFS.lock();
+                        if buf_idx < MAX_DMA_BUFS
+                            && bufs[buf_idx].in_use
+                            && bufs[buf_idx].owner_pid == ring_owner_pid
+                        {
+                            let cap = bufs[buf_idx].pages * 4096;
+                            let len = sqe.len as usize;
+                            if len > cap {
+                                (None, false)
+                            } else if bufs[buf_idx].in_flight != 0 {
+                                (None, true)
+                            } else {
+                                bufs[buf_idx].in_flight = 1;
+                                (Some((bufs[buf_idx].phys_addr, len)), false)
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    };
+                    match pinned {
+                        Some((phys, len)) => {
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(phys as *mut u8, len)
+                            };
+                            let res = crate::kernel::posix::posix_pread64(
+                                sqe.fd as usize,
+                                dst,
+                                sqe.offset as i64,
+                            )
+                            .map(|n| n as i64)
+                            .unwrap_or_else(|e| e);
+                            let mut bufs = DMA_BUFS.lock();
+                            if buf_idx < MAX_DMA_BUFS {
+                                bufs[buf_idx].in_flight = 0;
+                            }
+                            res
+                        }
+                        None if busy => -16, // -EBUSY
+                        None => -14,         // -EFAULT
+                    }
                 }
             }
             2 => {
                 // WriteVfs from registered DMA buffer index
                 let buf_idx = sqe.addr as usize;
-                let bufs = DMA_BUFS.lock();
                 if sqe.fd < 0 {
                     -9 // -EBADF
-                } else if buf_idx < MAX_DMA_BUFS
-                    && bufs[buf_idx].in_use
-                    && bufs[buf_idx].owner_pid == ring_owner_pid
-                {
-                    let cap = bufs[buf_idx].pages * 4096;
-                    let len = sqe.len as usize;
-                    if len > cap {
-                        -14 // -EFAULT
-                    } else {
-                        let src = unsafe {
-                            core::slice::from_raw_parts(bufs[buf_idx].phys_addr as *const u8, len)
-                        };
-                        crate::kernel::posix::posix_write(sqe.fd as usize, src)
-                            .map(|n| n as i64)
-                            .unwrap_or_else(|e| e)
-                    }
                 } else {
-                    -14
+                    let (pinned, busy) = {
+                        let mut bufs = DMA_BUFS.lock();
+                        if buf_idx < MAX_DMA_BUFS
+                            && bufs[buf_idx].in_use
+                            && bufs[buf_idx].owner_pid == ring_owner_pid
+                        {
+                            let cap = bufs[buf_idx].pages * 4096;
+                            let len = sqe.len as usize;
+                            if len > cap {
+                                (None, false)
+                            } else if bufs[buf_idx].in_flight != 0 {
+                                (None, true)
+                            } else {
+                                bufs[buf_idx].in_flight = 1;
+                                (Some((bufs[buf_idx].phys_addr, len)), false)
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    };
+                    match pinned {
+                        Some((phys, len)) => {
+                            let src = unsafe {
+                                core::slice::from_raw_parts(phys as *const u8, len)
+                            };
+                            let res = crate::kernel::posix::posix_write(sqe.fd as usize, src)
+                                .map(|n| n as i64)
+                                .unwrap_or_else(|e| e);
+                            let mut bufs = DMA_BUFS.lock();
+                            if buf_idx < MAX_DMA_BUFS {
+                                bufs[buf_idx].in_flight = 0;
+                            }
+                            res
+                        }
+                        None if busy => -16, // -EBUSY
+                        None => -14,
+                    }
                 }
             }
             5 => crate::kernel::storage::with_fs_writable(|fs| fs.sync())
@@ -272,7 +343,13 @@ pub fn submit_and_process(ring_id: usize, max_batch: usize) -> Result<usize, &'s
         };
 
         let mut rings = IO_RINGS.lock();
-        if ring_id < MAX_IO_RINGS && rings[ring_id].active {
+        // Only post the completion into the same ring instance that
+        // submitted it; a destroy/re-setup while I/O was in flight must
+        // not leak results into another task's ring.
+        if ring_id < MAX_IO_RINGS
+            && rings[ring_id].active
+            && rings[ring_id].owner_pid == ring_owner_pid
+        {
             let ring = &mut rings[ring_id];
             let cq_tail = ring.cq_tail.load(Ordering::Relaxed);
             let cq_head = ring.cq_head.load(Ordering::Acquire);
@@ -298,6 +375,9 @@ pub fn pop_cqe(ring_id: usize) -> Option<IoCqe> {
         return None;
     }
     let ring = &mut rings[ring_id];
+    if !ring_call_allowed(ring) {
+        return None;
+    }
     let head = ring.cq_head.load(Ordering::Relaxed);
     let tail = ring.cq_tail.load(Ordering::Acquire);
     if head == tail {

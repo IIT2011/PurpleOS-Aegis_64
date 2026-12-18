@@ -45,6 +45,12 @@ pub fn hkdf_extract(salt: Option<&[u8]>, ikm: &[u8]) -> [u8; 32] {
 }
 
 pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], out: &mut [u8]) {
+    // RFC 8446 §7.2 caps HKDF-Expand output at 255 hash blocks; beyond
+    // that the u8 block counter would wrap. Fail closed: leave `out`
+    // untouched rather than emit a truncated/aliased key stream.
+    if out.len() > 255 * 32 {
+        return;
+    }
     let mut t: Vec<u8> = Vec::new();
     let mut counter: u8 = 1;
     let mut written = 0usize;
@@ -653,24 +659,53 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub fn der_time_to_unix(tag: u8, content: &[u8]) -> Option<i64> {
     let s = core::str::from_utf8(content).ok()?;
-    let digits = |s: &str, a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
+    // RFC 5280 §4.1.2.5: UTCTime is YYMMDDHHMMSSZ, GeneralizedTime is
+    // YYYYMMDDHHMMSSZ; seconds and the trailing Z are mandatory and
+    // nothing may follow them.
+    let body = s.strip_suffix('Z')?;
+    if !body.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (year, rest) = if tag == 0x17 {
-        // UTCTime YYMMDDHHMMSSZ
-        let yy = digits(s, 0, 2)?;
-        (if yy < 50 { 2000 + yy } else { 1900 + yy }, &s[2..])
+        if body.len() != 12 {
+            return None;
+        }
+        let yy: i64 = body.get(0..2)?.parse().ok()?;
+        (if yy < 50 { 2000 + yy } else { 1900 + yy }, body.get(2..12)?)
     } else if tag == 0x18 {
-        (digits(s, 0, 4)?, &s[4..])
+        if body.len() != 14 {
+            return None;
+        }
+        (body.get(0..4)?.parse().ok()?, body.get(4..14)?)
     } else {
         return None;
     };
-    let month = digits(rest, 0, 2)? as u32;
-    let day = digits(rest, 2, 4)? as u32;
-    let hour = digits(rest, 4, 6)?;
-    let min = digits(rest, 6, 8)?;
-    let sec = digits(rest, 8, 10).unwrap_or(0);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let month: u32 = rest.get(0..2)?.parse().ok()?;
+    let day: u32 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let min: i64 = rest.get(6..8)?.parse().ok()?;
+    let sec: i64 = rest.get(8..10)?.parse().ok()?;
+    if month == 0 || month > 12 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    if hour > 23 || min > 59 || sec > 59 {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec)
@@ -687,6 +722,11 @@ pub struct CertInfo {
     pub not_after: i64,
     pub san_dns: Vec<String>,
     pub is_ca: bool,
+    /// keyUsage BIT STRING payload (bits after the unused-bits byte,
+    /// MSB-first) when the extension is present.
+    pub key_usage: Option<Vec<u8>>,
+    /// extendedKeyUsage OID contents when the extension is present.
+    pub ext_key_usage: Vec<Vec<u8>>,
     /// RSA public key: (modulus big-endian trimmed, exponent).
     pub rsa: Option<(Vec<u8>, u32)>,
     /// EC P-256 uncompressed point (65 bytes) when SPKI is EC.
@@ -779,6 +819,8 @@ pub fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
         not_after,
         san_dns: Vec::new(),
         is_ca: false,
+        key_usage: None,
+        ext_key_usage: Vec::new(),
         rsa: None,
         ec_point: None,
     };
@@ -829,6 +871,26 @@ pub fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
                             for item in &items {
                                 if item.tag == 0x01 && item.content.first() == Some(&0xFF) {
                                     cert_info.is_ca = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if oid == [0x55, 0x1D, 0x0F] {
+                // keyUsage ::= BIT STRING (inside the extension OCTET STRING).
+                if let Some(bits) = DerReader::new(value.content).next() {
+                    if bits.tag == 0x03 && !bits.content.is_empty() {
+                        cert_info.key_usage = Some(bits.content[1..].to_vec());
+                    }
+                }
+            } else if oid == [0x55, 0x1D, 0x25] {
+                // extKeyUsage ::= SEQUENCE OF OID.
+                if let Some(seq) = der_children(value.content) {
+                    if let Some(list) = seq.first() {
+                        if let Some(items) = der_children(list.content) {
+                            for item in &items {
+                                if item.tag == 0x06 {
+                                    cert_info.ext_key_usage.push(item.content.to_vec());
                                 }
                             }
                         }
@@ -915,7 +977,17 @@ fn ascii_eq_icase(a: &str, b: &str) -> bool {
 
 pub fn hostname_matches(pattern: &str, hostname: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        // Exactly one left-most label.
+        // RFC 6125 §6.4.3: the wildcard is the entire left-most label
+        // and the remaining suffix must contain at least two labels
+        // (so "*.com" never matches "example.com"). It matches exactly
+        // one label.
+        if suffix.is_empty()
+            || suffix.starts_with('.')
+            || suffix.ends_with('.')
+            || suffix.split('.').count() < 2
+        {
+            return false;
+        }
         let Some((label, rest)) = hostname.split_once('.') else {
             return false;
         };

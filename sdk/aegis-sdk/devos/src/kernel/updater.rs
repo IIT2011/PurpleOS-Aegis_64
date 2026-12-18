@@ -1,7 +1,7 @@
 //! Transactional OS Update Verification & System Recovery Diagnostics.
 //!
 //! Validates update payloads with SHA-256 before staging/committing, supports
-//! clean rollback, and inspects PurpleFS and trust-manifest health for recovery.
+//! clean rollback, and inspects AegisFS and trust-manifest health for recovery.
 
 use crate::sync::Spinlock;
 
@@ -105,7 +105,7 @@ pub fn stage_and_verify_signed(
     Ok(())
 }
 
-fn persist_state(st: &UpdateStatus) {
+fn persist_state(st: &UpdateStatus) -> Result<(), &'static str> {
     let mut buf = [0u8; 55];
     buf[0..4].copy_from_slice(b"PUP1");
     buf[4] = st.state as u8;
@@ -113,43 +113,71 @@ fn persist_state(st: &UpdateStatus) {
     buf[6] = st.version_len;
     buf[7..23].copy_from_slice(&st.version);
     buf[23..55].copy_from_slice(&st.digest);
-    let _ = crate::kernel::storage::with_fs_writable(|fs| {
+    crate::kernel::storage::with_fs_writable(|fs| -> Result<(), &'static str> {
         if fs.lookup("System/Update").is_none() {
-            let _ = fs.mkdir("System/Update");
+            fs.mkdir("System/Update")?;
         }
-        let _ = fs.touch("System/Update/state.dat");
-        let _ = fs.write_file("System/Update/state.dat", &buf);
-        let _ = fs.sync();
-    });
+        if fs.lookup("System/Update/state.dat").is_none() {
+            fs.touch("System/Update/state.dat")?;
+        }
+        let written = fs.write_file("System/Update/state.dat", &buf)?;
+        if written != buf.len() {
+            return Err("Incomplete update state write");
+        }
+        fs.sync()?;
+        Ok(())
+    })
+    .ok_or("System filesystem unavailable")?
 }
 
 pub fn commit() -> Result<(), &'static str> {
-    let mut st = UPDATER.lock();
-    if st.state != UpdateState::Verified {
-        return Err("No verified update staged for commit");
+    let snap = {
+        let mut st = UPDATER.lock();
+        if st.state != UpdateState::Verified {
+            return Err("No verified update staged for commit");
+        }
+        // A hash-only stage (`stage_and_verify`) proves integrity, not
+        // authenticity. OS updates must carry a verified Creator RSA
+        // signature before they may be committed.
+        if !st.rsa_verified {
+            return Err("OS updates require an RSA-verified payload");
+        }
+        st.state = UpdateState::Committed;
+        *st
+    };
+    if let Err(error) = persist_state(&snap) {
+        let mut st = UPDATER.lock();
+        if st.state == UpdateState::Committed {
+            st.state = UpdateState::Verified;
+        }
+        return Err(error);
     }
-    st.state = UpdateState::Committed;
-    let snap = *st;
-    drop(st);
-    persist_state(&snap);
     Ok(())
 }
 
 pub fn rollback() -> Result<(), &'static str> {
-    let mut st = UPDATER.lock();
-    if !matches!(
-        st.state,
-        UpdateState::Staged | UpdateState::Verified | UpdateState::Committed
-    ) {
-        return Err("No active update transaction to roll back");
+    let (previous, snap) = {
+        let mut st = UPDATER.lock();
+        if !matches!(
+            st.state,
+            UpdateState::Staged | UpdateState::Verified | UpdateState::Committed
+        ) {
+            return Err("No active update transaction to roll back");
+        }
+        let previous = *st;
+        st.state = UpdateState::RolledBack;
+        st.payload_bytes = 0;
+        st.digest = [0; 32];
+        st.rsa_verified = false;
+        (previous, *st)
+    };
+    if let Err(error) = persist_state(&snap) {
+        let mut st = UPDATER.lock();
+        if st.state == UpdateState::RolledBack {
+            *st = previous;
+        }
+        return Err(error);
     }
-    st.state = UpdateState::RolledBack;
-    st.payload_bytes = 0;
-    st.digest = [0; 32];
-    st.rsa_verified = false;
-    let snap = *st;
-    drop(st);
-    persist_state(&snap);
     Ok(())
 }
 
@@ -170,7 +198,7 @@ pub fn recovery_check() -> RecoveryReport {
     })
     .unwrap_or(false);
     let trust_policy_present = crate::kernel::storage::with_fs(|fs| {
-        fs.lookup("Applications/trust.policy").is_some()
+        fs.lookup("System/Applications/trust.policy").is_some()
     })
     .unwrap_or(false);
     RecoveryReport {

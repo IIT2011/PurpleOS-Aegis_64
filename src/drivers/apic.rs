@@ -50,11 +50,18 @@ pub fn init(base_phys: u64) -> Result<(), &'static str> {
         } else {
             LAPIC_DEFAULT_PHYS
         };
+        // The LAPIC MMIO window is accessed raw: it must be a non-zero,
+        // 4 KiB-aligned physical address with room for the register page.
+        if base == 0 || (base & 0xFFF) != 0 || base.checked_add(0x400).is_none() {
+            return Err("Invalid LAPIC MMIO base");
+        }
         LAPIC_BASE.store(base, Ordering::SeqCst);
 
-        // Enable APIC via MSR (bit 11)
+        // Enable APIC via MSR (bit 11). Bits 12+ are the base address field:
+        // strip the old base and preserve the low flag bits (e.g. BSP bit 8).
         let msr = rdmsr(IA32_APIC_BASE_MSR);
-        wrmsr(IA32_APIC_BASE_MSR, (msr & 0xFFF) | base | (1 << 11));
+        let new_msr = (msr & 0xFFF) | (base & 0x000F_FFFF_F000) | (1 << 11);
+        wrmsr(IA32_APIC_BASE_MSR, new_msr);
 
         // Enable spurious interrupt vector (Spurious vector = 0xFF, APIC Software Enable = bit 8)
         write_reg(LAPIC_SVR, 0x1FF);
@@ -81,7 +88,9 @@ pub fn init(base_phys: u64) -> Result<(), &'static str> {
 static APIC_TICKS_PER_10MS: AtomicU32 = AtomicU32::new(100000);
 
 fn on_apic_timer(_frame: &mut crate::arch::x86_64::idt::InterruptFrame) {
-    crate::kernel::task::timer_tick();
+    // Feed the same tick counter the PIT used, so get_ticks()/timekeeping
+    // remain monotonic across the switch to the LAPIC timer.
+    crate::drivers::pit::notify_tick();
 }
 
 pub fn calibrate_timer() -> u32 {
@@ -100,24 +109,36 @@ pub fn calibrate_timer() -> u32 {
 
         let curr = read_reg(LAPIC_TIMER_CURR);
         let ticks_10ms = 0xFFFFFFFFu32.saturating_sub(curr);
+        let calibrated = ticks_10ms > 1000;
 
-        let ticks = if ticks_10ms > 1000 {
-            ticks_10ms
-        } else {
-            100000
-        };
+        let ticks = if calibrated { ticks_10ms } else { 100000 };
         APIC_TICKS_PER_10MS.store(ticks, Ordering::SeqCst);
 
         // Register IDT handler for vector 48
         crate::arch::x86_64::idt::register_handler(48, on_apic_timer);
 
-        // Set Periodic mode (bit 17 = 1) on Vector 48
-        write_reg(LAPIC_LVT_TIMER, (1 << 17) | 48);
-        write_reg(LAPIC_TIMER_INIT, ticks);
+        if calibrated {
+            // Set Periodic mode (bit 17 = 1) on Vector 48
+            write_reg(LAPIC_LVT_TIMER, (1 << 17) | 48);
+            write_reg(LAPIC_TIMER_INIT, ticks);
+
+            // The BSP LAPIC timer is now the single tick source: mask PIT
+            // IRQ0 so it no longer double-counts ticks. delay_us()/calibration
+            // use PIT channel 2 directly and are unaffected.
+            crate::arch::x86_64::pic::set_mask(0);
+        } else {
+            // Calibration failed: keep the PIT as the authoritative tick
+            // source and leave this LAPIC timer masked.
+            write_reg(LAPIC_LVT_TIMER, (1 << 16) | 48);
+        }
 
         crate::drivers::serial::print("Local APIC Timer: Calibrated via PIT (");
         crate::drivers::serial::print_u64((ticks as u64) * 100);
-        crate::drivers::serial::println(" Hz base, 100 Hz periodic tick active)");
+        if calibrated {
+            crate::drivers::serial::println(" Hz base, 100 Hz periodic tick active)");
+        } else {
+            crate::drivers::serial::println(" Hz base, calibration failed; PIT tick retained)");
+        }
 
         ticks
     }
@@ -126,11 +147,12 @@ pub fn calibrate_timer() -> u32 {
 pub fn init_ap() {
     unsafe {
         let base = LAPIC_BASE.load(Ordering::Relaxed);
-        let ticks = APIC_TICKS_PER_10MS.load(Ordering::Relaxed);
 
-        // Enable APIC via MSR (bit 11)
+        // Enable APIC via MSR (bit 11). Keep the address field intact and
+        // preserve the low flag bits (e.g. BSP bit 8).
         let msr = rdmsr(IA32_APIC_BASE_MSR);
-        wrmsr(IA32_APIC_BASE_MSR, (msr & 0xFFF) | base | (1 << 11));
+        let new_msr = (msr & 0xFFF) | (base & 0x000F_FFFF_F000) | (1 << 11);
+        wrmsr(IA32_APIC_BASE_MSR, new_msr);
 
         write_reg(LAPIC_SVR, 0x1FF);
         write_reg(LAPIC_TPR, 0);
@@ -139,10 +161,10 @@ pub fn init_ap() {
         write_reg(LAPIC_LVT_LINT0, 0x00010000);
         write_reg(LAPIC_LVT_LINT1, 0x00010000);
 
-        // Synchronize APIC timer on AP core with calibrated frequency
+        // Only the BSP drives the periodic system tick. Keep the AP local
+        // timer masked so timer_tick() is not run once per CPU.
         write_reg(LAPIC_TIMER_DIV, 0x03);
-        write_reg(LAPIC_LVT_TIMER, (1 << 17) | 48);
-        write_reg(LAPIC_TIMER_INIT, ticks);
+        write_reg(LAPIC_LVT_TIMER, (1 << 16) | 48);
     }
 }
 

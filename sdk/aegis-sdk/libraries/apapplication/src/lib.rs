@@ -29,7 +29,7 @@ pub const MAGIC: &[u8; 8] = b"APAPP200";
 pub const FORMAT_VERSION: u32 = 2;
 /// Domain prefix of the signed message (spec section 2).
 pub const SIGNING_DOMAIN: &[u8] = b"PurpleOS/APAPPLICATION/v2\0";
-/// Largest bundle the PurpleFS v2 volume can address (kernel constant).
+/// Largest bundle the AegisFS v2 volume can address (kernel constant).
 pub const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Capability bits as defined by the bundle specification.

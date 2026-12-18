@@ -15,7 +15,7 @@ log that:
 
 Prerequisites: build/ci-uefi.img built from the current sources with
 build/drivers_apdrv/virtio-blk.apdrv and virtio-net.apdrv staged (see
-scripts/build_driver_apdrv.py and build/mkpfs2_disk).
+scripts/build_driver_apdrv.py and build/mkaegisfs_disk).
 
 Requires QEMU, OVMF firmware under firmware/uefi/, and -cpu max for
 SMAP/SMEP. Reports runtime evidence only.

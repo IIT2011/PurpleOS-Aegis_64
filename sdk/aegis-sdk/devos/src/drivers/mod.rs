@@ -1,5 +1,11 @@
+pub mod aegis3d;
 pub mod apic;
 pub mod audio;
+pub mod audio_ac97;
+pub mod audio_backend;
+pub mod audio_es1370;
+pub mod audio_sb16;
+pub mod audio_virtio_snd;
 pub mod battery;
 pub mod boot_splash;
 pub mod block_dev;
@@ -26,3 +32,4 @@ pub mod serial;
 pub mod storage;
 pub mod usb;
 pub mod video;
+pub mod virtio_gpu;

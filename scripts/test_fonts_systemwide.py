@@ -3,7 +3,7 @@
 Systemwide Font Integration Test Suite for PurpleOS / Aegis64.
 Verifies:
   1. Discovery of /System/Resources/Fonts directory and font assets via VFS.
-  2. Byte-accurate reading of multi-block TTF files via PurpleFS v2 indirect blocks.
+  2. Byte-accurate reading of multi-block TTF files via AegisFS v2 indirect blocks.
   3. Parsing of TrueType SFNT metadata (Family, Style, Designer, Version, Glyphs, Metrics).
   4. Dynamic systemwide font selection ('font set inter', 'font set vga').
   5. Anti-aliased font rendering pipeline.
@@ -18,7 +18,7 @@ def main():
     print("=== Launching Aegis64 Systemwide Font Integration Test ===")
     disk_path = os.environ.get("PURPLEOS_TEST_DISK", "build/purple_gpt.img")
     if not os.path.exists(disk_path):
-        subprocess.check_call([sys.executable, "build/mkpfs2_disk", disk_path])
+        subprocess.check_call([sys.executable, "build/mkaegisfs_disk", disk_path])
 
     cmd = [
         "qemu-system-x86_64",

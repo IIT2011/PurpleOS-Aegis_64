@@ -135,7 +135,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     drivers::pci::init();
     kernel::driver_model::init();
 
-    // 12. Storage Subsystem & PurpleFS Auto-Mount
+    // 12. Storage Subsystem & AegisFS Auto-Mount
     kernel::storage::init();
     fs::fs_registry::init();
     if kernel::storage::is_mounted() {

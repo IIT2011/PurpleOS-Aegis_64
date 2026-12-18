@@ -16,7 +16,7 @@ During interactive execution of `dir` on root (`/`), the directory enumeration r
 2. **Missing Canonical System Directories:**
    The fundamental top-level architecture directories mandated by the system specification (`Boot`, `System`, `Users`, `Recovery`, along with virtual mounts `dev`, `proc`, `tmp`) were missing from root enumeration.
 3. **Flat Filesystem Pollution at Root:**
-   Because PurpleFS v2 uses a flat block-level inode directory block, path-prefixed entries (e.g. `System/CLI/cmd.dtbase`, `System/CLI/path.dtbase`, and driver modules) were displayed as flat entries directly under root (`/`). Subdirectory files were not strictly confined to their parent directories.
+   Because AegisFS v2 uses a flat block-level inode directory block, path-prefixed entries (e.g. `System/CLI/cmd.dtbase`, `System/CLI/path.dtbase`, and driver modules) were displayed as flat entries directly under root (`/`). Subdirectory files were not strictly confined to their parent directories.
 4. **Driver and CLI Database Relocation:**
    Driver modules (`.apdrv`) were dumped directly into `/` rather than their canonical home `/System/Drivers/`, and database records had not been fully structured under `/System/CLI/`.
 
@@ -43,11 +43,11 @@ During interactive execution of `dir` on root (`/`), the directory enumeration r
   Enhanced `file_size`, `read_at`, `write_at`, and `delete` to seamlessly resolve files whether accessed via canonical hierarchical paths (e.g., `/System/CLI/cmd.dtbase`) or legacy base names (e.g., `cmd.dtbase`).
 - **Dynamic VFS Table Expansion:** Increased `VFS_DIRS` capacity from 16 to 32 entries with bounds checking.
 
-### 2.2 PurpleFS v2 Variable-Length Dirent Support (`src/fs/purplefs_v2.rs` & `build/mkpfs2_disk`)
-- Updated `build/mkpfs2_disk` to format directory entries dynamically:
+### 2.2 AegisFS v2 Variable-Length Dirent Support (`src/fs/aegisfs_v2.rs` & `build/mkaegisfs_disk`)
+- Updated `build/mkaegisfs_disk` to format directory entries dynamically:
   - Short names (<= 23 bytes): 32-byte records.
   - Long hierarchical names (up to 55 bytes): 64-byte records.
-- Enhanced `touch` in `purplefs_v2.rs` to read `rec_len` and advance by `rec_len.max(32)` to ensure long dirents are never partially overwritten.
+- Enhanced `touch` in `aegisfs_v2.rs` to read `rec_len` and advance by `rec_len.max(32)` to ensure long dirents are never partially overwritten.
 - Formatted persistent storage files under their canonical paths:
   - `System/CLI/cmd.dtbase`
   - `System/CLI/path.dtbase`

@@ -70,7 +70,10 @@ impl<'a> SoftwareTarget<'a> {
         let pixels = (stride as usize)
             .checked_mul(height as usize)
             .ok_or(RasterError::InvalidTarget)?;
-        if color.len() < pixels || depth.len() < (width as usize) * (height as usize) {
+        let depth_pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(RasterError::InvalidTarget)?;
+        if color.len() < pixels || depth.len() < depth_pixels {
             return Err(RasterError::InvalidTarget);
         }
         Ok(Self {
@@ -136,14 +139,15 @@ impl<'a> Texture<'a> {
     pub fn sample_bilinear(&self, uv: Vec4) -> Vec4 {
         let u = uv.x.clamp(Fixed::ZERO, Fixed::ONE);
         let v = uv.y.clamp(Fixed::ZERO, Fixed::ONE);
-        let fx = u.mul(Fixed::from_int(self.width.saturating_sub(1) as i32));
-        let fy = v.mul(Fixed::from_int(self.height.saturating_sub(1) as i32));
-        let x0 = ((fx.0 >> 16).max(0) as u32).min(self.width - 1);
-        let y0 = ((fy.0 >> 16).max(0) as u32).min(self.height - 1);
+        // Q16.16 multiply in i64 so large dimensions cannot overflow.
+        let fx = (u.0 as i64) * self.width.saturating_sub(1) as i64;
+        let fy = (v.0 as i64) * self.height.saturating_sub(1) as i64;
+        let x0 = ((fx >> 16) as u32).min(self.width - 1);
+        let y0 = ((fy >> 16) as u32).min(self.height - 1);
         let x1 = (x0 + 1).min(self.width - 1);
         let y1 = (y0 + 1).min(self.height - 1);
-        let tx = Fixed(fx.0 & 0xffff);
-        let ty = Fixed(fy.0 & 0xffff);
+        let tx = Fixed((fx & 0xffff) as i32);
+        let ty = Fixed((fy & 0xffff) as i32);
         let p00 = texel_to_vec(self.texel(x0, y0));
         let p10 = texel_to_vec(self.texel(x1, y0));
         let p01 = texel_to_vec(self.texel(x0, y1));
@@ -152,7 +156,8 @@ impl<'a> Texture<'a> {
     }
 
     fn texel(&self, x: u32, y: u32) -> u32 {
-        self.pixels[(y * self.stride + x) as usize]
+        // `Texture::new` guarantees stride * height fits a usize.
+        self.pixels[y as usize * self.stride as usize + x as usize]
     }
 }
 
@@ -237,7 +242,14 @@ pub fn draw_triangle(
     stats: &mut DrawStats,
 ) -> Result<(), RasterError> {
     stats.triangles += 1;
-    let viewport = target.viewport;
+    // `viewport` is public and may exceed the target; clamp it so pixel
+    // indices stay inside the color/depth slices.
+    let mut viewport = target.viewport;
+    if viewport.x >= target.width || viewport.y >= target.height {
+        return Err(RasterError::InvalidTarget);
+    }
+    viewport.width = viewport.width.min(target.width - viewport.x);
+    viewport.height = viewport.height.min(target.height - viewport.y);
     if viewport.width == 0 || viewport.height == 0 {
         return Err(RasterError::InvalidTarget);
     }
@@ -331,7 +343,8 @@ pub fn draw_triangle(
                     inputs: [Vec4::ZERO; MAX_SHADER_INPUTS],
                     texture,
                 };
-                for index in 0..program.input_count as usize {
+                // `execute` validates input_count, but this loop runs first.
+                for index in 0..(program.input_count as usize).min(MAX_SHADER_INPUTS) {
                     env.inputs[index] = match program.inputs[index].kind {
                         InputKind::Color | InputKind::Backdrop => color,
                         InputKind::Uv => uv,
@@ -536,6 +549,56 @@ mod tests {
             &mut stats,
         );
         assert!(matches!(result, Err(RasterError::Shader(_))));
+    }
+
+    #[test]
+    fn oversized_viewport_is_clamped_to_the_target() {
+        let mut color = [0u32; 32 * 32];
+        let mut depth = [u32::MAX; 32 * 32];
+        let mut t = target(&mut color, &mut depth);
+        t.viewport = Viewport {
+            x: 0,
+            y: 0,
+            width: 1 << 20,
+            height: 1 << 20,
+        };
+        let mut stats = DrawStats::default();
+        draw_triangle(
+            &mut t,
+            vertex(-ONE, -ONE, 0),
+            vertex(3 * ONE, -ONE, 0),
+            vertex(-ONE, 3 * ONE, 0),
+            None,
+            None,
+            BlendMode::Opaque,
+            &mut stats,
+        )
+        .unwrap();
+        assert!(stats.pixels > 900);
+    }
+
+    #[test]
+    fn oversized_input_count_is_an_error_not_a_panic() {
+        let mut color = [0u32; 32 * 32];
+        let mut depth = [u32::MAX; 32 * 32];
+        let mut t = target(&mut color, &mut depth);
+        let mut shader = library::solid_color(ShaderStage::Fragment);
+        shader.input_count = MAX_SHADER_INPUTS as u8 + 4;
+        let mut stats = DrawStats::default();
+        let result = draw_triangle(
+            &mut t,
+            vertex(-ONE, -ONE, 0),
+            vertex(3 * ONE, -ONE, 0),
+            vertex(-ONE, 3 * ONE, 0),
+            Some(&shader),
+            None,
+            BlendMode::Opaque,
+            &mut stats,
+        );
+        assert!(matches!(
+            result,
+            Err(RasterError::Shader(ShaderError::InvalidInput))
+        ));
     }
 
     #[test]

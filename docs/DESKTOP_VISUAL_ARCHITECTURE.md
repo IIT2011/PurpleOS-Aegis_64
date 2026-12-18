@@ -117,7 +117,7 @@ The icon and font sources used by the shell are listed in
 
 ## Work remaining
 
-- Verify preference write/read persistence across reboot on a writable PurpleFS
+- Verify preference write/read persistence across reboot on a writable AegisFS
   disk; the last visual QEMU inspection used a read-only image and confirmed
   session-only status.
 - Expand QEMU interaction coverage for all appearance and accessibility

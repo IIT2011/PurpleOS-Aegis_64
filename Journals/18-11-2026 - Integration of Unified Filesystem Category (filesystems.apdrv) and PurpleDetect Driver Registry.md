@@ -39,8 +39,8 @@ The operating system driver architecture has been upgraded to include a unified 
 
 5. **Filesystem Driver Registry ([`fs_registry.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/fs/fs_registry.rs))**:
    - Unified registry managing 12 core filesystem engines:
-     - `purplefs_v2`: Native 64-bit Journaled Engine
-     - `purplefs_v3`: Hierarchical Extent-Based Engine
+     - `aegisfs_v2`: Native 64-bit Journaled Engine
+     - `aegisfs_v3`: Hierarchical Extent-Based Engine
      - `fat32`: FAT32 / VFAT Removable Media Driver
      - `fat16`: FAT16 Removable Flash Media Driver
      - `fat12`: FAT12 Legacy Media Driver
@@ -68,7 +68,7 @@ The operating system driver architecture has been upgraded to include a unified 
 
 1. **Package Generation ([`scripts/build_apdrv.py`](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/build_apdrv.py))**:
    - Generates `build/drivers_apdrv/filesystems.apdrv` (764-byte APDRV100 v3 binary package with genuine x86-64 machine code, relocation tables, and symbol imports).
-   - Generates individual sub-driver aliases: `purplefs.apdrv`, `fat32.apdrv`, `ext4.apdrv`, `iso9660.apdrv`, and `ramfs.apdrv`.
+   - Generates individual sub-driver aliases: `aegisfs.apdrv`, `fat32.apdrv`, `ext4.apdrv`, `iso9660.apdrv`, and `ramfs.apdrv`.
    - Generates TitleCase alias `Filesystems.apdrv`.
 
 2. **Kernel APDRV Subsystem ([`src/kernel/apdrv.rs`](file:///data/data/com.termux/files/home/OS%20Development/OS/src/kernel/apdrv.rs))**:
@@ -76,8 +76,8 @@ The operating system driver architecture has been upgraded to include a unified 
    - Increased `APDRV_MAX_MODULES` to 32 to guarantee ample dynamic module slots after boot.
    - Enhanced `insmod` path resolution to automatically check `System/Drivers/<name>.apdrv` when relative module names are supplied.
 
-3. **Disk Seeding ([`build/mkpfs2_disk`](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkpfs2_disk))**:
-   - Seeds `filesystems.apdrv` and standalone filesystem driver packages into `/System/Drivers/` on the root PurpleFS volume for dynamic runtime loading.
+3. **Disk Seeding ([`build/mkaegisfs_disk`](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkaegisfs_disk))**:
+   - Seeds `filesystems.apdrv` and standalone filesystem driver packages into `/System/Drivers/` on the root AegisFS volume for dynamic runtime loading.
 
 ---
 

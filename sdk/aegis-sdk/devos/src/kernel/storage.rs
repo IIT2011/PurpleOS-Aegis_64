@@ -1,7 +1,10 @@
+use crate::drivers::block_dev::{
+    BlockDevice, StorageCategory, BLOCK_DEV_ERR_IO, BLOCK_DEV_OK,
+};
 use crate::drivers::storage::ata_pio::{
     AtaDevice, ATA_PRIMARY_CTRL, ATA_PRIMARY_IO, ATA_SECONDARY_CTRL, ATA_SECONDARY_IO,
 };
-use crate::fs::purplefs_v4::PurpleFsV4;
+use crate::fs::aegisfs_v4::AegisFsV4;
 use crate::sync::Spinlock;
 
 static mut ATA_DEVICES: [AtaDevice; 4] = [
@@ -32,6 +35,41 @@ pub static STORAGE: Spinlock<StorageState> = Spinlock::new(StorageState {
     partition_sector_count: 0,
     dev_index: 0,
 });
+
+/// Block-device view that forwards reads but rejects writes. Used when
+/// the storage policy is read-only so mount-time journal recovery cannot
+/// write to the volume.
+struct ReadOnlyBlockDevice<'a> {
+    inner: &'a mut dyn BlockDevice,
+}
+
+impl BlockDevice for ReadOnlyBlockDevice<'_> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn total_blocks(&self) -> u64 {
+        self.inner.total_blocks()
+    }
+    fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        self.inner.read_blocks(lba, count, buf)
+    }
+    fn write_blocks(&mut self, _lba: u64, _count: u32, _buf: &[u8]) -> i32 {
+        BLOCK_DEV_ERR_IO
+    }
+    fn flush(&mut self) -> i32 {
+        // No writes can be issued through this view.
+        BLOCK_DEV_OK
+    }
+    fn flush_is_durable(&self) -> bool {
+        false
+    }
+    fn category(&self) -> StorageCategory {
+        self.inner.category()
+    }
+}
 
 pub fn init() {
     crate::drivers::serial::println(
@@ -67,7 +105,7 @@ pub fn init() {
     });
     crate::drivers::serial::println("Storage: USB mass storage and SD block I/O unavailable");
 
-    // Dynamic GPT Scan & PurpleFS Auto-Mount across registered block devices
+    // Dynamic GPT Scan & AegisFS Auto-Mount across registered block devices
     let dev_count = crate::drivers::block_dev::count();
     let mut mounted = false;
 
@@ -78,10 +116,12 @@ pub fn init() {
                 crate::drivers::serial::print_u64(info.partition_count as u64);
                 crate::drivers::serial::println(" partition(s)");
 
-                if let Some(p_idx) = info.purplefs_part_index {
-                    crate::drivers::serial::print("Storage: Found PurpleFS v2 partition at index ");
+                if let Some(p_idx) = info.aegisfs_part_index {
+                    crate::drivers::serial::print("Storage: Found AegisFS v2 partition at index ");
                     crate::drivers::serial::print_u64(p_idx as u64);
-                    crate::drivers::serial::println("");
+                    crate::drivers::serial::print(" (");
+                    crate::drivers::serial::print(crate::fs::aegisfs_v4::AEGISFS_CODENAME);
+                    crate::drivers::serial::println(")");
 
                     let part = &info.partitions[p_idx];
                     let partition_sectors = match part
@@ -92,7 +132,7 @@ pub fn init() {
                         Some(length) => length,
                         None => return None,
                     };
-                    if let Ok(fs) = PurpleFsV4::mount(dev, part.start_lba, partition_sectors) {
+                    if let Ok(fs) = AegisFsV4::mount(dev, part.start_lba, partition_sectors) {
                         return Some((
                             fs.volume_label,
                             fs.total_blocks,
@@ -125,7 +165,7 @@ pub fn init() {
                 .position(|&c| c == 0)
                 .unwrap_or(vol_label.len());
             let name_str = core::str::from_utf8(&vol_label[..name_len]).unwrap_or("PurpleSystem");
-            crate::drivers::serial::print("PurpleFS: Mounted volume '");
+            crate::drivers::serial::print("AegisFS: Mounted volume '");
             crate::drivers::serial::print(name_str);
             crate::drivers::serial::println("' (Pure Rust Filesystem Engine)");
             break;
@@ -137,7 +177,7 @@ pub fn init() {
         st.fs_mounted = false;
         st.read_write = false;
         crate::drivers::serial::println(
-            "Storage: No PurpleFS volume found on attached block devices.",
+            "Storage: No AegisFS volume found on attached block devices.",
         );
     }
 }
@@ -160,55 +200,71 @@ pub fn set_read_write(rw: bool) {
 
 pub fn with_fs<F, R>(f: F) -> Option<R>
 where
-    F: FnOnce(&mut PurpleFsV4) -> R,
+    F: FnOnce(&mut AegisFsV4) -> R,
 {
-    let st = STORAGE.lock();
-    if !st.fs_mounted {
-        return None;
-    }
-    let dev_idx = st.dev_index;
-    let start_lba = st.partition_start_lba;
-    let partition_sector_count = st.partition_sector_count;
-    let rw = st.read_write;
-
-    let res = crate::drivers::block_dev::with_dev(dev_idx, |dev| {
-        if let Ok(mut fs) = PurpleFsV4::mount(dev, start_lba, partition_sector_count) {
-            fs.read_only = !rw;
-            Some(f(&mut fs))
-        } else {
-            None
+    // Snapshot the mount geometry under the lock, then release it before
+    // block I/O, remount, or the caller's closure (which may re-enter the
+    // storage subsystem, e.g. apdrv::insmod initializing a driver).
+    let (dev_idx, start_lba, partition_sector_count, rw) = {
+        let st = STORAGE.lock();
+        if !st.fs_mounted {
+            return None;
         }
+        (
+            st.dev_index,
+            st.partition_start_lba,
+            st.partition_sector_count,
+            st.read_write,
+        )
+    };
+
+    crate::drivers::block_dev::with_dev(dev_idx, |dev| {
+        if rw {
+            if let Ok(mut fs) = AegisFsV4::mount(dev, start_lba, partition_sector_count) {
+                fs.read_only = false;
+                return Some(f(&mut fs));
+            }
+        } else {
+            // Apply the read-only policy before mount: recovery must not
+            // write to a volume the kernel presents as read-only.
+            let mut ro = ReadOnlyBlockDevice { inner: dev };
+            if let Ok(mut fs) = AegisFsV4::mount(&mut ro, start_lba, partition_sector_count) {
+                fs.read_only = true;
+                return Some(f(&mut fs));
+            }
+        }
+        None
     })
-    .flatten();
-    drop(st);
-    res
+    .flatten()
 }
 
 /// Run a kernel-authorized metadata update without changing the filesystem's
 /// normal read-only mount policy for other callers.
 pub fn with_fs_writable<F, R>(f: F) -> Option<R>
 where
-    F: FnOnce(&mut PurpleFsV4) -> R,
+    F: FnOnce(&mut AegisFsV4) -> R,
 {
-    let st = STORAGE.lock();
-    if !st.fs_mounted {
-        return None;
-    }
-    let dev_idx = st.dev_index;
-    let start_lba = st.partition_start_lba;
-    let partition_sector_count = st.partition_sector_count;
+    let (dev_idx, start_lba, partition_sector_count) = {
+        let st = STORAGE.lock();
+        if !st.fs_mounted {
+            return None;
+        }
+        (
+            st.dev_index,
+            st.partition_start_lba,
+            st.partition_sector_count,
+        )
+    };
 
-    let res = crate::drivers::block_dev::with_dev(dev_idx, |dev| {
-        if let Ok(mut fs) = PurpleFsV4::mount(dev, start_lba, partition_sector_count) {
+    crate::drivers::block_dev::with_dev(dev_idx, |dev| {
+        if let Ok(mut fs) = AegisFsV4::mount(dev, start_lba, partition_sector_count) {
             fs.read_only = false;
             Some(f(&mut fs))
         } else {
             None
         }
     })
-    .flatten();
-    drop(st);
-    res
+    .flatten()
 }
 
 pub fn sync() -> Result<(), &'static str> {

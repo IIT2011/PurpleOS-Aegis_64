@@ -642,6 +642,10 @@ pub const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x
 pub const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 pub const OID_ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 pub const OID_ECDSA_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+/// id-kp-serverAuth (1.3.6.1.5.5.7.3.1).
+pub const OID_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+/// anyExtendedKeyUsage (2.5.29.37.0).
+pub const OID_ANY_EKU: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
 
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y_adj = if m <= 2 { y - 1 } else { y };
@@ -686,7 +690,15 @@ pub struct CertInfo {
     pub not_before: i64,
     pub not_after: i64,
     pub san_dns: Vec<String>,
+    /// iPAddress subjectAltName entries (4 bytes IPv4 or 16 bytes IPv6).
+    pub san_ip: Vec<Vec<u8>>,
     pub is_ca: bool,
+    /// basicConstraints pathLenConstraint, when present.
+    pub path_len: Option<u32>,
+    /// keyUsage bits, bit 0 = digitalSignature ... bit 5 = keyCertSign.
+    pub key_usage: Option<u16>,
+    /// extendedKeyUsage OID contents (raw OID body bytes).
+    pub eku: Vec<Vec<u8>>,
     /// RSA public key: (modulus big-endian trimmed, exponent).
     pub rsa: Option<(Vec<u8>, u32)>,
     /// EC P-256 uncompressed point (65 bytes) when SPKI is EC.
@@ -778,7 +790,11 @@ pub fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
         not_before,
         not_after,
         san_dns: Vec::new(),
+        san_ip: Vec::new(),
         is_ca: false,
+        path_len: None,
+        key_usage: None,
+        eku: Vec::new(),
         rsa: None,
         ec_point: None,
     };
@@ -817,6 +833,9 @@ pub fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
                                     if let Ok(s) = core::str::from_utf8(name.content) {
                                         cert_info.san_dns.push(s.to_owned());
                                     }
+                                } else if name.tag == 0x87 {
+                                    // iPAddress: 4 bytes (IPv4) or 16 (IPv6).
+                                    cert_info.san_ip.push(name.content.to_vec());
                                 }
                             }
                         }
@@ -829,6 +848,49 @@ pub fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
                             for item in &items {
                                 if item.tag == 0x01 && item.content.first() == Some(&0xFF) {
                                     cert_info.is_ca = true;
+                                } else if item.tag == 0x02 && !item.content.is_empty() {
+                                    let mut v: u64 = 0;
+                                    for &b in item.content {
+                                        v = (v << 8) | b as u64;
+                                    }
+                                    cert_info.path_len = Some(if v > u32::MAX as u64 {
+                                        u32::MAX
+                                    } else {
+                                        v as u32
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if oid == [0x55, 0x1D, 0x0F] {
+                // keyUsage BIT STRING.
+                let mut r = DerReader::new(value.content);
+                if let Some(bits) = r.next() {
+                    if bits.tag == 0x03 && !bits.content.is_empty() {
+                        let data = &bits.content[1..];
+                        let mut mask: u16 = 0;
+                        for i in 0..16usize {
+                            let byte = i / 8;
+                            if byte >= data.len() {
+                                break;
+                            }
+                            if data[byte] & (0x80 >> (i % 8)) != 0 {
+                                mask |= 1u16 << i;
+                            }
+                        }
+                        cert_info.key_usage = Some(mask);
+                    }
+                }
+            } else if oid == [0x55, 0x1D, 0x25] {
+                // extKeyUsage SEQUENCE OF OID.
+                let mut r = DerReader::new(value.content);
+                if let Some(seq) = r.next() {
+                    if seq.tag == 0x30 {
+                        if let Some(oids) = der_children(seq.content) {
+                            for o in &oids {
+                                if o.tag == 0x06 {
+                                    cert_info.eku.push(o.content.to_vec());
                                 }
                             }
                         }
@@ -925,7 +987,40 @@ pub fn hostname_matches(pattern: &str, hostname: &str) -> bool {
     }
 }
 
+fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut count = 0usize;
+    for octet in s.split('.') {
+        if count >= 4 || octet.is_empty() || octet.len() > 3 {
+            return None;
+        }
+        let mut v: u16 = 0;
+        for b in octet.bytes() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (b - b'0') as u16;
+        }
+        if v > 255 {
+            return None;
+        }
+        out[count] = v as u8;
+        count += 1;
+    }
+    if count == 4 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub fn cert_matches_hostname(cert: &CertInfo, hostname: &str) -> bool {
+    if let Some(ip) = parse_ipv4_literal(hostname) {
+        return cert
+            .san_ip
+            .iter()
+            .any(|raw| raw.len() == 4 && raw.as_slice() == &ip[..]);
+    }
     cert.san_dns
         .iter()
         .any(|name| hostname_matches(name, hostname))

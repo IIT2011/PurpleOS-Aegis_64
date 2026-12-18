@@ -11,8 +11,8 @@
 The goal of this initiative was to transform the PurpleOS / Aegis64 shell environment (`AegisShell`) into a modern, production-ready interactive command-line interface. While the kernel previously possessed extensive hardware and filesystem capabilities, the user-facing CLI was upgraded to deliver standard workstation-grade Quality of Life (QoL) features:
 - Full readline capabilities with ANSI escape decoding for arrow key navigation, draft-preserving history browsing, and inline editing.
 - Standard POSIX control keystroke handlers (`Ctrl+A`, `Ctrl+E`, `Ctrl+C`, `Ctrl+L`, `Ctrl+U`, `Ctrl+K`, `Ctrl+W`).
-- Intelligent context-aware Tab auto-completion across builtins, aliases, and VFS/PurpleFS directories and files.
-- Universal output redirection (`>` overwrite, `>>` append) across both PurpleFS disk partitions and VFS memory filesystems.
+- Intelligent context-aware Tab auto-completion across builtins, aliases, and VFS/AegisFS directories and files.
+- Universal output redirection (`>` overwrite, `>>` append) across both AegisFS disk partitions and VFS memory filesystems.
 - Pipelined execution (`|`) for stream-processing utilities (`grep`, `wc`, `head`, `tail`, `cat`, `more`, `find`).
 - Multi-command chaining via semicolons (`;`) and conditional execution (`&&`).
 - Dynamic environment variable system (`export`, `set`, `env`, dynamic `$VAR` expansion, `$PWD`, exit status `$?`).
@@ -107,7 +107,7 @@ All implementations are written in 100% safe/sound bare-metal Rust (`#![no_std]`
      - `:a <line>` - Append line to end of buffer.
      - `:i <n> <line>` - Insert line at index `n`.
      - `:d <n>` - Delete line at index `n`.
-     - `:w` / `:wq` - Persist buffer to VFS/PurpleFS disk.
+     - `:w` / `:wq` - Persist buffer to VFS/AegisFS disk.
      - `:q` - Quit editor.
 
 7. **Script Execution & Auto-Detection**:
@@ -127,9 +127,9 @@ All implementations are written in 100% safe/sound bare-metal Rust (`#![no_std]`
    - All 124 shell commands executed sequentially in QEMU to ensure strict backward compatibility.
    - Result: **124 / 124 Commands PASSED (100.0%)**.
 
-3. **Storage & PurpleFS Integration Test ([`scripts/test_qemu_storage.py`](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/test_qemu_storage.py))**:
-   - Validated GPT partition loading, PurpleFS v2 mounting, AegisDetect integrity verification, and APDRV module management under QEMU.
-   - Result: **ALL STAGE 4B STORAGE & PURPLEFS INTEGRATION TESTS PASSED (100.0%)**.
+3. **Storage & AegisFS Integration Test ([`scripts/test_qemu_storage.py`](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/test_qemu_storage.py))**:
+   - Validated GPT partition loading, AegisFS v2 mounting, AegisDetect integrity verification, and APDRV module management under QEMU.
+   - Result: **ALL STAGE 4B STORAGE & AEGISFS INTEGRATION TESTS PASSED (100.0%)**.
 
 4. **Native System Call Test Suite ([`scripts/test_qemu_native_syscalls.py`](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/test_qemu_native_syscalls.py))**:
    - Validated all 68 native system calls across 10 functional categories.

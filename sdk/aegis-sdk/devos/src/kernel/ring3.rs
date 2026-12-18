@@ -344,7 +344,7 @@ pub static RING3_DEMO_CODE: [u8; 8192] = {
     // 0x109: syscall
     buf[265] = 0x0f;
     buf[266] = 0x05;
-    // 0x10b: mov $0x401800, %edi         ; path "guest.apex"
+    // 0x10b: mov $0x401800, %edi         ; path of the embedded guest image
     buf[267] = 0xbf;
     buf[268] = 0x00;
     buf[269] = 0x18;

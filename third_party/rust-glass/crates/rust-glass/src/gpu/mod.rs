@@ -1107,7 +1107,9 @@ impl Renderer {
 
     /// Upload an RGBA8 image (not premultiplied).
     pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
-        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
+        assert!(w > 0 && h > 0, "image must have a non-zero size");
+        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+        assert_eq!(expected, Some(rgba.len()), "image data does not match its size");
         let levels = 32 - w.max(h).max(1).leading_zeros();
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
@@ -1532,6 +1534,9 @@ impl Renderer {
     }
 
     pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
         self.set_quality(data.quality);
         self.ensure_targets(w, h);
         let (dev, q) = (self.device.clone(), self.queue.clone());
@@ -1992,13 +1997,14 @@ impl Renderer {
 /// Box filtered half size image.
 fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
     for y in 0..nh {
         for x in 0..nw {
             let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
             let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
             for c in 0..4 {
-                let at = |x: u32, y: u32| src[((y * w + x) * 4 + c) as usize] as u32;
+                let at =
+                    |x: u32, y: u32| src[(y as usize * w as usize + x as usize) * 4 + c] as u32;
                 out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
             }
         }

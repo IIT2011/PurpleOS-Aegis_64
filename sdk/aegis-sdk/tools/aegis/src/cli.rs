@@ -460,11 +460,11 @@ mod tests {
         std::fs::write(src.join("target/debug/blob"), "junk").unwrap();
         std::fs::create_dir_all(src.join("build")).unwrap();
         std::fs::write(src.join("build/dev-uefi.img"), "huge").unwrap();
-        std::fs::write(src.join("build/mkpfs2_disk"), "tool").unwrap();
+        std::fs::write(src.join("build/mkaegisfs_disk"), "tool").unwrap();
         copy_tree_skip(&src, &dst).unwrap();
         assert!(dst.join("Cargo.toml").exists());
         assert!(dst.join("src/lib.rs").exists());
-        assert!(dst.join("build/mkpfs2_disk").exists(), "build tools kept");
+        assert!(dst.join("build/mkaegisfs_disk").exists(), "build tools kept");
         #[cfg(unix)]
         {
             // Read-only source files must land writable in the copy.

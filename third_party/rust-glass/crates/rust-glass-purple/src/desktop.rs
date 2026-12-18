@@ -11,7 +11,7 @@ use alloc::format;
 use alloc::string::String;
 
 use rust_glass::color::Color;
-use rust_glass::context::Context;
+use rust_glass::context::{Context, Id, Order};
 use rust_glass::geometry::{vec2, Rect};
 use rust_glass::material::Corner;
 use rust_glass::prelude::*;
@@ -93,7 +93,8 @@ impl DesktopShell {
 
     fn wallpaper(&self, ctx: &mut Context) {
         let screen = ctx.screen;
-        let mut p = ctx.painter(0, screen);
+        let layer = ctx.layer(Id::new("purple wallpaper"), Order::Background);
+        let mut p = ctx.painter(layer, screen);
         p.gradient(
             screen,
             Corner::Radius(0.0),

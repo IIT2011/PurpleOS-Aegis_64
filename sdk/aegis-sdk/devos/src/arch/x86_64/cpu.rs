@@ -74,6 +74,71 @@ pub fn write_cr3(val: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) val, options(nomem, nostack, preserves_flags)) };
 }
 
+/// Set AC flag: supervisor may access user pages (required under SMAP
+/// for the duration of a validated uaccess copy only).
+#[inline]
+pub fn stac() {
+    // STAC/CLAC fault (#UD) on CPUs without SMAP: no-op there.
+    if (read_cr4() & (1 << 21)) != 0 {
+        unsafe { asm!("stac", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+/// Clear AC flag: supervisor must never access user pages.
+#[inline]
+pub fn clac() {
+    if (read_cr4() & (1 << 21)) != 0 {
+        unsafe { asm!("clac", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+/// Clear TF in the live flags (caller then calls clac()). Used on interrupt/exception entry:
+/// a user task preempted at the #DB boundary must not leak TF (or AC,
+/// which would silently disable SMAP) into ring 0. The saved hardware
+/// frame is untouched, so iretq still restores the user's own flags.
+#[inline]
+pub fn sanitize_kernel_flags() {
+    unsafe {
+        asm!(
+            "pushfq",
+            "mov {tmp:r}, QWORD PTR [rsp]",
+            "and {tmp:r}, {mask:r}",
+            "mov QWORD PTR [rsp], {tmp:r}",
+            "popfq",
+            tmp = inout(reg) 0u64 => _,
+            mask = in(reg) !(1u64 << 8),
+            options(nomem, nostack)
+        );
+    }
+}
+
+/// CR4.SMEP (bit 20) / CR4.SMAP (bit 21) presence via CPUID leaf 7.
+/// Re-detected on the local CPU so every AP checks its own hardware.
+pub fn local_smep_smap() -> (bool, bool) {
+    let max = cpuid(0, 0).eax;
+    if max < 7 {
+        return (false, false);
+    }
+    let r = cpuid(7, 0);
+    ((r.ebx & (1 << 7)) != 0, (r.ebx & (1 << 20)) != 0)
+}
+
+/// Enable CR0.WP plus SMEP/SMAP when detected (K-01). Idempotent.
+/// Must run on the BSP at VMM init and on every AP before sti().
+/// Callers must ensure uaccess uses STAC/CLAC (see kernel::uaccess).
+pub fn init_cpu_protections() {
+    write_cr0(read_cr0() | (1 << 16)); // CR0.WP
+    let (smep, smap) = local_smep_smap();
+    let mut cr4 = read_cr4();
+    if smep {
+        cr4 |= 1 << 20;
+    }
+    if smap {
+        cr4 |= 1 << 21;
+    }
+    write_cr4(cr4);
+}
+
 #[inline]
 pub fn read_cr4() -> u64 {
     let cr4: u64;
@@ -145,6 +210,10 @@ pub struct CpuInfo {
     pub has_sse2: bool,
     pub has_avx: bool,
     pub has_apic: bool,
+    /// CPUID leaf 7 EBX bit 7 (SMEP).
+    pub has_smep: bool,
+    /// CPUID leaf 7 EBX bit 20 (SMAP).
+    pub has_smap: bool,
     pub apic_id: u8,
 }
 
@@ -181,6 +250,8 @@ impl Default for CpuInfo {
             has_sse2: false,
             has_avx: false,
             has_apic: false,
+            has_smep: false,
+            has_smap: false,
             apic_id: 0,
         }
     }
@@ -193,6 +264,8 @@ static mut BSP_INFO: CpuInfo = CpuInfo {
     has_sse2: false,
     has_avx: false,
     has_apic: false,
+    has_smep: false,
+    has_smap: false,
     apic_id: 0,
 };
 
@@ -209,6 +282,7 @@ pub fn init_bsp() {
     let has_apic = (res1.edx & (1 << 9)) != 0;
     let has_avx = (res1.ecx & (1 << 28)) != 0;
     let apic_id = ((res1.ebx >> 24) & 0xFF) as u8;
+    let (has_smep, has_smap) = local_smep_smap();
 
     let mut brand = [0u8; 49];
     let ext_max = cpuid(0x80000000, 0).eax;
@@ -238,6 +312,8 @@ pub fn init_bsp() {
             has_sse2,
             has_avx,
             has_apic,
+            has_smep,
+            has_smap,
             apic_id,
         };
     }

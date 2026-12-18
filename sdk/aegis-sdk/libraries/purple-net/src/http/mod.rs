@@ -22,8 +22,19 @@ impl Response {
     }
 }
 
+fn has_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
 /// Build a GET request (host + optional port, path).
+///
+/// Returns an empty vector when `host`, `path` or `accept` contains a
+/// control character (CR/LF injection guard); callers must treat an
+/// empty request as a rejected input.
 pub fn build_get(host: &str, port: u16, path: &str, accept: &str) -> Vec<u8> {
+    if has_ctl(host) || has_ctl(path) || has_ctl(accept) {
+        return Vec::new();
+    }
     let mut req = String::new();
     req.push_str("GET ");
     req.push_str(path);
@@ -114,7 +125,11 @@ pub fn read_response(stream: &mut dyn Transport, max_body: usize) -> Result<Resp
             return Err("HTTP body exceeds limit");
         }
         while body.len() < cl {
-            let n = stream.read(&mut buf)?;
+            // Never read past the declared body: an over-read would
+            // consume the next response and bypass the max_body check
+            // until after the bytes were already buffered.
+            let want = (cl - body.len()).min(buf.len());
+            let n = stream.read(&mut buf[..want])?;
             if n == 0 {
                 break;
             }

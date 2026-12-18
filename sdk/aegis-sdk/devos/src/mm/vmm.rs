@@ -31,9 +31,21 @@ impl PageTable {
 }
 
 static VMM_LOCK: Spinlock<()> = Spinlock::new(());
+
+/// Acquires the VM lock. User-access copies hold this across
+/// validate+copy so page-table mutations (map/unmap/destroy, all under
+/// VMM_LOCK) cannot swap a validated user page mid-copy (SMP TOCTOU).
+pub fn vm_lock() -> crate::sync::SpinlockGuard<'static, ()> {
+    VMM_LOCK.lock()
+}
 static mut KERNEL_PML4: *mut PageTable = core::ptr::null_mut();
 
-const MAX_PT_REFS: usize = 1024;
+// Fixed-capacity reference table. It cannot be heap-backed: `init()` pins
+// the kernel tables before the kernel heap exists (main.rs initializes VMM
+// before the global allocator). The capacity bounds the total number of
+// page-table frames tracked system-wide; entries are reclaimed on the last
+// pt_ref_dec, so it only needs to cover tables alive at one time.
+const MAX_PT_REFS: usize = 8192;
 const KERNEL_PINNED: u16 = u16::MAX;
 
 #[derive(Copy, Clone)]
@@ -107,9 +119,9 @@ unsafe fn pt_is_shared(addr: u64) -> bool {
     false
 }
 
-unsafe fn pin_kernel_tables(k_pml4: *mut PageTable) {
+unsafe fn pin_kernel_tables(k_pml4: *mut PageTable) -> Result<(), &'static str> {
     if k_pml4.is_null() {
-        return;
+        return Err("Kernel PML4 unavailable");
     }
     for pml4_i in 0..256 {
         let pml4_e = (*k_pml4).entries[pml4_i];
@@ -117,7 +129,7 @@ unsafe fn pin_kernel_tables(k_pml4: *mut PageTable) {
             continue;
         }
         let pdpt_addr = pml4_e & ENTRY_ADDR_MASK;
-        let _ = pt_ref_set(pdpt_addr, KERNEL_PINNED);
+        pt_ref_set(pdpt_addr, KERNEL_PINNED)?;
         let pdpt = pdpt_addr as *const PageTable;
         for pdpt_i in 0..512 {
             let pdpt_e = (*pdpt).entries[pdpt_i];
@@ -125,7 +137,7 @@ unsafe fn pin_kernel_tables(k_pml4: *mut PageTable) {
                 continue;
             }
             let pd_addr = pdpt_e & ENTRY_ADDR_MASK;
-            let _ = pt_ref_set(pd_addr, KERNEL_PINNED);
+            pt_ref_set(pd_addr, KERNEL_PINNED)?;
             let pd = pd_addr as *const PageTable;
             for pd_i in 0..512 {
                 let pd_e = (*pd).entries[pd_i];
@@ -133,10 +145,11 @@ unsafe fn pin_kernel_tables(k_pml4: *mut PageTable) {
                     continue;
                 }
                 let pt_addr = pd_e & ENTRY_ADDR_MASK;
-                let _ = pt_ref_set(pt_addr, KERNEL_PINNED);
+                pt_ref_set(pt_addr, KERNEL_PINNED)?;
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -167,6 +180,10 @@ fn pt_index(vaddr: u64) -> usize {
 
 /// Program IA32_PAT entry 1 (PWT=1, PCD=0, PAT=0) to Write-Combining (0x01)
 /// so linear framebuffers mapped with `PAGE_FRAMEBUFFER` burst-write cleanly.
+///
+/// IA32_PAT is a per-CPU MSR: this must run on the BSP at VMM init and on
+/// every AP before it uses the framebuffer mapping (see `smp_ap_entry` in
+/// kernel/smp.rs, which currently only calls `init_cpu_protections`).
 pub fn init_pat() {
     if (crate::arch::x86_64::cpu::cpuid(1, 0).edx & (1 << 16)) == 0 {
         return;
@@ -183,17 +200,26 @@ pub fn init() {
     let cr3 = read_cr3();
     unsafe {
         KERNEL_PML4 = (cr3 & ENTRY_ADDR_MASK) as *mut PageTable;
-        pin_kernel_tables(KERNEL_PML4);
+        if let Err(e) = pin_kernel_tables(KERNEL_PML4) {
+            // Without pinning, teardown could free shared kernel tables.
+            crate::drivers::serial::print("VMM: failed to pin kernel page tables: ");
+            crate::drivers::serial::println(e);
+        }
     }
 
-    // Enforce Write Protect (CR0.WP, bit 16)
-    let cr0 = read_cr0();
-    write_cr0(cr0 | (1 << 16));
+    // K-01: CR0.WP plus CR4.SMEP/SMAP when CPUID reports them.
+    // uaccess copies lift AC via STAC/CLAC only around the copy itself.
+    crate::arch::x86_64::cpu::init_cpu_protections();
     init_pat();
 
     crate::drivers::serial::print("VMM Initialized: Kernel PML4 at 0x");
     crate::drivers::serial::print_hex(cr3 & ENTRY_ADDR_MASK);
-    crate::drivers::serial::println(", CR0.WP + PAT WC enforced");
+    let (smep, smap) = crate::arch::x86_64::cpu::local_smep_smap();
+    crate::drivers::serial::println(if smep && smap {
+        ", CR0.WP + CR4.SMEP/SMAP + PAT WC enforced"
+    } else {
+        ", CR0.WP + PAT WC enforced (SMEP/SMAP not detected)"
+    });
 }
 
 pub fn get_kernel_pml4() -> *mut PageTable {
@@ -257,6 +283,10 @@ fn split_huge_page_locked(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'stat
         let pdpt_entry = (*pdpt).entries[pdpt_i];
         if (pdpt_entry & PAGE_PRESENT) == 0 {
             return Err("PDPT entry not present");
+        }
+        if (pdpt_entry & PAGE_HUGE) != 0 {
+            // Only 2 MiB splitting is implemented.
+            return Err("Cannot split a 1 GiB huge page");
         }
         let pd_addr = pdpt_entry & ENTRY_ADDR_MASK;
         let pd = pd_addr as *mut PageTable;
@@ -389,6 +419,17 @@ unsafe fn map_page_locked(
     }
 
     let prev_pdpt_entry = (*pdpt).entries[pdpt_i];
+    // A PDPT entry with PS=1 maps 1 GiB directly and is not a PD pointer.
+    // Splitting 1 GiB pages is not implemented, so refuse instead of
+    // writing through the huge frame as if it were a page table.
+    if (prev_pdpt_entry & (PAGE_PRESENT | PAGE_HUGE)) == (PAGE_PRESENT | PAGE_HUGE) {
+        if let Some(f) = alloc_pdpt {
+            (*pml4).entries[pml4_i] = prev_pml4_entry;
+            let _ = pt_ref_dec(f as u64);
+            let _ = super::pmm::free_frame(f);
+        }
+        return Err("Cannot map under a 1 GiB huge page");
+    }
     let mut alloc_pd: Option<usize> = None;
     let pd: *mut PageTable = if (prev_pdpt_entry & PAGE_PRESENT) == 0 {
         match alloc_frame() {
@@ -567,7 +608,49 @@ unsafe fn map_page_locked(
         }
     };
 
-    (*pt).entries[pt_i] = (paddr & ENTRY_ADDR_MASK) | flags | PAGE_PRESENT;
+    // Never silently overwrite an existing PTE: that would leak its frame.
+    // mprotect legitimately re-maps the same frame (flag update only). A
+    // different frame is only replaced when this address space owns it;
+    // shared (non-owned, e.g. IPC SHM) frames are rejected because this
+    // address space must not free them.
+    let prev_pt_entry = (*pt).entries[pt_i];
+    let new_frame = paddr & ENTRY_ADDR_MASK;
+    let mut free_old_frame: u64 = 0;
+    if (prev_pt_entry & PAGE_PRESENT) != 0 {
+        let old_frame = prev_pt_entry & ENTRY_ADDR_MASK;
+        if old_frame != new_frame {
+            if deferred_dec_pt != 0 {
+                // The PT was cloned from a table shared with the kernel
+                // identity map (or another address space). Overriding the
+                // copy is the established user-over-identity path, and the
+                // old frame belongs to that other owner: never free it.
+            } else if (prev_pt_entry & PAGE_SW_OWNED) != 0 {
+                // Private frame owned by this address space: replace it and
+                // return the old frame to the PMM.
+                if old_frame != 0 {
+                    free_old_frame = old_frame;
+                }
+            } else if (prev_pt_entry & PAGE_USER) == 0 {
+                // Kernel-owned mapping (identity map) being overridden by a
+                // user mapping in a private PT: keep the kernel's frame.
+            } else {
+                // Private PT holding a shared USER frame (IPC SHM). Refuse
+                // rather than silently dropping the mapping; this space
+                // does not own the frame and must not free it.
+                // Complete the refcount drops for any tables cloned above;
+                // the mapping itself is left untouched.
+                if deferred_dec_pdpt != 0 {
+                    let _ = pt_ref_dec(deferred_dec_pdpt);
+                }
+                if deferred_dec_pd != 0 {
+                    let _ = pt_ref_dec(deferred_dec_pd);
+                }
+                return Err("Address already mapped to a shared frame");
+            }
+        }
+    }
+
+    (*pt).entries[pt_i] = new_frame | flags | PAGE_PRESENT;
     if deferred_dec_pdpt != 0 {
         let _ = pt_ref_dec(deferred_dec_pdpt);
     }
@@ -578,6 +661,9 @@ unsafe fn map_page_locked(
         let _ = pt_ref_dec(deferred_dec_pt);
     }
     invlpg(vaddr);
+    if free_old_frame != 0 {
+        let _ = super::pmm::free_frame(free_old_frame as usize);
+    }
 
     Ok(())
 }
@@ -605,6 +691,11 @@ unsafe fn unmap_page_locked(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'st
 
     if ((*pdpt).entries[pdpt_i] & PAGE_PRESENT) == 0 {
         return Err("Not mapped");
+    }
+    if ((*pdpt).entries[pdpt_i] & PAGE_HUGE) != 0 {
+        // 1 GiB pages are not split by this VMM; do not treat the entry as
+        // a PD pointer (that would corrupt the huge frame).
+        return Err("Cannot unmap a 1 GiB huge page");
     }
     let pd_addr = (*pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK;
     let pd = pd_addr as *mut PageTable;
@@ -664,6 +755,18 @@ pub fn get_mapping(pml4: *mut PageTable, vaddr: u64) -> Option<(u64, u64)> {
     unsafe { get_mapping_locked(pml4, vaddr) }
 }
 
+/// Mapping lookup for callers already holding vm_lock() (uaccess
+/// validate+copy); avoids self-deadlock on the non-reentrant VMM_LOCK.
+pub fn get_mapping_assume_locked(
+    pml4: *mut PageTable,
+    vaddr: u64,
+) -> Option<(u64, u64)> {
+    if !is_canonical(vaddr) || pml4.is_null() {
+        return None;
+    }
+    unsafe { get_mapping_locked(pml4, vaddr) }
+}
+
 unsafe fn get_mapping_locked(pml4: *mut PageTable, vaddr: u64) -> Option<(u64, u64)> {
     let pml4_i = pml4_index(vaddr);
     let pdpt_i = pdpt_index(vaddr);
@@ -677,6 +780,14 @@ unsafe fn get_mapping_locked(pml4: *mut PageTable, vaddr: u64) -> Option<(u64, u
 
     if ((*pdpt).entries[pdpt_i] & PAGE_PRESENT) == 0 {
         return None;
+    }
+
+    // 1 GiB page: the PDPT entry itself holds the mapping.
+    if ((*pdpt).entries[pdpt_i] & PAGE_HUGE) != 0 {
+        let paddr =
+            ((*pdpt).entries[pdpt_i] & 0x000F_FFFF_C000_0000) + (vaddr & 0x3FFF_FFFF);
+        let flags = (*pdpt).entries[pdpt_i] & (0xFFF | PAGE_NO_EXECUTE);
+        return Some((paddr, flags));
     }
     let pd = ((*pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK) as *mut PageTable;
 
@@ -702,6 +813,12 @@ unsafe fn get_mapping_locked(pml4: *mut PageTable, vaddr: u64) -> Option<(u64, u
 }
 
 pub fn create_pml4() -> Option<*mut PageTable> {
+    let _guard = VMM_LOCK.lock();
+    create_pml4_locked()
+}
+
+/// Caller must hold VMM_LOCK (e.g. clone_pml4).
+fn create_pml4_locked() -> Option<*mut PageTable> {
     let frame = alloc_frame()?;
     let pml4 = frame as *mut PageTable;
     unsafe {
@@ -738,6 +855,7 @@ fn map_identity_range(paddr: u64, size: usize, flags: u64) -> Result<(), &'stati
     if size == 0 {
         return Ok(());
     }
+    let _guard = VMM_LOCK.lock();
     unsafe {
         let pml4 = KERNEL_PML4;
         if pml4.is_null() {
@@ -746,7 +864,7 @@ fn map_identity_range(paddr: u64, size: usize, flags: u64) -> Result<(), &'stati
         let mut curr = paddr & !0xFFF;
         let end = (paddr.saturating_add(size as u64).saturating_add(0xFFF)) & !0xFFF;
         while curr < end {
-            map_page(pml4, curr, curr, flags)?;
+            map_page_locked(pml4, curr, curr, flags)?;
             curr += PAGE_SIZE as u64;
         }
         Ok(())
@@ -780,7 +898,10 @@ unsafe fn clone_user_range_locked(
 
     while curr < page_end {
         if let Some((paddr, flags)) = get_mapping_locked(src_pml4, curr) {
-            if (flags & PAGE_PRESENT) != 0 && (flags & (PAGE_USER | PAGE_SW_OWNED)) != 0 {
+            // Only private, owned mappings are deep-copied. USER-only
+            // mappings (IPC SHM) are shared backing owned by the SHM
+            // refcount path, never by an address space.
+            if (flags & PAGE_PRESENT) != 0 && (flags & PAGE_SW_OWNED) != 0 {
                 let frame = match alloc_frame() {
                     Some(f) => f,
                     None => {
@@ -789,7 +910,10 @@ unsafe fn clone_user_range_locked(
                     }
                 };
                 core::ptr::copy_nonoverlapping(paddr as *const u8, frame as *mut u8, PAGE_SIZE);
-                if let Err(e) = map_page_locked(dst_pml4, curr, frame as u64, flags) {
+                // The child owns its private copy; never inherit a PD-level
+                // PS bit (bit 7 means PAT in a 4 KiB PTE).
+                let child_flags = (flags & !PAGE_HUGE) | PAGE_SW_OWNED;
+                if let Err(e) = map_page_locked(dst_pml4, curr, frame as u64, child_flags) {
                     let _ = super::pmm::free_frame(frame);
                     free_user_range_locked(dst_pml4, page_start, curr);
                     return Err(e);
@@ -821,7 +945,10 @@ unsafe fn free_user_range_locked(pml4: *mut PageTable, start: u64, end: u64) {
     while curr < page_end {
         if let Some((paddr, flags)) = get_mapping_locked(pml4, curr) {
             if (flags & PAGE_PRESENT) != 0 && (flags & (PAGE_USER | PAGE_SW_OWNED)) != 0 {
-                if unmap_page_locked(pml4, curr).is_ok() {
+                // Always detach the user mapping, but return only frames
+                // this address space owns; shared SHM frames stay with
+                // their refcount owner.
+                if unmap_page_locked(pml4, curr).is_ok() && (flags & PAGE_SW_OWNED) != 0 {
                     let _ = super::pmm::free_frame(paddr as usize);
                 }
             }
@@ -836,7 +963,7 @@ unsafe fn free_user_range_locked(pml4: *mut PageTable, start: u64, end: u64) {
 /// Safely dismantles a user process's PML4 and frees all private page tables (PT, PD, PDPT)
 /// and the top-level PML4 frame back to the Physical Memory Manager.
 pub fn destroy_pml4(pml4: *mut PageTable) {
-    if pml4.is_null() || pml4 == unsafe { KERNEL_PML4 } {
+    if pml4.is_null() {
         return;
     }
 
@@ -845,6 +972,11 @@ pub fn destroy_pml4(pml4: *mut PageTable) {
 }
 
 unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
+    // KERNEL_PML4 is read under VMM_LOCK (callers hold it) so a concurrent
+    // init/teardown cannot make this comparison race.
+    if pml4 == KERNEL_PML4 {
+        return;
+    }
     // Only inspect user PML4 entries (0..256)
     for pml4_i in 0..256 {
         let pml4_entry = (*pml4).entries[pml4_i];
@@ -872,7 +1004,17 @@ unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
 
         for pdpt_i in 0..512 {
             let pdpt_entry = (*pdpt).entries[pdpt_i];
-            if (pdpt_entry & PAGE_PRESENT) == 0 || (pdpt_entry & PAGE_HUGE) != 0 {
+            if (pdpt_entry & PAGE_PRESENT) == 0 {
+                continue;
+            }
+            // 1 GiB page: free its backing only when this space owns it.
+            // free_frames validates the whole run, so a wrong size is a
+            // no-op rather than corruption.
+            if (pdpt_entry & PAGE_HUGE) != 0 {
+                if (pdpt_entry & PAGE_SW_OWNED) != 0 {
+                    let huge_base = pdpt_entry & 0x000F_FFFF_C000_0000;
+                    let _ = super::pmm::free_frames(huge_base as usize, 512 * 512);
+                }
                 continue;
             }
 
@@ -900,7 +1042,15 @@ unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
 
             for pd_i in 0..512 {
                 let pd_entry = (*pd).entries[pd_i];
-                if (pd_entry & PAGE_PRESENT) == 0 || (pd_entry & PAGE_HUGE) != 0 {
+                if (pd_entry & PAGE_PRESENT) == 0 {
+                    continue;
+                }
+                // 2 MiB page: same ownership rule as 4 KiB entries.
+                if (pd_entry & PAGE_HUGE) != 0 {
+                    if (pd_entry & PAGE_SW_OWNED) != 0 {
+                        let huge_base = pd_entry & 0x000F_FFFF_FFE0_0000;
+                        let _ = super::pmm::free_frames(huge_base as usize, 512);
+                    }
                     continue;
                 }
 
@@ -910,8 +1060,11 @@ unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
                     let pt = pt_addr as *mut PageTable;
                     for pt_i in 0..512 {
                         let pt_entry = (*pt).entries[pt_i];
+                        // Only frames this address space owns. USER-only
+                        // entries are IPC SHM mappings freed by the SHM
+                        // refcount path, never by process teardown.
                         if (pt_entry & PAGE_PRESENT) != 0
-                            && (pt_entry & (PAGE_USER | PAGE_SW_OWNED)) != 0
+                            && (pt_entry & PAGE_SW_OWNED) != 0
                         {
                             let user_frame = pt_entry & ENTRY_ADDR_MASK;
                             if user_frame != 0 {
@@ -941,7 +1094,7 @@ pub fn clone_pml4(src_pml4: *mut PageTable) -> Result<*mut PageTable, &'static s
         return Err("Null source PML4");
     }
     let _guard = VMM_LOCK.lock();
-    let dst_pml4 = create_pml4().ok_or("Out of memory allocating cloned PML4")?;
+    let dst_pml4 = create_pml4_locked().ok_or("Out of memory allocating cloned PML4")?;
     unsafe {
         for pml4_i in 0..256usize {
             let base_vaddr = (pml4_i as u64) << 39;
@@ -975,17 +1128,38 @@ pub fn clone_pml4(src_pml4: *mut PageTable) -> Result<*mut PageTable, &'static s
             let pdpt = pdpt_addr as *const PageTable;
             for pdpt_i in 0..512usize {
                 let pdpt_e = (*pdpt).entries[pdpt_i];
-                if (pdpt_e & PAGE_PRESENT) == 0 || (pdpt_e & PAGE_HUGE) != 0 {
+                if (pdpt_e & PAGE_PRESENT) == 0 {
+                    continue;
+                }
+                if (pdpt_e & PAGE_HUGE) != 0 {
+                    // 1 GiB pages cannot be split here. Owned ones must not
+                    // be silently dropped from the child (fork would lose
+                    // the mapping); shared ones are not inherited.
+                    if (pdpt_e & PAGE_SW_OWNED) != 0 {
+                        destroy_pml4_locked(dst_pml4);
+                        return Err("Cannot clone 1 GiB huge page");
+                    }
                     continue;
                 }
                 let pd_addr = pdpt_e & ENTRY_ADDR_MASK;
                 let pd = pd_addr as *const PageTable;
                 for pd_i in 0..512usize {
                     let pd_e = (*pd).entries[pd_i];
-                    if (pd_e & PAGE_PRESENT) == 0 || (pd_e & PAGE_HUGE) != 0 {
+                    if (pd_e & PAGE_PRESENT) == 0 {
                         continue;
                     }
                     let start = base_vaddr + ((pdpt_i as u64) << 30) + ((pd_i as u64) << 21);
+                    if (pd_e & PAGE_HUGE) != 0 {
+                        if (pd_e & PAGE_SW_OWNED) == 0 {
+                            continue; // shared backing, not inherited
+                        }
+                        // Split the 2 MiB page so the generic 4 KiB clone
+                        // below can deep-copy it instead of losing it.
+                        if let Err(e) = split_huge_page_locked(src_pml4, start) {
+                            destroy_pml4_locked(dst_pml4);
+                            return Err(e);
+                        }
+                    }
                     if let Err(e) = clone_user_range_locked(src_pml4, dst_pml4, start, start + (1 << 21)) {
                         destroy_pml4_locked(dst_pml4);
                         return Err(e);
@@ -1139,6 +1313,9 @@ pub fn map_huge_page_2m(
             }
             (*(f as *mut PageTable)).entries.fill(0);
             (*pdpt).entries[pdpt_i] = (f as u64) | PAGE_PRESENT | PAGE_WRITABLE | user_bit;
+        } else if ((*pdpt).entries[pdpt_i] & PAGE_HUGE) != 0 {
+            // The PDPT entry is a 1 GiB mapping, not a PD pointer.
+            return Err("Cannot map 2 MiB page under a 1 GiB huge page");
         }
         let pd = ((*pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK) as *mut PageTable;
         if ((*pd).entries[pd_i] & PAGE_PRESENT) != 0 {

@@ -1,4 +1,11 @@
-//! Pure Rust 3D Hardware Acceleration Engine for PurpleOS / Aegis64.
+//! GPU 3D detection and command encoding for PurpleOS / Aegis64.
+//!
+//! This module currently brings up NO persistent 3D command queue.  It
+//! detects Intel/AMD/NVIDIA display-class hardware, records what was probed,
+//! and encodes command packets for the `igd`, `radeongd` and `nvgd` backends.
+//! `Gpu3dEngine::is_ready`, `HARDWARE_3D_READY` and `is_available()` stay false
+//! until a queue is actually initialized and verified; rendering falls back
+//! to the software rasterizer.
 //!
 //! Native Driver Implementations:
 //!   - "igd":      Intel Graphics Driver (Gen9/Gen11 Command Streamer)
@@ -284,6 +291,8 @@ impl Gpu3dEngine {
         }
         // The backend must bind a render target, vertex data and pipeline
         // state before enabling draws against this context.
+        // 3DPRIMITIVE is a 7-DWORD packet; its DWord Length field encodes
+        // total-2 (5), matching Intel genxml `length="7" bias="2"`.
         self.submit_ring(
             &[INTEL_CMD_3D_PRIMITIVE, INTEL_3D_PRIM_TRIANGLES, vertex_count, start_vertex, 1, 0, 0],
             false,
@@ -330,6 +339,8 @@ impl Gpu3dEngine {
         }
         // DRAW_INDEX_AUTO selects sequential vertices. No index buffer or
         // index-width setting is consumed by this packet.
+        // PM4 type-3 count encodes total_dwords - 2: two payload dwords
+        // (vertex count, draw initiator) means count = 1.
         self.submit_ring(
             &[amd_packet3(AMD_PACKET3_DRAW_INDEX_AUTO, 1), vertex_count, 2],
             false,
@@ -394,6 +405,17 @@ pub fn init() {
     let mut engine = GPU_3D.lock();
     engine.is_ready = false;
     engine.bcs_probe_verified = false;
+    engine.forcewake_acked = false;
+    // No persistent queue is bound: clear any state from an earlier probe so
+    // submission paths cannot use stale pointers.
+    engine.mmio_base = 0;
+    engine.ring_buffer = core::ptr::null_mut();
+    engine.ring_phys = 0;
+    engine.ring_tail = 0;
+    engine.bcs_ring_buffer = core::ptr::null_mut();
+    engine.bcs_ring_phys = 0;
+    engine.bcs_ring_tail = 0;
+    engine.amd_ring = None;
 
     // 1. Scan PCI for Intel HD / Iris Graphics ("igd", PCI Vendor 0x8086, Class 0x03)
     let mut intel_dev = None;
@@ -466,10 +488,14 @@ pub fn init() {
     }
 
     crate::drivers::serial::println(
-        "GPU 3D: Hardware 3D Command Processor initialized (Software Raster Fallback)",
+        "GPU 3D: no hardware 3D command queue available; software rendering",
     );
 }
 
+/// Whether a persistent, verified hardware 3D queue is active.
+///
+/// Always false today: [`init`] never binds a queue and never sets
+/// `HARDWARE_3D_READY`.
 pub fn is_available() -> bool {
     HARDWARE_3D_READY.load(Ordering::Acquire)
 }

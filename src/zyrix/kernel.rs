@@ -3,7 +3,7 @@
 //!
 //! Boundaries (non-negotiable):
 //! - AegisDetect decides trust (via `app_runtime` pub(crate) surface).
-//! - PurpleFS provides storage; ZYRIX never claims atomicity beyond
+//! - AegisFS provides storage; ZYRIX never claims atomicity beyond
 //!   the generation-commit protocol implemented below.
 //! - The Package Center GUI (`app_id == "zyrix"`) reaches this module
 //!   only through the gated `0x111F` dispatch; system-scope activation
@@ -267,6 +267,27 @@ fn sources_path() -> String {
     format!("{ZYrix_DIR}/sources.dtbase")
 }
 
+/// True for paths in the ZYRIX-managed store (generations, blobs,
+/// quarantine, index caches). Ownership rows also record per-user
+/// activation copies outside this tree.
+fn is_store_path(path: &str) -> bool {
+    path.trim_start_matches('/').starts_with("System/Zyrix/")
+}
+
+/// Per-user activation copy: `Users/<account>/A/<slot>.apapplication`.
+/// Ownership rows are attacker-writable state, so only this shape may be
+/// deleted as a derived file.
+fn is_user_activation_path(path: &str) -> bool {
+    let mut parts = path.trim_start_matches('/').split('/');
+    parts.next() == Some("Users")
+        && parts.next().is_some_and(|user| !user.is_empty())
+        && parts.next() == Some("A")
+        && parts
+            .next()
+            .is_some_and(|file| file.ends_with(".apapplication"))
+        && parts.next().is_none()
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     let mut s = String::new();
     for b in bytes {
@@ -316,7 +337,7 @@ fn require_operational() -> Result<(), &'static str> {
 // ---------- low-level file helpers (single sessions) ----------
 
 fn read_file_bytes_from(
-    fs: &mut crate::fs::purplefs_v4::PurpleFsV4,
+    fs: &mut crate::fs::aegisfs_v4::AegisFsV4,
     path: &str,
     cap: usize,
 ) -> Result<Vec<u8>, &'static str> {
@@ -425,12 +446,12 @@ fn scan_gen_numbers() -> Vec<u64> {
     gens
 }
 
-fn load_gen_bytes(fs: &mut crate::fs::purplefs_v4::PurpleFsV4, gen: u64) -> Option<DbGen> {
+fn load_gen_bytes(fs: &mut crate::fs::aegisfs_v4::AegisFsV4, gen: u64) -> Option<DbGen> {
     let bytes = read_file_bytes_from(fs, &db_path(gen), 1024 * 1024).ok()?;
     DbGen::decode(&bytes).ok()
 }
 
-fn validate_gen_blobs(fs: &mut crate::fs::purplefs_v4::PurpleFsV4, db: &DbGen) -> bool {
+fn validate_gen_blobs(fs: &mut crate::fs::aegisfs_v4::AegisFsV4, db: &DbGen) -> bool {
     for row in &db.rows {
         if row.blob_slot == 0 || row.state == STATE_QUARANTINED && row.blob_slot == 0 {
             continue;
@@ -469,9 +490,119 @@ fn validate_gen_blobs(fs: &mut crate::fs::purplefs_v4::PurpleFsV4, db: &DbGen) -
     true
 }
 
+/// Detached-signature domain for a durable generation file
+/// (`System/Zyrix/db%06d.sig`, Creator RSA-2048).
+const DB_SIGNATURE_DOMAIN: &[u8] = b"PurpleOS/ZYRIX-DB/v1\0";
+
+fn gen_signature_present(gen: u64) -> bool {
+    let sig = format!("{}.sig", db_path(gen));
+    crate::kernel::storage::with_fs(|fs| fs.lookup(sig.trim_start_matches('/')).is_some())
+        .unwrap_or(false)
+}
+
+/// Strongest available authenticity checks for a decoded generation.
+/// Must be called outside a `with_fs` session (it re-enters storage).
+///
+/// A ZPYDB1 trailer only proves internal consistency: an attacker who can
+/// rewrite `System/Zyrix` can re-seal a forged database and point rows at
+/// their own blobs. This re-authenticates the generation against the
+/// Creator signature (when a detached `.sig` exists) and against the live
+/// AegisDetect policy for every row that would become ACTIVE_SYSTEM.
+fn validate_gen_trust(gen: u64, db: &DbGen) -> bool {
+    // The file name must match the generation it claims to be, and the
+    // back-pointer must never point forward.
+    if db.gen != gen || db.prev_gen > db.gen {
+        return false;
+    }
+    // Class placement must agree with recorded ownership: system rows own
+    // store paths, user rows own their activation copy. A rewritten DB
+    // cannot promote a user-placed bundle to ACTIVE_SYSTEM this way.
+    for o in &db.ownership {
+        let Some(row) = db.row(&o.owner_id) else {
+            return false;
+        };
+        if row.class == 1 && !is_store_path(&o.path) {
+            return false;
+        }
+        if row.class == 2 && row.activation_slot > 0 && !is_user_activation_path(&o.path) {
+            return false;
+        }
+    }
+    // A detached Creator signature, when present, must verify.
+    if gen_signature_present(gen) {
+        let Ok(payload) = snapshot_path(&db_path(gen), 1024 * 1024) else {
+            return false;
+        };
+        if !crate::security::aegis_detect::verify_control_file(
+            &db_path(gen),
+            DB_SIGNATURE_DOMAIN,
+            &payload,
+        ) {
+            return false;
+        }
+    }
+    if !trust_present() {
+        // No policy snapshot: mode stays TrustPending and ACTIVE_SYSTEM
+        // stays empty, so nothing from this DB can be activated (and no
+        // policy epoch exists to compare against).
+        return true;
+    }
+    // A generation written under a newer trust policy cannot be trusted
+    // under the current one.
+    let policy_epoch = crate::kernel::app_runtime::policy_epoch().0;
+    if db.policy_epoch > policy_epoch {
+        return false;
+    }
+    // Every system-application row is re-verified through AegisDetect
+    // (bundle signature, id, digest, policy ceilings) and its metadata
+    // policy floor. This is what closes the "rewritten DB == system apps"
+    // hole with the mechanisms that exist today.
+    for row in &db.rows {
+        if row.state != STATE_INSTALLED || row.class != 1 || row.blob_slot == 0 {
+            continue;
+        }
+        let path = blob_path(row.blob_slot);
+        let Ok(bytes) = snapshot_path(&path, MAX_BUNDLE) else {
+            return false;
+        };
+        let limits = compositor_limits();
+        let Ok(bundle) = crate::kernel::apapplication::Bundle::parse(
+            &bytes,
+            crate::kernel::apapplication::MAX_BUNDLE_BYTES,
+            limits,
+        ) else {
+            return false;
+        };
+        let Ok(meta) = Metadata::decode(bundle.metadata) else {
+            return false;
+        };
+        if meta.pkg_id != row.id
+            || meta.version != row.version
+            || meta.key_id != *bundle.key_id
+            || row.key_id != *bundle.key_id
+            || meta.min_policy_epoch > policy_epoch
+        {
+            return false;
+        }
+        match crate::kernel::app_runtime::verify_bundle_for_zyrix(
+            &bytes,
+            row.id.as_str(),
+            &row.sha256,
+            limits,
+            false,
+        ) {
+            TrustResult::Verified { .. } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn refresh_active_system() {
     let mut v: Vec<(String, String)> = Vec::new();
-    {
+    // Without a trust policy nothing is authenticated, so nothing may be
+    // exposed as an active system application.
+    if trust_present() {
         let st = STATE.lock();
         if let Some(db) = &st.active {
             for row in &db.rows {
@@ -539,16 +670,24 @@ fn commit_generation(mut db: DbGen) -> Result<u64, &'static str> {
     .ok_or("filesystem unavailable")??;
     let _ = encoded;
     // Publish in RAM only after the durable commit point above.
-    {
+    let may_activate = {
         let mut st = STATE.lock();
         let old_prev = st.active.take();
         st.prev = old_prev;
         st.active = Some(db);
-        if st.mode != Mode::FreshnessUncertain && st.mode != Mode::TrustPending {
-            st.mode = Mode::Operational;
-        }
+        // Never promote a mode here: Recovery/Restricted/Degraded stay
+        // sticky until an explicit console action clears them. A commit
+        // is not an authorization to leave a degraded trust posture.
+        matches!(
+            st.mode,
+            Mode::Operational | Mode::FreshnessUncertain | Mode::Initializing
+        )
+    };
+    if may_activate {
+        refresh_active_system();
+    } else {
+        ACTIVE_SYSTEM.lock().clear();
     }
-    refresh_active_system();
     Ok(gen)
 }
 
@@ -593,6 +732,59 @@ fn reconcile_derived() {
 }
 
 // ---------- blob staging ----------
+
+/// Removes staging artifacts (new blobs, activation copies) if a
+/// transaction unwinds before its generation is durably committed.
+/// Blobs still referenced by the active/previous generation or a pending
+/// system transaction are shared and are kept.
+struct StagedArtifacts {
+    activations: Vec<String>,
+    blob_slots: Vec<u32>,
+    armed: bool,
+}
+
+impl StagedArtifacts {
+    fn new() -> Self {
+        Self {
+            activations: Vec::new(),
+            blob_slots: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedArtifacts {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for path in &self.activations {
+            let _ = delete_file_path(path);
+        }
+        let keep: Vec<u32> = {
+            let st = STATE.lock();
+            let mut keep = Vec::new();
+            for db in [&st.active, &st.prev] {
+                if let Some(db) = db {
+                    keep.extend(db.rows.iter().map(|r| r.blob_slot));
+                }
+            }
+            if let Some(p) = &st.pending_system {
+                keep.extend(p.prepared.rows.iter().map(|r| r.blob_slot));
+            }
+            keep
+        };
+        for slot in &self.blob_slots {
+            if *slot > 0 && !keep.contains(slot) {
+                let _ = delete_file_path(&blob_path(*slot));
+            }
+        }
+    }
+}
 
 fn find_existing_blob(sha: &[u8; 32]) -> Option<u32> {
     let st = STATE.lock();
@@ -914,19 +1106,23 @@ fn user_activation_slot(home: &str, caller_uid: u16, caller_gid: u16) -> Result<
     .ok_or("filesystem unavailable")
 }
 
-fn write_user_activation(
-    home: &str,
-    slot: u32,
+/// Write an activation copy at an exact, already-canonical path
+/// (relative to the filesystem root). Used for new installs and for
+/// repairing the recorded ownership path.
+fn write_activation_at(
+    path: &str,
     bytes: &[u8],
     uid: u16,
     gid: u16,
-) -> Result<String, &'static str> {
-    let path = format!("{}/A/{slot:08}.apapplication", home.trim_end_matches('/'));
+) -> Result<(), &'static str> {
     let clean = path.trim_start_matches('/').to_owned();
-    let dir = format!("{}/A", home.trim_start_matches('/'));
+    if clean.is_empty() {
+        return Err("empty activation path");
+    }
+    let dir = clean.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     crate::kernel::storage::with_fs_writable(|fs| -> Result<(), &'static str> {
-        if fs.lookup(&dir).is_none() {
-            fs.mkdir_owned_mode(&dir, uid, gid, 0o700)?;
+        if !dir.is_empty() && fs.lookup(dir).is_none() {
+            fs.mkdir_owned_mode(dir, uid, gid, 0o700)?;
         }
         if fs.lookup(&clean).is_some() {
             return Err("user activation slot occupied");
@@ -946,7 +1142,22 @@ fn write_user_activation(
         fs.set_mode(&clean, 0o600)?;
         fs.sync()
     })
-    .ok_or("filesystem unavailable")??;
+    .ok_or("filesystem unavailable")?
+}
+
+fn write_user_activation(
+    home: &str,
+    slot: u32,
+    bytes: &[u8],
+    uid: u16,
+    gid: u16,
+) -> Result<String, &'static str> {
+    // Ownership paths are stored canonical/relative (see dbgen).
+    let path = format!(
+        "{}/A/{slot:08}.apapplication",
+        home.trim_matches('/')
+    );
+    write_activation_at(&path, bytes, uid, gid)?;
     Ok(path)
 }
 
@@ -976,6 +1187,9 @@ fn execute_plan(
         inspected: Inspected,
     }
     let mut staged: Vec<Staged> = Vec::new();
+    // Any early return below unwinds the blobs/activation copies written
+    // by this attempt; only a durable generation commit disarms it.
+    let mut artifacts = StagedArtifacts::new();
     for (step_index, step) in plan.steps.iter().enumerate() {
         if step.action == Action::Remove {
             continue;
@@ -1010,19 +1224,26 @@ fn execute_plan(
                 (slot, bytes)
             }
         };
+        artifacts.blob_slots.push(blob_slot);
         let inspected =
             inspect_bundle(&bytes, &cand.meta.pkg_id.to_string(), user_placement).map_err(|e| e)?;
-        // The inspected package must be the planned candidate itself.
+        // The inspected package must be exactly the planned candidate:
+        // same id, same version and same artifact digest. Any difference
+        // is dependency confusion or a swapped artifact.
         if inspected.meta.pkg_id != cand.meta.pkg_id
             || inspected.meta.version != cand.meta.version
             || inspected.digest != cand.sha256
         {
-            // For the directly-targeted imported artifact inspect by its
-            // own id (target check inside inspect used target id);-step
-            // mismatches here mean dependency confusion — reject.
-            if inspected.meta.pkg_id != cand.meta.pkg_id {
-                return Err("candidate identity mismatch".to_string());
-            }
+            return Err(format!(
+                "candidate mismatch for {}: planned {} {} sha256={}, inspected {} {} sha256={}",
+                cand.meta.pkg_id,
+                cand.meta.pkg_id,
+                cand.meta.version,
+                hex_bytes(&cand.sha256),
+                inspected.meta.pkg_id,
+                inspected.meta.version,
+                hex_bytes(&inspected.digest)
+            ));
         }
         if !inspected.trust.allows_install() {
             return Err(format!("trust denied: {:?}", inspected.trust));
@@ -1091,6 +1312,7 @@ fn execute_plan(
                 caller.gid,
             )
             .map_err(|e| e.to_string())?;
+            artifacts.activations.push(path.clone());
             new_db.ownership.push(OwnershipRow {
                 path,
                 owner_id: row.id,
@@ -1157,10 +1379,16 @@ fn execute_plan(
             prepared: new_db,
             summary: summary.clone(),
         });
+        drop(st);
+        // The prepared generation owns these blobs until approve/drop.
+        artifacts.disarm();
         return Ok(summary);
     }
 
+    // On failure the guard removes the staging artifacts; on success the
+    // generation is the durable authority and they are kept.
     let committed = commit_generation(new_db).map_err(|e| e.to_string())?;
+    artifacts.disarm();
     if scope == ScopeIntent::User {
         crate::kernel::app_runtime::refresh_catalog();
     }
@@ -1739,6 +1967,13 @@ fn repo_refresh_locked(repo_name: Option<&str>, establish: bool) -> Result<Strin
     if establish && index.header.epoch < hwm_epoch {
         return Err("fetched index is older than stored high-water mark (rollback evidence); refusing to lower it");
     }
+    if establish && index.header.epoch == hwm_epoch {
+        if let Some(stored) = hwm_sha {
+            if stored != digest {
+                return Err("fetched index digest differs from the stored high-water mark at the same epoch; refusing to re-baseline");
+            }
+        }
+    }
     let slot = cache_index_bytes(&bytes)?;
     // policy epoch floor
     let policy_epoch = crate::kernel::app_runtime::policy_epoch().0;
@@ -1753,6 +1988,7 @@ fn repo_refresh_locked(repo_name: Option<&str>, establish: bool) -> Result<Strin
         st.cached_repo_name = index.header.repo_id.clone();
         st.repos = repos;
     }
+    let clear_freshness = establish && mode() == Mode::FreshnessUncertain;
     if establish || index.header.epoch > hwm_epoch {
         // Advance HWM durably via a new generation.
         let mut new_db = STATE
@@ -1774,6 +2010,15 @@ fn repo_refresh_locked(repo_name: Option<&str>, establish: bool) -> Result<Strin
         sort_rows(&mut new_db);
         append_history(&mut new_db, 9, 0, None, digest);
         commit_generation(new_db)?;
+        // `doctor baseline` is the explicit console action that clears a
+        // freshness-uncertain posture (the new generation's fs witness is
+        // current). It never clears Recovery/Restricted/Degraded.
+        if clear_freshness {
+            let mut st = STATE.lock();
+            if st.mode == Mode::FreshnessUncertain {
+                st.mode = Mode::Operational;
+            }
+        }
     }
     Ok(format!(
         "repository {} epoch {} ({} entries, cache i{:06})",
@@ -1996,11 +2241,12 @@ fn op_install_online(
 /// the calling task); this must not re-read ambient task state, so a request
 /// is authorized against exactly the identity it was submitted with.
 fn caller_home_child(caller: &Caller, path: &str) -> bool {
-    let home = caller.home.trim_end_matches('/');
+    let home = caller.home.trim_matches('/');
     if home.is_empty() {
         return false;
     }
-    path.strip_prefix(home)
+    path.trim_start_matches('/')
+        .strip_prefix(home)
         .and_then(|rest| rest.strip_prefix('/'))
         .is_some_and(|rest| {
             !rest.is_empty()
@@ -2078,13 +2324,14 @@ fn op_remove(id: &str, caller: &Caller) -> Result<String, String> {
         .row(&pid)
         .cloned()
         .ok_or("package not installed".to_string())?;
+    let owned_paths: Vec<String> = new_db
+        .ownership
+        .iter()
+        .filter(|o| o.owner_id == pid)
+        .map(|o| o.path.clone())
+        .collect();
     {
-        let owned: alloc::vec::Vec<&str> = new_db
-            .ownership
-            .iter()
-            .filter(|o| o.owner_id == pid)
-            .map(|o| o.path.as_str())
-            .collect();
+        let owned: alloc::vec::Vec<&str> = owned_paths.iter().map(|p| p.as_str()).collect();
         authorize_remove(caller, row.class, &owned)?;
     }
     new_db.rows.retain(|r| r.id != pid);
@@ -2095,13 +2342,18 @@ fn op_remove(id: &str, caller: &Caller) -> Result<String, String> {
     sort_rows(&mut new_db);
     append_history(&mut new_db, 4, 0, Some(pid), row.sha256);
     let gen = commit_generation(new_db).map_err(|e| e.to_string())?;
-    if row.activation_slot > 0 {
-        let path = format!(
-            "{}/A/{:08}.apapplication",
-            caller.home.trim_end_matches('/'),
-            row.activation_slot
-        );
-        let _ = delete_file_path(path.trim_start_matches('/'));
+    // Delete exactly the recorded per-user activation copies. Store
+    // blobs are left for GC so a shared blob is never removed under
+    // another generation, and a forged ownership path cannot make this
+    // delete an arbitrary file.
+    let mut removed_derived = false;
+    for path in &owned_paths {
+        if is_user_activation_path(path) {
+            let _ = delete_file_path(path);
+            removed_derived = true;
+        }
+    }
+    if removed_derived {
         crate::kernel::app_runtime::refresh_catalog();
     }
     Ok(format!("removed {} (generation {})", pid, gen))
@@ -2152,35 +2404,54 @@ fn op_repair(id: &str, caller: &Caller) -> Result<String, String> {
     if row.blob_slot == 0 {
         return Err("seeded package has no blob to repair from".to_string());
     }
+    let owned_activation: Option<String> = {
+        let st = STATE.lock();
+        st.active.as_ref().and_then(|db| {
+            db.ownership
+                .iter()
+                .find(|o| o.owner_id == pid && is_user_activation_path(&o.path))
+                .map(|o| o.path.clone())
+        })
+    };
+    // Authorization: a user-scope repair may only touch the caller's own
+    // recorded activation copy; replacing a system blob is a privileged
+    // mutation.
+    if row.class == 2 {
+        let allowed = owned_activation
+            .as_deref()
+            .map(|p| caller.is_privileged() || caller_home_child(caller, p))
+            .unwrap_or(false);
+        if !allowed {
+            audit_zyrix_denial(caller, "zyrix:repair-foreign-user");
+            return Err("repair is limited to the owning user (or sudo)".to_string());
+        }
+    } else if !caller.is_privileged() {
+        audit_zyrix_denial(caller, "zyrix:repair-system");
+        return Err("repair of a system package requires local console or sudo".to_string());
+    }
     let blob = blob_path(row.blob_slot);
     let (digest, size) = file_digest(&blob).unwrap_or(([0u8; 32], 0));
     if digest == row.sha256 && size == row.size as usize {
         // Blob healthy; repair derived activation copy if needed.
         if row.activation_slot > 0 && row.class == 2 {
             let bytes = snapshot_path(&blob, MAX_BUNDLE).map_err(|e| e.to_string())?;
-            let path = format!(
-                "{}/A/{:08}.apapplication",
-                caller.home.trim_end_matches('/'),
-                row.activation_slot
-            );
+            let path = owned_activation
+                .clone()
+                .ok_or("no recorded activation path for repair".to_string())?;
             let cur = file_digest(&path).ok();
             if cur.map(|(h, _)| h != row.sha256).unwrap_or(true) {
-                let _ = delete_file_path(path.trim_start_matches('/'));
-                write_user_activation(
-                    &caller.home,
-                    row.activation_slot,
-                    &bytes,
-                    caller.uid,
-                    caller.gid,
-                )
-                .map_err(|e| e.to_string())?;
+                let _ = delete_file_path(&path);
+                write_activation_at(&path, &bytes, row.owner_uid, row.owner_gid)
+                    .map_err(|e| e.to_string())?;
                 crate::kernel::app_runtime::refresh_catalog();
                 return Ok(format!("repaired activation copy for {pid}"));
             }
         }
         return Ok(format!("{pid} healthy (digest verified)"));
     }
-    // Blob corrupt/missing: re-download the exact digest from the index.
+    // Blob corrupt/missing: re-downloading rewrites the shared store and
+    // commits a new generation, so it is privileged even for a user app.
+    require_privileged(caller, "zyrix:repair-blob")?;
     repo_refresh_locked(None, false).map_err(|e| e.to_string())?;
     let (base, entry) = {
         let st = STATE.lock();
@@ -2352,6 +2623,21 @@ fn op_rollback(gen_text: &str) -> Result<String, String> {
     })
     .ok_or("filesystem unavailable".to_string())?
     .ok_or("target generation invalid or blobs missing".to_string())?;
+    // A rollback target is a full generation, so it gets the same
+    // authenticity/policy checks as boot (never trust an old file just
+    // because its blobs still hash).
+    if !validate_gen_trust(target_gen, &target) {
+        return Err("target generation failed trust/policy validation".to_string());
+    }
+    // Snapshot witness: the recorded volume generation can only be from
+    // this volume's past, never its future.
+    let live_gen = crate::kernel::storage::with_fs(|fs| fs.volume_generation()).unwrap_or(0);
+    if target.fs_generation > live_gen
+        || target.hwms.iter().any(|h| h.fs_generation > live_gen)
+    {
+        return Err("target generation filesystem witness is newer than the live volume"
+            .to_string());
+    }
     let mut new_db = target;
     // Retain current HWMs (never lower freshness silently).
     {
@@ -2395,17 +2681,25 @@ fn op_gc() -> Result<String, &'static str> {
         let mut gens = Vec::new();
         let mut blobs: Vec<u32> = Vec::new();
         let mut qs: Vec<u32> = Vec::new();
-        for db in [&st.active, &st.prev] {
-            if let Some(db) = db {
-                gens.push(db.gen);
-                for r in &db.rows {
-                    if r.state == STATE_QUARANTINED {
-                        qs.push(r.blob_slot);
-                    } else if r.blob_slot > 0 {
-                        blobs.push(r.blob_slot);
-                    }
+        let mut keep_db = |db: &DbGen| {
+            gens.push(db.gen);
+            for r in &db.rows {
+                if r.state == STATE_QUARANTINED {
+                    qs.push(r.blob_slot);
+                } else if r.blob_slot > 0 {
+                    blobs.push(r.blob_slot);
                 }
             }
+        };
+        for db in [&st.active, &st.prev] {
+            if let Some(db) = db {
+                keep_db(db);
+            }
+        }
+        // A prepared system transaction is staged but not committed: its
+        // blobs must survive until the console approves or drops it.
+        if let Some(p) = &st.pending_system {
+            keep_db(&p.prepared);
         }
         (gens, blobs, qs)
     };
@@ -3033,6 +3327,25 @@ pub fn init() {
             }
         });
         if let Some(Some(db)) = loaded {
+            // Re-authenticate outside the storage session (signature and
+            // bundle checks re-enter the filesystem/policy).
+            if !validate_gen_trust(gen, &db) {
+                crate::drivers::serial::println(&format!(
+                    "ZYRIX: generation {gen} failed trust validation"
+                ));
+                if valid.is_empty() {
+                    // The newest decodable generation is not authentic.
+                    // Falling back would let an attacker replay an older
+                    // unsigned generation, so enter Recovery instead.
+                    crate::drivers::serial::println(
+                        "ZYRIX: refusing older-generation fallback; Recovery",
+                    );
+                    break;
+                }
+                // Keep the already-selected newer generation; this older
+                // one just cannot serve as its rollback predecessor.
+                continue;
+            }
             valid.push(db);
             if valid.len() >= 2 {
                 break;
@@ -3127,7 +3440,11 @@ pub fn init() {
             Mode::Operational
         };
     }
-    reconcile_derived();
+    // Derived-state reconciliation mutates user/store files from DB rows:
+    // only do that from an authenticated, operational generation.
+    if mode() == Mode::Operational {
+        reconcile_derived();
+    }
     crate::drivers::serial::println(&format!(
         "ZYRIX: initialized mode={} generation={}",
         mode().as_str(),

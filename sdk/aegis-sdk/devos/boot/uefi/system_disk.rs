@@ -1,4 +1,4 @@
-//! Read the boot disk without requiring a firmware PurpleFS driver.
+//! Read the boot disk without requiring a firmware AegisFS driver.
 
 use super::{u16_at, u32_at, u64_at, BootServices, Guid, Handle, Status};
 use core::{ffi::c_void, ptr, slice};
@@ -12,7 +12,7 @@ const LOADED_IMAGE: Guid = Guid(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0, 0xa0
 const DEVICE_PATH: Guid = Guid(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const DISK_IO: Guid = Guid(0xce345171, 0xba0b, 0x11d2, [0x8e, 0x4f, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const BLOCK_IO: Guid = Guid(0x964e5b21, 0x6459, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
-const PURPLEFS_GUID: [u8; 16] = *b"PURPLE-OS-FS-V20";
+const AEGISFS_GUID: [u8; 16] = *b"PURPLE-OS-FS-V20";
 
 #[repr(C)]
 struct LoadedImage {
@@ -146,7 +146,7 @@ impl SystemDisk {
         if crc32(entries) != u32_at(&header, 88) {
             return None;
         }
-        let mut partitions = entries.chunks_exact(128).filter(|part| part[..16] == PURPLEFS_GUID);
+        let mut partitions = entries.chunks_exact(128).filter(|part| part[..16] == AEGISFS_GUID);
         let part = partitions.next()?;
         if partitions.next().is_some() {
             return None;
@@ -164,9 +164,9 @@ impl SystemDisk {
         let total = u32_at(&sb, 24);
         let journal = u32_at(&sb, 60);
         let version = u32_at(&sb, 16);
-        let sig_ok = (&sb[..16] == b"PURPLEFS\0PFS2\0\0\0" && version == 2)
-            || (&sb[..16] == b"PURPLEFS\0PFS3\0\0\0" && version == 3)
-            || (&sb[..16] == b"PURPLEFS\0PFS4\0\0\0" && version == 4);
+        let sig_ok = (&sb[..16] == b"AEGISFS\0PFS2\0\0\0\0" && version == 2)
+            || (&sb[..16] == b"AEGISFS\0PFS3\0\0\0\0" && version == 3)
+            || (&sb[..16] == b"AEGISFS\0PFS4\0\0\0\0" && version == 4);
         if !sig_ok
             || u32_at(&sb, 20) != BLOCK as u32 || crc32(&sb[..0x80]) != u32_at(&sb, 0x80)
             || u32_at(&sb, 32) != 256

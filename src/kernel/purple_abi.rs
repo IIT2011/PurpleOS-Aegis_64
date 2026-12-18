@@ -179,6 +179,12 @@ pub const PURPLE_CAP_SYS_ADMIN: u64 = 1 << 6;
 /// Voidgate network-admin (design §25): gates every Category-12 op.
 /// Distinct from SYS_ADMIN by design — firewall admin is its own principal.
 pub const PURPLE_CAP_NET_ADMIN: u64 = 1 << 7;
+/// Sentinel meaning "every capability".
+///
+/// `SYS_PURPLE_SEC_CAP_GET` returns an `i64` and negative values are errno, so
+/// the raw `!0` mask would be indistinguishable from `-EPERM`. Bit 63 is not a
+/// real capability: the syscall reserves it and reports `!0 & !(1 << 63)`.
+/// Callers comparing for "all caps" must mask bit 63 (or test bits).
 pub const PURPLE_CAP_ALL: u64 = !0;
 const MAX_STORAGE_BLOCKS_PER_SYSCALL: u64 = 32;
 const MAX_FRAMEBUFFER_RETRACE_POLLS: u32 = 100_000;
@@ -1433,8 +1439,11 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_GPU_GET_CAPS => {
-            let gpu = crate::drivers::gpu::GPU.lock();
+            // Lock order across the tree is GPU_3D then GPU (gpu_accel's
+            // submission path takes GPU_3D and then reaches GPU), so never
+            // hold GPU while acquiring GPU_3D here.
             let gpu_3d = crate::drivers::gpu_accel::GPU_3D.lock();
+            let gpu = crate::drivers::gpu::GPU.lock();
             let mut flags = if gpu.is_ready { 0x01 } else { 0 }; // 0x01: 2D linear framebuffer
             flags |= 0x04; // 0x04: Aegis3D Unified 3D Pipeline Active
             let vendor_id;
@@ -1457,8 +1466,8 @@ pub fn dispatch_native_syscall(
                 let dev_name = b"PurpleOS Aegis3D + FB";
                 name[..dev_name.len()].copy_from_slice(dev_name);
             }
-            drop(gpu_3d);
             drop(gpu);
+            drop(gpu_3d);
             let caps = PurpleGpuCaps {
                 vendor_id,
                 device_id,
@@ -1685,14 +1694,15 @@ pub fn dispatch_native_syscall(
             let mut temp = [0u8; PURPLE_CHAN_MAX_MSG_LEN];
             temp[..copy_len].copy_from_slice(&slot.data[..copy_len]);
 
+            // Deliver before consuming: a faulting destination must leave the
+            // message queued for the next receive instead of losing it.
+            if let Err(e) = safe_copy_to_user(&temp[..copy_len], a2) {
+                return e;
+            }
             ch.tail = (ch.tail + 1) % PURPLE_CHAN_QUEUE_CAP;
             ch.count -= 1;
             ch.total_recv = ch.total_recv.saturating_add(1);
             drop(channels);
-
-            if let Err(e) = safe_copy_to_user(&temp[..copy_len], a2) {
-                return e;
-            }
             copy_len as i64
         }
 
@@ -2236,6 +2246,20 @@ pub fn dispatch_native_syscall(
                 return -EINVAL;
             }
             let max_len = a2 as usize;
+            // Validate the destination before dequeuing: a bad pointer must
+            // not consume a frame. The copy length is bounded by max_len.
+            if a1 == 0 {
+                return -EFAULT;
+            }
+            if is_caller_user() {
+                if let Err(e) = crate::kernel::uaccess::validate_user_range(a1, max_len, true) {
+                    return e;
+                }
+            } else if !addr_mapped_as(a1, max_len, true, true)
+                && !addr_mapped_as(a1, max_len, true, false)
+            {
+                return -EFAULT;
+            }
             let mut frame = [0u8; ETH_MAX_FRAME_LEN];
             let read_bytes = if let Some(ops) = crate::kernel::apdrv::net_ops().filter(|o| o.is_ready()) {
                 ops.recv(&mut frame[..max_len])
@@ -2244,6 +2268,9 @@ pub fn dispatch_native_syscall(
             } else {
                 0
             };
+            // Never trust the driver length: it must fit the buffer we
+            // handed over and the caller's destination.
+            let read_bytes = read_bytes.min(max_len).min(ETH_MAX_FRAME_LEN);
 
             if read_bytes == 0 {
                 return -EAGAIN;
@@ -2732,6 +2759,20 @@ pub fn dispatch_native_syscall(
         }
 
         SYS_PURPLE_INPUT_KEY_EVENT => {
+            // Validate the destination before popping a key: a faulting
+            // pointer must not swallow the character. Done before taking the
+            // compositor lock so no VMM/COMPOSITOR lock nesting is created.
+            let ev_size = core::mem::size_of::<PurpleInputEvent>();
+            let dst_ok = if is_caller_user() {
+                crate::kernel::uaccess::validate_user_range(a1, ev_size, true).is_ok()
+            } else {
+                a1 != 0
+                    && (addr_mapped_as(a1, ev_size, true, true)
+                        || addr_mapped_as(a1, ev_size, true, false))
+            };
+            if !dst_ok {
+                return -EFAULT;
+            }
             // U-03: authorize + pop atomically under the compositor lock.
             let (is_admin, _) = current_task_has_cap_quiet(PURPLE_CAP_SYS_ADMIN);
             let engine = crate::compositor::COMPOSITOR.lock();
@@ -2938,7 +2979,10 @@ pub fn dispatch_native_syscall(
             let cpu_id = task::get_current_cpu();
             let s = SCHED.lock();
             if let Some(idx) = s.current[cpu_id] {
-                s.tasks[idx].cap_mask as i64
+                // Return is i64 and negative values are errno, so clear the
+                // reserved sign bit: a raw u64 mask (PURPLE_CAP_ALL == !0)
+                // would otherwise read as -EPERM. No capability uses bit 63.
+                (s.tasks[idx].cap_mask & !(1u64 << 63)) as i64
             } else {
                 -ESRCH
             }
@@ -3093,8 +3137,9 @@ pub fn dispatch_native_syscall(
                 return -38; // ENOSYS
             }
             const MAX_ARG: usize = 4096;
+            const MIN_ARG: usize = 8;
             let mut len = a2 as usize;
-            if len == 0 || len > MAX_ARG {
+            if a2 == 0 || a2 > MAX_ARG as u64 {
                 // Peek struct_len from the user buffer header.
                 let mut hdr = [0u8; 8];
                 if safe_copy_from_user(a1, &mut hdr).is_err() {
@@ -3102,10 +3147,15 @@ pub fn dispatch_native_syscall(
                 }
                 let version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
                 let struct_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-                if version != 1 || !(8..=MAX_ARG).contains(&struct_len) {
+                if version != 1 || !(MIN_ARG..=MAX_ARG).contains(&struct_len) {
                     return -EINVAL;
                 }
                 len = struct_len;
+            }
+            // The stub always writes the 8-byte header word, so a shorter
+            // buffer (e.g. a2 in 1..=7) is rejected instead of panicking.
+            if !(MIN_ARG..=MAX_ARG).contains(&len) {
+                return -EINVAL;
             }
             let mut buf = alloc::vec![0u8; len];
             if let Err(e) = safe_copy_from_user(a1, &mut buf) {
@@ -3395,6 +3445,13 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     total += 1;
     serial::print("[NATIVE TEST 10/10] Native Process Capabilities & Security Sandbox... ");
     let caps = dispatch_native_syscall(SYS_PURPLE_SEC_CAP_GET, 0, 0, 0, 0, 0, 0);
+    let saved_caps = {
+        let cpu_id = task::get_current_cpu();
+        let s = SCHED.lock();
+        s.current[cpu_id]
+            .map(|idx| s.tasks[idx].cap_mask)
+            .unwrap_or(0)
+    };
     let _ = dispatch_native_syscall(
         SYS_PURPLE_SEC_CAP_DROP,
         PURPLE_CAP_RAW_STORAGE,
@@ -3405,11 +3462,11 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         0,
     );
     let dropped_caps = dispatch_native_syscall(SYS_PURPLE_SEC_CAP_GET, 0, 0, 0, 0, 0, 0);
-    // Restore capability
+    // Restore exactly the mask that was present before the drop.
     let cpu_id = task::get_current_cpu();
     let mut s = SCHED.lock();
     if let Some(idx) = s.current[cpu_id] {
-        s.tasks[idx].cap_mask = PURPLE_CAP_ALL;
+        s.tasks[idx].cap_mask = saved_caps;
     }
     drop(s);
     if caps != 0 && (dropped_caps & PURPLE_CAP_RAW_STORAGE as i64) == 0 {
@@ -3554,6 +3611,13 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     total += 1;
     serial::print("[NATIVE TEST 18/19] Security Audit Read Authorization (-EPERM)... ");
     let mut aud_buf = [crate::crypto::audit::AuditEntry::EMPTY; 4];
+    let saved_caps18 = {
+        let s = task::SCHED.lock();
+        let cpu = crate::kernel::smp::get_current_cpu();
+        s.current[cpu]
+            .map(|idx| s.tasks[idx].cap_mask)
+            .unwrap_or(0)
+    };
     let _ = dispatch_native_syscall(SYS_PURPLE_SEC_CAP_DROP, PURPLE_CAP_SYS_ADMIN, 0, 0, 0, 0, 0);
     let unauth = dispatch_native_syscall(
         SYS_PURPLE_SEC_AUDIT_READ,
@@ -3568,7 +3632,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         let mut s = task::SCHED.lock();
         let cpu = crate::kernel::smp::get_current_cpu();
         if let Some(idx) = s.current[cpu] {
-            s.tasks[idx].cap_mask = PURPLE_CAP_ALL;
+            s.tasks[idx].cap_mask = saved_caps18;
         }
     }
     if unauth == -EPERM {
@@ -3603,10 +3667,10 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         serial::println("[FAILED]");
     }
 
-    // Test 21: PurpleFS v2 Journal Durability & Power-Failure Injection
+    // Test 21: AegisFS v2 Journal Durability & Power-Failure Injection
     total += 1;
-    serial::print("[NATIVE TEST 21/22] PurpleFS Journal Fault-Injection & Recovery... ");
-    if crate::fs::purplefs_v4::run_journal_fault_tests() {
+    serial::print("[NATIVE TEST 21/22] AegisFS Journal Fault-Injection & Recovery... ");
+    if crate::fs::aegisfs_v4::run_journal_fault_tests() {
         serial::println("[PASSED]");
         passed += 1;
     } else {

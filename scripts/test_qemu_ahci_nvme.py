@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot, write, flush, and cold-boot read a PurpleFS disk on each controller."""
+"""Boot, write, flush, and cold-boot read a AegisFS disk on each controller."""
 
 import argparse
 import os
@@ -48,7 +48,7 @@ def boot(kernel, image, controller, commands):
         try:
             startup = read_prompt()
             device_name = {"AHCI": "sata-", "NVMe": "nvme-", "IDE": "ata"}[controller]
-            if f"Registered '{device_name}" not in startup or "PurpleFS: Mounted volume" not in startup:
+            if f"Registered '{device_name}" not in startup or "AegisFS: Mounted volume" not in startup:
                 raise RuntimeError(f"{controller}: system disk failed to mount\n{startup}")
             results = []
             for command in commands:
@@ -69,7 +69,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, default=Path("target/kernel.elf"))
     parser.add_argument("--disk", type=Path, default=Path("build/purple-desktop.img"),
-                        help="raw PurpleFS system disk accepted by the kernel's boot policy")
+                        help="raw AegisFS system disk accepted by the kernel's boot policy")
     args = parser.parse_args()
     if not args.kernel.is_file() or not args.disk.is_file():
         parser.error("both the kernel and the system disk must exist")

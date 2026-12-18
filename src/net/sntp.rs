@@ -143,7 +143,10 @@ pub fn maybe_sync() {
         return;
     }
     if let Some(offset) = RESULT.lock().take() {
-        OFFSET_SECS.store(offset, Ordering::Relaxed);
+        // `offset` is measured against the already corrected clock, so it
+        // accumulates on top of the previous correction instead of
+        // replacing it.
+        OFFSET_SECS.fetch_add(offset, Ordering::Relaxed);
         LAST_SYNC_TICK.store(now_tick, Ordering::Relaxed);
         crate::drivers::serial::println("SNTP: clock synchronized via NTP");
         return;
@@ -246,7 +249,12 @@ fn exchange(_cfg_ip: [u8; 4], server: [u8; 4]) -> Result<(), &'static str> {
             return Err("SNTP blocked by voidgate");
         }
     }
-    super::send_raw(&frame[..eth_len + ip_len + udp_len])?;
+    if let Err(e) = super::send_raw(&frame[..eth_len + ip_len + udp_len]) {
+        // Never leave PENDING set on a failed send: maybe_sync() would
+        // then return forever and SNTP would stay disabled.
+        *PENDING.lock() = None;
+        return Err(e);
+    }
     let start = crate::drivers::pit::get_ticks();
     loop {
         super::poll();

@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use rust_glass::color::Color;
 use rust_glass::context::Context;
 use rust_glass::geometry::{vec2, Vec2};
-use rust_glass::input::{Event, Key};
+use rust_glass::input::{Event, Key, Modifiers};
 use rust_glass::soft::{render_frame, SoftRenderer, SoftTarget};
 use rust_glass::theme::Theme;
 
@@ -145,29 +145,71 @@ impl KeyDecoder {
             b'\t' => out.push(Event::Key(Key::Tab)),
             0x08 => out.push(Event::Key(Key::Backspace)),
             0x7f => out.push(Event::Key(Key::Delete)),
+            0x00 => self.push_ctrl(Key::Space, out),
+            0x01..=0x1a | 0x1c..=0x1f => {
+                let c = match byte {
+                    0x1c => '\\',
+                    0x1d => ']',
+                    0x1e => '^',
+                    0x1f => '_',
+                    _ => (b'a' + byte - 1) as char,
+                };
+                self.push_ctrl(Key::Char(c), out);
+            }
             0x20..=0x7e => {
                 let c = byte as char;
-                out.push(Event::Key(Key::Char(c.to_ascii_lowercase())));
+                // Space is a named key: widgets activate on Key::Space.
+                let key = if c == ' ' { Key::Space } else { Key::Char(c.to_ascii_lowercase()) };
+                out.push(Event::Key(key));
                 out.push(Event::Text(alloc::string::String::from(c)));
             }
             _ => self.feed_utf8(byte, out),
         }
     }
 
+    /// Emits a Control-modified key. Cooked terminal bytes carry no modifier
+    /// state, so it is spelled out around the key and then cleared.
+    fn push_ctrl(&self, key: Key, out: &mut Vec<Event>) {
+        out.push(Event::Modifiers(Modifiers {
+            ctrl: true,
+            // The core host uses Command on macOS and Control elsewhere.
+            command: cfg!(not(target_os = "macos")),
+            ..Modifiers::default()
+        }));
+        out.push(Event::Key(key));
+        out.push(Event::Modifiers(Modifiers::default()));
+    }
+
     fn feed_utf8(&mut self, byte: u8, out: &mut Vec<Event>) {
-        let len = match byte {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => {
-                self.utf8_len = 0;
+        if self.utf8_len > 0 {
+            let expected = match self.utf8[0] {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 0,
+            };
+            if byte & 0xC0 == 0x80 && self.utf8_len < expected {
+                self.utf8[self.utf8_len] = byte;
+                self.utf8_len += 1;
+                if self.utf8_len == expected {
+                    if let Ok(s) = core::str::from_utf8(&self.utf8[..expected]) {
+                        if let Some(c) = s.chars().next() {
+                            let key = c.to_lowercase().next().unwrap_or(c);
+                            out.push(Event::Key(Key::Char(key)));
+                            out.push(Event::Text(alloc::string::String::from(s)));
+                        }
+                    }
+                    self.utf8_len = 0;
+                }
                 return;
             }
-        };
-        self.utf8[0] = byte;
-        self.utf8_len = 1;
-        let _ = len;
-        let _ = out;
+            // Invalid continuation: drop the partial sequence and retry.
+            self.utf8_len = 0;
+        }
+        if matches!(byte, 0xC2..=0xDF | 0xE0..=0xEF | 0xF0..=0xF4) {
+            self.utf8[0] = byte;
+            self.utf8_len = 1;
+        }
     }
 
     fn feed_escape(&mut self, byte: u8, out: &mut Vec<Event>) {
@@ -237,6 +279,10 @@ pub struct PurpleGlass {
     events: Vec<Event>,
     last_buttons: u8,
     pointer: Vec2,
+    /// The window was asked to close and the embedder has not taken it yet.
+    close_requested: bool,
+    /// The event queue overflowed and the embedder has not taken it yet.
+    overflowed: bool,
     /// Logical size of the desktop in points.
     pub size: Vec2,
     /// Pixels per point (the desktop currently uses 1).
@@ -255,6 +301,8 @@ impl PurpleGlass {
             events: Vec::new(),
             last_buttons: 0,
             pointer: Vec2::ZERO,
+            close_requested: false,
+            overflowed: false,
             size: vec2(width as f32, height as f32),
             ppp: 1.0,
         }
@@ -288,6 +336,28 @@ impl PurpleGlass {
     /// Seconds until the next frame the UI wants, if it scheduled one.
     pub fn repaint_deadline(&self) -> Option<f64> {
         self.ctx.repaint_deadline()
+    }
+
+    /// Whether the window was asked to close since the last
+    /// [`Self::take_close_requested`].
+    pub fn close_requested(&self) -> bool {
+        self.close_requested
+    }
+
+    /// Takes the close request, clearing it.
+    pub fn take_close_requested(&mut self) -> bool {
+        core::mem::take(&mut self.close_requested)
+    }
+
+    /// Whether the event queue overflowed since the last [`Self::take_overflow`].
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Takes the overflow flag, clearing it. Input may have been lost: ask the
+    /// compositor for the current pointer and focus state when it is set.
+    pub fn take_overflow(&mut self) -> bool {
+        core::mem::take(&mut self.overflowed)
     }
 
     /// Feeds one raw compositor event record.
@@ -325,18 +395,37 @@ impl PurpleGlass {
             WindowEvent::Resize { width, height } => {
                 self.size = vec2(width as f32, height as f32) / self.ppp;
             }
-            WindowEvent::Close | WindowEvent::Overflow => {}
+            WindowEvent::Close => self.close_requested = true,
+            WindowEvent::Overflow => {
+                // Dropped bytes can leave a half-decoded escape or UTF-8
+                // sequence behind; start the decoder clean.
+                self.keys = KeyDecoder::new();
+                self.overflowed = true;
+            }
         }
     }
 
     /// Runs one frame: begins it, calls `draw`, ends it and renders into
-    /// `target`. `time` is seconds since boot.
-    pub fn frame(&mut self, target: &mut SoftTarget, time: f64, draw: impl FnOnce(&mut Context)) {
+    /// `target`. `time` is seconds since boot. `draw` runs again, without
+    /// replaying the input, when widgets ask for a relayout.
+    pub fn frame(&mut self, target: &mut SoftTarget, time: f64, mut draw: impl FnMut(&mut Context)) {
         self.size = vec2(target.width as f32, target.height as f32) / self.ppp;
         let events = core::mem::take(&mut self.events);
         self.ctx.begin_frame(self.size, self.ppp, time, &events);
         draw(&mut self.ctx);
         self.ctx.end_frame();
+        // Mirror the core host: rerun a bounded number of passes when sizes
+        // used for layout were guesses.
+        let mut tries = 0;
+        while self.ctx.wants_relayout() && tries < 3 {
+            tries += 1;
+            self.ctx.begin_frame(self.size, self.ppp, time, &[]);
+            draw(&mut self.ctx);
+            self.ctx.end_frame();
+        }
+        if self.ctx.wants_relayout() {
+            self.ctx.request_repaint();
+        }
         render_frame(&mut self.ctx, &mut self.renderer, target);
     }
 }
@@ -350,7 +439,7 @@ pub fn run_frame(
     height: usize,
     stride: usize,
     time: f64,
-    draw: impl FnOnce(&mut Context),
+    draw: impl FnMut(&mut Context),
 ) {
     let mut target = SoftTarget { pixels, width, height, stride };
     host.frame(&mut target, time, draw);
@@ -395,6 +484,41 @@ mod tests {
             d.feed(*b, &mut out);
         }
         assert!(matches!(out[0], Event::Key(Key::Delete)));
+    }
+
+    #[test]
+    fn key_decoder_handles_utf8_space_and_control() {
+        let mut d = KeyDecoder::new();
+        let mut out = Vec::new();
+        for b in "é".as_bytes() {
+            d.feed(*b, &mut out);
+        }
+        assert!(matches!(out[0], Event::Key(Key::Char('é'))));
+        assert!(matches!(&out[1], Event::Text(t) if t.as_str() == "é"));
+
+        out.clear();
+        d.feed(b' ', &mut out);
+        assert!(matches!(out[0], Event::Key(Key::Space)));
+        assert!(matches!(&out[1], Event::Text(t) if t.as_str() == " "));
+
+        out.clear();
+        d.feed(0x03, &mut out); // Ctrl+C
+        assert!(matches!(out[0], Event::Modifiers(m) if m.ctrl));
+        assert!(matches!(out[1], Event::Key(Key::Char('c'))));
+        assert!(matches!(out[2], Event::Modifiers(m) if !m.ctrl));
+    }
+
+    #[test]
+    fn close_and_overflow_are_reported() {
+        let mut h = PurpleGlass::new(64, 64);
+        h.push_event(WindowEvent::Close);
+        assert!(h.close_requested());
+        assert!(h.take_close_requested());
+        assert!(!h.close_requested());
+        h.push_event(WindowEvent::Overflow);
+        assert!(h.overflowed());
+        assert!(h.take_overflow());
+        assert!(!h.overflowed());
     }
 
     #[test]

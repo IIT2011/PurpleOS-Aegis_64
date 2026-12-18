@@ -28,6 +28,7 @@ extern "C" {
     /// Coherent DMA allocation; returns virt ptr (null on failure) and
     /// writes the bus address to `phys_out`.
     fn dma_alloc_coherent(size: u64, phys_out: *mut u64) -> *mut u8;
+    fn dma_free_coherent(ptr: *mut u8, size: u64);
     /// x86 port I/O (Driver ABI v2 port_* exports).
     fn port_read_u8(port: u16) -> u8;
     fn port_read_u16(port: u16) -> u16;
@@ -122,6 +123,23 @@ impl Dev {
         }
     }
 
+    /// Release every coherent DMA buffer owned by the device.
+    unsafe fn release_dma(&mut self) {
+        if !self.rx_buf.is_null() {
+            dma_free_coherent(self.rx_buf, RX_BUF_LEN as u64);
+            self.rx_buf = core::ptr::null_mut();
+            self.rx_buf_phys = 0;
+        }
+        for i in 0..self.tx_bufs.len() {
+            let p = self.tx_bufs[i];
+            if !p.is_null() {
+                dma_free_coherent(p, TX_BUF_LEN as u64);
+                self.tx_bufs[i] = core::ptr::null_mut();
+                self.tx_bufs_phys[i] = 0;
+            }
+        }
+    }
+
     fn init_hw(&mut self, io_base: u16) -> Result<(), ()> {
         self.io_base = io_base;
         unsafe {
@@ -147,7 +165,11 @@ impl Dev {
             // 4. Allocate DMA buffer for RX ring.
             let mut rx_phys: u64 = 0;
             let rx_ptr = dma_alloc_coherent(RX_BUF_LEN as u64, &mut rx_phys);
-            if rx_ptr.is_null() || rx_phys > u64::from(u32::MAX) {
+            if rx_ptr.is_null() {
+                return Err(());
+            }
+            if rx_phys > u64::from(u32::MAX) {
+                dma_free_coherent(rx_ptr, RX_BUF_LEN as u64);
                 return Err(());
             }
             self.rx_buf = rx_ptr;
@@ -155,17 +177,21 @@ impl Dev {
             port_write_u32(self.io_base + REG_RX_BUF, rx_phys as u32);
 
             // 5. Allocate DMA buffers for TX (4 buffers).
-            let mut tx_off: u16 = 0;
-            for (slot, phys_slot) in self.tx_bufs.iter_mut().zip(self.tx_bufs_phys.iter_mut()) {
+            for i in 0..self.tx_bufs.len() {
                 let mut tx_phys: u64 = 0;
                 let tx_ptr = dma_alloc_coherent(TX_BUF_LEN as u64, &mut tx_phys);
-                if tx_ptr.is_null() || tx_phys > u64::from(u32::MAX) {
+                if tx_ptr.is_null() {
+                    self.release_dma();
                     return Err(());
                 }
-                *slot = tx_ptr;
-                *phys_slot = tx_phys;
-                port_write_u32(self.io_base + REG_TX_ADDR0 + tx_off, tx_phys as u32);
-                tx_off += 4;
+                if tx_phys > u64::from(u32::MAX) {
+                    dma_free_coherent(tx_ptr, TX_BUF_LEN as u64);
+                    self.release_dma();
+                    return Err(());
+                }
+                self.tx_bufs[i] = tx_ptr;
+                self.tx_bufs_phys[i] = tx_phys;
+                port_write_u32(self.io_base + REG_TX_ADDR0 + (i as u16) * 4, tx_phys as u32);
             }
 
             // 6. Polled mode: interrupt mask stays 0.
@@ -230,11 +256,21 @@ impl Dev {
             let valid = status & 0x3f == 1 && (ETH_HEADER_LEN..=buf.len()).contains(&payload_len);
             if valid {
                 fence(Ordering::Acquire);
+                // The packet may wrap around the end of the RX ring.
+                let start = cur_ptr + 4;
+                let first = (RX_RING_LEN - start).min(payload_len);
                 core::ptr::copy_nonoverlapping(
-                    self.rx_buf.add(cur_ptr + 4),
+                    self.rx_buf.add(start),
                     buf.as_mut_ptr(),
-                    payload_len,
+                    first,
                 );
+                if first < payload_len {
+                    core::ptr::copy_nonoverlapping(
+                        self.rx_buf,
+                        buf.as_mut_ptr().add(first),
+                        payload_len - first,
+                    );
+                }
             }
             self.rx_read_ptr = ((cur_ptr + length + 7) & !3) % RX_RING_LEN;
             // CAPR -= 16 per RTL8139 hardware erratum.
@@ -275,7 +311,22 @@ pub extern "C" fn driver_init() -> i32 {
 #[no_mangle]
 pub extern "C" fn driver_fini() -> i32 {
     let dev = lock_dev();
-    unsafe { &mut *dev }.ready = false;
+    let d = unsafe { &mut *dev };
+    if d.ready {
+        unsafe {
+            // Stop the chip (RX/TX) and reset it before releasing DMA.
+            port_write_u16(d.io_base + REG_INTR_MASK, 0);
+            port_write_u8(d.io_base + REG_CHIP_CMD, 0);
+            port_write_u8(d.io_base + REG_CHIP_CMD, CMD_RESET);
+            let mut timeout = 10000;
+            while (port_read_u8(d.io_base + REG_CHIP_CMD) & CMD_RESET) != 0 && timeout > 0 {
+                core::hint::spin_loop();
+                timeout -= 1;
+            }
+        }
+        d.ready = false;
+    }
+    unsafe { d.release_dma() };
     unlock_dev();
     0
 }

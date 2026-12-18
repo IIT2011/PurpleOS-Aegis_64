@@ -178,6 +178,10 @@ impl OpenFileDescription {
     }
 }
 
+/// Lock order is `SCHED -> OPEN_FILE_TABLE`. OFT is a leaf: never call into
+/// the VFS, uaccess, or the scheduler while holding it (snapshot the OFD,
+/// drop the guard, then do the slow work and re-validate with
+/// `commit_ofd_offset`).
 pub static OPEN_FILE_TABLE: Spinlock<[OpenFileDescription; MAX_OPEN_FILES]> = Spinlock::new([
     // Slots 0, 1, 2 for initial stdin, stdout, stderr
     OpenFileDescription {
@@ -278,7 +282,12 @@ pub const MAX_TIMERFDS: usize = 16;
 
 #[derive(Copy, Clone)]
 pub struct EpollWatch {
+    /// fd number at registration time (only a hint: it is re-resolved
+    /// against `desc_idx` on every wait).
     pub fd: usize,
+    /// Open-file-description identity. Watches are keyed by this, not by
+    /// the fd number, so a closed/reused fd cannot be watched by accident.
+    pub desc_idx: usize,
     pub events: u32,
     pub data: u64,
     pub edge_reported: bool,
@@ -297,6 +306,7 @@ impl EpollInstance {
         active: false,
         watches: [EpollWatch {
             fd: 0,
+            desc_idx: 0,
             events: 0,
             data: 0,
             edge_reported: false,
@@ -384,6 +394,60 @@ fn desc_idx_for_fd(fd: usize) -> Result<usize, i64> {
     let cpu = crate::kernel::smp::get_current_cpu();
     let cur_idx = s.current[cpu].unwrap_or(0);
     s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)
+}
+
+/// Snapshot of the open-file-description state needed to run slow I/O
+/// (VFS, console, user copies) after dropping the OFT lock.
+#[derive(Copy, Clone)]
+struct OfdSnapshot {
+    fd_type: FdType,
+    path: [u8; 128],
+    path_len: usize,
+    offset: usize,
+    flags: u32,
+}
+
+/// Copies one OFD out of the open-file table. Lock order is
+/// SCHED -> OFT (see `OPEN_FILE_TABLE`); OFT is dropped before returning so
+/// callers never run VFS code under it.
+fn snapshot_ofd(desc_idx: usize) -> Result<OfdSnapshot, i64> {
+    let oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+        return Err(-EBADF);
+    }
+    let d = &oft[desc_idx];
+    Ok(OfdSnapshot {
+        fd_type: d.fd_type,
+        path: d.path,
+        path_len: d.path_len.min(d.path.len()),
+        offset: d.offset,
+        flags: d.flags,
+    })
+}
+
+/// Commits a file-offset advance after unlocked I/O. The descriptor is
+/// re-validated first: if it was closed (or reused for a different file)
+/// meanwhile the update is dropped instead of corrupting the new owner.
+fn commit_ofd_offset(desc_idx: usize, fd_type: FdType, path: &[u8], start: usize, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let mut oft = OPEN_FILE_TABLE.lock();
+    if desc_idx >= MAX_OPEN_FILES {
+        return;
+    }
+    let d = &mut oft[desc_idx];
+    let plen = d.path_len.min(d.path.len());
+    if d.ref_count == 0 || d.fd_type != fd_type || &d.path[..plen] != path {
+        return;
+    }
+    if d.offset == start {
+        d.offset = start.saturating_add(delta);
+    } else {
+        // Another thread sharing this OFD advanced it concurrently; never
+        // lose its progress.
+        d.offset = d.offset.saturating_add(delta);
+    }
 }
 
 /// Per-Process File Descriptor (Indexes into OPEN_FILE_TABLE)
@@ -478,6 +542,9 @@ pub struct Timeval {
     pub tv_usec: i64,
 }
 
+/// Linux x86_64 `struct termios` (asm-generic/termbits.h): 44 bytes with
+/// NCCS = 19 control characters. Keeping the exact size matters because
+/// TCGETS writes `size_of::<Termios>()` into the guest buffer.
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Termios {
@@ -486,7 +553,7 @@ pub struct Termios {
     pub c_cflag: u32,
     pub c_lflag: u32,
     pub c_line: u8,
-    pub c_cc: [u8; 32],
+    pub c_cc: [u8; 19],
     pub c_ispeed: u32,
     pub c_ospeed: u32,
 }
@@ -682,6 +749,20 @@ pub fn posix_open(path: &str, flags: u32, _mode: u32) -> Result<usize, i64> {
         (d_slot, fd)
     };
 
+    let exists =
+        crate::fs::vfs::file_size(clean).is_ok() || crate::fs::vfs::is_directory(clean);
+    if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 && exists {
+        return Err(-EEXIST);
+    }
+    if (flags & O_DIRECTORY) != 0 {
+        if !exists {
+            return Err(-ENOENT);
+        }
+        if !crate::fs::vfs::is_directory(clean) {
+            return Err(-ENOTDIR);
+        }
+    }
+
     if (flags & O_CREAT) != 0 {
         if crate::fs::vfs::file_size(clean).is_err() {
             crate::fs::vfs::write(clean, b"").map_err(|_| -EIO)?;
@@ -768,9 +849,34 @@ pub fn posix_close(fd: usize) -> Result<(), i64> {
             None
         }
     };
+    if final_type.is_some() {
+        epoll_forget_desc(desc_idx);
+    }
     dispatch_fd_close(final_type);
 
     Ok(())
+}
+
+/// Drops epoll watches that refer to an open file description whose last
+/// reference is going away. Watches are keyed by OFD identity, so a stale fd
+/// number can never keep a closed file "watched".
+fn epoll_forget_desc(desc_idx: usize) {
+    let mut insts = EPOLL_INSTANCES.lock();
+    for inst in insts.iter_mut() {
+        if !inst.active {
+            continue;
+        }
+        let mut i = 0;
+        while i < inst.len {
+            if inst.watches[i].desc_idx == desc_idx {
+                let last = inst.len - 1;
+                inst.watches[i] = inst.watches[last];
+                inst.len = last;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 pub(crate) fn dispatch_fd_close(final_type: Option<FdType>) {
@@ -809,17 +915,12 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_WRONLY {
         return Err(-EBADF);
     }
 
-    let desc = &mut oft[desc_idx];
-    if (desc.flags & 3) == O_WRONLY {
-        return Err(-EBADF);
-    }
-
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::ConsoleStdin => {
             // U-03: while the desktop is locked, console stdin belongs
             // to the lock screen only — a background user task must
@@ -844,28 +945,47 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
         }
         FdType::ConsoleStdout | FdType::ConsoleStderr => Err(-EBADF),
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
-            let offset = desc.offset;
-            match crate::fs::vfs::read_at(path_str, offset, buf) {
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
+            match crate::fs::vfs::read_at(path_str, snap.offset, buf) {
                 Ok(read_bytes) => {
-                    desc.offset = desc.offset.saturating_add(read_bytes);
+                    commit_ofd_offset(
+                        desc_idx,
+                        FdType::VfsFile,
+                        &snap.path[..snap.path_len],
+                        snap.offset,
+                        read_bytes,
+                    );
                     Ok(read_bytes)
                 }
                 Err(_) => Err(-ENOENT),
             }
         }
-        FdType::PipeRead(id) => {
-            drop(oft);
-            crate::kernel::ipc::pipe_read(id, buf)
-        }
-        FdType::Socket(sid) => {
-            drop(oft);
-            crate::net::socket::recv(sid, buf)
-        }
+        FdType::PipeRead(id) => loop {
+            match crate::kernel::ipc::pipe_read(id, buf) {
+                // The pipe registry cannot sleep, so a blocking read polls
+                // with the scheduler quantum until data or EOF arrives.
+                Err(e) if e == -EAGAIN && (snap.flags & O_NONBLOCK) == 0 => {
+                    if crate::kernel::task::current_force_exit() {
+                        return Err(-EINTR);
+                    }
+                    crate::kernel::task::sleep(1);
+                }
+                other => return other,
+            }
+        },
+        FdType::Socket(sid) => crate::net::socket::recv(sid, buf),
         FdType::EventFd => {
             const EFD_SEMAPHORE: u32 = 0x0000_0001;
             if buf.len() < 8 {
                 return Err(-EINVAL);
+            }
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            let desc = &mut oft[desc_idx];
+            if desc.fd_type != FdType::EventFd {
+                return Err(-EBADF);
             }
             if desc.offset == 0 {
                 return Err(-EAGAIN);
@@ -884,7 +1004,6 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
             if buf.len() < 8 {
                 return Err(-EINVAL);
             }
-            drop(oft);
             let mut timers = TIMERFDS.lock();
             if id >= MAX_TIMERFDS || !timers[id].active {
                 return Err(-EBADF);
@@ -920,17 +1039,12 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_RDONLY {
         return Err(-EBADF);
     }
 
-    let desc = &mut oft[desc_idx];
-    if (desc.flags & 3) == O_RDONLY {
-        return Err(-EBADF);
-    }
-
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::ConsoleStdout | FdType::ConsoleStderr => {
             if let Ok(text) = core::str::from_utf8(data) {
                 crate::drivers::serial::print(text);
@@ -946,38 +1060,55 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
         }
         FdType::ConsoleStdin => Err(-EBADF),
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             require_writable_path(path_str)?;
-            let offset = desc.offset;
-            match crate::fs::vfs::write_at(path_str, offset, data) {
+            match crate::fs::vfs::write_at(path_str, snap.offset, data) {
                 Ok(written) => {
-                    desc.offset = desc.offset.saturating_add(written);
+                    commit_ofd_offset(
+                        desc_idx,
+                        FdType::VfsFile,
+                        &snap.path[..snap.path_len],
+                        snap.offset,
+                        written,
+                    );
                     Ok(written)
                 }
                 Err(_) => Err(-EIO),
             }
         }
-        FdType::PipeWrite(id) => {
-            drop(oft);
+        FdType::PipeWrite(id) => loop {
             match crate::kernel::ipc::pipe_write(id, data) {
-                Ok(n) => Ok(n),
+                Ok(n) => return Ok(n),
+                // Blocking write on a full pipe: wait for the reader to
+                // drain it (the registry lock cannot sleep).
+                Err(e) if e == -EAGAIN && (snap.flags & O_NONBLOCK) == 0 => {
+                    if crate::kernel::task::current_force_exit() {
+                        return Err(-EINTR);
+                    }
+                    crate::kernel::task::sleep(1);
+                }
                 Err(e) if e == -EPIPE => {
                     // Send SIGPIPE to current process
                     let _ = posix_kill(posix_getpid() as i32, SIGPIPE as i32);
-                    Err(-EPIPE)
+                    return Err(-EPIPE);
                 }
-                Err(e) => Err(e),
+                Err(e) => return Err(e),
             }
-        }
-        FdType::Socket(sid) => {
-            drop(oft);
-            crate::net::socket::send(sid, data)
-        }
+        },
+        FdType::Socket(sid) => crate::net::socket::send(sid, data),
         FdType::EventFd => {
             if data.len() < 8 {
                 return Err(-EINVAL);
             }
             let add = u64::from_le_bytes(data[..8].try_into().unwrap());
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            let desc = &mut oft[desc_idx];
+            if desc.fd_type != FdType::EventFd {
+                return Err(-EBADF);
+            }
             let cur = desc.offset as u64;
             let next = cur.saturating_add(add).min(0xFFFF_FFFF_FFFF_FFFE);
             desc.offset = next as usize;
@@ -1000,20 +1131,16 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
-        return Err(-EBADF);
-    }
-
-    let desc = &mut oft[desc_idx];
-    match desc.fd_type {
+    let snap = snapshot_ofd(desc_idx)?;
+    match snap.fd_type {
         FdType::VfsFile => {
-            let cur = desc.offset as i64;
+            let cur = snap.offset as i64;
             let target = match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => cur.checked_add(offset).ok_or(-EOVERFLOW)?,
                 SEEK_END => {
-                    let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+                    let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
+                    // VFS lookup runs without OFT held (see lock order).
                     let file_size = crate::fs::vfs::file_size(path_str).unwrap_or(0) as i64;
                     file_size.checked_add(offset).ok_or(-EOVERFLOW)?
                 }
@@ -1022,6 +1149,18 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
 
             if target < 0 {
                 return Err(-EINVAL);
+            }
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            let desc = &mut oft[desc_idx];
+            // Re-validate identity: the fd may have been closed/reused while
+            // the file size was read without the lock.
+            if desc.fd_type != FdType::VfsFile
+                || &desc.path[..desc.path_len] != &snap.path[..snap.path_len]
+            {
+                return Err(-EBADF);
             }
             desc.offset = target as usize;
             Ok(target)
@@ -1045,7 +1184,7 @@ pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
     statbuf.st_dev = 1;
     statbuf.st_nlink = 1;
     let mut md_mode: Option<u16> = None;
-    if let Some(md) = crate::fs::vfs::purplefs_metadata(clean) {
+    if let Some(md) = crate::fs::vfs::aegisfs_metadata(clean) {
         statbuf.st_uid = md.uid as u32;
         statbuf.st_gid = md.gid as u32;
         md_mode = Some(md.mode);
@@ -1228,6 +1367,9 @@ pub(crate) fn release_fd_indices(indices: &[Option<usize>; MAX_FD_PER_TASK]) {
                 None
             }
         };
+        if final_type.is_some() {
+            epoll_forget_desc(desc_idx);
+        }
         dispatch_fd_close(final_type);
     }
 }
@@ -1586,6 +1728,9 @@ pub fn posix_release_pass_refs(descs: &[usize]) {
                 None
             }
         };
+        if final_type.is_some() {
+            epoll_forget_desc(d);
+        }
         dispatch_fd_close(final_type);
     }
 }
@@ -1720,76 +1865,90 @@ pub fn posix_dup(oldfd: usize) -> Result<usize, i64> {
         return Err(-EBADF);
     }
 
-    let (desc_idx, target) = {
-        let mut s = crate::kernel::task::SCHED.lock();
-        let cpu = crate::kernel::smp::get_current_cpu();
-        let cur_idx = s.current[cpu].unwrap_or(0);
-        let task = &mut s.tasks[cur_idx];
+    // Take the OFT reference while SCHED is held and before the fd becomes
+    // visible: a concurrent close/teardown cannot then drop the last
+    // reference (freeing the OFD) between install and increment.
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let task = &mut s.tasks[cur_idx];
 
-        let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+    let desc_idx = task.fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+    let target = (0..MAX_FD_PER_TASK)
+        .find(|&i| task.fd_table[i].desc_idx.is_none())
+        .ok_or(-EMFILE)?;
 
-        let mut free_slot = None;
-        for i in 0..MAX_FD_PER_TASK {
-            if task.fd_table[i].desc_idx.is_none() {
-                free_slot = Some(i);
-                break;
-            }
+    {
+        let mut oft = OPEN_FILE_TABLE.lock();
+        if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+            return Err(-EBADF);
         }
-
-        let target = free_slot.ok_or(-EMFILE)?;
-        task.fd_table[target] = FileDescriptor {
-            desc_idx: Some(desc_idx),
-            flags: 0, // POSIX requirement: FD_CLOEXEC is cleared on dup
-        };
-        (desc_idx, target)
-    };
-
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
         oft[desc_idx].ref_count += 1;
     }
+
+    task.fd_table[target] = FileDescriptor {
+        desc_idx: Some(desc_idx),
+        flags: 0, // POSIX requirement: FD_CLOEXEC is cleared on dup
+    };
 
     Ok(target)
 }
 
 pub fn posix_dup2(oldfd: usize, newfd: usize) -> Result<usize, i64> {
+    dup2_impl(oldfd, newfd, false)
+}
+
+/// Shared dup2/dup3 implementation: installs `newfd` with FD_CLOEXEC in the
+/// same SCHED-critical section that publishes it (no close/reuse race).
+fn dup2_impl(oldfd: usize, newfd: usize, cloexec: bool) -> Result<usize, i64> {
     if oldfd >= MAX_FD_PER_TASK || newfd >= MAX_FD_PER_TASK {
         return Err(-EBADF);
     }
 
+    let cpu = crate::kernel::smp::get_current_cpu();
     let desc_idx = {
-        let mut s = crate::kernel::task::SCHED.lock();
-        let cpu = crate::kernel::smp::get_current_cpu();
-        let mut cur_idx = s.current[cpu].unwrap_or(0);
-        let desc_idx = s.tasks[cur_idx].fd_table[oldfd].desc_idx.ok_or(-EBADF)?;
+        let s = crate::kernel::task::SCHED.lock();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        s.tasks[cur_idx].fd_table[oldfd].desc_idx.ok_or(-EBADF)?
+    };
 
-        if oldfd == newfd {
-            return Ok(newfd);
+    if oldfd == newfd {
+        return Ok(newfd);
+    }
+
+    // newfd may be occupied: close it first, then retry under SCHED. The
+    // retry loop re-validates oldfd each time because posix_close drops
+    // the scheduler lock.
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        if attempts > 16 {
+            return Err(-EBUSY);
         }
-
+        let mut s = crate::kernel::task::SCHED.lock();
+        let cur_idx = s.current[cpu].unwrap_or(0);
+        if s.tasks[cur_idx].fd_table[oldfd].desc_idx != Some(desc_idx) {
+            return Err(-EBADF);
+        }
         if s.tasks[cur_idx].fd_table[newfd].desc_idx.is_some() {
             drop(s);
             let _ = posix_close(newfd);
-            s = crate::kernel::task::SCHED.lock();
-            cur_idx = s.current[cpu].unwrap_or(0);
-            if s.tasks[cur_idx].fd_table[oldfd].desc_idx != Some(desc_idx) {
+            continue;
+        }
+        // Reference the OFD before publishing the descriptor (see dup).
+        {
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
                 return Err(-EBADF);
             }
+            oft[desc_idx].ref_count += 1;
         }
-
         s.tasks[cur_idx].fd_table[newfd] = FileDescriptor {
             desc_idx: Some(desc_idx),
-            flags: 0,
+            flags: if cloexec { FD_CLOEXEC } else { 0 },
         };
-        desc_idx
-    };
-
-    let mut oft = OPEN_FILE_TABLE.lock();
-    if desc_idx < MAX_OPEN_FILES && oft[desc_idx].ref_count > 0 {
-        oft[desc_idx].ref_count += 1;
+        return Ok(newfd);
     }
-
-    Ok(newfd)
 }
 
 pub fn posix_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<i64, i64> {
@@ -1928,6 +2087,7 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
                     Ok(0)
                 }
                 FIONREAD => {
+                    drop(oft);
                     let avail: i32 = if crate::drivers::keyboard::has_char()
                         || crate::drivers::serial::has_char()
                     {
@@ -1935,7 +2095,6 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
                     } else {
                         0
                     };
-                    drop(oft);
                     let bytes = avail.to_le_bytes();
                     crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
                     Ok(0)
@@ -1946,8 +2105,8 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
         FdType::PipeRead(id) => {
             const FIONREAD: u64 = 0x541B;
             if req == FIONREAD {
-                let avail = crate::kernel::ipc::pipe_readable_bytes(id) as i32;
                 drop(oft);
+                let avail = crate::kernel::ipc::pipe_readable_bytes(id) as i32;
                 let bytes = avail.to_le_bytes();
                 crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
                 Ok(0)
@@ -1958,12 +2117,17 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
         FdType::VfsFile => {
             const FIONREAD: u64 = 0x541B;
             if req == FIONREAD {
-                let path_str =
-                    core::str::from_utf8(&oft[desc_idx].path[..oft[desc_idx].path_len]).unwrap_or("");
-                let off = oft[desc_idx].offset;
+                let mut path_buf = [0u8; 128];
+                let (plen, off) = {
+                    let len = oft[desc_idx].path_len.min(128);
+                    path_buf[..len].copy_from_slice(&oft[desc_idx].path[..len]);
+                    (len, oft[desc_idx].offset)
+                };
+                drop(oft);
+                let path_str = core::str::from_utf8(&path_buf[..plen]).unwrap_or("");
+                // VFS query outside OFT (lock order SCHED -> OFT).
                 let sz = crate::fs::vfs::file_size(path_str).unwrap_or(0);
                 let rem = sz.saturating_sub(off) as i32;
-                drop(oft);
                 let bytes = rem.to_le_bytes();
                 crate::kernel::uaccess::copy_to_user(&bytes, arg)?;
                 Ok(0)
@@ -2094,6 +2258,13 @@ pub fn posix_execve_image(
     let entry = image.entry;
     let new_pml4 = space.into_pml4();
 
+    // Heap base for the new image. APEX images live at or above
+    // apexec::USER_MIN (512 GiB), so the traditional low brk base is safe and
+    // stays below the 0x5000_0000_0000 brk cap. Leaving brk at 0 let a
+    // subsequent brk() map over the image at address 0 (brk() itself now
+    // also validates the page tables and USER_SPACE_MIN).
+    const EXEC_BRK_BASE: u64 = 0x0000_0000_1000_0000;
+
     let mut cloexec_indices = [None; MAX_FD_PER_TASK];
     let mut uncharge: u64 = 0;
     let (old_cr3, destroy_old, cgroup_id) = {
@@ -2126,8 +2297,8 @@ pub fn posix_execve_image(
         // footprint instead of the old mappings.
         t.user_mem_bytes = (bytes.len() as u64).saturating_add(image.stack_size);
         t.sig_pending = 0;
-        t.brk_start = 0;
-        t.brk_current = 0;
+        t.brk_start = EXEC_BRK_BASE;
+        t.brk_current = EXEC_BRK_BASE;
         t.fs_base = 0;
         t.clear_child_tid = 0;
         t.native_heap.clear();
@@ -2211,16 +2382,9 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                 }
                 let pid = t.id as i32;
                 let exit_code = t.exit_code;
-                let fd_indices = take_fd_indices(&mut t.fd_table);
-                crate::kernel::task::reclaim_task_at(&mut s, i);
-                s.tasks[i] = crate::kernel::task::Task::empty();
                 drop(s);
-                // K-07: drain channel/timer/SHM releases queued by
-                // reclaim_task_at (now that SCHED is dropped).
-                crate::kernel::purple_abi::drain_pending_releases();
-
-                release_fd_indices(&fd_indices);
-
+                // Copy the status out *before* reaping: an EFAULT must leave
+                // the zombie waitable instead of losing the exit status.
                 if !status_ptr.is_null() {
                     let exit_status = (exit_code & 0xFF) << 8;
                     let slice = unsafe {
@@ -2231,6 +2395,36 @@ pub fn posix_wait4(target_pid: i32, status_ptr: *mut i32, options: i32) -> Resul
                     };
                     crate::kernel::uaccess::copy_to_user(slice, status_ptr as u64)?;
                 }
+
+                // Reap only the exact child whose status was copied, and only
+                // if it is still a descheduled zombie (another waiter thread
+                // may have reaped it in the meantime).
+                let mut s = crate::kernel::task::SCHED.lock();
+                let mut found = None;
+                for j in 0..crate::kernel::task::MAX_TASKS {
+                    let t = &s.tasks[j];
+                    let running = s.current.iter().any(|c| *c == Some(j));
+                    if t.id == pid as u32
+                        && t.ppid == my_pid
+                        && (t.is_zombie || t.state == crate::kernel::task::TaskState::Terminated)
+                        && !running
+                    {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                let Some(j) = found else {
+                    return Err(-ECHILD);
+                };
+                let fd_indices = take_fd_indices(&mut s.tasks[j].fd_table);
+                crate::kernel::task::reclaim_task_at(&mut s, j);
+                s.tasks[j] = crate::kernel::task::Task::empty();
+                drop(s);
+                // K-07: drain channel/timer/SHM releases queued by
+                // reclaim_task_at (now that SCHED is dropped).
+                crate::kernel::purple_abi::drain_pending_releases();
+
+                release_fd_indices(&fd_indices);
                 return Ok(pid);
             }
         }
@@ -2482,6 +2676,12 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
     if addr > 0x0000_5000_0000_0000 {
         return Err(-ENOMEM);
     }
+    // Never map the heap over the null guard (or below the start of user
+    // space). brk_start can be stale/zero after exec, so this check cannot
+    // rely on bookkeeping alone.
+    if addr < crate::kernel::uaccess::USER_SPACE_MIN {
+        return Ok(task.brk_current);
+    }
 
     let pml4 = if task.cr3 != 0 {
         task.cr3 as *mut crate::mm::vmm::PageTable
@@ -2494,6 +2694,26 @@ pub fn posix_brk(addr: u64) -> Result<u64, i64> {
 
     if addr > task.brk_current {
         if new_page_top > cur_page_top {
+            // Validate against actual mappings and VMAs, not just brk
+            // bookkeeping: the image mapped by exec has no VMAs, and
+            // map_page would silently overwrite any existing PTE.
+            for vma in task.vmas.iter() {
+                if vma.in_use && cur_page_top < vma.end && new_page_top > vma.start {
+                    return Err(-ENOMEM);
+                }
+            }
+            let mut check = cur_page_top;
+            while check < new_page_top {
+                // A kernel identity-map PTE has no PAGE_USER and may be
+                // overridden (established user-over-identity path); a user
+                // mapping (image, stack, SHM) must never be clobbered.
+                if let Some((_, flags)) = crate::mm::vmm::get_mapping(pml4, check) {
+                    if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                        return Err(-ENOMEM);
+                    }
+                }
+                check += 4096;
+            }
             let diff = new_page_top - cur_page_top;
             // U-02: brk growth counts against the per-uid quota.
             if brk_uid != 0
@@ -2569,6 +2789,11 @@ pub fn posix_mmap(
 
     let aligned_len = len.checked_add(4095).ok_or(-ENOMEM)? & !4095;
     let frames_needed = aligned_len / 4096;
+    // Cheap sanity bound before the address-space scan: an absurd length
+    // must not make us walk billions of page-table entries.
+    if frames_needed > crate::mm::pmm::free_frames_count() {
+        return Err(-ENOMEM);
+    }
 
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
@@ -2605,6 +2830,12 @@ pub fn posix_mmap(
         return Err(-ENOMEM);
     }
 
+    let pml4 = if task.cr3 != 0 {
+        task.cr3 as *mut crate::mm::vmm::PageTable
+    } else {
+        crate::mm::vmm::get_kernel_pml4()
+    };
+
     let vaddr = if addr != 0 && (flags & MAP_FIXED) != 0 {
         if (addr & 0xFFF) != 0 {
             return Err(-EINVAL);
@@ -2625,28 +2856,62 @@ pub fn posix_mmap(
         if task.brk_current > task.brk_start && addr < task.brk_current && end > task.brk_start {
             return Err(-EINVAL);
         }
+        // Page tables are the authority: image/stack/SHM mappings are not
+        // all represented by VMAs. Kernel identity-map PTEs (no PAGE_USER)
+        // may be overridden; a live user mapping may not.
+        let mut check = addr;
+        while check < end {
+            if let Some((_, flags)) = crate::mm::vmm::get_mapping(pml4, check) {
+                if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                    return Err(-EINVAL);
+                }
+            }
+            check += 4096;
+        }
         addr
     } else {
         // Dynamic Virtual Address Allocation with ASLR slide in user mmap region
         let mut alloc_addr = 0x0000_6000_0000_0000u64 + crate::kernel::task::aslr_page_offset(4096);
-        for vma in task.vmas.iter() {
-            if vma.in_use && alloc_addr < vma.end {
-                alloc_addr = (vma.end + 4095) & !4095;
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            if attempts > 4096 {
+                return Err(-ENOMEM);
+            }
+            let want_end = alloc_addr
+                .checked_add(aligned_len as u64)
+                .ok_or(-ENOMEM)?;
+            if want_end > crate::kernel::uaccess::USER_SPACE_MAX {
+                return Err(-ENOMEM);
+            }
+            let mut bumped = false;
+            for vma in task.vmas.iter() {
+                if vma.in_use && alloc_addr < vma.end && want_end > vma.start {
+                    alloc_addr = (vma.end + 4095) & !4095;
+                    bumped = true;
+                }
+            }
+            // Skip ranges holding user mappings (image, stack and SHM have
+            // no VMA). Kernel identity-map PTEs are overridable.
+            let scan_end = alloc_addr
+                .checked_add(aligned_len as u64)
+                .ok_or(-ENOMEM)?;
+            let mut page = alloc_addr;
+            while page < scan_end {
+                if let Some((_, flags)) = crate::mm::vmm::get_mapping(pml4, page) {
+                    if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                        alloc_addr = page + 4096;
+                        bumped = true;
+                        break;
+                    }
+                }
+                page += 4096;
+            }
+            if !bumped {
+                break;
             }
         }
-        let end = alloc_addr
-            .checked_add(aligned_len as u64)
-            .ok_or(-ENOMEM)?;
-        if end > crate::kernel::uaccess::USER_SPACE_MAX {
-            return Err(-ENOMEM);
-        }
         alloc_addr
-    };
-
-    let pml4 = if task.cr3 != 0 {
-        task.cr3 as *mut crate::mm::vmm::PageTable
-    } else {
-        crate::mm::vmm::get_kernel_pml4()
     };
 
     let phys_frame = crate::mm::pmm::alloc_frames(frames_needed).ok_or(-ENOMEM)?;
@@ -2834,13 +3099,17 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
     // Validate full VMA ownership, user accessibility, and mapping presence before any mutation.
     let mut curr = addr;
     while curr < end {
-        if find_vma_for_page(&task.vmas, curr).is_none() {
-            return Err(-ENOMEM);
-        }
+        let vma = find_vma_for_page(&task.vmas, curr).ok_or(-ENOMEM)?;
         let (_, old_flags) = crate::mm::vmm::get_mapping(pml4, curr).ok_or(-ENOMEM)?;
         if (old_flags & crate::mm::vmm::PAGE_PRESENT) == 0
-            || (old_flags & (crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_SW_OWNED)) == 0
+            || (old_flags & crate::mm::vmm::PAGE_SW_OWNED) == 0
         {
+            return Err(-EACCES);
+        }
+        // PROT_NONE pages are intentionally mapped without PAGE_USER; they
+        // are still user-owned (SW_OWNED + VMA) and must be mprotect-able
+        // back to a usable protection.
+        if (old_flags & crate::mm::vmm::PAGE_USER) == 0 && vma.prot != PROT_NONE {
             return Err(-EACCES);
         }
         curr += 4096;
@@ -3216,6 +3485,18 @@ fn epoll_id_for_fd(fd: usize) -> Result<usize, i64> {
     }
 }
 
+/// Finds a live fd in the calling task's table that still refers to
+/// `desc_idx` (a dup may have replaced the fd used at registration).
+fn fd_for_desc_idx(desc_idx: usize) -> Option<usize> {
+    let s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    s.tasks[cur_idx]
+        .fd_table
+        .iter()
+        .position(|d| d.desc_idx == Some(desc_idx))
+}
+
 pub fn posix_epoll_create1(flags: u32) -> Result<usize, i64> {
     let mut insts = EPOLL_INSTANCES.lock();
     let Some(id) = insts.iter().position(|i| !i.active) else {
@@ -3256,7 +3537,11 @@ pub fn posix_epoll_ctl(
     }
     let mut insts = EPOLL_INSTANCES.lock();
     let inst = &mut insts[id];
-    let pos = inst.watches[..inst.len].iter().position(|w| w.fd == fd);
+    // Identity is the open file description: the fd number alone can be
+    // closed and reused behind our back.
+    let pos = inst.watches[..inst.len]
+        .iter()
+        .position(|w| w.desc_idx == desc_idx);
     match op {
         EPOLL_CTL_ADD => {
             let (events, data) = event.ok_or(-EINVAL)?;
@@ -3268,6 +3553,7 @@ pub fn posix_epoll_ctl(
             }
             inst.watches[inst.len] = EpollWatch {
                 fd,
+                desc_idx,
                 events,
                 data,
                 edge_reported: false,
@@ -3310,6 +3596,7 @@ pub fn posix_epoll_wait(
     let id = epoll_id_for_fd(epfd)?;
     let mut watches = [EpollWatch {
         fd: 0,
+        desc_idx: 0,
         events: 0,
         data: 0,
         edge_reported: false,
@@ -3323,21 +3610,29 @@ pub fn posix_epoll_wait(
     };
     let mut pfds = [PollFd::default(); MAX_EPOLL_WATCHES];
     for i in 0..len {
-        pfds[i].fd = if watches[i].disabled { -1 } else { watches[i].fd as i32 };
+        // Re-resolve by OFD identity: the registered fd may have been closed
+        // and reused. A watch with no live fd simply produces no events.
+        let live_fd = fd_for_desc_idx(watches[i].desc_idx);
+        pfds[i].fd = match live_fd {
+            Some(f) if !watches[i].disabled => f as i32,
+            _ => -1,
+        };
         // Map EPOLL{IN,PRI,OUT} onto POLL bits; ERR/HUP are always reported.
         pfds[i].events = (watches[i].events & 0x7) as i16;
     }
     posix_poll(&mut pfds[..len], timeout_ms)?;
     let mut count = 0usize;
     for i in 0..len {
-        let ready = pfds[i].revents != 0;
+        // POLLNVAL is not an epoll event: an invalid fd is silently skipped.
+        let ready =
+            pfds[i].revents != 0 && (pfds[i].revents & POLLNVAL) == 0;
         let mut include = false;
         {
             let mut insts = EPOLL_INSTANCES.lock();
             let inst = &mut insts[id];
             if let Some(w) = inst.watches[..inst.len]
                 .iter_mut()
-                .find(|w| w.fd == watches[i].fd)
+                .find(|w| w.desc_idx == watches[i].desc_idx)
             {
                 let is_et = w.events & EPOLLET != 0;
                 if ready {
@@ -4058,17 +4353,13 @@ pub fn posix_pread64(fd: usize, buf: &mut [u8], offset: i64) -> Result<usize, i6
         let cur_idx = s.current[cpu].unwrap_or(0);
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_WRONLY {
         return Err(-EBADF);
     }
-    let desc = &oft[desc_idx];
-    if (desc.flags & 3) == O_WRONLY {
-        return Err(-EBADF);
-    }
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             crate::fs::vfs::read_at(path_str, offset as usize, buf).map_err(|_| -ENOENT)
         }
         FdType::PipeRead(_) => Err(-ESPIPE),
@@ -4089,17 +4380,13 @@ pub fn posix_pwrite64(fd: usize, data: &[u8], offset: i64) -> Result<usize, i64>
         let cur_idx = s.current[cpu].unwrap_or(0);
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_RDONLY {
         return Err(-EBADF);
     }
-    let desc = &oft[desc_idx];
-    if (desc.flags & 3) == O_RDONLY {
-        return Err(-EBADF);
-    }
-    match desc.fd_type {
+    match snap.fd_type {
         FdType::VfsFile => {
-            let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+            let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             require_writable_path(path_str)?;
             crate::fs::vfs::write_at(path_str, offset as usize, data).map_err(|_| -EIO)
         }
@@ -4142,18 +4429,14 @@ pub fn posix_ftruncate(fd: usize, length: i64) -> Result<(), i64> {
         let cur_idx = s.current[cpu].unwrap_or(0);
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
-        return Err(-EBADF);
-    }
-    let desc = &oft[desc_idx];
-    if (desc.flags & 3) == O_RDONLY {
+    let snap = snapshot_ofd(desc_idx)?;
+    if (snap.flags & 3) == O_RDONLY {
         return Err(-EINVAL);
     }
-    if desc.fd_type != FdType::VfsFile {
+    if snap.fd_type != FdType::VfsFile {
         return Err(-EINVAL);
     }
-    let path_str = core::str::from_utf8(&desc.path[..desc.path_len]).unwrap_or("");
+    let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
     require_writable_path(path_str)?;
     crate::fs::vfs::truncate(path_str, length as usize).map_err(|_| -EIO)
 }
@@ -4181,14 +4464,7 @@ pub fn posix_dup3(oldfd: usize, newfd: usize, flags: u32) -> Result<usize, i64> 
     if (flags & !O_CLOEXEC) != 0 {
         return Err(-EINVAL);
     }
-    let res = posix_dup2(oldfd, newfd)?;
-    if (flags & O_CLOEXEC) != 0 {
-        let mut s = crate::kernel::task::SCHED.lock();
-        let cpu = crate::kernel::smp::get_current_cpu();
-        let cur_idx = s.current[cpu].unwrap_or(0);
-        s.tasks[cur_idx].fd_table[res].flags = FD_CLOEXEC;
-    }
-    Ok(res)
+    dup2_impl(oldfd, newfd, (flags & O_CLOEXEC) != 0)
 }
 
 pub fn posix_pipe2(pipefd: &mut [i32; 2], flags: u32) -> Result<(), i64> {
@@ -4442,19 +4718,23 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
         s.tasks[cur_idx].fd_table[fd].desc_idx.ok_or(-EBADF)?
     };
 
-    let oft = OPEN_FILE_TABLE.lock();
-    if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
-        return Err(-EBADF);
-    }
-
-    let desc = &oft[desc_idx];
-    if desc.fd_type != FdType::VfsFile {
-        return Err(-ENOTDIR);
-    }
-    let mut path_buf = [0u8; 128];
-    let plen = desc.path_len.min(128);
-    path_buf[..plen].copy_from_slice(&desc.path[..plen]);
-    drop(oft);
+    // Snapshot path + directory cursor. OFD.offset is the resume point
+    // (entry index), so repeated getdents64 calls make progress instead of
+    // restarting at "." forever.
+    let (path_buf, plen, start_index) = {
+        let oft = OPEN_FILE_TABLE.lock();
+        if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+            return Err(-EBADF);
+        }
+        let desc = &oft[desc_idx];
+        if desc.fd_type != FdType::VfsFile {
+            return Err(-ENOTDIR);
+        }
+        let mut path_buf = [0u8; 128];
+        let plen = desc.path_len.min(128);
+        path_buf[..plen].copy_from_slice(&desc.path[..plen]);
+        (path_buf, plen, desc.offset)
+    };
 
     let path_str = core::str::from_utf8(&path_buf[..plen]).unwrap_or("/");
     if path_str != "/" && !crate::fs::vfs::is_directory(path_str) {
@@ -4465,68 +4745,114 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
 
     let mut written_bytes = 0usize;
     let mut current_dirp = dirp as *mut u8;
+    let mut index = 0usize;
+    let mut next_index = start_index;
+    let mut copy_err: Option<i64> = None;
 
     let dot_entries: [(&str, u8); 2] = [(".", 4), ("..", 4)];
     for (name, dtype) in dot_entries.iter() {
-        let name_bytes = name.as_bytes();
-        let reclen = core::mem::size_of::<LinuxDirent64>();
-        if written_bytes + reclen > count {
+        if !emit_dirent(
+            name,
+            *dtype,
+            index,
+            start_index,
+            count,
+            &mut written_bytes,
+            &mut current_dirp,
+            &mut next_index,
+            &mut copy_err,
+        ) {
             break;
         }
-
-        let mut entry = LinuxDirent64 {
-            d_ino: fnv1a_64(name_bytes),
-            d_off: (written_bytes + reclen) as i64,
-            d_reclen: reclen as u16,
-            d_type: *dtype,
-            d_name: [0; 256],
-        };
-        entry.d_name[..name_bytes.len()].copy_from_slice(name_bytes);
-        entry.d_name[name_bytes.len()] = 0;
-
-        let slice = unsafe {
-            core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
-        };
-        crate::kernel::uaccess::copy_to_user(slice, current_dirp as u64)?;
-        written_bytes += reclen;
-        current_dirp = unsafe { current_dirp.add(reclen) };
+        index += 1;
     }
 
-    let mut copy_err: Option<i64> = None;
-    let _ = crate::fs::vfs::list_directory(path_str, |name, _size, is_dir| {
-        if copy_err.is_some() {
-            return;
-        }
-        let name_bytes = name.as_bytes();
-        let reclen = core::mem::size_of::<LinuxDirent64>();
-        if written_bytes + reclen <= count {
-            let mut entry = LinuxDirent64 {
-                d_ino: fnv1a_64(name_bytes),
-                d_off: (written_bytes + reclen) as i64,
-                d_reclen: reclen as u16,
-                d_type: if is_dir { 4 } else { 8 },
-                d_name: [0; 256],
-            };
-            let copy_len = name_bytes.len().min(255);
-            entry.d_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-            entry.d_name[copy_len] = 0;
-
-            let slice = unsafe {
-                core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
-            };
-            if let Err(e) = crate::kernel::uaccess::copy_to_user(slice, current_dirp as u64) {
-                copy_err = Some(e);
+    if copy_err.is_none() && index == dot_entries.len() {
+        let _ = crate::fs::vfs::list_directory(path_str, |name, _size, is_dir| {
+            if copy_err.is_some() {
                 return;
             }
-            written_bytes += reclen;
-            current_dirp = unsafe { current_dirp.add(reclen) };
+            // Once an entry does not fit, stop advancing: next_index must
+            // stay at the first unemitted entry.
+            if !emit_dirent(
+                name,
+                if is_dir { 4 } else { 8 },
+                index,
+                start_index,
+                count,
+                &mut written_bytes,
+                &mut current_dirp,
+                &mut next_index,
+                &mut copy_err,
+            ) {
+                return;
+            }
+            index += 1;
+        });
+    }
+
+    // Persist the resume point (validated against the OFD identity).
+    {
+        let mut oft = OPEN_FILE_TABLE.lock();
+        if desc_idx < MAX_OPEN_FILES
+            && oft[desc_idx].ref_count > 0
+            && oft[desc_idx].fd_type == FdType::VfsFile
+            && &oft[desc_idx].path[..oft[desc_idx].path_len] == &path_buf[..plen]
+        {
+            oft[desc_idx].offset = next_index;
         }
-    });
+    }
     if let Some(e) = copy_err {
         return Err(e);
     }
 
     Ok(written_bytes as i64)
+}
+
+/// Emits one directory entry for `posix_getdents64` when `index` is at or
+/// after the resume point. Returns false when the caller must stop (buffer
+/// full or copy fault); `next_index` only advances on a successful copy.
+fn emit_dirent(
+    name: &str,
+    dtype: u8,
+    index: usize,
+    start_index: usize,
+    count: usize,
+    written_bytes: &mut usize,
+    current_dirp: &mut *mut u8,
+    next_index: &mut usize,
+    copy_err: &mut Option<i64>,
+) -> bool {
+    if index < start_index {
+        return true;
+    }
+    let reclen = core::mem::size_of::<LinuxDirent64>();
+    if written_bytes.saturating_add(reclen) > count {
+        return false;
+    }
+    let name_bytes = name.as_bytes();
+    let mut entry = LinuxDirent64 {
+        d_ino: fnv1a_64(name_bytes),
+        d_off: (index + 1) as i64,
+        d_reclen: reclen as u16,
+        d_type: dtype,
+        d_name: [0; 256],
+    };
+    let copy_len = name_bytes.len().min(255);
+    entry.d_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    entry.d_name[copy_len] = 0;
+
+    let slice = unsafe {
+        core::slice::from_raw_parts(&entry as *const LinuxDirent64 as *const u8, reclen)
+    };
+    if let Err(e) = crate::kernel::uaccess::copy_to_user(slice, *current_dirp as u64) {
+        *copy_err = Some(e);
+        return false;
+    }
+    *written_bytes += reclen;
+    *current_dirp = unsafe { (*current_dirp).add(reclen) };
+    *next_index = index + 1;
+    true
 }
 
 // ============================================================================
@@ -5230,7 +5556,7 @@ pub fn run_user_separation_tests() {
     report(14, t14, "Create in root-owned tree denied (ancestor check)");
 
     // 15. Top-level creation denied for unprivileged users: a new
-    // single-component PurpleFS path has no ancestor directory granting
+    // single-component AegisFS path has no ancestor directory granting
     // write access, so creation fails closed (root is exempt).
     let t15 = {
         crate::kernel::task::set_current_account(1001, 1001, "/Users/UserB");

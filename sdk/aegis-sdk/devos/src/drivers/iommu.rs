@@ -1,9 +1,17 @@
-//! IOMMU Hardware Isolation (Intel VT-d DMAR Discovery & Device Domain Mapping)
+//! Intel VT-d DMAR discovery and device-domain bookkeeping.
+//!
+//! This module does NOT program VT-d root/context entries or enable
+//! translation, so it does not isolate devices.  [`assign_device_domain`]
+//! records a binding and reports that explicitly through
+//! [`DomainAssignment`]; callers must not treat it as hardware enforcement.
 
 use crate::sync::Spinlock;
 
 pub const MAX_DRHD_UNITS: usize = 4;
 pub const MAX_IOMMU_BINDINGS: usize = 16;
+
+/// DRHD flag bit 0: the unit covers every PCI device in its segment.
+const DRHD_INCLUDE_PCI_ALL: u8 = 1;
 
 #[derive(Copy, Clone)]
 pub struct DrhdUnit {
@@ -61,7 +69,34 @@ impl IommuState {
 
 static IOMMU: Spinlock<IommuState> = Spinlock::new(IommuState::new());
 
-/// Parses ACPI DMAR table (`"DMAR"`) to discover Intel VT-d DRHD remapping units.
+/// Whether every page touched by `[addr, addr+len)` is present in the
+/// current kernel address space.  Reading ACPI table memory without this
+/// check would fault (or read unmapped garbage) on a bad firmware pointer.
+fn range_is_mapped(addr: usize, len: usize) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let pml4 = crate::mm::vmm::get_kernel_pml4();
+    if pml4.is_null() {
+        return false;
+    }
+    let mut page = addr & !0xFFF;
+    while page < end {
+        if crate::mm::vmm::get_mapping(pml4, page as u64).is_none() {
+            return false;
+        }
+        let Some(next) = page.checked_add(0x1000) else {
+            return false;
+        };
+        page = next;
+    }
+    true
+}
+
+/// Parses the ACPI DMAR table (`"DMAR"`) to discover Intel VT-d DRHD units.
+///
+/// The table is only read when the firmware-provided address is actually
+/// mapped in the current address space.
 pub unsafe fn init_from_dmar(dmar_addr: Option<usize>) {
     let mut state = IOMMU.lock();
     state.unit_count = 0;
@@ -69,7 +104,9 @@ pub unsafe fn init_from_dmar(dmar_addr: Option<usize>) {
     let Some(addr) = dmar_addr else {
         return;
     };
-    if !(0x1000..0xFE00_0000 - 48).contains(&addr) {
+    // The physical address is firmware input: validate the range before
+    // forming any slice from it.
+    if addr < 0x1000 || !range_is_mapped(addr, 48) {
         return;
     }
     let header = core::slice::from_raw_parts(addr as *const u8, 48);
@@ -78,6 +115,9 @@ pub unsafe fn init_from_dmar(dmar_addr: Option<usize>) {
     }
     let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     if !(48..=256 * 1024).contains(&len) || addr.checked_add(len).is_none() {
+        return;
+    }
+    if !range_is_mapped(addr, len) {
         return;
     }
     let table = core::slice::from_raw_parts(addr as *const u8, len);
@@ -115,11 +155,40 @@ pub fn unit_count() -> usize {
     IOMMU.lock().unit_count
 }
 
-pub fn assign_device_domain(bus: u8, slot: u8, func: u8, domain_id: u16) -> Result<(), &'static str> {
+/// Result of [`assign_device_domain`].
+///
+/// This driver does not program VT-d root/context entries, second-level page
+/// tables or invalidation, so a recorded binding is never enforcement.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DomainAssignment {
+    /// Always false: the device is not isolated from DMA.
+    pub enforced: bool,
+    /// True when a segment-0 DRHD unit has INCLUDE_PCI_ALL and therefore
+    /// owns this device.  False means coverage would depend on DMAR device
+    /// scope entries, which this parser does not match.
+    pub covered: bool,
+}
+
+/// Records `bus:slot.func` under `domain_id`.
+///
+/// The binding table is bookkeeping only: no VT-d translation structures are
+/// written, so the returned status always reports `enforced == false`.
+pub fn assign_device_domain(
+    bus: u8,
+    slot: u8,
+    func: u8,
+    domain_id: u16,
+) -> Result<DomainAssignment, &'static str> {
     let mut state = IOMMU.lock();
     if state.unit_count == 0 {
         return Err("No IOMMU DRHD hardware unit detected");
     }
+    // bus/slot/func only identify a device within PCI segment 0.
+    let unit = state.units[..state.unit_count]
+        .iter()
+        .find(|unit| unit.active && unit.segment == 0)
+        .ok_or("No IOMMU DRHD hardware unit for PCI segment 0")?;
+    let covered = unit.flags & DRHD_INCLUDE_PCI_ALL != 0;
     let idx = state
         .bindings
         .iter()
@@ -133,5 +202,8 @@ pub fn assign_device_domain(bus: u8, slot: u8, func: u8, domain_id: u16) -> Resu
         func,
         domain_id,
     };
-    Ok(())
+    Ok(DomainAssignment {
+        enforced: false,
+        covered,
+    })
 }

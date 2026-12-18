@@ -1,6 +1,7 @@
 pub const SHA256_BLOCK_SIZE: usize = 64;
 pub const SHA256_DIGEST_SIZE: usize = 32;
 
+#[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
     count: u64,

@@ -8,17 +8,25 @@
 //!   - `udp`: User Datagram Protocol
 //!   - `tcp`: Transmission Control Protocol
 
+pub mod addr;
 pub mod arp;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
 pub mod firewall;
+pub mod sntp;
 pub mod http;
 pub mod https_roots;
 pub mod icmp;
+pub mod icmpv6;
 pub mod ipv4;
+pub mod ipv6;
+pub mod ndp;
+pub mod sha512;
 pub mod socket;
 pub mod tcp;
+pub mod tls;
+pub mod tls_prim;
 pub mod udp;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +48,7 @@ static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RX_BYTES: AtomicU64 = AtomicU64::new(0);
 static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static IPV6_RX: AtomicU64 = AtomicU64::new(0);
 static ARP_RX: AtomicU64 = AtomicU64::new(0);
 static ICMP_RX: AtomicU64 = AtomicU64::new(0);
 static UDP_RX: AtomicU64 = AtomicU64::new(0);
@@ -131,6 +140,18 @@ pub struct PendingPing {
 
 static PENDING_PING: Spinlock<Option<PendingPing>> = Spinlock::new(None);
 static PING_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[derive(Copy, Clone)]
+struct PendingPing6 {
+    target_ip: [u8; 16],
+    identifier: u16,
+    seq_no: u16,
+    received: bool,
+    reply_time_ticks: u64,
+}
+
+static PENDING_PING6: Spinlock<Option<PendingPing6>> = Spinlock::new(None);
+static PING6_SEQ: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
+
 static PING_SEQ: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
 
 struct PingGuard;
@@ -333,6 +354,10 @@ pub fn process_packet(data: &[u8]) {
                 }
             }
         }
+        eth::ETHERTYPE_IPV6 => {
+            IPV6_RX.fetch_add(1, Ordering::Relaxed);
+            handle_ipv6_frame(&eth_hdr, payload);
+        }
         eth::ETHERTYPE_IPV4 => {
             if let Some((ip_hdr, ip_payload)) = ipv4::Ipv4Header::parse(payload) {
                 if ip_hdr.dst_ip != my_ip
@@ -368,10 +393,22 @@ pub fn process_packet(data: &[u8]) {
 
                 if ip_hdr.protocol == ipv4::IP_PROTO_UDP {
                     UDP_RX.fetch_add(1, Ordering::Relaxed);
+                    sntp::receive(ip_hdr.src_ip, src_port, ip_payload);
                     dns::receive(ip_hdr.src_ip, my_ip, ip_payload);
+                    if let Some((udp_hdr, udp_payload)) =
+                        udp::UdpHeader::parse_ipv4(ip_payload, ip_hdr.src_ip, ip_hdr.dst_ip)
+                    {
+                        crate::net::socket::deliver_udp(
+                            crate::net::addr::IpAddr::V4(ip_hdr.dst_ip),
+                            crate::net::addr::IpAddr::V4(ip_hdr.src_ip),
+                            udp_hdr.src_port,
+                            udp_hdr.dst_port,
+                            udp_payload,
+                        );
+                    }
                 } else if ip_hdr.protocol == ipv4::IP_PROTO_TCP {
                     TCP_RX.fetch_add(1, Ordering::Relaxed);
-                    tcp::receive(ip_hdr.src_ip, my_ip, ip_payload);
+                    tcp::receive(crate::net::addr::IpAddr::V4(ip_hdr.src_ip), crate::net::addr::IpAddr::V4(my_ip), ip_payload);
                 } else if ip_hdr.protocol == ipv4::IP_PROTO_ICMP {
                     ICMP_RX.fetch_add(1, Ordering::Relaxed);
                     if let Some((icmp_pkt, icmp_payload)) = icmp::IcmpEcho::parse(ip_payload) {
@@ -633,6 +670,549 @@ pub fn ping(target_ip: [u8; 4]) -> Result<u64, &'static str> {
     } else {
         Err("Request timed out (no ICMP Echo Reply received)")
     }
+}
+
+// ── IPv6: receive handling, ND resolution, transmit, ping6 ──────────
+
+const IPV6_HOP_LIMIT: u8 = 64;
+
+/// Outbound IPv6 source for `dst`: link-local for link-local and
+/// multicast destinations, otherwise the global address when configured.
+pub(crate) fn ipv6_source_for(dst: &[u8; 16]) -> Option<[u8; 16]> {
+    ndp::ensure_init();
+    let cfg = ndp::config();
+    if !cfg.initialized {
+        return None;
+    }
+    if ipv6::is_link_local(dst) || ipv6::is_multicast(dst) {
+        Some(cfg.link_local)
+    } else {
+        cfg.global.or(Some(cfg.link_local))
+    }
+}
+
+/// Build and transmit an IPv6 frame to a known link-layer destination.
+fn send_ipv6_frame(
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    dst_mac: [u8; 6],
+    next_header: u8,
+    payload: &[u8],
+    _service: u32,
+    _src_port: u16,
+    _dst_port: u16,
+) -> Result<(), &'static str> {
+    let my_mac = get_my_mac().ok_or("No active Ethernet NIC online")?;
+    let mut buf = [0u8; eth::ETH_HEADER_LEN + ipv6::IPV6_MIN_MTU];
+    if payload.len() + ipv6::IPV6_HEADER_LEN > ipv6::IPV6_MIN_MTU {
+        return Err("IPv6 payload exceeds minimum MTU");
+    }
+    let eth_len = eth::EthHeader {
+        dst_mac,
+        src_mac: my_mac,
+        ether_type: eth::ETHERTYPE_IPV6,
+    }
+    .write_to(&mut buf);
+    let hdr_len = ipv6::Ipv6Header {
+        traffic_class: 0,
+        flow_label: 0,
+        payload_len: payload.len() as u16,
+        next_header,
+        hop_limit: IPV6_HOP_LIMIT,
+        src_ip: *src,
+        dst_ip: *dst,
+    }
+    .write_to(&mut buf[eth_len..]);
+    buf[eth_len + hdr_len..eth_len + hdr_len + payload.len()].copy_from_slice(payload);
+    send_raw(&buf[..eth_len + hdr_len + payload.len()])
+}
+
+/// Resolve `dst` (sending a neighbor solicitation if needed) and send.
+pub fn send_ipv6(
+    dst: &[u8; 16],
+    next_header: u8,
+    payload: &[u8],
+    service: u32,
+) -> Result<(), &'static str> {
+    let src = ipv6_source_for(dst).ok_or("IPv6 not initialized (no NIC)")?;
+    let cfg = ndp::config();
+    let mut mac = ndp::next_hop_mac(dst, &src, cfg.prefix_len);
+    if mac.is_none() {
+        // Neighbor solicitation for the next hop (on-link dst or gateway).
+        let target = if ipv6::is_link_local(dst) || ndp::same_prefix(&src, dst, cfg.prefix_len) {
+            *dst
+        } else {
+            cfg.gateway.ok_or("No IPv6 route to destination")?
+        };
+        let mut ns = [0u8; 64];
+        let mac_opt = get_my_mac();
+        let n = icmpv6::write_neighbor_solicit(&src, &target, mac_opt.as_ref(), &mut ns)
+            .ok_or("IPv6 NS build failed")?;
+        let sol_mac = {
+            let sol = ipv6::solicited_node(&target);
+            let mut m = [0x33, 0x33, 0, 0, 0, 0];
+            m[2..].copy_from_slice(&sol[12..16]);
+            m
+        };
+        ndp::note_request(target);
+        send_ipv6_frame(&src, &ipv6::solicited_node(&target), sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], 0, 0, 0)?;
+        let start = crate::drivers::pit::get_ticks();
+        while mac.is_none() {
+            poll();
+            mac = ndp::lookup(&target);
+            if crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks().saturating_sub(start)) >= 2000 {
+                return Err("IPv6 neighbor unreachable (no advertisement)");
+            }
+        }
+    }
+    send_ipv6_frame(&src, dst, mac.unwrap(), next_header, payload, service, 0, 0)
+}
+
+/// `send_ipv6` carrying transport ports (TCP/UDP outbound).
+pub(crate) fn send_ipv6_ports(
+    dst: &[u8; 16],
+    next_header: u8,
+    payload: &[u8],
+    service: u32,
+    src_port: u16,
+    dst_port: u16,
+) -> Result<(), &'static str> {
+    let src = ipv6_source_for(dst).ok_or("IPv6 not initialized (no NIC)")?;
+    let cfg = ndp::config();
+    let mut mac = ndp::next_hop_mac(dst, &src, cfg.prefix_len);
+    if mac.is_none() {
+        let target = if ipv6::is_link_local(dst) || ndp::same_prefix(&src, dst, cfg.prefix_len) {
+            *dst
+        } else {
+            cfg.gateway.ok_or("No IPv6 route to destination")?
+        };
+        let mut ns = [0u8; 64];
+        let mac_opt = get_my_mac();
+        let n = icmpv6::write_neighbor_solicit(&src, &target, mac_opt.as_ref(), &mut ns)
+            .ok_or("IPv6 NS build failed")?;
+        let sol = ipv6::solicited_node(&target);
+        let mut sol_mac = [0x33, 0x33, 0, 0, 0, 0];
+        sol_mac[2..].copy_from_slice(&sol[12..16]);
+        ndp::note_request(target);
+        send_ipv6_frame(&src, &sol, sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], 0, 0, 0)?;
+        let start = crate::drivers::pit::get_ticks();
+        while mac.is_none() {
+            poll();
+            mac = ndp::lookup(&target);
+            if crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks().saturating_sub(start)) >= 2000 {
+                return Err("IPv6 neighbor unreachable (no advertisement)");
+            }
+        }
+    }
+    send_ipv6_frame(&src, dst, mac.unwrap(), next_header, payload, service, src_port, dst_port)
+}
+
+/// Reply address for an inbound packet: the packet's destination when it
+/// was unicast to us, else our link-local.
+fn ipv6_reply_source(dst: &[u8; 16]) -> Option<[u8; 16]> {
+    if ndp::is_ours(dst) {
+        Some(*dst)
+    } else {
+        let cfg = ndp::config();
+        if cfg.initialized {
+            Some(cfg.link_local)
+        } else {
+            None
+        }
+    }
+}
+
+/// Validate a Prefix Information option carried by a raw RA body: the
+/// option must describe `prefix`, carry the on-link flag, a non-zero valid
+/// lifetime, and a prefix that is neither multicast nor link-local.
+fn ra_prefix_valid(body: &[u8], prefix: &[u8; 16], prefix_len: u8) -> bool {
+    if prefix_len == 0
+        || prefix_len > 128
+        || ipv6::is_multicast(prefix)
+        || ipv6::is_link_local(prefix)
+        || ipv6::is_unspecified(prefix)
+    {
+        return false;
+    }
+    let mut at = 16usize; // RA fixed part before options
+    while at + 2 <= body.len() {
+        let opt_type = body[at];
+        let opt_len = body[at + 1] as usize * 8;
+        if opt_len == 0 || at + opt_len > body.len() {
+            break;
+        }
+        if opt_type == icmpv6::OPT_PREFIX_INFO && opt_len >= 32 {
+            let on_link = body[at + 3] & icmpv6::PREFIX_FLAG_ON_LINK != 0;
+            let valid = u32::from_be_bytes([
+                body[at + 4],
+                body[at + 5],
+                body[at + 6],
+                body[at + 7],
+            ]);
+            return on_link && valid > 0 && &body[at + 16..at + 32] == &prefix[..];
+        }
+        at += opt_len;
+    }
+    false
+}
+
+fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
+    ndp::ensure_init();
+    let Some((hdr, body, next_header)) = ipv6::Ipv6Header::parse(payload) else {
+        return;
+    };
+    if !ipv6::valid_wire_source(&hdr.src_ip) || !ndp::accepts_dst(&hdr.dst_ip) {
+        return;
+    }
+    match next_header {
+        ipv6::NEXT_HEADER_ICMPV6 => {
+            let parsed = icmpv6::parse(&hdr.src_ip, &hdr.dst_ip, body);
+            match parsed {
+                Some(icmpv6::Parsed::EchoRequest { id, seq, payload }) => {
+                    if let Some(src) = ipv6_reply_source(&hdr.dst_ip) {
+                        let mut out = [0u8; 1500];
+                        if let Some(n) = icmpv6::write_echo(
+                            &src,
+                            &hdr.src_ip,
+                            false,
+                            id,
+                            seq,
+                            payload,
+                            &mut out,
+                        ) {
+                            let _ = send_ipv6_frame(
+                                &src,
+                                &hdr.src_ip,
+                                eth_hdr.src_mac,
+                                ipv6::NEXT_HEADER_ICMPV6,
+                                &out[..n],
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                }
+                Some(icmpv6::Parsed::EchoReply { id, seq }) => {
+                    let mut pending = PENDING_PING6.lock();
+                    if let Some(p) = pending.as_mut() {
+                        // Match the source like the IPv4 path: a spoofed
+                        // echo reply from another host must not count.
+                        if !p.received
+                            && p.target_ip == hdr.src_ip
+                            && p.identifier == id
+                            && p.seq_no == seq
+                        {
+                            p.received = true;
+                            p.reply_time_ticks = crate::drivers::pit::get_ticks();
+                        }
+                    }
+                }
+                Some(icmpv6::Parsed::NeighborSolicit { target, source_mac }) => {
+                    if hdr.hop_limit != 255 {
+                        return; // ND requires hop limit 255 (RFC 4861)
+                    }
+                    if let Some(mac) = source_mac {
+                        // Cache the source only if we asked for it: an
+                        // unsolicited solicitation must not poison NDP.
+                        if !ipv6::is_unspecified(&hdr.src_ip)
+                            && ndp::consume_pending(&hdr.src_ip)
+                        {
+                            ndp::insert(hdr.src_ip, mac);
+                        }
+                    }
+                    if ndp::is_ours(&target) {
+                        let src = if ipv6::is_unspecified(&hdr.src_ip) {
+                            ipv6::ALL_NODES // DAD probe: advertise to all-nodes
+                        } else {
+                            hdr.src_ip
+                        };
+                        let mut na = [0u8; 64];
+                        if let Some(n) = icmpv6::write_neighbor_advert(
+                            &target,
+                            &src,
+                            &target,
+                            get_my_mac().as_ref(),
+                            &mut na,
+                        ) {
+                            let dst_mac = if ipv6::is_multicast(&src) {
+                                let mut m = [0x33, 0x33, 0, 0, 0, 0];
+                                m[2..].copy_from_slice(&src[12..16]);
+                                m
+                            } else {
+                                eth_hdr.src_mac
+                            };
+                            let _ = send_ipv6_frame(
+                                &target,
+                                &src,
+                                dst_mac,
+                                ipv6::NEXT_HEADER_ICMPV6,
+                                &na[..n],
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                }
+                Some(icmpv6::Parsed::NeighborAdvert { target, target_mac, .. }) => {
+                    if hdr.hop_limit != 255 {
+                        return; // ND requires hop limit 255 (RFC 4861)
+                    }
+                    let mac = target_mac.or_else(|| {
+                        if ipv6::valid_wire_source(&hdr.src_ip) {
+                            Some(eth_hdr.src_mac)
+                        } else {
+                            None
+                        }
+                    });
+                    // Only advertisements answering our own solicitation
+                    // enter the cache (ARP pending discipline).
+                    if let Some(mac) = mac.filter(|_| ndp::consume_pending(&target)) {
+                        ndp::insert(target, mac);
+                        let mut a = [0u8; 64];
+                        let n = ipv6::format_addr(&target, &mut a);
+                        crate::drivers::serial::print("IPv6: neighbor ");
+                        crate::drivers::serial::print(core::str::from_utf8(&a[..n]).unwrap_or("?"));
+                        crate::drivers::serial::print(" is at ");
+                        crate::drivers::serial::print_hex(mac[0] as u64);
+                        crate::drivers::serial::print(":");
+                        crate::drivers::serial::print_hex(mac[1] as u64);
+                        crate::drivers::serial::print(":");
+                        crate::drivers::serial::print_hex(mac[2] as u64);
+                        crate::drivers::serial::print(":");
+                        crate::drivers::serial::print_hex(mac[3] as u64);
+                        crate::drivers::serial::print(":");
+                        crate::drivers::serial::print_hex(mac[4] as u64);
+                        crate::drivers::serial::print(":");
+                        crate::drivers::serial::println("");
+                    }
+                }
+                Some(icmpv6::Parsed::RouterAdvert(ra)) => {
+                    if hdr.hop_limit != 255
+                        || !ipv6::is_link_local(&hdr.src_ip)
+                        || ndp::is_ours(&hdr.src_ip)
+                    {
+                        return; // ND requires hop limit 255 and a link-local router
+                    }
+                    // The advertised source MAC must agree with the frame.
+                    if ra.source_mac.is_some_and(|mac| mac != eth_hdr.src_mac) {
+                        return;
+                    }
+                    // Router Lifetime is 0 or within [MaxRtrAdvInterval,
+                    // 9000] seconds (RFC 4861 §6.1.2 / §6.3.4).
+                    if ra.router_lifetime != 0 && !(4..=9000).contains(&ra.router_lifetime) {
+                        return;
+                    }
+                    let mut ra = ra;
+                    // Apply a prefix only when its raw option says on-link,
+                    // is still valid, and is not link-local/multicast: a
+                    // bogus RA must not rewrite our global address.
+                    if let Some((prefix, prefix_len)) = ra.prefix {
+                        if !ra_prefix_valid(body, &prefix, prefix_len) {
+                            ra.prefix = None;
+                            ra.prefix_autonomous = false;
+                        }
+                    }
+                    crate::drivers::serial::println("IPv6: router advertisement received");
+                    if let Some(mac) = ra.source_mac {
+                        if ipv6::valid_wire_source(&hdr.src_ip) && ndp::consume_pending(&hdr.src_ip) {
+                            ndp::insert(hdr.src_ip, mac);
+                        }
+                    }
+                    if ra.router_lifetime > 0 {
+                        ndp::set_gateway(hdr.src_ip);
+                    }
+                    if ndp::apply_ra(&ra) {
+                        let mut buf = [0u8; 64];
+                        let cfg = ndp::config();
+                        if let Some(g) = cfg.global {
+                            let n = ipv6::format_addr(&g, &mut buf);
+                            crate::drivers::serial::print("IPv6: SLAAC address ");
+                            crate::drivers::serial::println(core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ipv6::NEXT_HEADER_UDP => {
+            // Verify the mandatory IPv6 UDP checksum before anything sees
+            // the payload.
+            let Some((udp_hdr, udp_payload)) =
+                udp::UdpHeader::parse_ipv6(body, hdr.src_ip, hdr.dst_ip)
+            else {
+                return;
+            };
+            UDP_RX.fetch_add(1, Ordering::Relaxed);
+            crate::net::socket::deliver_udp(
+                crate::net::addr::IpAddr::V6(hdr.dst_ip),
+                crate::net::addr::IpAddr::V6(hdr.src_ip),
+                udp_hdr.src_port,
+                udp_hdr.dst_port,
+                udp_payload,
+            );
+        }
+        ipv6::NEXT_HEADER_TCP => {
+            TCP_RX.fetch_add(1, Ordering::Relaxed);
+            tcp::receive(
+                crate::net::addr::IpAddr::V6(hdr.src_ip),
+                crate::net::addr::IpAddr::V6(hdr.dst_ip),
+                body,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Send a Router Solicitation (best effort) so routers can advertise
+/// prefixes/gateway when SLAAC is desired.
+pub fn send_router_solicit() {
+    ndp::ensure_init();
+    let cfg = ndp::config();
+    if !cfg.initialized {
+        return;
+    }
+    // ICMPv6 RS: type 133, code 0, checksum, reserved, optional source LL.
+    let src = cfg.link_local;
+    let dst = ipv6::ALL_ROUTERS;
+    let mac = get_my_mac();
+    let mut body = alloc::vec![0u8; 4];
+    if mac.is_some() {
+        body.extend_from_slice(&[1, 1]);
+        body.extend_from_slice(&mac.unwrap());
+    }
+    let mut msg = alloc::vec![0u8; 4 + body.len()];
+    msg[0] = 133;
+    msg[4..].copy_from_slice(&body);
+    let csum = ipv6::pseudo_header_checksum(&src, &dst, ipv6::NEXT_HEADER_ICMPV6, &msg);
+    msg[2..4].copy_from_slice(&csum.to_be_bytes());
+    let mut m = [0x33, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let mut dst_mac = [0x33, 0x33, 0, 0, 0, 0];
+    dst_mac[2..].copy_from_slice(&m[12..16]);
+    let _ = m;
+    let _ = send_ipv6_frame(
+        &src,
+        &dst,
+        dst_mac,
+        ipv6::NEXT_HEADER_ICMPV6,
+        &msg,
+        0,
+        0,
+        0,
+    );
+    // Brief window for an RA to arrive.
+    let start = crate::drivers::pit::get_ticks();
+    while crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks().saturating_sub(start)) < 500 {
+        poll();
+        crate::drivers::pit::delay_ms(10);
+    }
+}
+
+/// `ping6`: ICMPv6 echo to the target (literal address). Returns RTT ms.
+pub fn ping6(target_ip: [u8; 16]) -> Result<u64, &'static str> {
+    if !ipv6::valid_wire_source(&target_ip) {
+        return Err("Destination IPv6 address is not unicast");
+    }
+    if ndp::is_ours(&target_ip) {
+        return Ok(0); // native loopback (own address)
+    }
+    let src = ipv6_source_for(&target_ip).ok_or("IPv6 not initialized (no NIC)")?;
+    let ident: u16 = 0x6E64;
+    let seq = PING6_SEQ.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    {
+        let mut pending = PENDING_PING6.lock();
+        *pending = Some(PendingPing6 {
+            target_ip,
+            identifier: ident,
+            seq_no: seq,
+            received: false,
+            reply_time_ticks: 0,
+        });
+    }
+    let mut msg = [0u8; 128];
+    let payload = b"Aegis64 Pure Rust ICMPv6 Echo Ping";
+    let n = icmpv6::write_echo(&src, &target_ip, true, ident, seq, payload, &mut msg)
+        .ok_or("ICMPv6 build failed")?;
+    let start = crate::drivers::pit::get_ticks();
+    let send_result = send_ipv6(
+        &target_ip,
+        ipv6::NEXT_HEADER_ICMPV6,
+        &msg[..n],
+        0,
+    );
+    if let Err(e) = send_result {
+        *PENDING_PING6.lock() = None;
+        return Err(e);
+    }
+    let mut result = Err("IPv6 ping timed out");
+    for _ in 0..300 {
+        poll();
+        {
+            let pending = PENDING_PING6.lock();
+            if let Some(p) = pending.as_ref() {
+                if p.received {
+                    result = Ok(crate::drivers::pit::ticks_to_millis(
+                        p.reply_time_ticks.saturating_sub(start),
+                    ));
+                    break;
+                }
+            }
+        }
+        crate::drivers::pit::delay_ms(10);
+    }
+    *PENDING_PING6.lock() = None;
+    result
+}
+
+/// Resolve an AAAA record for `host` (DNS) and ping it.
+pub fn ping6_host(host: &str) -> Result<u64, &'static str> {
+    if let Some(addr) = ipv6::parse_addr(host) {
+        return ping6(addr);
+    }
+    let addr = dns::resolve_aaaa_auto(host).ok_or("No AAAA record resolved")?;
+    ping6(addr)
+}
+
+/// `ipv6config` shell support: show current configuration.
+pub fn ipv6_config_text() -> alloc::string::String {
+    ndp::ensure_init();
+    let cfg = ndp::config();
+    let mut out = alloc::string::String::new();
+    let mut buf = [0u8; 64];
+    if !cfg.initialized {
+        out.push_str("IPv6: not initialized (no Ethernet NIC)
+");
+        return out;
+    }
+    let n = ipv6::format_addr(&cfg.link_local, &mut buf);
+    out.push_str("IPv6 link-local: ");
+    out.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+    out.push_str("/64
+");
+    match cfg.global {
+        Some(g) => {
+            let n = ipv6::format_addr(&g, &mut buf);
+            out.push_str("IPv6 global:     ");
+            out.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+            out.push_str("/");
+            out.push_str(&alloc::format!("{}", cfg.prefix_len));
+            out.push('\n');
+        }
+        None => out.push_str("IPv6 global:     (none; use 'ipv6config <addr>/<prefix> [gateway]' or await a router advertisement)
+"),
+    }
+    match cfg.gateway {
+        Some(gw) => {
+            let n = ipv6::format_addr(&gw, &mut buf);
+            out.push_str("IPv6 gateway:    ");
+            out.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+            out.push('\n');
+        }
+        None => out.push_str("IPv6 gateway:    (none)
+"),
+    }
+    out
 }
 
 pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {

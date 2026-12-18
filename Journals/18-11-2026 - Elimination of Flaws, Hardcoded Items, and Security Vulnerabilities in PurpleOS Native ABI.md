@@ -81,7 +81,7 @@ All remediations were validated against the full suite of automated QEMU regress
    - 12/12 POSIX Validation Tests PASSED (100% Conformance).
 3. **Multi-Core SMP Validation Suite (`scripts/test_qemu_smp.py`):**
    - 4/4 Discovered Cores Online, concurrent task migration and affinity verified without deadlocks.
-4. **Storage & PurpleFS Integration Suite (`scripts/test_qemu_storage.py`):**
+4. **Storage & AegisFS Integration Suite (`scripts/test_qemu_storage.py`):**
    - GPT partitioning, block I/O geometry, and SHA-256 baseline verification 100% PASSED.
 5. **Exhaustive Shell Command Suite (`scripts/test_all_commands.py`):**
    - 124/124 Shell Commands PASSED (100.0% Success).

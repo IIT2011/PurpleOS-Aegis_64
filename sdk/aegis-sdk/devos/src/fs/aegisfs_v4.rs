@@ -1,38 +1,45 @@
 use crate::drivers::block_dev::BlockDevice;
 
-pub const PFS2_MAGIC: [u8; 8] = *b"PURPLEFS";
-pub const PFS2_BLOCK_SIZE: usize = 4096;
-pub const PFS2_ROOT_INODE: u32 = 1;
-pub const PFS2_SECTOR_SIZE: usize = 512;
-pub const PFS2_SECTORS_PER_BLOCK: u64 = (PFS2_BLOCK_SIZE / PFS2_SECTOR_SIZE) as u64;
-pub const PFS2_MAX_INODES: u32 = 256;
-pub const PFS2_ROOT_DIR_BLOCK: u32 = 10;
-pub const PFS2_FIRST_DATA_BLOCK: u32 = 11;
-pub const PFS2_DIRECT_BLOCKS: usize = 12;
-pub const PFS2_INDIRECT_POINTERS: usize = PFS2_BLOCK_SIZE / core::mem::size_of::<u32>();
-const PFS2_SINGLE_END: usize = PFS2_DIRECT_BLOCKS + PFS2_INDIRECT_POINTERS;
-const PFS2_MAX_FILE_BLOCKS: usize = PFS2_SINGLE_END + PFS2_INDIRECT_POINTERS * PFS2_INDIRECT_POINTERS;
-pub const PFS2_SUPERBLOCK_CRC_OFFSET: usize = 0x80;
-const PFS2_JOURNAL_MAGIC: [u8; 8] = *b"PFS2JRNL";
-const PFS2_JRNL_IDLE: u32 = 0;
-const PFS2_JRNL_ACTIVE: u32 = 1;
-const PFS2_JRNL_COMMITTED: u32 = 2;
-const PFS2_JRNL_MAX_ENTRIES: usize = 7;
+/// Canonical filesystem name.
+pub const AEGISFS_NAME: &str = "AegisFS";
+/// Codename of the current on-disk format generation.
+pub const AEGISFS_CODENAME: &str = "AegisFS64V4";
 
-/// PurpleFS v3 superblock extension at SB offset 0x90 (64 bytes, own CRC
+// On-disk format magic: first 8 bytes of the 16-byte signature
+// (`AEGISFS\0` + `PFS<version>` + NUL padding).
+pub const AFS2_MAGIC: [u8; 8] = *b"AEGISFS\0";
+pub const AFS2_BLOCK_SIZE: usize = 4096;
+pub const AFS2_ROOT_INODE: u32 = 1;
+pub const AFS2_SECTOR_SIZE: usize = 512;
+pub const AFS2_SECTORS_PER_BLOCK: u64 = (AFS2_BLOCK_SIZE / AFS2_SECTOR_SIZE) as u64;
+pub const AFS2_MAX_INODES: u32 = 256;
+pub const AFS2_ROOT_DIR_BLOCK: u32 = 10;
+pub const AFS2_FIRST_DATA_BLOCK: u32 = 11;
+pub const AFS2_DIRECT_BLOCKS: usize = 12;
+pub const AFS2_INDIRECT_POINTERS: usize = AFS2_BLOCK_SIZE / core::mem::size_of::<u32>();
+const AFS2_SINGLE_END: usize = AFS2_DIRECT_BLOCKS + AFS2_INDIRECT_POINTERS;
+const AFS2_MAX_FILE_BLOCKS: usize = AFS2_SINGLE_END + AFS2_INDIRECT_POINTERS * AFS2_INDIRECT_POINTERS;
+pub const AFS2_SUPERBLOCK_CRC_OFFSET: usize = 0x80;
+const AFS2_JOURNAL_MAGIC: [u8; 8] = *b"PFS2JRNL";
+const AFS2_JRNL_IDLE: u32 = 0;
+const AFS2_JRNL_ACTIVE: u32 = 1;
+const AFS2_JRNL_COMMITTED: u32 = 2;
+const AFS2_JRNL_MAX_ENTRIES: usize = 7;
+
+/// AegisFS v3 superblock extension at SB offset 0x90 (64 bytes, own CRC
 /// over the first 52 bytes). Layout: magic "PFSX" u32, features u32
 /// (bit0 snapshots, bit1 compression), generation u64, active_meta u32
 /// (0=standard locations, 1=alternate), snap_table_block u32
 /// (0xFFFF_FFFF = none), alt_bitmap u32, alt_inode_start u32, alt_root u32,
 /// snap_count u32, reserved[3] u32, ext_crc u32 at +52.
-pub const PFS3_EXT_OFFSET: usize = 0x90;
-pub const PFS3_EXT_MAGIC: u32 = 0x5853_4650; // "PFSX"
-pub const PFS3_FEATURE_SNAPSHOTS: u32 = 1;
-pub const PFS3_FEATURE_COMPRESSION: u32 = 2;
-pub const PFS3_NO_SNAPSHOT_TABLE: u64 = 0xFFFF_FFFF;
-pub const PFS3_MAX_SNAPSHOTS: usize = 16;
+pub const AFS3_EXT_OFFSET: usize = 0x90;
+pub const AFS3_EXT_MAGIC: u32 = 0x5853_4650; // "PFSX"
+pub const AFS3_FEATURE_SNAPSHOTS: u32 = 1;
+pub const AFS3_FEATURE_COMPRESSION: u32 = 2;
+pub const AFS3_NO_SNAPSHOT_TABLE: u64 = 0xFFFF_FFFF;
+pub const AFS3_MAX_SNAPSHOTS: usize = 16;
 
-/// PurpleFS v4 superblock extension at SB offset 0xC8 (128 bytes, own CRC
+/// AegisFS v4 superblock extension at SB offset 0xC8 (128 bytes, own CRC
 /// over the first 120 bytes). Layout (all little-endian): magic "PFS4"
 /// u32, features u32 (bit0 snapshots, bit1 compression, bit2 tree
 /// mapping, bit3 segmented bitmap), total_blocks u64, free_blocks u64,
@@ -54,8 +61,8 @@ pub const PFS4_MAX_FILE_BLOCKS: u64 = 1u64 << 31;
 pub const PFS4_JRNL_MAX_ENTRIES: usize = 63;
 /// Segmented bitmap geometry: one segment block covers 32768 blocks,
 /// one directory block holds 512 u64 pointers (segment or L2 blocks).
-pub const PFS4_SEG_BLOCKS: u64 = PFS2_BLOCK_SIZE as u64 * 8;
-pub const PFS4_PTRS_PER_BLOCK: usize = PFS2_BLOCK_SIZE / 8;
+pub const PFS4_SEG_BLOCKS: u64 = AFS2_BLOCK_SIZE as u64 * 8;
+pub const PFS4_PTRS_PER_BLOCK: usize = AFS2_BLOCK_SIZE / 8;
 
 #[derive(Clone, Copy)]
 pub struct SnapshotDesc {
@@ -70,7 +77,7 @@ pub struct SnapshotDesc {
     pub name_len: u8,
 }
 
-pub struct PurpleFsV4<'a> {
+pub struct AegisFsV4<'a> {
     pub dev: &'a mut dyn BlockDevice,
     pub start_lba: u64,
     pub partition_sector_count: u64,
@@ -94,10 +101,10 @@ pub struct PurpleFsV4<'a> {
     pub generation: u64,
     pub snap_table_block: u64,
     pub(crate) snap_descs: alloc::vec::Vec<SnapshotDesc>,
-    pub(crate) snap_bitmaps: alloc::vec::Vec<[u8; PFS2_BLOCK_SIZE]>,
+    pub(crate) snap_bitmaps: alloc::vec::Vec<[u8; AFS2_BLOCK_SIZE]>,
 }
 
-/// Read-only integrity report from `PurpleFsV4::check_integrity`.
+/// Read-only integrity report from `AegisFsV4::check_integrity`.
 /// `first_error` is a static diagnostic string (empty iff ok).
 #[derive(Clone, Copy)]
 pub struct FsckReport {
@@ -216,7 +223,7 @@ struct LegacyLayoutV4 {
 }
 
 #[derive(Clone, Copy)]
-pub struct PurpleFsMetadata {
+pub struct AegisFsMetadata {
     pub mode: u16,
     pub uid: u16,
     pub gid: u16,
@@ -361,14 +368,14 @@ fn lz_decompress(input: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(op)
 }
 
-pub const PFS_COMP_FLAG: u8 = 1;
-pub const PFS_COMP_MAX_LOGICAL: usize = 1024 * 1024;
-const PFS_COMP_MAGIC: &[u8; 4] = b"PZ01";
-const PFS_COMP_HEADER: usize = 12;
+pub const AFS_COMP_FLAG: u8 = 1;
+pub const AFS_COMP_MAX_LOGICAL: usize = 1024 * 1024;
+const AFS_COMP_MAGIC: &[u8; 4] = b"PZ01";
+const AFS_COMP_HEADER: usize = 12;
 /// Largest stream `store_compressed` can emit for a max-size logical file
 /// (compressor output cap 2*len+128 plus header). The reader enforces the
 /// same bound so writer and reader size policy cannot diverge.
-pub const PFS_COMP_MAX_STREAM: usize = 2 * PFS_COMP_MAX_LOGICAL + 128 + PFS_COMP_HEADER;
+pub const AFS_COMP_MAX_STREAM: usize = 2 * AFS_COMP_MAX_LOGICAL + 128 + AFS_COMP_HEADER;
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
@@ -382,36 +389,36 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-impl<'a> PurpleFsV4<'a> {
+impl<'a> AegisFsV4<'a> {
     pub fn mount(
         dev: &'a mut dyn BlockDevice,
         start_lba: u64,
         partition_sector_count: u64,
     ) -> Result<Self, &'static str> {
-        if dev.block_size() as usize != PFS2_SECTOR_SIZE {
-            return Err("PurpleFS v2 requires 512-byte logical sectors");
+        if dev.block_size() as usize != AFS2_SECTOR_SIZE {
+            return Err("AegisFS v2 requires 512-byte logical sectors");
         }
-        let mut sb_buf = [0u8; PFS2_SECTOR_SIZE];
+        let mut sb_buf = [0u8; AFS2_SECTOR_SIZE];
         if dev.read_blocks(start_lba, 1, &mut sb_buf) != 0 {
             return Err("Failed to read superblock");
         }
 
-        if &sb_buf[0..8] != &PFS2_MAGIC {
-            return Err("Invalid PurpleFS v2 signature");
+        if &sb_buf[0..8] != &AFS2_MAGIC {
+            return Err("Invalid AegisFS v2 signature");
         }
 
         let expected_crc = u32::from_le_bytes(
-            sb_buf[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            sb_buf[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
                 .try_into()
                 .unwrap(),
         );
-        if crc32(&sb_buf[..PFS2_SUPERBLOCK_CRC_OFFSET]) != expected_crc {
-            return Err("PurpleFS v2 superblock CRC mismatch");
+        if crc32(&sb_buf[..AFS2_SUPERBLOCK_CRC_OFFSET]) != expected_crc {
+            return Err("AegisFS v2 superblock CRC mismatch");
         }
         let version = u32::from_le_bytes(sb_buf[16..20].try_into().unwrap());
         let block_size = u32::from_le_bytes(sb_buf[20..24].try_into().unwrap());
-        if !(version == 2 || version == 3 || version == 4) || block_size as usize != PFS2_BLOCK_SIZE {
-            return Err("Unsupported PurpleFS version or block size");
+        if !(version == 2 || version == 3 || version == 4) || block_size as usize != AFS2_BLOCK_SIZE {
+            return Err("Unsupported AegisFS version or block size");
         }
         // Signature suffix byte must agree with the version field.
         let expect_suffix = match version {
@@ -420,7 +427,7 @@ impl<'a> PurpleFsV4<'a> {
             _ => b'4',
         };
         if sb_buf[12] != expect_suffix {
-            return Err("PurpleFS signature/version mismatch");
+            return Err("AegisFS signature/version mismatch");
         }
         if version == 4 {
             return Self::mount_v4(dev, &sb_buf, start_lba, partition_sector_count);
@@ -431,27 +438,27 @@ impl<'a> PurpleFsV4<'a> {
         let journal_blocks = field(64) as u64;
         let journal_end = journal_start
             .checked_add(journal_blocks)
-            .ok_or("PurpleFS v2 journal range overflow")?;
+            .ok_or("AegisFS v2 journal range overflow")?;
 
         // Older image builders stored free blocks at 24 and free inodes at 28.
         // Their contiguous journal still records the formatted volume boundary.
         if total_blocks < journal_end
             && journal_blocks != 0
             && total_blocks < journal_start
-            && free_blocks < PFS2_MAX_INODES as u64
-            && field(32) == PFS2_MAX_INODES
-            && field(36) == PFS2_MAX_INODES
+            && free_blocks < AFS2_MAX_INODES as u64
+            && field(32) == AFS2_MAX_INODES
+            && field(36) == AFS2_MAX_INODES
         {
             (total_blocks, free_blocks) = (journal_end, total_blocks);
         }
 
-        if total_blocks <= PFS2_ROOT_DIR_BLOCK as u64
+        if total_blocks <= AFS2_ROOT_DIR_BLOCK as u64
             || free_blocks > total_blocks
-            || total_blocks > (PFS2_BLOCK_SIZE * 8) as u64
+            || total_blocks > (AFS2_BLOCK_SIZE * 8) as u64
             || (journal_blocks != 0
-                && (journal_start < PFS2_FIRST_DATA_BLOCK as u64 || journal_end > total_blocks))
+                && (journal_start < AFS2_FIRST_DATA_BLOCK as u64 || journal_end > total_blocks))
         {
-            return Err("Invalid PurpleFS v2 block counts");
+            return Err("Invalid AegisFS v2 block counts");
         }
         let journal_start = if journal_blocks == 0 {
             total_blocks
@@ -459,19 +466,19 @@ impl<'a> PurpleFsV4<'a> {
             journal_start
         };
         let volume_sectors = total_blocks
-            .checked_mul(PFS2_SECTORS_PER_BLOCK)
-            .ok_or("PurpleFS v2 volume size overflow")?;
+            .checked_mul(AFS2_SECTORS_PER_BLOCK)
+            .ok_or("AegisFS v2 volume size overflow")?;
         let volume_end = start_lba
             .checked_add(volume_sectors)
-            .ok_or("PurpleFS v2 volume range overflow")?;
+            .ok_or("AegisFS v2 volume range overflow")?;
         let partition_end = start_lba
             .checked_add(partition_sector_count)
-            .ok_or("PurpleFS v2 partition range overflow")?;
+            .ok_or("AegisFS v2 partition range overflow")?;
         if partition_end > dev.total_blocks()
             || volume_end > partition_end
             || volume_sectors > partition_sector_count
         {
-            return Err("PurpleFS v2 volume extends past its partition");
+            return Err("AegisFS v2 volume extends past its partition");
         }
 
         let mut label = [0u8; 32];
@@ -480,22 +487,22 @@ impl<'a> PurpleFsV4<'a> {
         // v3 extension (parsed fail-closed) + active metadata locations.
         let mut features: u32 = 0;
         let mut generation: u64 = 0;
-        let mut snap_table_block: u64 = PFS3_NO_SNAPSHOT_TABLE;
+        let mut snap_table_block: u64 = AFS3_NO_SNAPSHOT_TABLE;
         let mut snap_count_ext: u32 = 0;
         let mut bitmap_block: u64 = 1;
         let mut inode_start: u64 = 2;
-        let mut root_block: u64 = PFS2_ROOT_DIR_BLOCK as u64;
+        let mut root_block: u64 = AFS2_ROOT_DIR_BLOCK as u64;
         if version == 3 {
-            let ext = &sb_buf[PFS3_EXT_OFFSET..PFS3_EXT_OFFSET + 56];
+            let ext = &sb_buf[AFS3_EXT_OFFSET..AFS3_EXT_OFFSET + 56];
             let ext_crc = u32::from_le_bytes(ext[52..56].try_into().unwrap());
-            if u32::from_le_bytes(ext[0..4].try_into().unwrap()) != PFS3_EXT_MAGIC
+            if u32::from_le_bytes(ext[0..4].try_into().unwrap()) != AFS3_EXT_MAGIC
                 || crc32(&ext[..52]) != ext_crc
             {
-                return Err("Invalid PurpleFS v3 superblock extension");
+                return Err("Invalid AegisFS v3 superblock extension");
             }
             features = u32::from_le_bytes(ext[4..8].try_into().unwrap());
-            if features & !(PFS3_FEATURE_SNAPSHOTS | PFS3_FEATURE_COMPRESSION) != 0 {
-                return Err("Unknown PurpleFS v3 features");
+            if features & !(AFS3_FEATURE_SNAPSHOTS | AFS3_FEATURE_COMPRESSION) != 0 {
+                return Err("Unknown AegisFS v3 features");
             }
             generation = u64::from_le_bytes(ext[8..16].try_into().unwrap());
             let active_meta = u32::from_le_bytes(ext[16..20].try_into().unwrap());
@@ -508,22 +515,22 @@ impl<'a> PurpleFsV4<'a> {
                 bitmap_block = alt_bitmap as u64;
                 inode_start = alt_inode as u64;
                 root_block = alt_root as u64;
-                if bitmap_block < PFS2_FIRST_DATA_BLOCK as u64
-                    || inode_start < PFS2_FIRST_DATA_BLOCK as u64
-                    || root_block < PFS2_FIRST_DATA_BLOCK as u64
+                if bitmap_block < AFS2_FIRST_DATA_BLOCK as u64
+                    || inode_start < AFS2_FIRST_DATA_BLOCK as u64
+                    || root_block < AFS2_FIRST_DATA_BLOCK as u64
                     || inode_start + 8 > journal_start
                     || bitmap_block >= journal_start
                     || root_block >= journal_start
                 {
-                    return Err("Invalid PurpleFS v3 alternate metadata location");
+                    return Err("Invalid AegisFS v3 alternate metadata location");
                 }
             } else if active_meta != 0 {
-                return Err("Invalid PurpleFS v3 active metadata selector");
+                return Err("Invalid AegisFS v3 active metadata selector");
             }
-            if snap_table_block != PFS3_NO_SNAPSHOT_TABLE
-                && (snap_table_block < PFS2_FIRST_DATA_BLOCK as u64 || snap_table_block >= journal_start)
+            if snap_table_block != AFS3_NO_SNAPSHOT_TABLE
+                && (snap_table_block < AFS2_FIRST_DATA_BLOCK as u64 || snap_table_block >= journal_start)
             {
-                return Err("Invalid PurpleFS v3 snapshot table location");
+                return Err("Invalid AegisFS v3 snapshot table location");
             }
         }
 
@@ -551,11 +558,11 @@ impl<'a> PurpleFsV4<'a> {
             snap_bitmaps: alloc::vec::Vec::new(),
         };
         fs.recover_journal()?;
-        if version == 3 && features & PFS3_FEATURE_SNAPSHOTS != 0 && snap_table_block != PFS3_NO_SNAPSHOT_TABLE {
+        if version == 3 && features & AFS3_FEATURE_SNAPSHOTS != 0 && snap_table_block != AFS3_NO_SNAPSHOT_TABLE {
             fs.load_snapshot_table()?;
         }
-        if version == 3 && features & PFS3_FEATURE_SNAPSHOTS != 0 && fs.snap_descs.len() as u32 != snap_count_ext {
-            return Err("PurpleFS v3 snapshot count mismatch");
+        if version == 3 && features & AFS3_FEATURE_SNAPSHOTS != 0 && fs.snap_descs.len() as u32 != snap_count_ext {
+            return Err("AegisFS v3 snapshot count mismatch");
         }
         Ok(fs)
     }
@@ -566,7 +573,7 @@ impl<'a> PurpleFsV4<'a> {
     /// for the bootloader on small volumes; ext4 is authoritative here.
     fn mount_v4(
         dev: &'a mut dyn BlockDevice,
-        sb_buf: &[u8; PFS2_SECTOR_SIZE],
+        sb_buf: &[u8; AFS2_SECTOR_SIZE],
         start_lba: u64,
         partition_sector_count: u64,
     ) -> Result<Self, &'static str> {
@@ -574,14 +581,14 @@ impl<'a> PurpleFsV4<'a> {
         let rd64 = |o: usize| u64::from_le_bytes(ext[o..o + 8].try_into().unwrap());
         let rd32 = |o: usize| u32::from_le_bytes(ext[o..o + 4].try_into().unwrap());
         if rd32(0) != PFS4_EXT_MAGIC || crc32(&ext[..120]) != rd32(120) {
-            return Err("Invalid PurpleFS v4 superblock extension");
+            return Err("Invalid AegisFS v4 superblock extension");
         }
         let features = rd32(4);
         if features & !(PFS4_FEATURE_SNAPSHOTS | PFS4_FEATURE_COMPRESSION | PFS4_FEATURE_TREE | PFS4_FEATURE_SEGMAP) != 0
             || features & (PFS4_FEATURE_TREE | PFS4_FEATURE_SEGMAP)
                 != (PFS4_FEATURE_TREE | PFS4_FEATURE_SEGMAP)
         {
-            return Err("Unsupported PurpleFS v4 features");
+            return Err("Unsupported AegisFS v4 features");
         }
         let total_blocks = rd64(8);
         let free_blocks = rd64(16);
@@ -596,16 +603,16 @@ impl<'a> PurpleFsV4<'a> {
         let generation = rd64(88);
         let journal_end = journal_start
             .checked_add(journal_blocks)
-            .ok_or("PurpleFS v4 journal range overflow")?;
+            .ok_or("AegisFS v4 journal range overflow")?;
         let inode_end = inode_start
             .checked_add(inode_count)
-            .ok_or("PurpleFS v4 inode range overflow")?;
+            .ok_or("AegisFS v4 inode range overflow")?;
         if total_blocks > PFS4_MAX_VOLUME_BLOCKS
-            || total_blocks <= PFS2_ROOT_DIR_BLOCK as u64
+            || total_blocks <= AFS2_ROOT_DIR_BLOCK as u64
             || free_blocks > total_blocks
             || journal_blocks < 2
             || journal_blocks > 64
-            || journal_start < PFS2_FIRST_DATA_BLOCK as u64
+            || journal_start < AFS2_FIRST_DATA_BLOCK as u64
             || journal_end > total_blocks
             || bitmap_dir_root < 1
             || bitmap_dir_root >= journal_start
@@ -624,25 +631,25 @@ impl<'a> PurpleFsV4<'a> {
                     || snap_table_block == root_block))
             || bitmap_dir_root == root_block
             || (snap_table_block != PFS4_NO_SNAPSHOT_TABLE
-                && (snap_table_block < PFS2_FIRST_DATA_BLOCK as u64
+                && (snap_table_block < AFS2_FIRST_DATA_BLOCK as u64
                     || snap_table_block >= journal_start))
         {
-            return Err("Invalid PurpleFS v4 geometry");
+            return Err("Invalid AegisFS v4 geometry");
         }
         let volume_sectors = total_blocks
-            .checked_mul(PFS2_SECTORS_PER_BLOCK)
-            .ok_or("PurpleFS v4 volume size overflow")?;
+            .checked_mul(AFS2_SECTORS_PER_BLOCK)
+            .ok_or("AegisFS v4 volume size overflow")?;
         let volume_end = start_lba
             .checked_add(volume_sectors)
-            .ok_or("PurpleFS v4 volume range overflow")?;
+            .ok_or("AegisFS v4 volume range overflow")?;
         let partition_end = start_lba
             .checked_add(partition_sector_count)
-            .ok_or("PurpleFS v4 partition range overflow")?;
+            .ok_or("AegisFS v4 partition range overflow")?;
         if partition_end > dev.total_blocks()
             || volume_end > partition_end
             || volume_sectors > partition_sector_count
         {
-            return Err("PurpleFS v4 volume extends past its partition");
+            return Err("AegisFS v4 volume extends past its partition");
         }
         let mut label = [0u8; 32];
         label.copy_from_slice(&sb_buf[0x70..0x70 + 32]);
@@ -674,7 +681,7 @@ impl<'a> PurpleFsV4<'a> {
             fs.load_snapshot_table_v4()?;
         }
         if features & PFS4_FEATURE_SNAPSHOTS != 0 && fs.snap_descs.len() as u64 != snap_count {
-            return Err("PurpleFS v4 snapshot count mismatch");
+            return Err("AegisFS v4 snapshot count mismatch");
         }
         Ok(fs)
     }
@@ -682,7 +689,7 @@ impl<'a> PurpleFsV4<'a> {
     /// Write the v4 extension (and mirror a clamped v3 extension for
     /// small-volume loader compatibility) into a superblock buffer.
     fn patch_sb_ext4(
-        sb: &mut [u8; PFS2_BLOCK_SIZE],
+        sb: &mut [u8; AFS2_BLOCK_SIZE],
         features: u32,
         total_blocks: u64,
         free_blocks: u64,
@@ -715,17 +722,17 @@ impl<'a> PurpleFsV4<'a> {
         let crc = crc32(&sb[e..e + 120]);
         sb[e + 120..e + 124].copy_from_slice(&crc.to_le_bytes());
         sb[e + 124..e + 128].fill(0);
-        let active3 = if inode_start == 2 && root_block == PFS2_ROOT_DIR_BLOCK as u64 {
+        let active3 = if inode_start == 2 && root_block == AFS2_ROOT_DIR_BLOCK as u64 {
             0
         } else {
             1
         };
         Self::patch_sb_ext(
             sb,
-            features & (PFS3_FEATURE_SNAPSHOTS | PFS3_FEATURE_COMPRESSION),
+            features & (AFS3_FEATURE_SNAPSHOTS | AFS3_FEATURE_COMPRESSION),
             generation,
             active3,
-            snap_table.min(PFS3_NO_SNAPSHOT_TABLE),
+            snap_table.min(AFS3_NO_SNAPSHOT_TABLE),
             bitmap_dir_root,
             inode_start,
             root_block,
@@ -740,8 +747,8 @@ impl<'a> PurpleFsV4<'a> {
     fn build_updated_superblock_v4(
         &mut self,
         free_blocks: u64,
-    ) -> Result<[u8; PFS2_BLOCK_SIZE], &'static str> {
-        let mut sb = [0u8; PFS2_BLOCK_SIZE];
+    ) -> Result<[u8; AFS2_BLOCK_SIZE], &'static str> {
+        let mut sb = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(0, &mut sb)?;
         self.free_blocks = free_blocks;
         sb[28..32].copy_from_slice(&(free_blocks.min(u32::MAX as u64) as u32).to_le_bytes());
@@ -749,8 +756,8 @@ impl<'a> PurpleFsV4<'a> {
         sb[e + 16..e + 24].copy_from_slice(&free_blocks.to_le_bytes());
         let crc = crc32(&sb[e..e + 120]);
         sb[e + 120..e + 124].copy_from_slice(&crc.to_le_bytes());
-        let crc = crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        sb[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        sb[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
         Ok(sb)
     }
@@ -765,8 +772,8 @@ impl<'a> PurpleFsV4<'a> {
             return Ok(());
         }
         let mut table_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let table: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let table: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
         self.read_fs_block(self.snap_table_block, table)?;
         let mut descs: alloc::vec::Vec<SnapshotDesc> = alloc::vec::Vec::new();
         for slot in 0..32usize {
@@ -778,7 +785,7 @@ impl<'a> PurpleFsV4<'a> {
             if state != 1 {
                 return Err("Invalid snapshot descriptor state");
             }
-            if descs.len() >= PFS3_MAX_SNAPSHOTS {
+            if descs.len() >= AFS3_MAX_SNAPSHOTS {
                 return Err("Too many snapshot descriptors");
             }
             let rd64 = |o: usize| u64::from_le_bytes(table[base + o..base + o + 8].try_into().unwrap());
@@ -802,11 +809,11 @@ impl<'a> PurpleFsV4<'a> {
                     .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
             if desc.id == 0
                 || !name_ok
-                || desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
+                || desc.bitmap_blk < AFS2_FIRST_DATA_BLOCK as u64
                 || desc.bitmap_blk >= self.journal_start
-                || desc.inode_start < PFS2_FIRST_DATA_BLOCK as u64
+                || desc.inode_start < AFS2_FIRST_DATA_BLOCK as u64
                 || !inode_end_ok
-                || desc.root_blk < PFS2_FIRST_DATA_BLOCK as u64
+                || desc.root_blk < AFS2_FIRST_DATA_BLOCK as u64
                 || desc.root_blk >= self.journal_start
             {
                 return Err("Invalid snapshot descriptor location");
@@ -831,13 +838,13 @@ impl<'a> PurpleFsV4<'a> {
     pub fn read_fs_block(
         &mut self,
         block_idx: u64,
-        buf: &mut [u8; PFS2_BLOCK_SIZE],
+        buf: &mut [u8; AFS2_BLOCK_SIZE],
     ) -> Result<(), &'static str> {
         if block_idx >= self.total_blocks {
             return Err("Filesystem block index out of range");
         }
         let sector_offset = (block_idx as u64)
-            .checked_mul(PFS2_SECTORS_PER_BLOCK)
+            .checked_mul(AFS2_SECTORS_PER_BLOCK)
             .ok_or("Filesystem block LBA overflow")?;
         let lba = self
             .start_lba
@@ -845,7 +852,7 @@ impl<'a> PurpleFsV4<'a> {
             .ok_or("Filesystem block LBA overflow")?;
         if self
             .dev
-            .read_blocks(lba, PFS2_SECTORS_PER_BLOCK as u32, buf)
+            .read_blocks(lba, AFS2_SECTORS_PER_BLOCK as u32, buf)
             == 0
         {
             Ok(())
@@ -857,13 +864,13 @@ impl<'a> PurpleFsV4<'a> {
     fn write_raw_block(
         &mut self,
         block_idx: u64,
-        buf: &[u8; PFS2_BLOCK_SIZE],
+        buf: &[u8; AFS2_BLOCK_SIZE],
     ) -> Result<(), &'static str> {
         if block_idx >= self.total_blocks {
             return Err("Filesystem block index out of range");
         }
         let sector_offset = (block_idx as u64)
-            .checked_mul(PFS2_SECTORS_PER_BLOCK)
+            .checked_mul(AFS2_SECTORS_PER_BLOCK)
             .ok_or("Filesystem block LBA overflow")?;
         let lba = self
             .start_lba
@@ -871,7 +878,7 @@ impl<'a> PurpleFsV4<'a> {
             .ok_or("Filesystem block LBA overflow")?;
         if self
             .dev
-            .write_blocks(lba, PFS2_SECTORS_PER_BLOCK as u32, buf)
+            .write_blocks(lba, AFS2_SECTORS_PER_BLOCK as u32, buf)
             == 0
         {
             Ok(())
@@ -884,7 +891,7 @@ impl<'a> PurpleFsV4<'a> {
     pub fn write_fs_block(
         &mut self,
         block_idx: u64,
-        buf: &[u8; PFS2_BLOCK_SIZE],
+        buf: &[u8; AFS2_BLOCK_SIZE],
     ) -> Result<(), &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
@@ -895,9 +902,9 @@ impl<'a> PurpleFsV4<'a> {
         self.write_raw_block(block_idx, buf)
     }
 
-    fn count_free_data_blocks(&self, bitmap: &[u8; PFS2_BLOCK_SIZE]) -> u64 {
+    fn count_free_data_blocks(&self, bitmap: &[u8; AFS2_BLOCK_SIZE]) -> u64 {
         let mut free = 0u64;
-        for block in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+        for block in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
             let byte = (block / 8) as usize;
             let bit = block % 8;
             if byte < bitmap.len() && (bitmap[byte] & (1 << bit)) == 0 {
@@ -907,14 +914,14 @@ impl<'a> PurpleFsV4<'a> {
         free
     }
 
-    fn build_updated_superblock(&mut self, bitmap: &[u8; PFS2_BLOCK_SIZE]) -> Result<[u8; PFS2_BLOCK_SIZE], &'static str> {
-        let mut sb = [0u8; PFS2_BLOCK_SIZE];
+    fn build_updated_superblock(&mut self, bitmap: &[u8; AFS2_BLOCK_SIZE]) -> Result<[u8; AFS2_BLOCK_SIZE], &'static str> {
+        let mut sb = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(0, &mut sb)?;
         let free = self.count_free_data_blocks(bitmap);
         self.free_blocks = free;
         sb[28..32].copy_from_slice(&(free.min(u32::MAX as u64) as u32).to_le_bytes());
-        let crc = crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        sb[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        sb[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
         Ok(sb)
     }
@@ -924,13 +931,13 @@ impl<'a> PurpleFsV4<'a> {
         state: u32,
         targets: &[u64],
         payload_crc: u32,
-    ) -> [u8; PFS2_BLOCK_SIZE] {
-        let mut hdr = [0u8; PFS2_BLOCK_SIZE];
-        hdr[0..8].copy_from_slice(&PFS2_JOURNAL_MAGIC);
+    ) -> [u8; AFS2_BLOCK_SIZE] {
+        let mut hdr = [0u8; AFS2_BLOCK_SIZE];
+        hdr[0..8].copy_from_slice(&AFS2_JOURNAL_MAGIC);
         hdr[8..16].copy_from_slice(&seq.to_le_bytes());
         hdr[16..20].copy_from_slice(&state.to_le_bytes());
         hdr[20..24].copy_from_slice(&(targets.len() as u32).to_le_bytes());
-        for (idx, &blk) in targets.iter().take(PFS2_JRNL_MAX_ENTRIES).enumerate() {
+        for (idx, &blk) in targets.iter().take(AFS2_JRNL_MAX_ENTRIES).enumerate() {
             let off = 24 + idx * 4;
             hdr[off..off + 4].copy_from_slice(&(blk as u32).to_le_bytes());
         }
@@ -956,7 +963,7 @@ impl<'a> PurpleFsV4<'a> {
     /// Recompute the inode CRC32 at +0x7C (over bytes 0..0x7C) in a full
     /// inode-table block buffer. The UEFI loader enforces this CRC for
     /// regular files; the kernel previously left it stale/zero.
-    fn stamp_inode_crc(inode_block: &mut [u8; PFS2_BLOCK_SIZE], ino_off: usize) {
+    fn stamp_inode_crc(inode_block: &mut [u8; AFS2_BLOCK_SIZE], ino_off: usize) {
         let crc = crc32(&inode_block[ino_off..ino_off + 0x7C]);
         inode_block[ino_off + 0x7C..ino_off + 0x80].copy_from_slice(&crc.to_le_bytes());
     }
@@ -966,27 +973,27 @@ impl<'a> PurpleFsV4<'a> {
     /// leaving torn data writes behind (Phase 1 correctness fix).
     fn ensure_journal_capacity(&self, entries: usize) -> Result<(), &'static str> {
         if self.journal_blocks < 2 {
-            return Err("PurpleFS redo journal unavailable");
+            return Err("AegisFS redo journal unavailable");
         }
         let jb = usize::try_from(self.journal_blocks).unwrap_or(usize::MAX);
         let capacity = (jb - 1).min(if self.version == 4 {
             PFS4_JRNL_MAX_ENTRIES
         } else {
-            PFS2_JRNL_MAX_ENTRIES
+            AFS2_JRNL_MAX_ENTRIES
         });
         if capacity < entries {
-            return Err("PurpleFS transaction exceeds journal capacity");
+            return Err("AegisFS transaction exceeds journal capacity");
         }
         Ok(())
     }
 
     fn valid_data_block(&self, blk: u64) -> bool {
-        blk >= PFS2_FIRST_DATA_BLOCK as u64 && blk < self.journal_start
+        blk >= AFS2_FIRST_DATA_BLOCK as u64 && blk < self.journal_start
     }
 
     /// Mark `blk` in a 4096-byte block bitset; returns true if already set.
     /// Used by truncate's retained/freed duplicate validation (F2).
-    fn mark_block(bits: &mut [u8; PFS2_BLOCK_SIZE], blk: u64) -> bool {
+    fn mark_block(bits: &mut [u8; AFS2_BLOCK_SIZE], blk: u64) -> bool {
         let idx = (blk / 8) as usize;
         let mask = 1u8 << ((blk % 8) as u8);
         let already = bits[idx] & mask != 0;
@@ -994,22 +1001,22 @@ impl<'a> PurpleFsV4<'a> {
         already
     }
 
-    fn block_marked(bits: &[u8; PFS2_BLOCK_SIZE], blk: u64) -> bool {
+    fn block_marked(bits: &[u8; AFS2_BLOCK_SIZE], blk: u64) -> bool {
         bits[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0
     }
 
     /// Classify one referenced block as retained or freed for truncate's
     /// duplicate validation (F2); records duplicates within the freed set.
     fn classify_block(
-        retained: &mut [u8; PFS2_BLOCK_SIZE],
-        freed: &mut [u8; PFS2_BLOCK_SIZE],
+        retained: &mut [u8; AFS2_BLOCK_SIZE],
+        freed: &mut [u8; AFS2_BLOCK_SIZE],
         dup_freed: &mut bool,
         dup_retained: &mut bool,
         blk: u64,
         keep: bool,
         journal_start: u64,
     ) {
-        if blk < PFS2_FIRST_DATA_BLOCK as u64 || blk >= journal_start {
+        if blk < AFS2_FIRST_DATA_BLOCK as u64 || blk >= journal_start {
             return;
         }
         if keep {
@@ -1029,7 +1036,7 @@ impl<'a> PurpleFsV4<'a> {
         if self.version == 4 {
             (jb - 1).min(PFS4_JRNL_MAX_ENTRIES)
         } else {
-            (jb - 1).min(PFS2_JRNL_MAX_ENTRIES)
+            (jb - 1).min(AFS2_JRNL_MAX_ENTRIES)
         }
     }
 
@@ -1040,8 +1047,8 @@ impl<'a> PurpleFsV4<'a> {
         state: u32,
         targets: &[u64],
         payload_crc: u32,
-    ) -> [u8; PFS2_BLOCK_SIZE] {
-        let mut hdr = [0u8; PFS2_BLOCK_SIZE];
+    ) -> [u8; AFS2_BLOCK_SIZE] {
+        let mut hdr = [0u8; AFS2_BLOCK_SIZE];
         hdr[0..8].copy_from_slice(b"PFS4JRNL");
         hdr[8..16].copy_from_slice(&seq.to_le_bytes());
         hdr[16..20].copy_from_slice(&state.to_le_bytes());
@@ -1062,7 +1069,7 @@ impl<'a> PurpleFsV4<'a> {
         state: u32,
         targets: &[u64],
         payload_crc: u32,
-    ) -> [u8; PFS2_BLOCK_SIZE] {
+    ) -> [u8; AFS2_BLOCK_SIZE] {
         if self.version == 4 {
             Self::encode_journal_header_v4(seq, state, targets, payload_crc)
         } else {
@@ -1074,13 +1081,13 @@ impl<'a> PurpleFsV4<'a> {
         if self.journal_blocks < 2 {
             return Ok(());
         }
-        let mut hdr = [0u8; PFS2_BLOCK_SIZE];
+        let mut hdr = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.journal_start, &mut hdr)?;
         let v4 = self.version == 4;
         let magic_ok = if v4 {
             &hdr[0..8] == b"PFS4JRNL"
         } else {
-            &hdr[0..8] == &PFS2_JOURNAL_MAGIC
+            &hdr[0..8] == &AFS2_JOURNAL_MAGIC
         };
         if !magic_ok {
             // PF-02: a wholly zero header is a never-written journal
@@ -1097,13 +1104,13 @@ impl<'a> PurpleFsV4<'a> {
             // when fully CRC/state consistent; kernel commits rewrite
             // the header in kernel format on first transaction.
             let legacy_builder = hdr[0..8] == [0x4A, 0x53, 0x46, 0x50, 0, 0, 0, 0]
-                && u32::from_le_bytes(hdr[16..20].try_into().unwrap()) == PFS2_JRNL_IDLE
+                && u32::from_le_bytes(hdr[16..20].try_into().unwrap()) == AFS2_JRNL_IDLE
                 && crc32(&hdr[..68])
                     == u32::from_le_bytes(hdr[68..72].try_into().unwrap());
             if legacy_builder {
                 return Ok(());
             }
-            return Err("Invalid PurpleFS journal magic");
+            return Err("Invalid AegisFS journal magic");
         }
         let (hcrc_off, hcrc_cov, pcrc_off) = if v4 {
             (532usize, 532usize, 528usize)
@@ -1112,7 +1119,7 @@ impl<'a> PurpleFsV4<'a> {
         };
         let expected_hcrc = u32::from_le_bytes(hdr[hcrc_off..hcrc_off + 4].try_into().unwrap());
         if crc32(&hdr[..hcrc_cov]) != expected_hcrc {
-            return Err("Corrupt PurpleFS journal header CRC");
+            return Err("Corrupt AegisFS journal header CRC");
         }
         let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
         let state = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
@@ -1121,25 +1128,25 @@ impl<'a> PurpleFsV4<'a> {
             self.journal_seq = seq.saturating_add(1);
         }
         match state {
-            PFS2_JRNL_IDLE => {
+            AFS2_JRNL_IDLE => {
                 // PF-02: an idle header carrying entries is
                 // inconsistent/ambiguous state, not a clean journal.
                 if count != 0 {
-                    return Err("Invalid PurpleFS idle journal entry count");
+                    return Err("Invalid AegisFS idle journal entry count");
                 }
                 Ok(())
             }
-            PFS2_JRNL_ACTIVE => {
+            AFS2_JRNL_ACTIVE => {
                 // Uncommitted transaction interrupted before commit barrier: discard safely.
-                let idle = self.encode_journal_header_any(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
+                let idle = self.encode_journal_header_any(self.journal_seq, AFS2_JRNL_IDLE, &[], 0);
                 self.write_raw_block(self.journal_start, &idle)?;
                 self.flush_device()?;
                 Ok(())
             }
-            PFS2_JRNL_COMMITTED => {
+            AFS2_JRNL_COMMITTED => {
                 let max_slots = self.journal_max_entries();
                 if count == 0 || count > max_slots {
-                    return Err("Invalid PurpleFS committed journal entry count");
+                    return Err("Invalid AegisFS committed journal entry count");
                 }
                 let mut targets: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
                 for i in 0..count {
@@ -1149,10 +1156,10 @@ impl<'a> PurpleFsV4<'a> {
                         u32::from_le_bytes(hdr[24 + i * 4..24 + i * 4 + 4].try_into().unwrap()) as u64
                     };
                     if t >= self.journal_start {
-                        return Err("Invalid PurpleFS committed journal target block");
+                        return Err("Invalid AegisFS committed journal target block");
                     }
                     if targets.contains(&t) {
-                        return Err("Duplicate PurpleFS committed journal target");
+                        return Err("Duplicate AegisFS committed journal target");
                     }
                     targets.push(t);
                 }
@@ -1161,7 +1168,7 @@ impl<'a> PurpleFsV4<'a> {
                 let mut stage: alloc::vec::Vec<crate::mm::pmm::PageBuffer> =
                     alloc::vec::Vec::new();
                 for i in 0..count {
-                    let mut stage_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE)
+                    let mut stage_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)
                         .ok_or("Out of memory")?;
                     self.read_fs_block(
                         self.journal_start + 1 + i as u64,
@@ -1180,7 +1187,7 @@ impl<'a> PurpleFsV4<'a> {
                 let expected_pcrc =
                     u32::from_le_bytes(hdr[pcrc_off..pcrc_off + 4].try_into().unwrap());
                 if payload_crc != expected_pcrc {
-                    return Err("Corrupt PurpleFS committed journal payload");
+                    return Err("Corrupt AegisFS committed journal payload");
                 }
 
                 // Replay all committed target blocks and flush before clearing journal.
@@ -1189,16 +1196,16 @@ impl<'a> PurpleFsV4<'a> {
                 }
                 self.flush_device()?;
 
-                let idle = self.encode_journal_header_any(self.journal_seq, PFS2_JRNL_IDLE, &[], 0);
+                let idle = self.encode_journal_header_any(self.journal_seq, AFS2_JRNL_IDLE, &[], 0);
                 self.write_raw_block(self.journal_start, &idle)?;
                 self.flush_device()?;
                 Ok(())
             }
-            _ => Err("Unknown PurpleFS journal state"),
+            _ => Err("Unknown AegisFS journal state"),
         }
     }
 
-    fn commit_metadata_tx(&mut self, entries: &[(u64, &[u8; PFS2_BLOCK_SIZE])]) -> Result<(), &'static str> {
+    fn commit_metadata_tx(&mut self, entries: &[(u64, &[u8; AFS2_BLOCK_SIZE])]) -> Result<(), &'static str> {
         if self.read_only {
             return Err("Filesystem is mounted read-only");
         }
@@ -1206,11 +1213,11 @@ impl<'a> PurpleFsV4<'a> {
             return Ok(());
         }
         if self.journal_blocks < 2 {
-            return Err("PurpleFS redo journal unavailable");
+            return Err("AegisFS redo journal unavailable");
         }
         let max_slots = self.journal_max_entries();
         if entries.len() > max_slots {
-            return Err("PurpleFS transaction exceeds journal capacity");
+            return Err("AegisFS transaction exceeds journal capacity");
         }
         if !self.dev.flush_is_durable() {
             return Err("Block device flush is not durable");
@@ -1238,14 +1245,14 @@ impl<'a> PurpleFsV4<'a> {
         }
         pcrc = !pcrc;
 
-        let active = self.encode_journal_header_any(seq, PFS2_JRNL_ACTIVE, &targets[..entries.len()], pcrc);
+        let active = self.encode_journal_header_any(seq, AFS2_JRNL_ACTIVE, &targets[..entries.len()], pcrc);
         self.write_raw_block(self.journal_start, &active)?;
         for (i, (_, data)) in entries.iter().enumerate() {
             self.write_raw_block(self.journal_start + 1 + i as u64, data)?;
         }
         self.flush_device()?;
 
-        let committed = self.encode_journal_header_any(seq, PFS2_JRNL_COMMITTED, &targets[..entries.len()], pcrc);
+        let committed = self.encode_journal_header_any(seq, AFS2_JRNL_COMMITTED, &targets[..entries.len()], pcrc);
         self.write_raw_block(self.journal_start, &committed)?;
         self.flush_device()?;
 
@@ -1254,7 +1261,7 @@ impl<'a> PurpleFsV4<'a> {
         }
         self.flush_device()?;
 
-        let idle = self.encode_journal_header_any(seq, PFS2_JRNL_IDLE, &[], 0);
+        let idle = self.encode_journal_header_any(seq, AFS2_JRNL_IDLE, &[], 0);
         self.write_raw_block(self.journal_start, &idle)?;
         self.flush_device()?;
         Ok(())
@@ -1262,13 +1269,13 @@ impl<'a> PurpleFsV4<'a> {
 
     pub fn lookup(&mut self, filename: &str) -> Option<u32> {
         let filename = filename.trim_start_matches('/');
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
             return None;
         }
 
         let mut off = 0;
-        while off + 32 <= PFS2_BLOCK_SIZE {
+        while off + 32 <= AFS2_BLOCK_SIZE {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
@@ -1277,11 +1284,11 @@ impl<'a> PurpleFsV4<'a> {
             if rec_len == 0
                 || rec_len < 8 + name_len
                 || rec_len % 4 != 0
-                || rec_len > PFS2_BLOCK_SIZE - off
+                || rec_len > AFS2_BLOCK_SIZE - off
             {
                 return None;
             }
-            if ino != 0 && ino < PFS2_MAX_INODES && name_len > 0 && name_len <= rec_len - 8 {
+            if ino != 0 && ino < AFS2_MAX_INODES && name_len > 0 && name_len <= rec_len - 8 {
                 let name = &dir_block[off + 8..off + 8 + name_len];
                 if name == filename.as_bytes() {
                     return Some(ino);
@@ -1295,12 +1302,12 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     pub fn get_file_size(&mut self, inode: u32) -> Option<usize> {
-        if inode == 0 || inode >= PFS2_MAX_INODES {
+        if inode == 0 || inode >= AFS2_MAX_INODES {
             return None;
         }
         let blk_idx = self.inode_start + (inode / 32) as u64;
         let ino_off = ((inode % 32) * 128) as usize;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(blk_idx, &mut inode_block).is_err() {
             return None;
         }
@@ -1309,14 +1316,14 @@ impl<'a> PurpleFsV4<'a> {
         Some(size_bytes)
     }
 
-    pub fn metadata(&mut self, filename: &str) -> Option<PurpleFsMetadata> {
+    pub fn metadata(&mut self, filename: &str) -> Option<AegisFsMetadata> {
         let inode = self.lookup(filename)?;
-        if inode == 0 || inode >= PFS2_MAX_INODES { return None; }
+        if inode == 0 || inode >= AFS2_MAX_INODES { return None; }
         let block = self.inode_start + (inode / 32) as u64 as u64;
         let offset = ((inode % 32) * 128) as usize;
-        let mut bytes = [0; PFS2_BLOCK_SIZE];
+        let mut bytes = [0; AFS2_BLOCK_SIZE];
         self.read_fs_block(block, &mut bytes).ok()?;
-        Some(PurpleFsMetadata {
+        Some(AegisFsMetadata {
             mode: u16::from_le_bytes(bytes[offset..offset + 2].try_into().ok()?),
             uid: u16::from_le_bytes(bytes[offset + 2..offset + 4].try_into().ok()?),
             gid: u16::from_le_bytes(bytes[offset + 4..offset + 6].try_into().ok()?),
@@ -1330,17 +1337,17 @@ impl<'a> PurpleFsV4<'a> {
     /// destination from a corrupt/unreadable existing one.
     fn dirent_exists(&mut self, filename: &str) -> Result<bool, &'static str> {
         let filename = filename.trim_start_matches('/');
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut dir_block)?;
         let mut off = 0;
-        while off + 32 <= PFS2_BLOCK_SIZE {
+        while off + 32 <= AFS2_BLOCK_SIZE {
             let rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
             let name_len = dir_block[off + 6] as usize;
             if rec_len == 0 {
                 return Ok(false);
             }
-            if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > PFS2_BLOCK_SIZE - off {
+            if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > AFS2_BLOCK_SIZE - off {
                 return Err("Invalid root directory entry");
             }
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
@@ -1359,7 +1366,7 @@ impl<'a> PurpleFsV4<'a> {
         let inode = self.lookup(filename).ok_or("File not found")?;
         let block = self.inode_start + (inode / 32) as u64 as u64;
         let offset = ((inode % 32) * 128) as usize;
-        let mut bytes = [0; PFS2_BLOCK_SIZE];
+        let mut bytes = [0; AFS2_BLOCK_SIZE];
         self.read_fs_block(block, &mut bytes)?;
         bytes[offset + 2..offset + 4].copy_from_slice(&uid.to_le_bytes());
         bytes[offset + 4..offset + 6].copy_from_slice(&gid.to_le_bytes());
@@ -1372,7 +1379,7 @@ impl<'a> PurpleFsV4<'a> {
         let inode = self.lookup(filename).ok_or("File not found")?;
         let block = self.inode_start + (inode / 32) as u64 as u64;
         let offset = ((inode % 32) * 128) as usize;
-        let mut bytes = [0; PFS2_BLOCK_SIZE];
+        let mut bytes = [0; AFS2_BLOCK_SIZE];
         self.read_fs_block(block, &mut bytes)?;
         let kind = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) & 0xF000;
         bytes[offset..offset + 2].copy_from_slice(&(kind | (mode & 0o7777)).to_le_bytes());
@@ -1382,7 +1389,7 @@ impl<'a> PurpleFsV4<'a> {
 
     pub fn chown_prefix(&mut self, prefix: &str, uid: u16, gid: u16) -> Result<usize, &'static str> {
         if self.read_only { return Err("Filesystem is mounted read-only"); }
-        let mut directory = [0; PFS2_BLOCK_SIZE];
+        let mut directory = [0; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut directory)?;
         let mut offset = 0usize;
         let mut changed = 0;
@@ -1398,10 +1405,10 @@ impl<'a> PurpleFsV4<'a> {
                 let name = core::str::from_utf8(&directory[offset + 8..offset + 8 + name_len])
                     .map_err(|_| "Invalid root directory name")?;
                 let child = name.strip_prefix(prefix).and_then(|tail| tail.strip_prefix('/')).is_some();
-                if (name == prefix || child) && inode < PFS2_MAX_INODES {
+                if (name == prefix || child) && inode < AFS2_MAX_INODES {
                     let block = self.inode_start + (inode / 32) as u64 as u64;
                     let inode_offset = ((inode % 32) * 128) as usize;
-                    let mut inode_data = [0; PFS2_BLOCK_SIZE];
+                    let mut inode_data = [0; AFS2_BLOCK_SIZE];
                     self.read_fs_block(block, &mut inode_data)?;
                     inode_data[inode_offset + 2..inode_offset + 4].copy_from_slice(&uid.to_le_bytes());
                     inode_data[inode_offset + 4..inode_offset + 6].copy_from_slice(&gid.to_le_bytes());
@@ -1424,17 +1431,17 @@ impl<'a> PurpleFsV4<'a> {
     fn read_physical_span(&mut self, ino: u32, stored_len: usize, out: &mut [u8]) -> bool {
         let blk_idx = self.inode_start + (ino / 32) as u64 as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+        let mut iblock = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(blk_idx, &mut iblock).is_err() {
             return false;
         }
-        let phys_blocks = stored_len.div_ceil(PFS2_BLOCK_SIZE);
+        let phys_blocks = stored_len.div_ceil(AFS2_BLOCK_SIZE);
         if iblock[ino_off + 0x64] >= 2 {
             // Tree-mapped compressed stream: resolve each physical index.
             let root = Self::tree_root_of(&iblock, ino_off);
             let mut written = 0usize;
             let mut block_page =
-                match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                     Some(pg) => pg,
                     None => return false,
                 };
@@ -1468,69 +1475,69 @@ impl<'a> PurpleFsV4<'a> {
                 {
                     return false;
                 }
-                let block: &mut [u8; PFS2_BLOCK_SIZE] =
+                let block: &mut [u8; AFS2_BLOCK_SIZE] =
                     (&mut *block_page).try_into().unwrap();
                 if self.read_fs_block(ptr, block).is_err() {
                     return false;
                 }
-                let n = (stored_len - written).min(PFS2_BLOCK_SIZE).min(out.len() - written);
+                let n = (stored_len - written).min(AFS2_BLOCK_SIZE).min(out.len() - written);
                 out[written..written + n].copy_from_slice(&block[..n]);
                 written += n;
             }
             return written == out.len();
         }
         let mut written = 0usize;
-        let mut block_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut block_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(pg) => pg,
             None => return false,
         };
-        let mut scratch_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut scratch_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(pg) => pg,
             None => return false,
         };
-        let block: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *block_page).try_into().unwrap();
+        let block: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *block_page).try_into().unwrap();
         for phys in 0..phys_blocks {
-            let ptr = if phys < PFS2_DIRECT_BLOCKS {
+            let ptr = if phys < AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + phys * 4;
                 (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64)
-            } else if phys < PFS2_SINGLE_END {
+            } else if phys < AFS2_SINGLE_END {
                 let table = (u32::from_le_bytes(iblock[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
                 if !self.valid_data_block(table) {
                     return false;
                 }
-                let tbl: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+                let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
                 if self.read_fs_block(table, tbl).is_err() {
                     return false;
                 }
-                let p = (phys - PFS2_DIRECT_BLOCKS) * 4;
+                let p = (phys - AFS2_DIRECT_BLOCKS) * 4;
                 (u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64)
             } else {
                 let root = (u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64);
                 if !self.valid_data_block(root) {
                     return false;
                 }
-                let roots: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+                let roots: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
                 if self.read_fs_block(root, roots).is_err() {
                     return false;
                 }
-                let idx = phys - PFS2_SINGLE_END;
-                let group = idx / PFS2_INDIRECT_POINTERS;
+                let idx = phys - AFS2_SINGLE_END;
+                let group = idx / AFS2_INDIRECT_POINTERS;
                 let rp = group * 4;
                 let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
                 if !self.valid_data_block(leaf) {
                     return false;
                 }
-                let tbl: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+                let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
                 if self.read_fs_block(leaf, tbl).is_err() {
                     return false;
                 }
-                let p = (idx % PFS2_INDIRECT_POINTERS) * 4;
+                let p = (idx % AFS2_INDIRECT_POINTERS) * 4;
                 (u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64)
             };
             if !self.valid_data_block(ptr) || self.read_fs_block(ptr, block).is_err() {
                 return false;
             }
-            let n = (stored_len - written).min(PFS2_BLOCK_SIZE).min(out.len() - written);
+            let n = (stored_len - written).min(AFS2_BLOCK_SIZE).min(out.len() - written);
             out[written..written + n].copy_from_slice(&block[..n]);
             written += n;
         }
@@ -1545,29 +1552,29 @@ impl<'a> PurpleFsV4<'a> {
     ) -> Option<(crate::mm::pmm::PageBuffer, usize)> {
         let blk_idx = self.inode_start + (ino / 32) as u64 as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut iblock_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE)?;
-        let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
+        let mut iblock_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)?;
+        let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         if self.read_fs_block(blk_idx, iblock).is_err() {
             return None;
         }
         let comp_flag = iblock[ino_off + 0x64];
-        if comp_flag != PFS_COMP_FLAG && comp_flag != 3 {
+        if comp_flag != AFS_COMP_FLAG && comp_flag != 3 {
             return None;
         }
         let stored_len = u32::from_le_bytes(iblock[ino_off + 0x68..ino_off + 0x6C].try_into().unwrap()) as usize;
         let size = u64::from_le_bytes(iblock[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
         // Reader policy == writer policy: logical content is capped at
-        // PFS_COMP_MAX_LOGICAL and the stored stream at the largest stream
+        // AFS_COMP_MAX_LOGICAL and the stored stream at the largest stream
         // the compressor can emit for that logical size. A corrupt or
         // forged inode therefore cannot force oversized allocations.
-        if stored_len < PFS_COMP_HEADER || stored_len > PFS_COMP_MAX_STREAM || size > PFS_COMP_MAX_LOGICAL {
+        if stored_len < AFS_COMP_HEADER || stored_len > AFS_COMP_MAX_STREAM || size > AFS_COMP_MAX_LOGICAL {
             return None;
         }
         let mut stream = crate::mm::pmm::PageBuffer::new(stored_len)?;
         if !self.read_physical_span(ino, stored_len, &mut stream[..stored_len]) {
             return None;
         }
-        if &stream[0..4] != PFS_COMP_MAGIC {
+        if &stream[0..4] != AFS_COMP_MAGIC {
             return None;
         }
         let orig_len = u32::from_le_bytes(stream[4..8].try_into().unwrap()) as usize;
@@ -1576,7 +1583,7 @@ impl<'a> PurpleFsV4<'a> {
             return None;
         }
         let mut out = crate::mm::pmm::PageBuffer::new(size.max(1))?;
-        if lz_decompress(&stream[PFS_COMP_HEADER..stored_len], &mut out[..size])? != size {
+        if lz_decompress(&stream[AFS_COMP_HEADER..stored_len], &mut out[..size])? != size {
             return None;
         }
         if crc32(&out[..size]) != orig_crc {
@@ -1586,14 +1593,14 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     pub fn read_file_at(&mut self, inode: u32, offset: usize, buf: &mut [u8]) -> usize {
-        if inode == 0 || inode >= PFS2_MAX_INODES || buf.is_empty() {
+        if inode == 0 || inode >= AFS2_MAX_INODES || buf.is_empty() {
             return 0;
         }
 
         let blk_idx = self.inode_start + (inode / 32) as u64;
         let ino_off = ((inode % 32) * 128) as usize;
 
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(blk_idx, &mut inode_block).is_err() {
             return 0;
         }
@@ -1609,7 +1616,7 @@ impl<'a> PurpleFsV4<'a> {
             let root = Self::tree_root_of(&inode_block, ino_off);
             return self.tree_read_range(inode, root, size_bytes as u64, offset, buf);
         }
-        if inode_block[ino_off + 0x64] == PFS_COMP_FLAG || inode_block[ino_off + 0x64] == 3 {
+        if inode_block[ino_off + 0x64] == AFS_COMP_FLAG || inode_block[ino_off + 0x64] == 3 {
             let Some((page, logical_len)) = self.read_compressed_logical(inode) else {
                 return 0;
             };
@@ -1621,10 +1628,10 @@ impl<'a> PurpleFsV4<'a> {
             return n;
         }
 
-        let total_file_blocks = size_bytes.saturating_add(PFS2_BLOCK_SIZE - 1) / PFS2_BLOCK_SIZE;
+        let total_file_blocks = size_bytes.saturating_add(AFS2_BLOCK_SIZE - 1) / AFS2_BLOCK_SIZE;
         let mut bytes_copied = 0;
-        let mut block_buf = [0u8; PFS2_BLOCK_SIZE];
-        let mut indirect_buf = [0u8; PFS2_BLOCK_SIZE];
+        let mut block_buf = [0u8; AFS2_BLOCK_SIZE];
+        let mut indirect_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut loaded_group = None;
         let indirect_blk = (u32::from_le_bytes(
             inode_block[ino_off + 0x5C..ino_off + 0x60]
@@ -1635,12 +1642,12 @@ impl<'a> PurpleFsV4<'a> {
             inode_block[ino_off + 0x60..ino_off + 0x64].try_into().unwrap(),
         ) as u64);
 
-        for i in offset / PFS2_BLOCK_SIZE..total_file_blocks.min(PFS2_MAX_FILE_BLOCKS) {
+        for i in offset / AFS2_BLOCK_SIZE..total_file_blocks.min(AFS2_MAX_FILE_BLOCKS) {
             if bytes_copied >= buf.len() {
                 break;
             }
-            let blk_start = i * PFS2_BLOCK_SIZE;
-            let blk_end = blk_start + PFS2_BLOCK_SIZE;
+            let blk_start = i * AFS2_BLOCK_SIZE;
+            let blk_end = blk_start + AFS2_BLOCK_SIZE;
             let current_pos = match offset.checked_add(bytes_copied) {
                 Some(pos) => pos,
                 None => break,
@@ -1654,15 +1661,15 @@ impl<'a> PurpleFsV4<'a> {
                 continue;
             }
 
-            let data_blk = if i < PFS2_DIRECT_BLOCKS {
+            let data_blk = if i < AFS2_DIRECT_BLOCKS {
                 let ptr_off = ino_off + 0x2C + i * 4;
                 (u32::from_le_bytes(inode_block[ptr_off..ptr_off + 4].try_into().unwrap()) as u64)
             } else {
-                let (group, index) = if i < PFS2_SINGLE_END {
-                    (0, i - PFS2_DIRECT_BLOCKS)
+                let (group, index) = if i < AFS2_SINGLE_END {
+                    (0, i - AFS2_DIRECT_BLOCKS)
                 } else {
-                    let index = i - PFS2_SINGLE_END;
-                    (1 + index / PFS2_INDIRECT_POINTERS, index % PFS2_INDIRECT_POINTERS)
+                    let index = i - AFS2_SINGLE_END;
+                    (1 + index / AFS2_INDIRECT_POINTERS, index % AFS2_INDIRECT_POINTERS)
                 };
                 if loaded_group != Some(group) {
                     let leaf = if group == 0 {
@@ -1688,7 +1695,7 @@ impl<'a> PurpleFsV4<'a> {
 
             if self.read_fs_block(data_blk, &mut block_buf).is_ok() {
                 let off_in_blk = current_pos - blk_start;
-                let avail_in_blk = PFS2_BLOCK_SIZE - off_in_blk;
+                let avail_in_blk = AFS2_BLOCK_SIZE - off_in_blk;
                 let avail_in_file = size_bytes - current_pos;
                 let chunk_len = avail_in_blk
                     .min(avail_in_file)
@@ -1710,13 +1717,13 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     pub fn list_files<F: FnMut(u32, u8, u64, &str)>(&mut self, mut callback: F) {
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
             return;
         }
 
         let mut off = 0;
-        while off + 32 <= PFS2_BLOCK_SIZE {
+        while off + 32 <= AFS2_BLOCK_SIZE {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
@@ -1726,18 +1733,18 @@ impl<'a> PurpleFsV4<'a> {
             if rec_len == 0
                 || rec_len < 8 + name_len
                 || rec_len % 4 != 0
-                || rec_len > PFS2_BLOCK_SIZE - off
+                || rec_len > AFS2_BLOCK_SIZE - off
             {
                 break;
             }
-            if ino != 0 && ino < PFS2_MAX_INODES && name_len > 0 && name_len <= rec_len - 8 {
+            if ino != 0 && ino < AFS2_MAX_INODES && name_len > 0 && name_len <= rec_len - 8 {
                 if let Ok(name_str) = core::str::from_utf8(&dir_block[off + 8..off + 8 + name_len])
                 {
                     if name_str != "." && name_str != ".." {
                         // Lookup size from inode
                         let blk_idx = self.inode_start + (ino / 32) as u64;
                         let ino_off = ((ino % 32) * 128) as usize;
-                        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+                        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
                         let mut fsize = 0u64;
                         if self.read_fs_block(blk_idx, &mut inode_block).is_ok() {
                             fsize = u64::from_le_bytes(
@@ -1766,7 +1773,7 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Filename cannot be empty");
         }
         if clean.len() > 55 {
-            return Err("Filename exceeds the PurpleFS 55-byte limit");
+            return Err("Filename exceeds the AegisFS 55-byte limit");
         }
         if let Some(existing) = self.lookup(clean) {
             return Ok(existing);
@@ -1776,7 +1783,7 @@ impl<'a> PurpleFsV4<'a> {
         let mut free_ino = None;
         let mut target_blk = 0;
         let mut target_ino_off = 0;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
 
         for ino in 2..256 {
             let blk = self.inode_start + (ino / 32) as u64;
@@ -1795,7 +1802,7 @@ impl<'a> PurpleFsV4<'a> {
         let new_ino: u32 = free_ino.ok_or("No free inodes available")?;
 
         // Prepare dirent in root dir block (block 10) before committing either block.
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut dir_block)?;
 
         let mut off = 0;
@@ -1804,7 +1811,7 @@ impl<'a> PurpleFsV4<'a> {
         let name_len = b.len();
         let rec_len = if name_len > 23 { 64u16 } else { 32u16 };
 
-        while off + (rec_len as usize) <= PFS2_BLOCK_SIZE {
+        while off + (rec_len as usize) <= AFS2_BLOCK_SIZE {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let cur_rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
@@ -1870,7 +1877,7 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Cannot create directory with empty name");
         }
         if clean.len() > 55 {
-            return Err("Directory path exceeds the PurpleFS limit");
+            return Err("Directory path exceeds the AegisFS limit");
         }
         if self.lookup(clean).is_some() {
             return Err("Directory already exists");
@@ -1880,7 +1887,7 @@ impl<'a> PurpleFsV4<'a> {
         let mut free_ino = None;
         let mut target_blk = 0;
         let mut target_ino_off = 0;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
 
         for ino in 2..256 {
             let blk = self.inode_start + (ino / 32) as u64;
@@ -1899,7 +1906,7 @@ impl<'a> PurpleFsV4<'a> {
         let new_ino: u32 = free_ino.ok_or("No free inodes available")?;
 
         // Prepare dirent in root dir block (block 10) before committing either block.
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut dir_block)?;
 
         let mut off = 0;
@@ -1908,7 +1915,7 @@ impl<'a> PurpleFsV4<'a> {
         let name_len = b.len();
         let rec_len = if name_len > 23 { 64u16 } else { 32u16 };
 
-        while off + (rec_len as usize) <= PFS2_BLOCK_SIZE {
+        while off + (rec_len as usize) <= AFS2_BLOCK_SIZE {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let cur_rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
@@ -1942,7 +1949,7 @@ impl<'a> PurpleFsV4<'a> {
         inode_block[target_ino_off + 4..target_ino_off + 6].copy_from_slice(&gid.to_le_bytes());
         inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&2u16.to_le_bytes());
         inode_block[target_ino_off + 8..target_ino_off + 16]
-            .copy_from_slice(&(PFS2_BLOCK_SIZE as u64).to_le_bytes());
+            .copy_from_slice(&(AFS2_BLOCK_SIZE as u64).to_le_bytes());
         inode_block[target_ino_off + 0x6C..target_ino_off + 0x70]
             .copy_from_slice(&(self.generation as u32).to_le_bytes());
         Self::stamp_inode_crc(&mut inode_block, target_ino_off);
@@ -1960,14 +1967,14 @@ impl<'a> PurpleFsV4<'a> {
         }
         let clean = dirname.trim_start_matches('/').trim_end_matches('/');
         let ino = self.lookup(clean).ok_or("Directory not found")?;
-        if ino == PFS2_ROOT_INODE {
+        if ino == AFS2_ROOT_INODE {
             return Err("Cannot remove the root directory");
         }
 
         // Read inode to verify it is a directory
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(blk_idx, &mut inode_block)?;
 
         let mode = u16::from_le_bytes(inode_block[ino_off..ino_off + 2].try_into().unwrap());
@@ -1986,7 +1993,7 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Directory not empty");
         }
 
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut dir_block)?;
         let (offset, len) = Self::find_dirent(&dir_block, ino)?;
         Self::clear_dirent(&mut dir_block, offset, len);
@@ -2004,9 +2011,9 @@ impl<'a> PurpleFsV4<'a> {
 
     fn allocate_file_block(
         &mut self,
-        bitmap: &mut [u8; PFS2_BLOCK_SIZE],
+        bitmap: &mut [u8; AFS2_BLOCK_SIZE],
     ) -> Result<u64, &'static str> {
-        for block in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+        for block in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
             let byte = (block / 8) as usize;
             let bit = block % 8;
             if byte < bitmap.len() && bitmap[byte] & (1 << bit) == 0 {
@@ -2030,10 +2037,10 @@ impl<'a> PurpleFsV4<'a> {
 
     fn allocate_pointer_block(
         &mut self,
-        bitmap: &mut [u8; PFS2_BLOCK_SIZE],
+        bitmap: &mut [u8; AFS2_BLOCK_SIZE],
     ) -> Result<u64, &'static str> {
         let block = self.allocate_file_block(bitmap)?;
-        self.write_fs_block(block, &[0; PFS2_BLOCK_SIZE])?;
+        self.write_fs_block(block, &[0; AFS2_BLOCK_SIZE])?;
         Ok(block)
     }
 
@@ -2050,11 +2057,11 @@ impl<'a> PurpleFsV4<'a> {
         let mut out = alloc::collections::BTreeSet::new();
         let blk_off = (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut roots_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for desc in self.snap_descs.clone() {
-            let ib: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
+            let ib: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
             self.read_fs_block(desc.inode_start + blk_off, ib)?;
             let mode = u16::from_le_bytes(ib[ino_off..ino_off + 2].try_into().unwrap());
             if (mode & 0xF000) != 0x8000 {
@@ -2074,10 +2081,10 @@ impl<'a> PurpleFsV4<'a> {
                     return Err("Corrupt snapshot inode");
                 }
                 out.insert(dbl);
-                let roots: &mut [u8; PFS2_BLOCK_SIZE] =
+                let roots: &mut [u8; AFS2_BLOCK_SIZE] =
                     (&mut *roots_page).try_into().unwrap();
                 self.read_fs_block(dbl, roots)?;
-                for group in 0..PFS2_INDIRECT_POINTERS {
+                for group in 0..AFS2_INDIRECT_POINTERS {
                     let leaf =
                         u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap())
                             as u64;
@@ -2118,16 +2125,16 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Filename cannot be empty");
         }
         if clean.len() > 55 {
-            return Err("Filename exceeds the PurpleFS 55-byte limit");
+            return Err("Filename exceeds the AegisFS 55-byte limit");
         }
         let end = offset.checked_add(content.len()).ok_or("File size overflow")?;
         let max_bytes: u64 = if self.version == 4 {
-            PFS4_MAX_FILE_BLOCKS * PFS2_BLOCK_SIZE as u64
+            PFS4_MAX_FILE_BLOCKS * AFS2_BLOCK_SIZE as u64
         } else {
-            (PFS2_MAX_FILE_BLOCKS * PFS2_BLOCK_SIZE) as u64
+            (AFS2_MAX_FILE_BLOCKS * AFS2_BLOCK_SIZE) as u64
         };
         if end as u64 > max_bytes {
-            return Err("File exceeds PurpleFS indirect-addressing capacity");
+            return Err("File exceeds AegisFS indirect-addressing capacity");
         }
         // Final metadata commit needs 3 journal slots; check BEFORE touch or
         // any data/pointer write so a short journal fails cleanly.
@@ -2148,7 +2155,7 @@ impl<'a> PurpleFsV4<'a> {
 
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(blk_idx, &mut inode_block)?;
         let mode = u16::from_le_bytes(inode_block[ino_off..ino_off + 2].try_into().unwrap());
         if (mode & 0xF000) != 0x8000 {
@@ -2159,9 +2166,9 @@ impl<'a> PurpleFsV4<'a> {
             u64::from_le_bytes(inode_block[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
 
         let flag = inode_block[ino_off + 0x64];
-        if flag == 3 || flag == PFS_COMP_FLAG {
+        if flag == 3 || flag == AFS_COMP_FLAG {
             // Splice path handles both legacy (1) and tree (3) compressed.
-            if flag == PFS_COMP_FLAG && self.version == 4 {
+            if flag == AFS_COMP_FLAG && self.version == 4 {
                 return Err("Legacy-mapped file on v4 volume must be migrated via copy");
             }
             return self.write_compressed_spliced(clean, ino, offset, content);
@@ -2174,9 +2181,9 @@ impl<'a> PurpleFsV4<'a> {
         }
 
         if offset > current_size {
-            let zeros = [0u8; PFS2_BLOCK_SIZE];
+            let zeros = [0u8; AFS2_BLOCK_SIZE];
             while current_size < offset {
-                let chunk = (offset - current_size).min(PFS2_BLOCK_SIZE);
+                let chunk = (offset - current_size).min(AFS2_BLOCK_SIZE);
                 let written = self.write_file_at_owned(filename, current_size, &zeros[..chunk], uid, gid)?;
                 if written != chunk {
                     return Err("Unable to allocate blocks for sparse file region");
@@ -2207,21 +2214,21 @@ impl<'a> PurpleFsV4<'a> {
         } else {
             self.snapshot_legacy_tables(ino)?
         };
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         // Data/table staging buffers live in PMM pages, not on the kernel
         // task stack (this function also recurses for sparse gaps).
-        let mut data_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let mut single_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let mut roots_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let mut leaf_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut data_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut single_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut roots_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut leaf_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut bytes_written = 0usize;
 
         while bytes_written < content.len() {
             let cur_pos = offset + bytes_written;
-            let logical = cur_pos / PFS2_BLOCK_SIZE;
-            let block_offset = cur_pos % PFS2_BLOCK_SIZE;
-            let chunk_len = (content.len() - bytes_written).min(PFS2_BLOCK_SIZE - block_offset);
+            let logical = cur_pos / AFS2_BLOCK_SIZE;
+            let block_offset = cur_pos % AFS2_BLOCK_SIZE;
+            let chunk_len = (content.len() - bytes_written).min(AFS2_BLOCK_SIZE - block_offset);
             let direct_base = ino_off + 0x2C;
             let mut single_modified = false;
             let mut single_blk: u64 = 0;
@@ -2232,23 +2239,23 @@ impl<'a> PurpleFsV4<'a> {
             let mut leaf_blk: u64 = 0;
             let mut leaf_entry_off: usize = 0;
 
-            let data_block = if logical < PFS2_DIRECT_BLOCKS {
+            let data_block = if logical < AFS2_DIRECT_BLOCKS {
                 let pointer = direct_base + logical * size_of::<u32>();
                 let mut block = (u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64);
-                if block != 0 && (block < PFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
+                if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt direct block pointer");
                 }
                 block
-            } else if logical < PFS2_SINGLE_END {
+            } else if logical < AFS2_SINGLE_END {
                 let pointer_offset = ino_off + 0x5C;
-                let single_buf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *single_page).try_into().unwrap();
+                let single_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *single_page).try_into().unwrap();
                 let mut table = (u32::from_le_bytes(inode_block[pointer_offset..pointer_offset + 4].try_into().unwrap()) as u64);
                 if table == 0 {
                     table = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[pointer_offset..pointer_offset + 4].copy_from_slice(&(table as u32).to_le_bytes());
                     single_buf.fill(0);
                     single_modified = true;
-                } else if table < PFS2_FIRST_DATA_BLOCK as u64 || table >= self.journal_start {
+                } else if table < AFS2_FIRST_DATA_BLOCK as u64 || table >= self.journal_start {
                     return Err("Corrupt indirect block pointer");
                 }
                 single_blk = table;
@@ -2266,24 +2273,24 @@ impl<'a> PurpleFsV4<'a> {
                         single_modified = true;
                     }
                 }
-                let index = logical - PFS2_DIRECT_BLOCKS;
+                let index = logical - AFS2_DIRECT_BLOCKS;
                 single_entry_off = index * size_of::<u32>();
                 let block = (u32::from_le_bytes(single_buf[single_entry_off..single_entry_off + 4].try_into().unwrap()) as u64);
-                if block != 0 && (block < PFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
+                if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt indirect data block pointer");
                 }
                 block
             } else {
                 let root_offset = ino_off + 0x60;
-                let roots_buf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
-                let leaf_buf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *leaf_page).try_into().unwrap();
+                let roots_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
+                let leaf_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *leaf_page).try_into().unwrap();
                 let mut root = (u32::from_le_bytes(inode_block[root_offset..root_offset + 4].try_into().unwrap()) as u64);
                 if root == 0 {
                     root = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[root_offset..root_offset + 4].copy_from_slice(&(root as u32).to_le_bytes());
                     roots_buf.fill(0);
                     roots_modified = true;
-                } else if root < PFS2_FIRST_DATA_BLOCK as u64 || root >= self.journal_start {
+                } else if root < AFS2_FIRST_DATA_BLOCK as u64 || root >= self.journal_start {
                     return Err("Corrupt double-indirect root pointer");
                 }
                 root_blk = root;
@@ -2297,9 +2304,9 @@ impl<'a> PurpleFsV4<'a> {
                         roots_modified = true;
                     }
                 }
-                let index = logical - PFS2_SINGLE_END;
-                let group = index / PFS2_INDIRECT_POINTERS;
-                if group >= PFS2_INDIRECT_POINTERS {
+                let index = logical - AFS2_SINGLE_END;
+                let group = index / AFS2_INDIRECT_POINTERS;
+                if group >= AFS2_INDIRECT_POINTERS {
                     return Err("File exceeds double-indirect pointer range");
                 }
                 let root_pointer = group * size_of::<u32>();
@@ -2310,7 +2317,7 @@ impl<'a> PurpleFsV4<'a> {
                     roots_modified = true;
                     leaf_buf.fill(0);
                     leaf_modified = true;
-                } else if leaf < PFS2_FIRST_DATA_BLOCK as u64 || leaf >= self.journal_start {
+                } else if leaf < AFS2_FIRST_DATA_BLOCK as u64 || leaf >= self.journal_start {
                     return Err("Corrupt double-indirect leaf pointer");
                 }
                 leaf_blk = leaf;
@@ -2325,17 +2332,17 @@ impl<'a> PurpleFsV4<'a> {
                         roots_modified = true;
                     }
                 }
-                leaf_entry_off = (index % PFS2_INDIRECT_POINTERS) * size_of::<u32>();
+                leaf_entry_off = (index % AFS2_INDIRECT_POINTERS) * size_of::<u32>();
                 let block = (u32::from_le_bytes(leaf_buf[leaf_entry_off..leaf_entry_off + 4].try_into().unwrap()) as u64);
-                if block != 0 && (block < PFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
+                if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt double-indirect data pointer");
                 }
                 block
             };
 
-            let data: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *data_page).try_into().unwrap();
+            let data: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *data_page).try_into().unwrap();
             data.fill(0);
-            if block_offset != 0 || chunk_len != PFS2_BLOCK_SIZE {
+            if block_offset != 0 || chunk_len != AFS2_BLOCK_SIZE {
                 // Propagate instead of treating a failed read as zeros,
                 // which would silently corrupt the preserved block tail.
                 // A zero old pointer (extension) reads as zeros, never as
@@ -2352,16 +2359,16 @@ impl<'a> PurpleFsV4<'a> {
             // the COMMITTED record publishes the pointer switch; until
             // then no committed pointer references this block.
             self.write_fs_block(new_block, &data)?;
-            if logical < PFS2_DIRECT_BLOCKS {
+            if logical < AFS2_DIRECT_BLOCKS {
                 let pointer = direct_base + logical * size_of::<u32>();
                 inode_block[pointer..pointer + 4].copy_from_slice(&(new_block as u32).to_le_bytes());
-            } else if logical < PFS2_SINGLE_END {
-                let single_buf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *single_page).try_into().unwrap();
+            } else if logical < AFS2_SINGLE_END {
+                let single_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *single_page).try_into().unwrap();
                 single_buf[single_entry_off..single_entry_off + 4]
                     .copy_from_slice(&(new_block as u32).to_le_bytes());
                 single_modified = true;
             } else {
-                let leaf_buf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *leaf_page).try_into().unwrap();
+                let leaf_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *leaf_page).try_into().unwrap();
                 leaf_buf[leaf_entry_off..leaf_entry_off + 4]
                     .copy_from_slice(&(new_block as u32).to_le_bytes());
                 leaf_modified = true;
@@ -2373,7 +2380,7 @@ impl<'a> PurpleFsV4<'a> {
             inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&(new_size as u64).to_le_bytes());
             Self::stamp_inode_crc(&mut inode_block, ino_off);
             let sb = self.build_updated_superblock(&bitmap)?;
-            let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+            let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
             entries.push((self.bitmap_block, &bitmap));
             entries.push((blk_idx, &inode_block));
             entries.push((0, &sb));
@@ -2433,7 +2440,7 @@ impl<'a> PurpleFsV4<'a> {
         blk: u64,
     ) -> Result<crate::mm::pmm::PageBuffer, &'static str> {
         let mut page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         if let Some((_, dirty_page)) = txn.dirty.iter().find(|(b, _)| *b == blk) {
             page[..].copy_from_slice(&dirty_page[..]);
             return Ok(page);
@@ -2533,7 +2540,7 @@ impl<'a> PurpleFsV4<'a> {
     /// root (live or frozen snapshot root). 0 = absent segment.
     fn dir_segment_ptr(&mut self, dir_root: u64, seg_idx: u64) -> Result<u64, &'static str> {
         let mut l1_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(dir_root, (&mut *l1_page).try_into().unwrap())?;
         let l1_idx = (seg_idx / (PFS4_PTRS_PER_BLOCK as u64 * PFS4_PTRS_PER_BLOCK as u64)) as usize;
         let l2_blk = u64::from_le_bytes(
@@ -2543,7 +2550,7 @@ impl<'a> PurpleFsV4<'a> {
             return Ok(0);
         }
         let mut l2_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(l2_blk, (&mut *l2_page).try_into().unwrap())?;
         let l2_idx = ((seg_idx / PFS4_PTRS_PER_BLOCK as u64) % PFS4_PTRS_PER_BLOCK as u64) as usize;
         let l3_blk = u64::from_le_bytes(
@@ -2553,7 +2560,7 @@ impl<'a> PurpleFsV4<'a> {
             return Ok(0);
         }
         let mut l3_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(l3_blk, (&mut *l3_page).try_into().unwrap())?;
         let off = (seg_idx % PFS4_PTRS_PER_BLOCK as u64) as usize * 8;
         Ok(u64::from_le_bytes(l3_page[off..off + 8].try_into().unwrap()))
@@ -2575,16 +2582,16 @@ impl<'a> PurpleFsV4<'a> {
     fn snapshot_union_mask(
         &mut self,
         seg_idx: u64,
-        out: &mut [u8; PFS2_BLOCK_SIZE],
+        out: &mut [u8; AFS2_BLOCK_SIZE],
     ) -> Result<(), &'static str> {
         out.fill(0);
         for desc in self.snap_descs.clone() {
             let sblk = self.dir_segment_ptr(desc.bitmap_blk, seg_idx)?;
             if sblk != 0 {
                 let mut page =
-                    crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                 self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
-                for i in 0..PFS2_BLOCK_SIZE {
+                for i in 0..AFS2_BLOCK_SIZE {
                     out[i] |= page[i];
                 }
             }
@@ -2599,8 +2606,8 @@ impl<'a> PurpleFsV4<'a> {
     ) -> Result<u64, &'static str> {
         let seg_count = self.total_blocks.div_ceil(PFS4_SEG_BLOCKS);
         let mut snap_mask_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let snap_mask: &mut [u8; PFS2_BLOCK_SIZE] =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let snap_mask: &mut [u8; AFS2_BLOCK_SIZE] =
             (&mut *snap_mask_page).try_into().unwrap();
         for seg_idx in 0..seg_count {
             let seg_start = seg_idx * PFS4_SEG_BLOCKS;
@@ -2633,7 +2640,7 @@ impl<'a> PurpleFsV4<'a> {
             }
             let seg_blk = self.txn_segment_ptr(txn, seg_idx)?;
             self.snapshot_union_mask(seg_idx, snap_mask)?;
-            let lo = seg_start.max(PFS2_FIRST_DATA_BLOCK as u64);
+            let lo = seg_start.max(AFS2_FIRST_DATA_BLOCK as u64);
             let hi = (seg_start + PFS4_SEG_BLOCKS).min(self.journal_start);
             if seg_blk == 0 {
                 if lo < hi
@@ -2677,7 +2684,7 @@ impl<'a> PurpleFsV4<'a> {
             let new_blk = self.txn_find_free(txn, true)?;
             txn.reserved.push(new_blk);
             let zero =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             txn.l2_idx = l2_key;
             txn.l2_blk = new_blk;
             txn.l2_buf = Some(zero);
@@ -2702,7 +2709,7 @@ impl<'a> PurpleFsV4<'a> {
             let new_blk = self.txn_find_free(txn, true)?;
             txn.reserved.push(new_blk);
             let zero =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             txn.l3_idx = seg_idx / PFS4_PTRS_PER_BLOCK as u64;
             txn.l3_blk = new_blk;
             txn.l3_buf = Some(zero);
@@ -2766,7 +2773,7 @@ impl<'a> PurpleFsV4<'a> {
                 let new_blk = self.txn_find_free(txn, false)?;
                 txn.reserved.push(new_blk);
                 let zero =
-                    crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                 self.txn_install_segment(txn, seg_idx, new_blk, zero)?;
                 seg_blk = new_blk;
                 // Self-mark the container block in its home segment so the
@@ -2845,7 +2852,7 @@ impl<'a> PurpleFsV4<'a> {
         txn.seg_idx = seg_idx;
         txn.seg_blk = seg_blk;
         txn.seg_buf = Some(if seg_blk == 0 {
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?
         } else {
             self.txn_read_block(txn, seg_blk)?
         });
@@ -2922,7 +2929,7 @@ impl<'a> PurpleFsV4<'a> {
             let sblk = self.dir_segment_ptr(desc.bitmap_blk, seg_idx)?;
             if sblk != 0 {
                 let mut page =
-                    crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                 self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
                 let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
                 if page[off] & (1u8 << ((blk % 8) as u8)) != 0 {
@@ -2938,10 +2945,10 @@ impl<'a> PurpleFsV4<'a> {
         txn: &mut BitmapTxn,
         n: u64,
     ) -> Result<u64, &'static str> {
-        if n == 0 || self.journal_start < PFS2_FIRST_DATA_BLOCK as u64 + n {
+        if n == 0 || self.journal_start < AFS2_FIRST_DATA_BLOCK as u64 + n {
             return Err("No contiguous free blocks available");
         }
-        let mut start = PFS2_FIRST_DATA_BLOCK as u64;
+        let mut start = AFS2_FIRST_DATA_BLOCK as u64;
         while start + n <= self.journal_start {
             let mut ok = true;
             for blk in start..start + n {
@@ -3070,7 +3077,7 @@ impl<'a> PurpleFsV4<'a> {
 
     fn txn_append_entries<'b>(
         txn: &'b BitmapTxn,
-        entries: &mut alloc::vec::Vec<(u64, &'b [u8; PFS2_BLOCK_SIZE])>,
+        entries: &mut alloc::vec::Vec<(u64, &'b [u8; AFS2_BLOCK_SIZE])>,
     ) {
         for (blk, page) in &txn.dirty {
             entries.push((*blk, (&page[..]).try_into().unwrap()));
@@ -3092,13 +3099,13 @@ impl<'a> PurpleFsV4<'a> {
     fn inode_layout(
         &mut self,
         ino: u32,
-        bitmap: Option<&[u8; PFS2_BLOCK_SIZE]>,
+        bitmap: Option<&[u8; AFS2_BLOCK_SIZE]>,
     ) -> Result<InodeLayout, &'static str> {
         let blk_idx = self.inode_start + (ino / 32) as u64 as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut iblock_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
         let rd32 = |off: usize| (u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64);
         let mode = u16::from_le_bytes(iblock[ino_off..ino_off + 2].try_into().unwrap());
@@ -3115,7 +3122,7 @@ impl<'a> PurpleFsV4<'a> {
         }
         let kind = mode & 0xF000;
         if kind == 0x4000 {
-            let any_ptr = (0..PFS2_DIRECT_BLOCKS).any(|i| rd32(ino_off + 0x2C + i * 4) != 0)
+            let any_ptr = (0..AFS2_DIRECT_BLOCKS).any(|i| rd32(ino_off + 0x2C + i * 4) != 0)
                 || rd32(ino_off + 0x5C) != 0
                 || rd32(ino_off + 0x60) != 0;
             if any_ptr {
@@ -3131,20 +3138,20 @@ impl<'a> PurpleFsV4<'a> {
         if flag > 1 {
             return Err("Invalid inode compression flags");
         }
-        let compressed = flag == PFS_COMP_FLAG;
+        let compressed = flag == AFS_COMP_FLAG;
         let stored_len =
             u32::from_le_bytes(iblock[ino_off + 0x68..ino_off + 0x6C].try_into().unwrap()) as usize;
         let n = if compressed {
-            if stored_len < PFS_COMP_HEADER {
+            if stored_len < AFS_COMP_HEADER {
                 return Err("Compressed file has invalid stored length");
             }
-            if stored_len > PFS_COMP_MAX_STREAM || size > PFS_COMP_MAX_LOGICAL {
+            if stored_len > AFS_COMP_MAX_STREAM || size > AFS_COMP_MAX_LOGICAL {
                 return Err("Compressed file exceeds size limits");
             }
-            stored_len.div_ceil(PFS2_BLOCK_SIZE)
+            stored_len.div_ceil(AFS2_BLOCK_SIZE)
         } else {
-            let n = size.div_ceil(PFS2_BLOCK_SIZE);
-            if n > PFS2_MAX_FILE_BLOCKS {
+            let n = size.div_ceil(AFS2_BLOCK_SIZE);
+            if n > AFS2_MAX_FILE_BLOCKS {
                 return Err("File exceeds maximum size");
             }
             n
@@ -3153,12 +3160,12 @@ impl<'a> PurpleFsV4<'a> {
         layout.compressed = compressed;
         layout.stored_len = stored_len;
         let mut seen_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let seen: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *seen_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let seen: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *seen_page).try_into().unwrap();
         let mut scratch_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut roots_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         macro_rules! mark {
             ($blk:expr) => {
                 if !self.valid_data_block($blk) {
@@ -3169,7 +3176,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
             };
         }
-        for i in 0..PFS2_DIRECT_BLOCKS {
+        for i in 0..AFS2_DIRECT_BLOCKS {
             let ptr = rd32(ino_off + 0x2C + i * 4);
             if i < n {
                 mark!(ptr);
@@ -3179,14 +3186,14 @@ impl<'a> PurpleFsV4<'a> {
             }
         }
         let s_ptr = rd32(ino_off + 0x5C);
-        if n > PFS2_DIRECT_BLOCKS {
+        if n > AFS2_DIRECT_BLOCKS {
             mark!(s_ptr);
             layout.table_blocks.push(s_ptr);
-            let tbl: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(s_ptr, tbl)?;
-            for idx in 0..PFS2_INDIRECT_POINTERS {
+            for idx in 0..AFS2_INDIRECT_POINTERS {
                 let ptr = (u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64);
-                if PFS2_DIRECT_BLOCKS + idx < n {
+                if AFS2_DIRECT_BLOCKS + idx < n {
                     mark!(ptr);
                     layout.phys_blocks.push(ptr);
                 } else if ptr != 0 {
@@ -3201,31 +3208,31 @@ impl<'a> PurpleFsV4<'a> {
             }
             mark!(s_ptr);
             layout.table_blocks.push(s_ptr);
-            let tbl: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(s_ptr, tbl)?;
             if tbl.iter().any(|&b| b != 0) {
                 return Err("Stale block pointer beyond EOF");
             }
         }
         let d_ptr = rd32(ino_off + 0x60);
-        if n > PFS2_SINGLE_END {
+        if n > AFS2_SINGLE_END {
             mark!(d_ptr);
             layout.table_blocks.push(d_ptr);
-            let roots: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
+            let roots: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
             self.read_fs_block(d_ptr, roots)?;
-            let need_groups = (n - PFS2_SINGLE_END).div_ceil(PFS2_INDIRECT_POINTERS);
-            for group in 0..PFS2_INDIRECT_POINTERS {
+            let need_groups = (n - AFS2_SINGLE_END).div_ceil(AFS2_INDIRECT_POINTERS);
+            for group in 0..AFS2_INDIRECT_POINTERS {
                 let leaf = (u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap()) as u64);
                 if group < need_groups {
                     mark!(leaf);
                     layout.table_blocks.push(leaf);
-                    let tbl: &mut [u8; PFS2_BLOCK_SIZE] =
+                    let tbl: &mut [u8; AFS2_BLOCK_SIZE] =
                         (&mut *scratch_page).try_into().unwrap();
                     self.read_fs_block(leaf, tbl)?;
-                    for idx in 0..PFS2_INDIRECT_POINTERS {
+                    for idx in 0..AFS2_INDIRECT_POINTERS {
                         let ptr =
                             (u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64);
-                        if PFS2_SINGLE_END + group * PFS2_INDIRECT_POINTERS + idx < n {
+                        if AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < n {
                             mark!(ptr);
                             layout.phys_blocks.push(ptr);
                         } else if ptr != 0 {
@@ -3239,7 +3246,7 @@ impl<'a> PurpleFsV4<'a> {
                     }
                     mark!(leaf);
                     layout.table_blocks.push(leaf);
-                    let tbl: &mut [u8; PFS2_BLOCK_SIZE] =
+                    let tbl: &mut [u8; AFS2_BLOCK_SIZE] =
                         (&mut *scratch_page).try_into().unwrap();
                     self.read_fs_block(leaf, tbl)?;
                     if tbl.iter().any(|&b| b != 0) {
@@ -3253,7 +3260,7 @@ impl<'a> PurpleFsV4<'a> {
             }
             mark!(d_ptr);
             layout.table_blocks.push(d_ptr);
-            let roots: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
+            let roots: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
             self.read_fs_block(d_ptr, roots)?;
             if roots.iter().any(|&b| b != 0) {
                 return Err("Stale block pointer beyond EOF");
@@ -3275,7 +3282,7 @@ impl<'a> PurpleFsV4<'a> {
     /// Fails if any other inode's layout cannot be proven.
     fn referenced_by_others(&mut self, exclude: u32) -> Result<alloc::vec::Vec<u64>, &'static str> {
         let mut out = alloc::vec::Vec::new();
-        for ino in 2..PFS2_MAX_INODES {
+        for ino in 2..AFS2_MAX_INODES {
             if ino == exclude {
                 continue;
             }
@@ -3286,7 +3293,7 @@ impl<'a> PurpleFsV4<'a> {
         Ok(out)
     }
 
-    fn tree_root_of(iblock: &[u8; PFS2_BLOCK_SIZE], ino_off: usize) -> u64 {
+    fn tree_root_of(iblock: &[u8; AFS2_BLOCK_SIZE], ino_off: usize) -> u64 {
         u64::from_le_bytes(iblock[ino_off + 0x70..ino_off + 0x78].try_into().unwrap())
     }
 
@@ -3314,7 +3321,7 @@ impl<'a> PurpleFsV4<'a> {
                 return Err("Invalid tree pointer");
             }
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(blk, (&mut *page).try_into().unwrap())?;
             let shift = 9 * (level - 1);
             let idx = ((logical >> shift) & 511) as usize;
@@ -3353,7 +3360,7 @@ impl<'a> PurpleFsV4<'a> {
         }
         ptrs.push(blk);
         let mut page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(blk, (&mut *page).try_into().unwrap())?;
         let span = Self::tree_span(level);
         let mut count = 0u64;
@@ -3386,8 +3393,8 @@ impl<'a> PurpleFsV4<'a> {
     ) -> Result<TreeLayout, &'static str> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let mut iblock_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
         self.validate_tree_inode_inner(ino, txn, iblock)
     }
@@ -3396,7 +3403,7 @@ impl<'a> PurpleFsV4<'a> {
         &mut self,
         ino: u32,
         txn: Option<&mut BitmapTxn>,
-        iblock: &[u8; PFS2_BLOCK_SIZE],
+        iblock: &[u8; AFS2_BLOCK_SIZE],
     ) -> Result<TreeLayout, &'static str> {
         let ino_off = ((ino % 32) * 128) as usize;
         let mode = u16::from_le_bytes(iblock[ino_off..ino_off + 2].try_into().unwrap());
@@ -3411,19 +3418,19 @@ impl<'a> PurpleFsV4<'a> {
         let size = u64::from_le_bytes(iblock[ino_off + 8..ino_off + 16].try_into().unwrap());
         let stored_len =
             u32::from_le_bytes(iblock[ino_off + 0x68..ino_off + 0x6C].try_into().unwrap()) as u64;
-        if size > PFS4_MAX_FILE_BLOCKS * PFS2_BLOCK_SIZE as u64 {
+        if size > PFS4_MAX_FILE_BLOCKS * AFS2_BLOCK_SIZE as u64 {
             return Err("File exceeds maximum size");
         }
         let limit = if compressed {
-            if stored_len < PFS_COMP_HEADER as u64
-                || stored_len > PFS_COMP_MAX_STREAM as u64
-                || size > PFS_COMP_MAX_LOGICAL as u64
+            if stored_len < AFS_COMP_HEADER as u64
+                || stored_len > AFS_COMP_MAX_STREAM as u64
+                || size > AFS_COMP_MAX_LOGICAL as u64
             {
                 return Err("Compressed file exceeds size limits");
             }
-            stored_len.div_ceil(PFS2_BLOCK_SIZE as u64)
+            stored_len.div_ceil(AFS2_BLOCK_SIZE as u64)
         } else {
-            size.div_ceil(PFS2_BLOCK_SIZE as u64)
+            size.div_ceil(AFS2_BLOCK_SIZE as u64)
         };
         let root = Self::tree_root_of(iblock, ino_off);
         let mut layout = TreeLayout {
@@ -3464,8 +3471,8 @@ impl<'a> PurpleFsV4<'a> {
     ) -> Result<LegacyLayoutV4, &'static str> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let mut iblock_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
         self.collect_legacy_v4_inner(ino, txn, iblock)
     }
@@ -3474,7 +3481,7 @@ impl<'a> PurpleFsV4<'a> {
         &mut self,
         ino: u32,
         txn: Option<&mut BitmapTxn>,
-        iblock: &[u8; PFS2_BLOCK_SIZE],
+        iblock: &[u8; AFS2_BLOCK_SIZE],
     ) -> Result<LegacyLayoutV4, &'static str> {
         let ino_off = ((ino % 32) * 128) as usize;
         let rd32 = |off: usize| u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64;
@@ -3485,14 +3492,14 @@ impl<'a> PurpleFsV4<'a> {
         let size = u64::from_le_bytes(iblock[ino_off + 8..ino_off + 16].try_into().unwrap());
         let stored_len =
             u32::from_le_bytes(iblock[ino_off + 0x68..ino_off + 0x6C].try_into().unwrap()) as u64;
-        let n = if flag == PFS_COMP_FLAG {
-            if stored_len < PFS_COMP_HEADER as u64 || stored_len > PFS_COMP_MAX_STREAM as u64 || size > PFS_COMP_MAX_LOGICAL as u64 {
+        let n = if flag == AFS_COMP_FLAG {
+            if stored_len < AFS_COMP_HEADER as u64 || stored_len > AFS_COMP_MAX_STREAM as u64 || size > AFS_COMP_MAX_LOGICAL as u64 {
                 return Err("Compressed file exceeds size limits");
             }
-            stored_len.div_ceil(PFS2_BLOCK_SIZE as u64)
+            stored_len.div_ceil(AFS2_BLOCK_SIZE as u64)
         } else {
-            let n = size.div_ceil(PFS2_BLOCK_SIZE as u64);
-            if n > PFS2_MAX_FILE_BLOCKS as u64 {
+            let n = size.div_ceil(AFS2_BLOCK_SIZE as u64);
+            if n > AFS2_MAX_FILE_BLOCKS as u64 {
                 return Err("File exceeds maximum size");
             }
             n
@@ -3508,7 +3515,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
             }};
         }
-        for i in 0..PFS2_DIRECT_BLOCKS {
+        for i in 0..AFS2_DIRECT_BLOCKS {
             let ptr = rd32(ino_off + 0x2C + i * 4);
             if (i as u64) < n {
                 markv4!(ptr);
@@ -3518,16 +3525,16 @@ impl<'a> PurpleFsV4<'a> {
             }
         }
         let mut scratch_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let s_ptr = rd32(ino_off + 0x5C);
-        if n > PFS2_DIRECT_BLOCKS as u64 {
+        if n > AFS2_DIRECT_BLOCKS as u64 {
             markv4!(s_ptr);
             out.ptr_blocks.push(s_ptr);
-            let tbl: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(s_ptr, tbl)?;
-            for idx in 0..PFS2_INDIRECT_POINTERS {
+            for idx in 0..AFS2_INDIRECT_POINTERS {
                 let ptr = u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64;
-                if (PFS2_DIRECT_BLOCKS as u64 + idx as u64) < n {
+                if (AFS2_DIRECT_BLOCKS as u64 + idx as u64) < n {
                     markv4!(ptr);
                     push_interval(&mut out.phys_intervals, ptr);
                 } else if ptr != 0 {
@@ -3538,26 +3545,26 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Stale block pointer beyond EOF");
         }
         let d_ptr = rd32(ino_off + 0x60);
-        if n > PFS2_SINGLE_END as u64 {
+        if n > AFS2_SINGLE_END as u64 {
             markv4!(d_ptr);
             out.ptr_blocks.push(d_ptr);
             let mut roots_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-            let roots: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let roots: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
             self.read_fs_block(d_ptr, roots)?;
-            let need = (n - PFS2_SINGLE_END as u64).div_ceil(PFS2_INDIRECT_POINTERS as u64);
-            for group in 0..PFS2_INDIRECT_POINTERS {
+            let need = (n - AFS2_SINGLE_END as u64).div_ceil(AFS2_INDIRECT_POINTERS as u64);
+            for group in 0..AFS2_INDIRECT_POINTERS {
                 let leaf = u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap()) as u64;
                 if (group as u64) < need {
                     markv4!(leaf);
                     out.ptr_blocks.push(leaf);
-                    let tbl: &mut [u8; PFS2_BLOCK_SIZE] =
+                    let tbl: &mut [u8; AFS2_BLOCK_SIZE] =
                         (&mut *scratch_page).try_into().unwrap();
                     self.read_fs_block(leaf, tbl)?;
-                    for idx in 0..PFS2_INDIRECT_POINTERS {
+                    for idx in 0..AFS2_INDIRECT_POINTERS {
                         let ptr =
                             u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64;
-                        if (PFS2_SINGLE_END as u64 + group as u64 * PFS2_INDIRECT_POINTERS as u64 + idx as u64) < n {
+                        if (AFS2_SINGLE_END as u64 + group as u64 * AFS2_INDIRECT_POINTERS as u64 + idx as u64) < n {
                             markv4!(ptr);
                             push_interval(&mut out.phys_intervals, ptr);
                         } else if ptr != 0 {
@@ -3600,12 +3607,12 @@ impl<'a> PurpleFsV4<'a> {
         // per-inode collectors (8 device reads instead of up to 254).
         // This runs on every tree read (PF-01 ownership check), so the
         // walk must stay cheap when most inodes are empty.
-        for grp in 0..(PFS2_MAX_INODES / 32) {
+        for grp in 0..(AFS2_MAX_INODES / 32) {
             let blk_idx = self.inode_start + grp as u64;
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(blk_idx, (&mut *page).try_into().unwrap())?;
-            let page_arr: &[u8; PFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
+            let page_arr: &[u8; AFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
             for slot in 0..32u32 {
                 let ino = grp * 32 + slot;
                 if ino < 2 || ino == exclude {
@@ -3647,16 +3654,16 @@ impl<'a> PurpleFsV4<'a> {
         let layout = self.validate_tree_inode(ino, None)?;
         // Re-walk with logical positions (validate collected phys only).
         fn walk(
-            fs: &mut PurpleFsV4,
+            fs: &mut AegisFsV4,
             blk: u64,
             level: u32,
             base: u64,
             runs: &mut alloc::vec::Vec<(u64, u64, u64)>,
         ) -> Result<(), &'static str> {
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             fs.read_fs_block(blk, (&mut *page).try_into().unwrap())?;
-            let child_span = PurpleFsV4::tree_span(level);
+            let child_span = AegisFsV4::tree_span(level);
             for idx in 0..PFS4_PTRS_PER_BLOCK {
                 let entry = u64::from_le_bytes(page[idx * 8..idx * 8 + 8].try_into().unwrap());
                 if entry == 0 {
@@ -3690,8 +3697,8 @@ impl<'a> PurpleFsV4<'a> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
         iblock[ino_off + 8..ino_off + 16].copy_from_slice(&size.to_le_bytes());
         Self::stamp_inode_crc(iblock, ino_off);
@@ -3736,7 +3743,7 @@ impl<'a> PurpleFsV4<'a> {
                 return Ok(false);
             }
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
             *cache = Some((seg_idx, page));
         }
@@ -3760,9 +3767,9 @@ impl<'a> PurpleFsV4<'a> {
             let blk_idx = desc.inode_start + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(blk_idx, (&mut *page).try_into().unwrap())?;
-            let arr: &[u8; PFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
+            let arr: &[u8; AFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
             let mode = u16::from_le_bytes(arr[ino_off..ino_off + 2].try_into().unwrap());
             if mode == 0 || mode & 0xF000 != 0x8000 {
                 continue;
@@ -3778,10 +3785,10 @@ impl<'a> PurpleFsV4<'a> {
             let limit = if flag == 3 {
                 let stored =
                     u32::from_le_bytes(arr[ino_off + 0x68..ino_off + 0x6C].try_into().unwrap());
-                (stored as u64).div_ceil(PFS2_BLOCK_SIZE as u64)
+                (stored as u64).div_ceil(AFS2_BLOCK_SIZE as u64)
             } else {
                 u64::from_le_bytes(arr[ino_off + 8..ino_off + 16].try_into().unwrap())
-                    .div_ceil(PFS2_BLOCK_SIZE as u64)
+                    .div_ceil(AFS2_BLOCK_SIZE as u64)
             };
             let mut phys: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
             let mut ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -3822,15 +3829,15 @@ impl<'a> PurpleFsV4<'a> {
         let mut seg_cache: Option<(u64, crate::mm::pmm::PageBuffer)> = None;
         let mut done = 0usize;
         let mut block_page =
-            match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+            match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => return 0,
             };
         while done < want {
             let pos = offset + done;
-            let logical = (pos / PFS2_BLOCK_SIZE) as u64;
-            let in_blk = pos % PFS2_BLOCK_SIZE;
-            let chunk = (PFS2_BLOCK_SIZE - in_blk).min(want - done);
+            let logical = (pos / AFS2_BLOCK_SIZE) as u64;
+            let in_blk = pos % AFS2_BLOCK_SIZE;
+            let chunk = (AFS2_BLOCK_SIZE - in_blk).min(want - done);
             match self.tree_resolve(root, logical, &meta) {
                 Ok(0) => {
                     buf[done..done + chunk].fill(0);
@@ -3894,7 +3901,7 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Invalid tree pointer");
         }
         let mut page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(blk, (&mut *page).try_into().unwrap())?;
         let child_span = Self::tree_span(level);
         let mut changed = false;
@@ -3955,7 +3962,7 @@ impl<'a> PurpleFsV4<'a> {
         }
         freed_ptrs.push(blk);
         let mut page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(blk, (&mut *page).try_into().unwrap())?;
         for idx in 0..PFS4_PTRS_PER_BLOCK {
             let entry = u64::from_le_bytes(page[idx * 8..idx * 8 + 8].try_into().unwrap());
@@ -3981,7 +3988,7 @@ impl<'a> PurpleFsV4<'a> {
             if new_size >= layout.size {
                 return Ok(());
             }
-            let chunk_bytes = 8 * PFS4_SEG_BLOCKS * PFS2_BLOCK_SIZE as u64;
+            let chunk_bytes = 8 * PFS4_SEG_BLOCKS * AFS2_BLOCK_SIZE as u64;
             let target = if layout.size - new_size > chunk_bytes {
                 layout.size - chunk_bytes
             } else {
@@ -4012,7 +4019,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
             }
         }
-        let keep = new_size.div_ceil(PFS2_BLOCK_SIZE as u64);
+        let keep = new_size.div_ceil(AFS2_BLOCK_SIZE as u64);
         let mut freed_phys: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
         let mut freed_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut staged: alloc::vec::Vec<(u64, crate::mm::pmm::PageBuffer)> = alloc::vec::Vec::new();
@@ -4046,8 +4053,8 @@ impl<'a> PurpleFsV4<'a> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut inode_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let inode_block: &mut [u8; PFS2_BLOCK_SIZE] =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let inode_block: &mut [u8; AFS2_BLOCK_SIZE] =
             (&mut *inode_page).try_into().unwrap();
         self.read_fs_block(blk_idx, inode_block)?;
         inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&new_size.to_le_bytes());
@@ -4056,7 +4063,7 @@ impl<'a> PurpleFsV4<'a> {
         self.txn_finalize(&mut txn);
         let free = self.txn_free_count(&txn);
         let sb = self.build_updated_superblock_v4(free)?;
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         Self::txn_append_entries(&txn, &mut entries);
         for (b, page) in &staged {
             entries.push((*b, (&page[..]).try_into().unwrap()));
@@ -4085,8 +4092,8 @@ impl<'a> PurpleFsV4<'a> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut inode_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let inode_block: &mut [u8; PFS2_BLOCK_SIZE] =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let inode_block: &mut [u8; AFS2_BLOCK_SIZE] =
             (&mut *inode_page).try_into().unwrap();
         self.read_fs_block(blk_idx, inode_block)?;
         let mut current_size =
@@ -4103,14 +4110,14 @@ impl<'a> PurpleFsV4<'a> {
         // snapshot references do not change during the call.
         let shared_ptrs = self.snapshot_tree_ptrs(ino)?;
         let mut data_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut bytes_written = 0usize;
         while bytes_written < content.len() {
             let cur_pos = offset + bytes_written;
-            let logical = (cur_pos / PFS2_BLOCK_SIZE) as u64;
-            let block_offset = cur_pos % PFS2_BLOCK_SIZE;
+            let logical = (cur_pos / AFS2_BLOCK_SIZE) as u64;
+            let block_offset = cur_pos % AFS2_BLOCK_SIZE;
             let chunk_len =
-                (content.len() - bytes_written).min(PFS2_BLOCK_SIZE - block_offset);
+                (content.len() - bytes_written).min(AFS2_BLOCK_SIZE - block_offset);
             // Load or create the pointer path (stages 0=root..3=leaf).
             let mut stages: alloc::vec::Vec<(u64, crate::mm::pmm::PageBuffer)> =
                 alloc::vec::Vec::new();
@@ -4120,7 +4127,7 @@ impl<'a> PurpleFsV4<'a> {
                 let idx = ((logical >> shift) & 511) as usize;
                 let (blk, mut buf) = if cur_blk == 0 {
                     let nb = self.txn_alloc(&mut txn)?;
-                    (nb, crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?)
+                    (nb, crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?)
                 } else {
                     if !self.valid_data_block(cur_blk) {
                         return Err("Invalid tree pointer");
@@ -4129,7 +4136,7 @@ impl<'a> PurpleFsV4<'a> {
                         return Err("Referenced block not allocated");
                     }
                     let mut pg =
-                        crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                        crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                     self.read_fs_block(cur_blk, (&mut *pg).try_into().unwrap())?;
                     if shared_ptrs.contains(&cur_blk) {
                         // COW: clone the shared pointer page; the
@@ -4169,7 +4176,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
             }
             data_page.fill(0);
-            if (block_offset != 0 || chunk_len != PFS2_BLOCK_SIZE) && old_phys != 0 {
+            if (block_offset != 0 || chunk_len != AFS2_BLOCK_SIZE) && old_phys != 0 {
                 self.read_fs_block(old_phys, (&mut *data_page).try_into().unwrap())?;
             }
             data_page[block_offset..block_offset + chunk_len]
@@ -4188,7 +4195,7 @@ impl<'a> PurpleFsV4<'a> {
             self.txn_finalize(&mut txn);
             let free = self.txn_free_count(&txn);
             let sb = self.build_updated_superblock_v4(free)?;
-            let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> =
+            let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> =
                 alloc::vec::Vec::new();
             Self::txn_append_entries(&txn, &mut entries);
             for (b, page) in &stages {
@@ -4217,13 +4224,13 @@ impl<'a> PurpleFsV4<'a> {
         logical_len: usize,
         compressed: bool,
     ) -> Result<(), &'static str> {
-        let phys_needed = physical.len().div_ceil(PFS2_BLOCK_SIZE) as u64;
+        let phys_needed = physical.len().div_ceil(AFS2_BLOCK_SIZE) as u64;
         let mut txn = self.bitmap_begin();
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut inode_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let inode_block: &mut [u8; PFS2_BLOCK_SIZE] =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let inode_block: &mut [u8; AFS2_BLOCK_SIZE] =
             (&mut *inode_page).try_into().unwrap();
         self.read_fs_block(blk_idx, inode_block)?;
         let old_flag = inode_block[ino_off + 0x64];
@@ -4281,23 +4288,23 @@ impl<'a> PurpleFsV4<'a> {
         let mut leaf_pages: alloc::vec::Vec<crate::mm::pmm::PageBuffer> = alloc::vec::Vec::new();
         for _ in 0..leaf_count {
             leaf_pages.push(
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?,
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?,
             );
         }
         let mut l2_pages: alloc::vec::Vec<crate::mm::pmm::PageBuffer> = alloc::vec::Vec::new();
         for _ in 0..l2_count {
             l2_pages.push(
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?,
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?,
             );
         }
         let mut l3_pages: alloc::vec::Vec<crate::mm::pmm::PageBuffer> = alloc::vec::Vec::new();
         for _ in 0..l3_count {
             l3_pages.push(
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?,
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?,
             );
         }
         let mut root_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for (i, &p) in new_phys.iter().enumerate() {
             leaf_pages[i / 512][(i % 512) * 8..(i % 512) * 8 + 8].copy_from_slice(&p.to_le_bytes());
         }
@@ -4319,11 +4326,11 @@ impl<'a> PurpleFsV4<'a> {
         let free = self.txn_free_count(&txn);
         // Stage data + pointer blocks, flush, verify by read-back.
         let mut data_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for (idx, &blk) in new_phys.iter().enumerate() {
             data_page.fill(0);
-            let start = idx * PFS2_BLOCK_SIZE;
-            let end = (start + PFS2_BLOCK_SIZE).min(physical.len());
+            let start = idx * AFS2_BLOCK_SIZE;
+            let end = (start + AFS2_BLOCK_SIZE).min(physical.len());
             data_page[..end - start].copy_from_slice(&physical[start..end]);
             self.write_fs_block(blk, (&*data_page).try_into().unwrap())?;
         }
@@ -4341,13 +4348,13 @@ impl<'a> PurpleFsV4<'a> {
         }
         self.flush_device()?;
         let mut verify_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for (idx, &blk) in new_phys.iter().enumerate() {
-            let verify: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
+            let verify: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
             self.read_fs_block(blk, verify)?;
             data_page.fill(0);
-            let start = idx * PFS2_BLOCK_SIZE;
-            let end = (start + PFS2_BLOCK_SIZE).min(physical.len());
+            let start = idx * AFS2_BLOCK_SIZE;
+            let end = (start + AFS2_BLOCK_SIZE).min(physical.len());
             data_page[..end - start].copy_from_slice(&physical[start..end]);
             if verify[..] != data_page[..] {
                 return Err("Staged replacement verification failed");
@@ -4363,7 +4370,7 @@ impl<'a> PurpleFsV4<'a> {
         inode_block[ino_off + 0x70..ino_off + 0x78].copy_from_slice(&root_blk.to_le_bytes());
         Self::stamp_inode_crc(inode_block, ino_off);
         let sb = self.build_updated_superblock_v4(free)?;
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         Self::txn_append_entries(&txn, &mut entries);
         for (i, &b) in leaf_blks.iter().enumerate() {
             entries.push((b, (&*leaf_pages[i]).try_into().unwrap()));
@@ -4397,22 +4404,22 @@ impl<'a> PurpleFsV4<'a> {
         logical_len: usize,
         compressed: bool,
     ) -> Result<(), &'static str> {
-        let phys_needed = physical.len().div_ceil(PFS2_BLOCK_SIZE);
-        let leaf_count = if phys_needed > PFS2_SINGLE_END {
-            (phys_needed - PFS2_SINGLE_END).div_ceil(PFS2_INDIRECT_POINTERS)
+        let phys_needed = physical.len().div_ceil(AFS2_BLOCK_SIZE);
+        let leaf_count = if phys_needed > AFS2_SINGLE_END {
+            (phys_needed - AFS2_SINGLE_END).div_ceil(AFS2_INDIRECT_POINTERS)
         } else {
             0
         };
         let entries_needed = 3
-            + usize::from(phys_needed > PFS2_DIRECT_BLOCKS)
-            + usize::from(phys_needed > PFS2_SINGLE_END)
+            + usize::from(phys_needed > AFS2_DIRECT_BLOCKS)
+            + usize::from(phys_needed > AFS2_SINGLE_END)
             + leaf_count;
         self.ensure_journal_capacity(entries_needed)?;
         let blk_idx = self.inode_start + (ino / 32) as u64 as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut bitmap_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let bitmap: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let bitmap: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
         self.read_fs_block(self.bitmap_block, bitmap)?;
         // Validate the old representation before anything is staged/freed.
         let old = self.inode_layout(ino, Some(bitmap))?;
@@ -4426,8 +4433,8 @@ impl<'a> PurpleFsV4<'a> {
             }
         }
         let mut inode_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let inode_block: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *inode_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let inode_block: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *inode_page).try_into().unwrap();
         self.read_fs_block(blk_idx, inode_block)?;
         // Allocate staged blocks while old bits are still set (disjoint).
         // Snapshot exclusion inside allocate_file_block protects pinned
@@ -4436,12 +4443,12 @@ impl<'a> PurpleFsV4<'a> {
         for _ in 0..phys_needed {
             new_phys.push(self.allocate_file_block(bitmap)?);
         }
-        let single_blk = if phys_needed > PFS2_DIRECT_BLOCKS {
+        let single_blk = if phys_needed > AFS2_DIRECT_BLOCKS {
             self.allocate_file_block(bitmap)?
         } else {
             0
         };
-        let root_blk = if phys_needed > PFS2_SINGLE_END {
+        let root_blk = if phys_needed > AFS2_SINGLE_END {
             self.allocate_file_block(bitmap)?
         } else {
             0
@@ -4455,23 +4462,23 @@ impl<'a> PurpleFsV4<'a> {
         }
         // Build new pointer-table contents in RAM.
         let mut single_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut roots_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut leaf_pages: alloc::vec::Vec<crate::mm::pmm::PageBuffer> = alloc::vec::Vec::new();
         for _ in 0..leaf_count {
             leaf_pages.push(
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?,
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?,
             );
         }
-        for i in PFS2_DIRECT_BLOCKS..phys_needed.min(PFS2_SINGLE_END) {
-            let idx = i - PFS2_DIRECT_BLOCKS;
+        for i in AFS2_DIRECT_BLOCKS..phys_needed.min(AFS2_SINGLE_END) {
+            let idx = i - AFS2_DIRECT_BLOCKS;
             single_page[idx * 4..idx * 4 + 4].copy_from_slice(&(new_phys[i] as u32).to_le_bytes());
         }
         for (g, &lb) in leaf_blks.iter().enumerate() {
             roots_page[g * 4..g * 4 + 4].copy_from_slice(&(lb as u32).to_le_bytes());
-            for idx in 0..PFS2_INDIRECT_POINTERS {
-                let phys = PFS2_SINGLE_END + g * PFS2_INDIRECT_POINTERS + idx;
+            for idx in 0..AFS2_INDIRECT_POINTERS {
+                let phys = AFS2_SINGLE_END + g * AFS2_INDIRECT_POINTERS + idx;
                 if phys < phys_needed {
                     leaf_pages[g][idx * 4..idx * 4 + 4]
                         .copy_from_slice(&(new_phys[phys] as u32).to_le_bytes());
@@ -4480,11 +4487,11 @@ impl<'a> PurpleFsV4<'a> {
         }
         // Stage data + tables plain, then flush before publication.
         let mut data_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for (idx, &blk) in new_phys.iter().enumerate() {
             data_page.fill(0);
-            let start = idx * PFS2_BLOCK_SIZE;
-            let end = (start + PFS2_BLOCK_SIZE).min(physical.len());
+            let start = idx * AFS2_BLOCK_SIZE;
+            let end = (start + AFS2_BLOCK_SIZE).min(physical.len());
             data_page[..end - start].copy_from_slice(&physical[start..end]);
             self.write_fs_block(blk, (&*data_page).try_into().unwrap())?;
         }
@@ -4500,33 +4507,33 @@ impl<'a> PurpleFsV4<'a> {
         self.flush_device()?;
         // Read-back verification of the staged representation.
         let mut verify_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for (idx, &blk) in new_phys.iter().enumerate() {
-            let verify: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
+            let verify: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
             self.read_fs_block(blk, verify)?;
             data_page.fill(0);
-            let start = idx * PFS2_BLOCK_SIZE;
-            let end = (start + PFS2_BLOCK_SIZE).min(physical.len());
+            let start = idx * AFS2_BLOCK_SIZE;
+            let end = (start + AFS2_BLOCK_SIZE).min(physical.len());
             data_page[..end - start].copy_from_slice(&physical[start..end]);
             if verify[..] != data_page[..] {
                 return Err("Staged replacement verification failed");
             }
         }
         if single_blk != 0 {
-            let verify: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
+            let verify: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
             self.read_fs_block(single_blk, verify)?;
             if verify[..] != single_page[..] {
                 return Err("Staged replacement verification failed");
             }
         }
         if root_blk != 0 {
-            let verify: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
+            let verify: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *verify_page).try_into().unwrap();
             self.read_fs_block(root_blk, verify)?;
             if verify[..] != roots_page[..] {
                 return Err("Staged replacement verification failed");
             }
             for (g, &lb) in leaf_blks.iter().enumerate() {
-                let verify: &mut [u8; PFS2_BLOCK_SIZE] =
+                let verify: &mut [u8; AFS2_BLOCK_SIZE] =
                     (&mut *verify_page).try_into().unwrap();
                 self.read_fs_block(lb, verify)?;
                 if verify[..] != leaf_pages[g][..] {
@@ -4535,20 +4542,20 @@ impl<'a> PurpleFsV4<'a> {
             }
         }
         // Publish atomically: new pointers/representation + bitmap swap.
-        for i in 0..PFS2_DIRECT_BLOCKS {
+        for i in 0..AFS2_DIRECT_BLOCKS {
             let v = if i < phys_needed { new_phys[i] } else { 0 };
             inode_block[ino_off + 0x2C + i * 4..ino_off + 0x2C + i * 4 + 4]
                 .copy_from_slice(&(v as u32).to_le_bytes());
         }
         inode_block[ino_off + 0x5C..ino_off + 0x60].copy_from_slice(&(single_blk as u32).to_le_bytes());
         inode_block[ino_off + 0x60..ino_off + 0x64].copy_from_slice(&(root_blk as u32).to_le_bytes());
-        inode_block[ino_off + 0x64] = if compressed { PFS_COMP_FLAG } else { 0 };
+        inode_block[ino_off + 0x64] = if compressed { AFS_COMP_FLAG } else { 0 };
         let stored = if compressed { physical.len() as u32 } else { 0 };
         inode_block[ino_off + 0x68..ino_off + 0x6C].copy_from_slice(&stored.to_le_bytes());
         inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&(logical_len as u64).to_le_bytes());
         Self::stamp_inode_crc(inode_block, ino_off);
         let sb = self.build_updated_superblock(bitmap)?;
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         entries.push((self.bitmap_block, bitmap));
         entries.push((blk_idx, inode_block));
         entries.push((0, &sb));
@@ -4576,7 +4583,7 @@ impl<'a> PurpleFsV4<'a> {
         ino: u32,
         logical: &[u8],
     ) -> Result<(), &'static str> {
-        if logical.len() > PFS_COMP_MAX_LOGICAL {
+        if logical.len() > AFS_COMP_MAX_LOGICAL {
             return Err("Compressed file too large");
         }
         self.ensure_journal_capacity(2)?;
@@ -4584,13 +4591,13 @@ impl<'a> PurpleFsV4<'a> {
         let mut comp_page =
             crate::mm::pmm::PageBuffer::new(cap.max(1)).ok_or("Out of memory")?;
         let payload_len = lz_compress(logical, &mut comp_page).ok_or("Compression failed")?;
-        let stream_len = PFS_COMP_HEADER + payload_len;
+        let stream_len = AFS_COMP_HEADER + payload_len;
         let mut stream_page =
             crate::mm::pmm::PageBuffer::new(stream_len.max(1)).ok_or("Out of memory")?;
-        stream_page[0..4].copy_from_slice(PFS_COMP_MAGIC);
+        stream_page[0..4].copy_from_slice(AFS_COMP_MAGIC);
         stream_page[4..8].copy_from_slice(&(logical.len() as u32).to_le_bytes());
         stream_page[8..12].copy_from_slice(&crc32(logical).to_le_bytes());
-        stream_page[PFS_COMP_HEADER..stream_len].copy_from_slice(&comp_page[..payload_len]);
+        stream_page[AFS_COMP_HEADER..stream_len].copy_from_slice(&comp_page[..payload_len]);
         // Validate the compressed payload round-trips to the exact logical
         // bytes before any on-disk state is touched.
         let mut check_page =
@@ -4623,7 +4630,7 @@ impl<'a> PurpleFsV4<'a> {
                 .checked_add(content.len())
                 .ok_or("File size overflow")?,
         );
-        if new_len > PFS_COMP_MAX_LOGICAL {
+        if new_len > AFS_COMP_MAX_LOGICAL {
             return Err("Compressed file too large");
         }
         let mut buf_page =
@@ -4637,29 +4644,29 @@ impl<'a> PurpleFsV4<'a> {
 
     /// Enable/disable transparent whole-file compression (v3 only).
     pub fn set_compressed(&mut self, name: &str, enable: bool) -> Result<(), &'static str> {
-        let comp_ok = (self.version == 3 && self.features & PFS3_FEATURE_COMPRESSION != 0)
+        let comp_ok = (self.version == 3 && self.features & AFS3_FEATURE_COMPRESSION != 0)
             || (self.version == 4 && self.features & PFS4_FEATURE_COMPRESSION != 0);
         if !comp_ok {
-            return Err("Compression requires PurpleFS v3");
+            return Err("Compression requires AegisFS v3");
         }
         let clean = name.trim_start_matches('/');
         let ino = self.lookup(clean).ok_or("File not found")?;
         let blk_idx = self.inode_start + (ino / 32) as u64 as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut iblock_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let iblock: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
         if iblock[ino_off + 0x64] > 3 {
             return Err("Invalid inode compression flags");
         }
-        let is_comp = iblock[ino_off + 0x64] == PFS_COMP_FLAG || iblock[ino_off + 0x64] == 3;
+        let is_comp = iblock[ino_off + 0x64] == AFS_COMP_FLAG || iblock[ino_off + 0x64] == 3;
         if is_comp == enable {
             return Ok(());
         }
         if enable {
             let size = u64::from_le_bytes(iblock[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
-            if size > PFS_COMP_MAX_LOGICAL {
+            if size > AFS_COMP_MAX_LOGICAL {
                 return Err("Compressed file too large");
             }
             let mut buf_page =
@@ -4685,12 +4692,12 @@ impl<'a> PurpleFsV4<'a> {
     pub fn truncate_file(&mut self, filename: &str, new_size: usize) -> Result<(), &'static str> {
         let filename = filename.trim_start_matches('/');
         let ino = self.lookup(filename).ok_or("File not found")?;
-        if ino < 2 || ino >= PFS2_MAX_INODES {
+        if ino < 2 || ino >= AFS2_MAX_INODES {
             return Err("Invalid inode");
         }
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(blk_idx, &mut inode_block)?;
         let current_size =
             u64::from_le_bytes(inode_block[ino_off + 8..ino_off + 16].try_into().unwrap()) as usize;
@@ -4698,7 +4705,7 @@ impl<'a> PurpleFsV4<'a> {
             return Ok(());
         }
         let flag = inode_block[ino_off + 0x64];
-        if flag == PFS_COMP_FLAG || flag == 3 {
+        if flag == AFS_COMP_FLAG || flag == 3 {
             let (page, _logical_len) = self
                 .read_compressed_logical(ino)
                 .ok_or("Corrupt compressed file")?;
@@ -4715,87 +4722,87 @@ impl<'a> PurpleFsV4<'a> {
         // references reject here, before any mutation.
         {
             let mut bitmap_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-            let bm: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let bm: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
             self.read_fs_block(self.bitmap_block, bm)?;
             self.inode_layout(ino, Some(bm))?;
         }
-        let keep_blocks = new_size.div_ceil(PFS2_BLOCK_SIZE);
+        let keep_blocks = new_size.div_ceil(AFS2_BLOCK_SIZE);
         // F2 pass 1 (read-only): classify every referenced block as retained
         // or freed and reject duplicates/shared references before any
         // mutation. A block referenced from both ranges must never be freed.
         {
             let js = self.journal_start;
             let mut retained_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             let mut freed_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-            let retained_set: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *retained_page).try_into().unwrap();
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let retained_set: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *retained_page).try_into().unwrap();
             retained_set.fill(0);
-            let freed_set: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *freed_page).try_into().unwrap();
+            let freed_set: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *freed_page).try_into().unwrap();
             freed_set.fill(0);
             let mut dup_freed = false;
             let mut dup_retained = false;
-            for logical in 0..PFS2_DIRECT_BLOCKS {
+            for logical in 0..AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + logical * size_of::<u32>();
                 let blk = (u32::from_le_bytes(inode_block[p..p + 4].try_into().unwrap()) as u64);
                 Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, logical < keep_blocks, js);
             }
-            let s_off = ino_off + 0x2C + PFS2_DIRECT_BLOCKS * size_of::<u32>();
+            let s_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
             let s_tbl = (u32::from_le_bytes(inode_block[s_off..s_off + 4].try_into().unwrap()) as u64);
             if self.valid_data_block(s_tbl) {
                 // L1: a retained table block already referenced as retained
                 // (data or another table) is corrupt aliasing - reject here,
                 // read-only, before any mutation or journal entry exists.
-                if keep_blocks > PFS2_DIRECT_BLOCKS && Self::block_marked(&retained_set, s_tbl) {
+                if keep_blocks > AFS2_DIRECT_BLOCKS && Self::block_marked(&retained_set, s_tbl) {
                     return Err("Duplicate block reference in truncate range");
                 }
-                Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, s_tbl, keep_blocks > PFS2_DIRECT_BLOCKS, js);
-                let mut table = [0u8; PFS2_BLOCK_SIZE];
+                Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, s_tbl, keep_blocks > AFS2_DIRECT_BLOCKS, js);
+                let mut table = [0u8; AFS2_BLOCK_SIZE];
                 self.read_fs_block(s_tbl, &mut table)?;
-                for idx in 0..PFS2_INDIRECT_POINTERS {
+                for idx in 0..AFS2_INDIRECT_POINTERS {
                     let p = idx * size_of::<u32>();
                     let blk = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
-                    Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, PFS2_DIRECT_BLOCKS + idx < keep_blocks, js);
+                    Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, AFS2_DIRECT_BLOCKS + idx < keep_blocks, js);
                 }
             }
             let d_off = s_off + size_of::<u32>();
             let d_root = (u32::from_le_bytes(inode_block[d_off..d_off + 4].try_into().unwrap()) as u64);
             if self.valid_data_block(d_root) {
-                if keep_blocks > PFS2_SINGLE_END && Self::block_marked(&retained_set, d_root) {
+                if keep_blocks > AFS2_SINGLE_END && Self::block_marked(&retained_set, d_root) {
                     return Err("Duplicate block reference in truncate range");
                 }
-                Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, d_root, keep_blocks > PFS2_SINGLE_END, js);
-                let keep_group_v = if keep_blocks > PFS2_SINGLE_END {
-                    (keep_blocks - PFS2_SINGLE_END) / PFS2_INDIRECT_POINTERS
+                Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, d_root, keep_blocks > AFS2_SINGLE_END, js);
+                let keep_group_v = if keep_blocks > AFS2_SINGLE_END {
+                    (keep_blocks - AFS2_SINGLE_END) / AFS2_INDIRECT_POINTERS
                 } else {
                     usize::MAX
                 };
-                let mut roots_v = [0u8; PFS2_BLOCK_SIZE];
+                let mut roots_v = [0u8; AFS2_BLOCK_SIZE];
                 self.read_fs_block(d_root, &mut roots_v)?;
-                for group in 0..PFS2_INDIRECT_POINTERS {
+                for group in 0..AFS2_INDIRECT_POINTERS {
                     let rp = group * size_of::<u32>();
                     let leaf = (u32::from_le_bytes(roots_v[rp..rp + 4].try_into().unwrap()) as u64);
                     if !self.valid_data_block(leaf) {
                         continue;
                     }
-                    if keep_blocks > PFS2_SINGLE_END && group <= keep_group_v && Self::block_marked(&retained_set, leaf) {
+                    if keep_blocks > AFS2_SINGLE_END && group <= keep_group_v && Self::block_marked(&retained_set, leaf) {
                         return Err("Duplicate block reference in truncate range");
                     }
-                    Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, leaf, keep_blocks > PFS2_SINGLE_END && group <= keep_group_v, js);
-                    let mut table = [0u8; PFS2_BLOCK_SIZE];
+                    Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, leaf, keep_blocks > AFS2_SINGLE_END && group <= keep_group_v, js);
+                    let mut table = [0u8; AFS2_BLOCK_SIZE];
                     self.read_fs_block(leaf, &mut table)?;
-                    for idx in 0..PFS2_INDIRECT_POINTERS {
+                    for idx in 0..AFS2_INDIRECT_POINTERS {
                         let p = idx * size_of::<u32>();
                         let blk = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
-                        Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, PFS2_SINGLE_END + group * PFS2_INDIRECT_POINTERS + idx < keep_blocks, js);
+                        Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < keep_blocks, js);
                     }
                 }
             }
             if dup_freed || dup_retained {
                 return Err("Duplicate block reference in truncate range");
             }
-            for blk in (PFS2_FIRST_DATA_BLOCK as u64)..js {
+            for blk in (AFS2_FIRST_DATA_BLOCK as u64)..js {
                 if Self::block_marked(&retained_set, blk) && Self::block_marked(&freed_set, blk) {
                     return Err("Duplicate block reference in truncate range");
                 }
@@ -4803,32 +4810,32 @@ impl<'a> PurpleFsV4<'a> {
             // Ownership: every block about to be freed must be allocated in
             // the live bitmap and must not be referenced by any other file.
             let mut bitmap_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             {
-                let bm: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
+                let bm: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
                 self.read_fs_block(self.bitmap_block, bm)?;
-                for blk in (PFS2_FIRST_DATA_BLOCK as u64)..js {
+                for blk in (AFS2_FIRST_DATA_BLOCK as u64)..js {
                     if Self::block_marked(&freed_set, blk) && !Self::block_marked(bm, blk) {
                         return Err("Freed block not allocated in truncate range");
                     }
                 }
             }
             let others = self.referenced_by_others(ino)?;
-            for blk in (PFS2_FIRST_DATA_BLOCK as u64)..js {
+            for blk in (AFS2_FIRST_DATA_BLOCK as u64)..js {
                 if Self::block_marked(&freed_set, blk) && others.contains(&blk) {
                     return Err("Block shared with another file");
                 }
             }
         }
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         let journal_start = self.journal_start;
         let mut free_block = |blk: u64| {
-            if blk >= PFS2_FIRST_DATA_BLOCK as u64 && blk < journal_start {
+            if blk >= AFS2_FIRST_DATA_BLOCK as u64 && blk < journal_start {
                 bitmap[(blk / 8) as usize] &= !(1 << ((blk % 8) as u8));
             }
         };
-        for logical in keep_blocks..PFS2_DIRECT_BLOCKS {
+        for logical in keep_blocks..AFS2_DIRECT_BLOCKS {
             let pointer = ino_off + 0x2C + logical * size_of::<u32>();
             let block = (u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64);
             free_block(block);
@@ -4839,27 +4846,27 @@ impl<'a> PurpleFsV4<'a> {
         // Modified tables that remain live are buffered here and journaled
         // in the single commit below; fully-freed tables are never written
         // (their contents become irrelevant once freed and dereferenced).
-        let mut single_buf = [0u8; PFS2_BLOCK_SIZE];
+        let mut single_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut single_modified = false;
-        let mut leaf_buf = [0u8; PFS2_BLOCK_SIZE];
+        let mut leaf_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut leaf_modified = false;
         let mut keep_leaf_blk: u64 = 0;
-        let mut roots_buf = [0u8; PFS2_BLOCK_SIZE];
+        let mut roots_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut roots_modified = false;
-        let single_off = ino_off + 0x2C + PFS2_DIRECT_BLOCKS * size_of::<u32>();
+        let single_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
         let single = (u32::from_le_bytes(inode_block[single_off..single_off + 4].try_into().unwrap()) as u64);
         if single != 0 {
             if self.valid_data_block(single) {
-                let mut table = [0u8; PFS2_BLOCK_SIZE];
+                let mut table = [0u8; AFS2_BLOCK_SIZE];
                 self.read_fs_block(single, &mut table)?;
-                if keep_blocks <= PFS2_DIRECT_BLOCKS {
+                if keep_blocks <= AFS2_DIRECT_BLOCKS {
                     for ptr in table.chunks_exact(size_of::<u32>()) {
                         free_block(u32::from_le_bytes(ptr.try_into().unwrap()) as u64);
                     }
                     free_block(single);
                     inode_block[single_off..single_off + 4].copy_from_slice(&0u32.to_le_bytes());
-                } else if keep_blocks < PFS2_SINGLE_END {
-                    for idx in (keep_blocks - PFS2_DIRECT_BLOCKS)..PFS2_INDIRECT_POINTERS {
+                } else if keep_blocks < AFS2_SINGLE_END {
+                    for idx in (keep_blocks - AFS2_DIRECT_BLOCKS)..AFS2_INDIRECT_POINTERS {
                         let p = idx * size_of::<u32>();
                         free_block(u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
                         table[p..p + 4].copy_from_slice(&0u32.to_le_bytes());
@@ -4875,13 +4882,13 @@ impl<'a> PurpleFsV4<'a> {
         let double = (u32::from_le_bytes(inode_block[double_off..double_off + 4].try_into().unwrap()) as u64);
         if double != 0 {
             if self.valid_data_block(double) {
-                let mut roots = [0u8; PFS2_BLOCK_SIZE];
+                let mut roots = [0u8; AFS2_BLOCK_SIZE];
                 self.read_fs_block(double, &mut roots)?;
-                if keep_blocks <= PFS2_SINGLE_END {
+                if keep_blocks <= AFS2_SINGLE_END {
                     for ptr in roots.chunks_exact(size_of::<u32>()) {
                         let leaf = (u32::from_le_bytes(ptr.try_into().unwrap()) as u64);
                         if self.valid_data_block(leaf) {
-                            let mut table = [0u8; PFS2_BLOCK_SIZE];
+                            let mut table = [0u8; AFS2_BLOCK_SIZE];
                             self.read_fs_block(leaf, &mut table)?;
                             for entry in table.chunks_exact(size_of::<u32>()) {
                                 free_block(u32::from_le_bytes(entry.try_into().unwrap()) as u64);
@@ -4892,11 +4899,11 @@ impl<'a> PurpleFsV4<'a> {
                     free_block(double);
                     inode_block[double_off..double_off + 4].copy_from_slice(&0u32.to_le_bytes());
                 } else {
-                    let keep_idx = keep_blocks - PFS2_SINGLE_END;
-                    let keep_group = keep_idx / PFS2_INDIRECT_POINTERS;
-                    let keep_leaf_idx = keep_idx % PFS2_INDIRECT_POINTERS;
+                    let keep_idx = keep_blocks - AFS2_SINGLE_END;
+                    let keep_group = keep_idx / AFS2_INDIRECT_POINTERS;
+                    let keep_leaf_idx = keep_idx % AFS2_INDIRECT_POINTERS;
                     let mut roots_changed = false;
-                    for group in 0..PFS2_INDIRECT_POINTERS {
+                    for group in 0..AFS2_INDIRECT_POINTERS {
                         let rp = group * size_of::<u32>();
                         let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
                         if leaf == 0 || group < keep_group {
@@ -4907,10 +4914,10 @@ impl<'a> PurpleFsV4<'a> {
                             roots_changed = true;
                             continue;
                         }
-                        let mut table = [0u8; PFS2_BLOCK_SIZE];
+                        let mut table = [0u8; AFS2_BLOCK_SIZE];
                         self.read_fs_block(leaf, &mut table)?;
                         let start = if group == keep_group { keep_leaf_idx } else { 0 };
-                        for idx in start..PFS2_INDIRECT_POINTERS {
+                        for idx in start..AFS2_INDIRECT_POINTERS {
                             let p = idx * size_of::<u32>();
                             free_block(u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
                             table[p..p + 4].copy_from_slice(&0u32.to_le_bytes());
@@ -4942,7 +4949,7 @@ impl<'a> PurpleFsV4<'a> {
         // 3 + 3 = 6 entries, within the 7-slot journal). Nothing was
         // written in place before this point, so a failure or crash before
         // COMMITTED leaves the previous file state fully intact.
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         entries.push((self.bitmap_block, &bitmap));
         entries.push((blk_idx, &inode_block));
         entries.push((0, &sb));
@@ -4965,11 +4972,11 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     fn inode_flag(&mut self, ino: u32) -> u8 {
-        let mut page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => return 0,
         };
-        let ib: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
+        let ib: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
         if self.read_fs_block(self.inode_start + (ino / 32) as u64, ib).is_err() {
             return 0;
         }
@@ -4977,16 +4984,16 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     fn inode_is_compressed(&mut self, ino: u32) -> bool {
-        let mut page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => return false,
         };
-        let ib: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
+        let ib: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
         if self.read_fs_block(self.inode_start + (ino / 32) as u64 as u64, ib).is_err() {
             return false;
         }
         let f = ib[((ino % 32) * 128) as usize + 0x64];
-        f == PFS_COMP_FLAG || f == 3
+        f == AFS_COMP_FLAG || f == 3
     }
 
     pub fn copy_file_owned(&mut self, src_name: &str, dst_name: &str, uid: u16, gid: u16) -> Result<usize, &'static str> {
@@ -5014,7 +5021,7 @@ impl<'a> PurpleFsV4<'a> {
                             .lookup(dst_clean)
                             .ok_or("Destination metadata unreadable or corrupt")?;
                         let dflag = self.inode_flag(dino);
-                        if dflag < 2 && dflag != PFS_COMP_FLAG {
+                        if dflag < 2 && dflag != AFS_COMP_FLAG {
                             self.publish_replacement_tree(dino, &[], 0, false)?;
                         } else {
                             self.truncate_file(dst_clean, 0)?;
@@ -5105,12 +5112,12 @@ impl<'a> PurpleFsV4<'a> {
                 self.truncate_file(dst_clean, 0)?;
             }
             let runs = self.tree_runs(ino)?;
-            let mut chunk_buf = [0u8; PFS2_BLOCK_SIZE];
+            let mut chunk_buf = [0u8; AFS2_BLOCK_SIZE];
             for &(logical_start, phys_start, len_blocks) in &runs {
                 for j in 0..len_blocks {
                     let logical = logical_start + j;
-                    let offset = (logical * PFS2_BLOCK_SIZE as u64) as usize;
-                    let want = (file_size - offset).min(PFS2_BLOCK_SIZE);
+                    let offset = (logical * AFS2_BLOCK_SIZE as u64) as usize;
+                    let want = (file_size - offset).min(AFS2_BLOCK_SIZE);
                     self.read_fs_block(
                         phys_start + j,
                         (&mut chunk_buf).try_into().unwrap(),
@@ -5139,9 +5146,9 @@ impl<'a> PurpleFsV4<'a> {
             return Ok(file_size);
         }
         let mut total_copied = 0;
-        let mut chunk_buf = [0u8; PFS2_BLOCK_SIZE];
+        let mut chunk_buf = [0u8; AFS2_BLOCK_SIZE];
         while total_copied < file_size {
-            let to_read = (file_size - total_copied).min(PFS2_BLOCK_SIZE);
+            let to_read = (file_size - total_copied).min(AFS2_BLOCK_SIZE);
             let n = self.read_file_at(ino, total_copied, &mut chunk_buf[..to_read]);
             if n < to_read {
                 // Short read = corruption/IO error, not EOF (previously
@@ -5162,14 +5169,14 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Filesystem is mounted read-only");
         }
         let ino = self.lookup(src_name).ok_or("Source file not found")?;
-        if ino == PFS2_ROOT_INODE {
+        if ino == AFS2_ROOT_INODE {
             return Err("Cannot rename the root directory");
         }
         if self.lookup(dst_name).is_some() {
             return Err("Destination file already exists");
         }
 
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut dir_block)?;
         let (offset, len) = Self::find_dirent(&dir_block, ino)?;
         let name = dst_name.as_bytes();
@@ -5190,8 +5197,8 @@ impl<'a> PurpleFsV4<'a> {
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
         let mut inode_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let inode_block: &mut [u8; PFS2_BLOCK_SIZE] =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let inode_block: &mut [u8; AFS2_BLOCK_SIZE] =
             (&mut *inode_page).try_into().unwrap();
         self.read_fs_block(blk_idx, inode_block)?;
         let mode = u16::from_le_bytes(inode_block[ino_off..ino_off + 2].try_into().unwrap());
@@ -5199,13 +5206,13 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Not a regular file");
         }
         let mut dir_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         {
-            let dir_block: &mut [u8; PFS2_BLOCK_SIZE] =
+            let dir_block: &mut [u8; AFS2_BLOCK_SIZE] =
                 (&mut *dir_page).try_into().unwrap();
             self.read_fs_block(self.root_block, dir_block)?;
         }
-        let dir_arr: &[u8; PFS2_BLOCK_SIZE] = (&dir_page[..]).try_into().unwrap();
+        let dir_arr: &[u8; AFS2_BLOCK_SIZE] = (&dir_page[..]).try_into().unwrap();
         let (entry_offset, entry_len) = Self::find_dirent(dir_arr, ino)?;
         if inode_block[ino_off + 0x64] >= 2 {
             // Tree file: free blocks via chunked truncate first (each
@@ -5214,14 +5221,14 @@ impl<'a> PurpleFsV4<'a> {
             // file; never a dangling reference.
             self.truncate_tree_file(ino, 0)?;
             {
-                let dir_block: &mut [u8; PFS2_BLOCK_SIZE] =
+                let dir_block: &mut [u8; AFS2_BLOCK_SIZE] =
                     (&mut *dir_page).try_into().unwrap();
                 Self::clear_dirent(dir_block, entry_offset, entry_len);
             }
             inode_block[ino_off..ino_off + 128].fill(0);
             let free_now = self.free_blocks;
             let sb = self.build_updated_superblock_v4(free_now)?;
-            let entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::from([
+            let entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::from([
                 (self.root_block, (&dir_page[..]).try_into().unwrap()),
                 (blk_idx, &*inode_block),
                 (0, &sb),
@@ -5256,7 +5263,7 @@ impl<'a> PurpleFsV4<'a> {
             self.txn_clear_bit(&mut txn, b)?;
         }
         {
-            let dir_block: &mut [u8; PFS2_BLOCK_SIZE] =
+            let dir_block: &mut [u8; AFS2_BLOCK_SIZE] =
                 (&mut *dir_page).try_into().unwrap();
             Self::clear_dirent(dir_block, entry_offset, entry_len);
         }
@@ -5264,7 +5271,7 @@ impl<'a> PurpleFsV4<'a> {
         self.txn_finalize(&mut txn);
         let free = self.txn_free_count(&txn);
         let sb = self.build_updated_superblock_v4(free)?;
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         Self::txn_append_entries(&txn, &mut entries);
         entries.push((self.root_block, (&dir_page[..]).try_into().unwrap()));
         entries.push((blk_idx, inode_block));
@@ -5284,24 +5291,24 @@ impl<'a> PurpleFsV4<'a> {
 
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(blk_idx, &mut inode_block)?;
         let mode = u16::from_le_bytes(inode_block[ino_off..ino_off + 2].try_into().unwrap());
         if mode & 0xF000 != 0x8000 {
             return Err("Not a regular file");
         }
 
-        let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.root_block, &mut dir_block)?;
         let (entry_offset, entry_len) = Self::find_dirent(&dir_block, ino)?;
 
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         let data_end = self.journal_start as usize;
         let mut release = |blk: u64| -> Result<(), &'static str> {
             let blk = blk as usize;
             if blk != 0 {
-                if blk < PFS2_FIRST_DATA_BLOCK as usize
+                if blk < AFS2_FIRST_DATA_BLOCK as usize
                     || blk >= data_end
                     || blk / 8 >= bitmap.len()
                 {
@@ -5316,7 +5323,7 @@ impl<'a> PurpleFsV4<'a> {
             Ok(())
         };
 
-        let direct_end = ino_off + 0x2C + PFS2_DIRECT_BLOCKS * size_of::<u32>();
+        let direct_end = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
         for ptr in inode_block[ino_off + 0x2C..direct_end].chunks_exact(size_of::<u32>()) {
             release(u32::from_le_bytes(ptr.try_into().unwrap()) as u64)?;
         }
@@ -5337,9 +5344,9 @@ impl<'a> PurpleFsV4<'a> {
         ) as u64);
         if double_indirect != 0 {
             release(double_indirect)?;
-            let mut pointers = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE)
+            let mut pointers = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)
                 .ok_or("Not enough memory to remove indirect blocks")?;
-            let pointers: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *pointers).try_into().unwrap();
+            let pointers: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *pointers).try_into().unwrap();
             self.read_fs_block(double_indirect, pointers)?;
             for pointer in pointers.chunks_exact(4) {
                 let leaf = (u32::from_le_bytes(pointer.try_into().unwrap()) as u64);
@@ -5372,7 +5379,7 @@ impl<'a> PurpleFsV4<'a> {
     }
 
     fn find_dirent(
-        block: &[u8; PFS2_BLOCK_SIZE],
+        block: &[u8; AFS2_BLOCK_SIZE],
         inode: u32,
     ) -> Result<(usize, usize), &'static str> {
         let mut offset = 0;
@@ -5394,7 +5401,7 @@ impl<'a> PurpleFsV4<'a> {
         Err("Dirent not found in directory block")
     }
 
-    fn clear_dirent(block: &mut [u8; PFS2_BLOCK_SIZE], offset: usize, len: usize) {
+    fn clear_dirent(block: &mut [u8; AFS2_BLOCK_SIZE], offset: usize, len: usize) {
         block[offset..offset + len].fill(0);
         block[offset + 4..offset + 6].copy_from_slice(&(len as u16).to_le_bytes());
     }
@@ -5403,8 +5410,61 @@ impl<'a> PurpleFsV4<'a> {
         self.flush_device()
     }
 
+    /// Live volume generation from the superblock extension. It
+    /// increments on snapshot create and restore and is never rolled
+    /// back by a restore (the frozen descriptors keep their own older
+    /// generation), which makes it a usable snapshot-event witness.
+    pub fn volume_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Count of unused inodes (mode == 0) across the inode table.
+    pub fn free_inode_count(&mut self) -> usize {
+        let mut count = 0usize;
+        let mut block = [0u8; AFS2_BLOCK_SIZE];
+        for b in 0..self.inode_block_count {
+            if self.read_fs_block(self.inode_start + b, &mut block).is_err() {
+                break;
+            }
+            for off in (0..AFS2_BLOCK_SIZE).step_by(128) {
+                let mode = u16::from_le_bytes(block[off..off + 2].try_into().unwrap());
+                if mode == 0 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Free bytes in the single root directory block. Deleted entries
+    /// keep their record length with inode 0; the tail after the last
+    /// record is free as well.
+    pub fn free_dirent_bytes(&mut self) -> usize {
+        let mut block = [0u8; AFS2_BLOCK_SIZE];
+        if self.read_fs_block(self.root_block, &mut block).is_err() {
+            return 0;
+        }
+        let mut free = 0usize;
+        let mut off = 0usize;
+        while off + 8 <= AFS2_BLOCK_SIZE {
+            let ino = u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
+            let rec_len =
+                u16::from_le_bytes(block[off + 4..off + 6].try_into().unwrap()) as usize;
+            if rec_len == 0 || rec_len < 8 || rec_len % 4 != 0 || rec_len > AFS2_BLOCK_SIZE - off
+            {
+                free += AFS2_BLOCK_SIZE - off;
+                break;
+            }
+            if ino == 0 {
+                free += rec_len;
+            }
+            off += rec_len;
+        }
+        free
+    }
+
     fn patch_sb_ext(
-        sb: &mut [u8; PFS2_BLOCK_SIZE],
+        sb: &mut [u8; AFS2_BLOCK_SIZE],
         features: u32,
         generation: u64,
         active_meta: u32,
@@ -5414,8 +5474,8 @@ impl<'a> PurpleFsV4<'a> {
         alt_root: u64,
         snap_count: u32,
     ) {
-        let e = PFS3_EXT_OFFSET;
-        sb[e..e + 4].copy_from_slice(&PFS3_EXT_MAGIC.to_le_bytes());
+        let e = AFS3_EXT_OFFSET;
+        sb[e..e + 4].copy_from_slice(&AFS3_EXT_MAGIC.to_le_bytes());
         sb[e + 4..e + 8].copy_from_slice(&features.to_le_bytes());
         sb[e + 8..e + 16].copy_from_slice(&generation.to_le_bytes());
         sb[e + 16..e + 20].copy_from_slice(&active_meta.to_le_bytes());
@@ -5431,13 +5491,13 @@ impl<'a> PurpleFsV4<'a> {
 
     fn alloc_contiguous(
         &mut self,
-        bitmap: &mut [u8; PFS2_BLOCK_SIZE],
+        bitmap: &mut [u8; AFS2_BLOCK_SIZE],
         n: u32,
     ) -> Result<u64, &'static str> {
-        if n == 0 || self.journal_start < PFS2_FIRST_DATA_BLOCK as u64 + n as u64 {
+        if n == 0 || self.journal_start < AFS2_FIRST_DATA_BLOCK as u64 + n as u64 {
             return Err("No contiguous free blocks available");
         }
-        for start in (PFS2_FIRST_DATA_BLOCK as u64)..=(self.journal_start - n as u64) {
+        for start in (AFS2_FIRST_DATA_BLOCK as u64)..=(self.journal_start - n as u64) {
             let mut ok = true;
             for blk in start..start + n as u64 {
                 let byte = (blk / 8) as usize;
@@ -5469,15 +5529,15 @@ impl<'a> PurpleFsV4<'a> {
     fn load_snapshot_table(&mut self) -> Result<(), &'static str> {
         self.snap_descs.clear();
         self.snap_bitmaps.clear();
-        if self.snap_table_block == PFS3_NO_SNAPSHOT_TABLE {
+        if self.snap_table_block == AFS3_NO_SNAPSHOT_TABLE {
             return Ok(());
         }
         let mut table_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let table: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let table: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
         self.read_fs_block(self.snap_table_block, table)?;
         let mut descs: alloc::vec::Vec<SnapshotDesc> = alloc::vec::Vec::new();
-        let mut bitmaps: alloc::vec::Vec<[u8; PFS2_BLOCK_SIZE]> = alloc::vec::Vec::new();
+        let mut bitmaps: alloc::vec::Vec<[u8; AFS2_BLOCK_SIZE]> = alloc::vec::Vec::new();
         for slot in 0..64usize {
             let base = slot * 64;
             let state = table[base + 24];
@@ -5487,7 +5547,7 @@ impl<'a> PurpleFsV4<'a> {
             if state != 1 {
                 return Err("Invalid snapshot descriptor state");
             }
-            if descs.len() >= PFS3_MAX_SNAPSHOTS {
+            if descs.len() >= AFS3_MAX_SNAPSHOTS {
                 return Err("Too many snapshot descriptors");
             }
             let rd32 = |o: usize| u32::from_le_bytes(table[base + o..base + o + 4].try_into().unwrap()) as u64;
@@ -5501,16 +5561,16 @@ impl<'a> PurpleFsV4<'a> {
                 name_len: table[base + 25],
             };
             if desc.name_len > 24
-                || desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
+                || desc.bitmap_blk < AFS2_FIRST_DATA_BLOCK as u64
                 || desc.bitmap_blk >= self.journal_start
-                || desc.inode_start < PFS2_FIRST_DATA_BLOCK as u64
+                || desc.inode_start < AFS2_FIRST_DATA_BLOCK as u64
                 || desc.inode_start as u64 + 8 > self.journal_start as u64
-                || desc.root_blk < PFS2_FIRST_DATA_BLOCK as u64
+                || desc.root_blk < AFS2_FIRST_DATA_BLOCK as u64
                 || desc.root_blk >= self.journal_start
             {
                 return Err("Invalid snapshot descriptor location");
             }
-            let mut bmp = [0u8; PFS2_BLOCK_SIZE];
+            let mut bmp = [0u8; AFS2_BLOCK_SIZE];
             self.read_fs_block(desc.bitmap_blk, &mut bmp)?;
             descs.push(desc);
             bitmaps.push(bmp);
@@ -5534,7 +5594,7 @@ impl<'a> PurpleFsV4<'a> {
         blk: u64,
     ) -> Result<crate::mm::pmm::PageBuffer, &'static str> {
         let mut page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         if blk == txn.dir_root {
             if let Some(b) = &txn.l1_buf {
                 page[..].copy_from_slice(&b[..]);
@@ -5651,7 +5711,7 @@ impl<'a> PurpleFsV4<'a> {
         for seg_idx in segs {
             let src_seg = self.dir_segment_ptr_logical(txn, src_root, seg_idx)?;
             let mut content = if src_seg == 0 {
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?
             } else {
                 self.txn_read_logical(txn, src_seg)?
             };
@@ -5702,7 +5762,7 @@ impl<'a> PurpleFsV4<'a> {
             if !seg_copies.iter().any(|&(s, _)| s == home_seg) {
                 let src_seg = self.dir_segment_ptr_logical(txn, src_root, home_seg)?;
                 let mut content = if src_seg == 0 {
-                    crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?
                 } else {
                     self.txn_read_logical(txn, src_seg)?
                 };
@@ -5721,7 +5781,7 @@ impl<'a> PurpleFsV4<'a> {
                 );
                 if l2_blk == 0 {
                     let nb = self.txn_alloc(txn)?;
-                    let zb = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE)
+                    let zb = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)
                         .ok_or("Out of memory")?;
                     staged[0].1[l1_idx * 8..l1_idx * 8 + 8].copy_from_slice(&nb.to_le_bytes());
                     staged.push((nb, zb));
@@ -5738,7 +5798,7 @@ impl<'a> PurpleFsV4<'a> {
                 );
                 if l3_blk == 0 {
                     let nb = self.txn_alloc(txn)?;
-                    let zb = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE)
+                    let zb = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)
                         .ok_or("Out of memory")?;
                     staged[l2_entry].1[l2_idx * 8..l2_idx * 8 + 8]
                         .copy_from_slice(&nb.to_le_bytes());
@@ -5782,11 +5842,11 @@ impl<'a> PurpleFsV4<'a> {
                 .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         if desc.id == 0
             || !name_ok
-            || desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
+            || desc.bitmap_blk < AFS2_FIRST_DATA_BLOCK as u64
             || desc.bitmap_blk >= self.journal_start
-            || desc.inode_start < PFS2_FIRST_DATA_BLOCK as u64
+            || desc.inode_start < AFS2_FIRST_DATA_BLOCK as u64
             || !inode_end_ok
-            || desc.root_blk < PFS2_FIRST_DATA_BLOCK as u64
+            || desc.root_blk < AFS2_FIRST_DATA_BLOCK as u64
             || desc.root_blk >= self.journal_start
         {
             return Err("Invalid snapshot descriptor location");
@@ -5813,7 +5873,7 @@ impl<'a> PurpleFsV4<'a> {
                 return Err("Snapshot metadata not allocated in frozen bitmap");
             }
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
             let off = ((b % PFS4_SEG_BLOCKS) / 8) as usize;
             if page[off] & (1u8 << ((b % 8) as u8)) == 0 {
@@ -5828,7 +5888,7 @@ impl<'a> PurpleFsV4<'a> {
         let mut free = 0u64;
         for seg_idx in 0..seg_count {
             let seg_start = seg_idx * PFS4_SEG_BLOCKS;
-            let lo = seg_start.max(PFS2_FIRST_DATA_BLOCK as u64);
+            let lo = seg_start.max(AFS2_FIRST_DATA_BLOCK as u64);
             let hi = (seg_start + PFS4_SEG_BLOCKS).min(self.journal_start);
             if lo >= hi {
                 continue;
@@ -5839,7 +5899,7 @@ impl<'a> PurpleFsV4<'a> {
                 continue;
             }
             let mut page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
             for blk in lo..hi {
                 let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
@@ -5856,7 +5916,7 @@ impl<'a> PurpleFsV4<'a> {
         if nb.is_empty() || nb.len() > 24 || !nb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err("Invalid snapshot name");
         }
-        if self.snap_descs.len() >= PFS3_MAX_SNAPSHOTS {
+        if self.snap_descs.len() >= AFS3_MAX_SNAPSHOTS {
             return Err("Snapshot limit reached");
         }
         // PF-03: names are unique lookup keys (enforced at load too).
@@ -5893,14 +5953,14 @@ impl<'a> PurpleFsV4<'a> {
         self.ensure_bits_in_clone(&mut txn, &mut staged, self.bitmap_dir_root, &meta)?;
         // Write frozen copies plain, then flush before publishing.
         let mut scratch_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for i in 0..8u64 {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(self.inode_start + i, sbuf)?;
             self.write_fs_block(frozen_inode_blk + i, sbuf)?;
         }
         {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(self.root_block, sbuf)?;
             self.write_fs_block(frozen_root_blk, sbuf)?;
         }
@@ -5910,12 +5970,12 @@ impl<'a> PurpleFsV4<'a> {
         self.flush_device()?;
         let new_generation = self.generation.saturating_add(1);
         let mut table_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         if self.snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
-            let t: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+            let t: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
             self.read_fs_block(table_blk, t)?;
         }
-        let table: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+        let table: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
         let slot = (0..32usize)
             .find(|&sg| table[sg * 128 + 16] == 0)
             .ok_or("Snapshot table full")?;
@@ -5946,7 +6006,7 @@ impl<'a> PurpleFsV4<'a> {
             (self.snap_descs.len() + 1) as u64,
             new_generation,
         );
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         Self::txn_append_entries(&txn, &mut entries);
         entries.push((table_blk, table));
         entries.push((0, &sb));
@@ -6009,14 +6069,14 @@ impl<'a> PurpleFsV4<'a> {
         }
         self.ensure_bits_in_clone(&mut txn, &mut staged, desc.bitmap_blk, &meta)?;
         let mut scratch_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for i in 0..8u64 {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(desc.inode_start + i, sbuf)?;
             self.write_fs_block(fresh_inode_blk + i, sbuf)?;
         }
         {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(desc.root_blk, sbuf)?;
             self.write_fs_block(fresh_root_blk, sbuf)?;
         }
@@ -6064,8 +6124,8 @@ impl<'a> PurpleFsV4<'a> {
         let desc = self.snap_descs[pos];
         self.validate_snapshot_desc_v4(&desc)?;
         let mut table_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let table: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let table: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
         self.read_fs_block(self.snap_table_block, table)?;
         let mut slot_found = false;
         for slot in 0..32usize {
@@ -6104,15 +6164,15 @@ impl<'a> PurpleFsV4<'a> {
     pub fn create_snapshot(&mut self, name: &str) -> Result<u64, &'static str> {
         if self.version == 4 {
             if self.features & PFS4_FEATURE_SNAPSHOTS == 0 {
-                return Err("Snapshots require PurpleFS v3");
+                return Err("Snapshots require AegisFS v3");
             }
             if self.read_only {
                 return Err("Filesystem is mounted read-only");
             }
             return self.create_snapshot_v4(name);
         }
-        if self.version != 3 || self.features & PFS3_FEATURE_SNAPSHOTS == 0 {
-            return Err("Snapshots require PurpleFS v3");
+        if self.version != 3 || self.features & AFS3_FEATURE_SNAPSHOTS == 0 {
+            return Err("Snapshots require AegisFS v3");
         }
         if self.read_only {
             return Err("Filesystem is mounted read-only");
@@ -6121,38 +6181,38 @@ impl<'a> PurpleFsV4<'a> {
         if nb.is_empty() || nb.len() > 24 || !nb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err("Invalid snapshot name");
         }
-        if self.snap_descs.len() >= PFS3_MAX_SNAPSHOTS {
+        if self.snap_descs.len() >= AFS3_MAX_SNAPSHOTS {
             return Err("Snapshot limit reached");
         }
         self.ensure_journal_capacity(3)?;
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         let snap_bitmap_blk = self.allocate_file_block(&mut bitmap)?;
         let snap_inode_blk = self.alloc_contiguous(&mut bitmap, 8)?;
         let snap_root_blk = self.allocate_file_block(&mut bitmap)?;
-        let table_blk = if self.snap_table_block == PFS3_NO_SNAPSHOT_TABLE {
+        let table_blk = if self.snap_table_block == AFS3_NO_SNAPSHOT_TABLE {
             self.allocate_file_block(&mut bitmap)?
         } else {
             self.snap_table_block
         };
         // Frozen bitmap content includes the snapshot's own metadata blocks.
-        let mut scratch = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut scratch = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.write_fs_block(snap_bitmap_blk, &bitmap)?;
         for i in 0..8u32 {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch).try_into().unwrap();
             self.read_fs_block(self.inode_start + i as u64 as u64, sbuf)?;
             self.write_fs_block(snap_inode_blk + i as u64, sbuf)?;
         }
         {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch).try_into().unwrap();
             self.read_fs_block(self.root_block, sbuf)?;
             self.write_fs_block(snap_root_blk, sbuf)?;
         }
         self.flush_device()?;
         // Descriptor table update (single-block journal entry with bitmap+SB).
-        let mut table_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let table: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
-        if self.snap_table_block == PFS3_NO_SNAPSHOT_TABLE {
+        let mut table_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let table: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+        if self.snap_table_block == AFS3_NO_SNAPSHOT_TABLE {
             table.fill(0);
         } else {
             self.read_fs_block(table_blk, table)?;
@@ -6172,7 +6232,7 @@ impl<'a> PurpleFsV4<'a> {
         table[base + 36..base + 40].copy_from_slice(&(snap_root_blk as u32).to_le_bytes());
         table[base + 40..base + 40 + nb.len()].copy_from_slice(nb);
         let mut sb = self.build_updated_superblock(&bitmap)?;
-        let active_meta = if self.bitmap_block == 1 && self.inode_start == 2 && self.root_block == PFS2_ROOT_DIR_BLOCK as u64 {
+        let active_meta = if self.bitmap_block == 1 && self.inode_start == 2 && self.root_block == AFS2_ROOT_DIR_BLOCK as u64 {
             0
         } else {
             1
@@ -6218,15 +6278,15 @@ impl<'a> PurpleFsV4<'a> {
     fn validate_snapshot_desc(
         &mut self,
         desc: &SnapshotDesc,
-    ) -> Result<[u8; PFS2_BLOCK_SIZE], &'static str> {
+    ) -> Result<[u8; AFS2_BLOCK_SIZE], &'static str> {
         let inode_end = (desc.inode_start as u64)
             .checked_add(8)
             .ok_or("Invalid snapshot descriptor location")?;
-        if desc.bitmap_blk < PFS2_FIRST_DATA_BLOCK as u64
+        if desc.bitmap_blk < AFS2_FIRST_DATA_BLOCK as u64
             || desc.bitmap_blk >= self.journal_start
-            || desc.inode_start < PFS2_FIRST_DATA_BLOCK as u64
+            || desc.inode_start < AFS2_FIRST_DATA_BLOCK as u64
             || inode_end > self.journal_start as u64
-            || desc.root_blk < PFS2_FIRST_DATA_BLOCK as u64
+            || desc.root_blk < AFS2_FIRST_DATA_BLOCK as u64
             || desc.root_blk >= self.journal_start
         {
             return Err("Invalid snapshot descriptor location");
@@ -6235,14 +6295,14 @@ impl<'a> PurpleFsV4<'a> {
         if desc.bitmap_blk == desc.root_blk
             || in_inodes(desc.bitmap_blk)
             || in_inodes(desc.root_blk)
-            || (self.snap_table_block != PFS3_NO_SNAPSHOT_TABLE
+            || (self.snap_table_block != AFS3_NO_SNAPSHOT_TABLE
                 && (desc.bitmap_blk == self.snap_table_block
                     || in_inodes(self.snap_table_block)
                     || desc.root_blk == self.snap_table_block))
         {
             return Err("Invalid snapshot descriptor ownership");
         }
-        let mut frozen = [0u8; PFS2_BLOCK_SIZE];
+        let mut frozen = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(desc.bitmap_blk, &mut frozen)?;
         if !Self::block_marked(&frozen, desc.bitmap_blk) {
             return Err("Snapshot metadata not allocated in frozen bitmap");
@@ -6267,15 +6327,15 @@ impl<'a> PurpleFsV4<'a> {
     pub fn restore_snapshot(&mut self, id: u64) -> Result<(), &'static str> {
         if self.version == 4 {
             if self.features & PFS4_FEATURE_SNAPSHOTS == 0 {
-                return Err("Snapshots require PurpleFS v3");
+                return Err("Snapshots require AegisFS v3");
             }
             if self.read_only {
                 return Err("Filesystem is mounted read-only");
             }
             return self.restore_snapshot_v4(id);
         }
-        if self.version != 3 || self.features & PFS3_FEATURE_SNAPSHOTS == 0 {
-            return Err("Snapshots require PurpleFS v3");
+        if self.version != 3 || self.features & AFS3_FEATURE_SNAPSHOTS == 0 {
+            return Err("Snapshots require AegisFS v3");
         }
         if self.read_only {
             return Err("Filesystem is mounted read-only");
@@ -6290,8 +6350,8 @@ impl<'a> PurpleFsV4<'a> {
         // Allocate the fresh active metadata set against the live bitmap
         // (allocator exclusion keeps snapshot-owned blocks untouched).
         let mut live_bitmap_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let live_bitmap: &mut [u8; PFS2_BLOCK_SIZE] =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let live_bitmap: &mut [u8; AFS2_BLOCK_SIZE] =
             (&mut *live_bitmap_page).try_into().unwrap();
         self.read_fs_block(self.bitmap_block, live_bitmap)?;
         let fresh_bitmap_blk = self.allocate_file_block(live_bitmap)?;
@@ -6309,14 +6369,14 @@ impl<'a> PurpleFsV4<'a> {
         // Copy frozen metadata into the fresh blocks and flush before the
         // superblock flip publishes them.
         let mut scratch_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         for i in 0..8u32 {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(desc.inode_start + i as u64 as u64, sbuf)?;
             self.write_fs_block(fresh_inode_blk + i as u64, sbuf)?;
         }
         {
-            let sbuf: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(desc.root_blk, sbuf)?;
             self.write_fs_block(fresh_root_blk, sbuf)?;
         }
@@ -6346,15 +6406,15 @@ impl<'a> PurpleFsV4<'a> {
     pub fn delete_snapshot(&mut self, id: u64) -> Result<(), &'static str> {
         if self.version == 4 {
             if self.features & PFS4_FEATURE_SNAPSHOTS == 0 {
-                return Err("Snapshots require PurpleFS v3");
+                return Err("Snapshots require AegisFS v3");
             }
             if self.read_only {
                 return Err("Filesystem is mounted read-only");
             }
             return self.delete_snapshot_v4(id);
         }
-        if self.version != 3 || self.features & PFS3_FEATURE_SNAPSHOTS == 0 {
-            return Err("Snapshots require PurpleFS v3");
+        if self.version != 3 || self.features & AFS3_FEATURE_SNAPSHOTS == 0 {
+            return Err("Snapshots require AegisFS v3");
         }
         if self.read_only {
             return Err("Filesystem is mounted read-only");
@@ -6366,8 +6426,8 @@ impl<'a> PurpleFsV4<'a> {
             .ok_or("Snapshot not found")?;
         let desc = self.snap_descs[pos];
         self.validate_snapshot_desc(&desc)?;
-        let mut table_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let table: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
+        let mut table_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let table: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *table_page).try_into().unwrap();
         self.read_fs_block(self.snap_table_block, table)?;
         // Find this id's slot and tombstone it.
         let mut slot_found = false;
@@ -6383,10 +6443,10 @@ impl<'a> PurpleFsV4<'a> {
         if !slot_found {
             return Err("Snapshot not found");
         }
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         let mut sb = self.build_updated_superblock(&bitmap)?;
-        let active_meta = if self.bitmap_block == 1 && self.inode_start == 2 && self.root_block == PFS2_ROOT_DIR_BLOCK as u64 {
+        let active_meta = if self.bitmap_block == 1 && self.inode_start == 2 && self.root_block == AFS2_ROOT_DIR_BLOCK as u64 {
             0
         } else {
             1
@@ -6422,19 +6482,19 @@ impl<'a> PurpleFsV4<'a> {
             return Err("Filesystem is mounted read-only");
         }
         self.ensure_journal_capacity(2)?;
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
         let table_blk = self.allocate_file_block(&mut bitmap)?;
-        self.write_fs_block(table_blk, &[0u8; PFS2_BLOCK_SIZE])?;
+        self.write_fs_block(table_blk, &[0u8; AFS2_BLOCK_SIZE])?;
         let mut sb = self.build_updated_superblock(&bitmap)?;
         sb[12] = b'3';
         sb[16..20].copy_from_slice(&3u32.to_le_bytes());
-        let crc = crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        sb[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        sb[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
         Self::patch_sb_ext(
             &mut sb,
-            PFS3_FEATURE_SNAPSHOTS | PFS3_FEATURE_COMPRESSION,
+            AFS3_FEATURE_SNAPSHOTS | AFS3_FEATURE_COMPRESSION,
             1,
             0,
             table_blk,
@@ -6445,7 +6505,7 @@ impl<'a> PurpleFsV4<'a> {
         );
         self.commit_metadata_tx(&[(self.bitmap_block, &bitmap), (0, &sb)])?;
         self.version = 3;
-        self.features = PFS3_FEATURE_SNAPSHOTS | PFS3_FEATURE_COMPRESSION;
+        self.features = AFS3_FEATURE_SNAPSHOTS | AFS3_FEATURE_COMPRESSION;
         self.generation = 1;
         self.snap_table_block = table_blk;
         Ok(())
@@ -6458,7 +6518,7 @@ impl<'a> PurpleFsV4<'a> {
     ) -> Result<(), &'static str> {
         meta.insert(dir_root);
         let mut l1_page =
-            crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         self.read_fs_block(dir_root, (&mut *l1_page).try_into().unwrap())?;
         for l1_idx in 0..PFS4_PTRS_PER_BLOCK {
             let l2_blk =
@@ -6468,7 +6528,7 @@ impl<'a> PurpleFsV4<'a> {
             }
             meta.insert(l2_blk);
             let mut l2_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(l2_blk, (&mut *l2_page).try_into().unwrap())?;
             for l2_idx in 0..PFS4_PTRS_PER_BLOCK {
                 let l3_blk =
@@ -6478,7 +6538,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
                 meta.insert(l3_blk);
                 let mut l3_page =
-                    crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                 self.read_fs_block(l3_blk, (&mut *l3_page).try_into().unwrap())?;
                 for s in 0..PFS4_PTRS_PER_BLOCK {
                     let sb = u64::from_le_bytes(l3_page[s * 8..s * 8 + 8].try_into().unwrap());
@@ -6516,9 +6576,9 @@ impl<'a> PurpleFsV4<'a> {
                     continue;
                 }
                 let mut page =
-                    crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
                 self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
-                let lo = (seg_idx * PFS4_SEG_BLOCKS).max(PFS2_FIRST_DATA_BLOCK as u64);
+                let lo = (seg_idx * PFS4_SEG_BLOCKS).max(AFS2_FIRST_DATA_BLOCK as u64);
                 let hi = (seg_idx * PFS4_SEG_BLOCKS + PFS4_SEG_BLOCKS).min(self.journal_start);
                 for blk in lo..hi {
                     let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
@@ -6528,18 +6588,18 @@ impl<'a> PurpleFsV4<'a> {
                 }
             }
         }
-        for ino in 2..PFS2_MAX_INODES {
+        for ino in 2..AFS2_MAX_INODES {
             let blk_idx = self.inode_start + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
             let mut ipage =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(blk_idx, (&mut *ipage).try_into().unwrap())?;
             let mode = u16::from_le_bytes(ipage[ino_off..ino_off + 2].try_into().unwrap());
             if mode == 0 {
                 continue;
             }
             if mode & 0xF000 == 0x4000 {
-                let ib_arr: &[u8; PFS2_BLOCK_SIZE] = (&ipage[..]).try_into().unwrap();
+                let ib_arr: &[u8; AFS2_BLOCK_SIZE] = (&ipage[..]).try_into().unwrap();
                 let any_ptr = ib_arr[ino_off + 0x2C..ino_off + 0x64].iter().any(|&b| b != 0)
                     || Self::tree_root_of(ib_arr, ino_off) != 0;
                 if any_ptr {
@@ -6569,10 +6629,10 @@ impl<'a> PurpleFsV4<'a> {
             if seg_blk == 0 {
                 continue;
             }
-            let lo = (seg_idx * PFS4_SEG_BLOCKS).max(PFS2_FIRST_DATA_BLOCK as u64);
+            let lo = (seg_idx * PFS4_SEG_BLOCKS).max(AFS2_FIRST_DATA_BLOCK as u64);
             let hi = (seg_idx * PFS4_SEG_BLOCKS + PFS4_SEG_BLOCKS).min(self.journal_start);
             let mut seg_page =
-                crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
             self.read_fs_block(seg_blk, (&mut *seg_page).try_into().unwrap())?;
             let mut run_start: u64 = 0;
             let mut run_len: u64 = 0;
@@ -6605,7 +6665,7 @@ impl<'a> PurpleFsV4<'a> {
                 self.txn_finalize(&mut txn);
                 let free_b = self.txn_free_count(&txn);
                 let sb_b = self.build_updated_superblock_v4(free_b)?;
-                let mut b_entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> =
+                let mut b_entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> =
                     alloc::vec::Vec::new();
                 Self::txn_append_entries(&txn, &mut b_entries);
                 b_entries.push((0, &sb_b));
@@ -6619,7 +6679,7 @@ impl<'a> PurpleFsV4<'a> {
         self.txn_finalize(&mut txn);
         let free = self.txn_free_count(&txn);
         let sb = self.build_updated_superblock_v4(free)?;
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
         Self::txn_append_entries(&txn, &mut entries);
         entries.push((0, &sb));
         self.commit_metadata_tx(&entries)?;
@@ -6642,18 +6702,18 @@ impl<'a> PurpleFsV4<'a> {
         if self.version == 4 {
             return self.reclaim_orphan_blocks_v4();
         }
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         self.read_fs_block(self.bitmap_block, &mut bitmap)?;
-        let mut ref_page = crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        let refbits: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
+        let mut ref_page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let refbits: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
         refbits.fill(0);
         let journal_start = self.journal_start;
-        let mut mark = |blk: u64, refbits: &mut [u8; PFS2_BLOCK_SIZE]| {
-            if blk >= PFS2_FIRST_DATA_BLOCK as u64 && blk < journal_start {
+        let mut mark = |blk: u64, refbits: &mut [u8; AFS2_BLOCK_SIZE]| {
+            if blk >= AFS2_FIRST_DATA_BLOCK as u64 && blk < journal_start {
                 refbits[(blk / 8) as usize] |= 1u8 << ((blk % 8) as u8);
             }
         };
-        if self.snap_table_block != PFS3_NO_SNAPSHOT_TABLE {
+        if self.snap_table_block != AFS3_NO_SNAPSHOT_TABLE {
             mark(self.snap_table_block, refbits);
         }
         mark(self.bitmap_block, refbits);
@@ -6670,7 +6730,7 @@ impl<'a> PurpleFsV4<'a> {
             mark(desc.root_blk, refbits);
         }
         for snap_bmp in &self.snap_bitmaps {
-            for blk in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+            for blk in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
                 if snap_bmp[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0 {
                     mark(blk, refbits);
                 }
@@ -6679,14 +6739,14 @@ impl<'a> PurpleFsV4<'a> {
         // Live walk: strict layout validation per inode (same rules as
         // destructive operations). Any malformed layout aborts the whole
         // reclaim before mutation — ownership must be provable to free.
-        for ino in 2..PFS2_MAX_INODES {
+        for ino in 2..AFS2_MAX_INODES {
             let layout = self.inode_layout(ino, Some(&bitmap))?;
             for &b in layout.phys_blocks.iter().chain(layout.table_blocks.iter()) {
                 mark(b, refbits);
             }
         }
         let mut reclaimed = 0usize;
-        for blk in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+        for blk in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
             let allocated = bitmap[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
             let referenced = refbits[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
             if allocated && !referenced {
@@ -6722,23 +6782,23 @@ impl<'a> PurpleFsV4<'a> {
                 }
             }};
         }
-        let mut sb = [0u8; PFS2_BLOCK_SIZE];
+        let mut sb = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(0, &mut sb).is_err() {
             fail!("superblock unreadable");
             return rep;
         }
-        if &sb[0..8] != &PFS2_MAGIC {
+        if &sb[0..8] != &AFS2_MAGIC {
             fail!("invalid superblock magic");
         }
         if sb[12] != b'4' {
             fail!("v4 signature mismatch");
         }
         let stored_crc = u32::from_le_bytes(sb[0x80..0x84].try_into().unwrap());
-        if crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]) != stored_crc {
+        if crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]) != stored_crc {
             fail!("superblock CRC mismatch");
         }
         if u32::from_le_bytes(sb[16..20].try_into().unwrap()) != 4
-            || u32::from_le_bytes(sb[20..24].try_into().unwrap()) != PFS2_BLOCK_SIZE as u32
+            || u32::from_le_bytes(sb[20..24].try_into().unwrap()) != AFS2_BLOCK_SIZE as u32
         {
             fail!("unsupported superblock version or block size");
         }
@@ -6772,7 +6832,7 @@ impl<'a> PurpleFsV4<'a> {
         }
         // Journal header sanity (post-mount should be IDLE).
         if self.journal_blocks >= 2 {
-            let mut hdr = [0u8; PFS2_BLOCK_SIZE];
+            let mut hdr = [0u8; AFS2_BLOCK_SIZE];
             if self.read_fs_block(self.journal_start, &mut hdr).is_err() {
                 fail!("journal header unreadable");
             } else if &hdr[0..8] == b"PFS4JRNL" {
@@ -6783,7 +6843,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
                 let state = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
                 let count = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
-                if state != PFS2_JRNL_IDLE {
+                if state != AFS2_JRNL_IDLE {
                     fail!("journal not idle after mount");
                 }
                 if count > self.journal_max_entries() {
@@ -6804,25 +6864,25 @@ impl<'a> PurpleFsV4<'a> {
         let mut dir_types = [0u8; 128];
         let mut dir_count = 0usize;
         {
-            let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+            let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
             if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
                 fail!("root directory unreadable");
                 return rep;
             }
             let mut off = 0usize;
-            while off + 32 <= PFS2_BLOCK_SIZE {
+            while off + 32 <= AFS2_BLOCK_SIZE {
                 let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
                 let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
                 let name_len = dir_block[off + 6] as usize;
                 if rec_len == 0 {
                     break;
                 }
-                if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > PFS2_BLOCK_SIZE - off {
+                if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > AFS2_BLOCK_SIZE - off {
                     fail!("invalid root directory entry");
                     break;
                 }
                 if ino != 0 {
-                    if ino >= PFS2_MAX_INODES {
+                    if ino >= AFS2_MAX_INODES {
                         fail!("dirent references invalid inode");
                     } else if name_len == 0 || name_len > rec_len - 8 {
                         fail!("invalid dirent name length");
@@ -6840,7 +6900,7 @@ impl<'a> PurpleFsV4<'a> {
             let mut lens = [0usize; 128];
             let mut n = 0usize;
             let mut off = 0usize;
-            while off + 32 <= PFS2_BLOCK_SIZE && n < 128 {
+            while off + 32 <= AFS2_BLOCK_SIZE && n < 128 {
                 let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
                 let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
                 let name_len = dir_block[off + 6] as usize;
@@ -6881,10 +6941,10 @@ impl<'a> PurpleFsV4<'a> {
         let mut refs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
         let mut live_is_dir = [false; 256];
         let mut live = [false; 256];
-        for ino in 1..PFS2_MAX_INODES {
+        for ino in 1..AFS2_MAX_INODES {
             let blk_idx = self.inode_start + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+            let mut iblock = [0u8; AFS2_BLOCK_SIZE];
             if self.read_fs_block(blk_idx, &mut iblock).is_err() {
                 fail!("inode table unreadable");
                 return rep;
@@ -6901,7 +6961,7 @@ impl<'a> PurpleFsV4<'a> {
                 continue;
             }
             live_is_dir[ino as usize] = kind == 0x4000;
-            if ino == PFS2_ROOT_INODE {
+            if ino == AFS2_ROOT_INODE {
                 continue;
             }
             let stored = u32::from_le_bytes(iblock[ino_off + 0x7C..ino_off + 0x80].try_into().unwrap());
@@ -6980,7 +7040,7 @@ impl<'a> PurpleFsV4<'a> {
             let mut live_dir_nonseg = alloc::collections::BTreeSet::new();
             live_dir_nonseg.insert(self.bitmap_dir_root);
             {
-                let mut l1p = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                let mut l1p = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                     Some(p) => p,
                     None => {
                         fail!("out of memory in checker");
@@ -6999,7 +7059,7 @@ impl<'a> PurpleFsV4<'a> {
                         }
                         live_dir_nonseg.insert(l2b);
                         let mut l2p =
-                            match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                            match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                                 Some(p) => p,
                                 None => continue,
                             };
@@ -7041,7 +7101,7 @@ impl<'a> PurpleFsV4<'a> {
                     let mut check_blocks: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
                     check_blocks.push(desc.bitmap_blk);
                     let mut l1_page =
-                        match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                        match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                             Some(p) => p,
                             None => continue,
                         };
@@ -7051,7 +7111,7 @@ impl<'a> PurpleFsV4<'a> {
                             if l2b != 0 {
                                 check_blocks.push(l2b);
                                 let mut l2_page =
-                                    match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                                    match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                                         Some(p) => p,
                                         None => continue,
                                     };
@@ -7152,7 +7212,7 @@ impl<'a> PurpleFsV4<'a> {
                     }
                     meta.insert(sblk);
                     let mut page =
-                        match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                        match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                             Some(p) => p,
                             None => {
                                 fail!("out of memory in checker");
@@ -7175,7 +7235,7 @@ impl<'a> PurpleFsV4<'a> {
                     // is explained for orphan purposes below.
                     {
                         let lo = (seg_idx * PFS4_SEG_BLOCKS)
-                            .max(PFS2_FIRST_DATA_BLOCK as u64);
+                            .max(AFS2_FIRST_DATA_BLOCK as u64);
                         let hi = (seg_idx * PFS4_SEG_BLOCKS + PFS4_SEG_BLOCKS)
                             .min(self.journal_start);
                         for blk in lo..hi {
@@ -7197,7 +7257,7 @@ impl<'a> PurpleFsV4<'a> {
         let mut dangling_reported = false;
         for seg_idx in 0..seg_count {
             let seg_start = seg_idx * PFS4_SEG_BLOCKS;
-            let lo = seg_start.max(PFS2_FIRST_DATA_BLOCK as u64);
+            let lo = seg_start.max(AFS2_FIRST_DATA_BLOCK as u64);
             let hi = (seg_start + PFS4_SEG_BLOCKS).min(self.journal_start);
             if lo >= hi {
                 continue;
@@ -7220,7 +7280,7 @@ impl<'a> PurpleFsV4<'a> {
                 }
                 continue;
             }
-            let mut page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+            let mut page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => {
                     fail!("out of memory in checker");
@@ -7233,7 +7293,7 @@ impl<'a> PurpleFsV4<'a> {
             }
             // Expected bits for this segment from merged intervals + meta.
             let mut expected_page =
-                match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                     Some(p) => p,
                     None => {
                         fail!("out of memory in checker");
@@ -7261,7 +7321,7 @@ impl<'a> PurpleFsV4<'a> {
             }
             // Frozen-expected page (orphan explanation only).
             let mut frozen_page =
-                match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                     Some(p) => p,
                     None => {
                         fail!("out of memory in checker");
@@ -7321,7 +7381,7 @@ impl<'a> PurpleFsV4<'a> {
                 fail!("dirent type does not match inode");
             }
         }
-        for ino in 2..PFS2_MAX_INODES as usize {
+        for ino in 2..AFS2_MAX_INODES as usize {
             if live[ino] && !dir_inos[..dir_count].contains(&(ino as u32)) {
                 fail!("live inode has no directory entry");
             }
@@ -7363,33 +7423,33 @@ impl<'a> PurpleFsV4<'a> {
             }};
         }
         // Superblock revalidation + free-count vs bitmap agreement.
-        let mut sb = [0u8; PFS2_BLOCK_SIZE];
+        let mut sb = [0u8; AFS2_BLOCK_SIZE];
         if self.read_fs_block(0, &mut sb).is_err() {
             fail!("superblock unreadable");
             return rep;
         }
-        if &sb[0..8] != &PFS2_MAGIC {
+        if &sb[0..8] != &AFS2_MAGIC {
             fail!("invalid superblock magic");
         }
         let stored_crc = u32::from_le_bytes(sb[0x80..0x84].try_into().unwrap());
-        if crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]) != stored_crc {
+        if crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]) != stored_crc {
             fail!("superblock CRC mismatch");
         }
         let sb_version = u32::from_le_bytes(sb[16..20].try_into().unwrap());
         if !(sb_version == 2 || sb_version == 3)
-            || u32::from_le_bytes(sb[20..24].try_into().unwrap()) != PFS2_BLOCK_SIZE as u32
+            || u32::from_le_bytes(sb[20..24].try_into().unwrap()) != AFS2_BLOCK_SIZE as u32
         {
             fail!("unsupported superblock version or block size");
         }
         let mut sb_generation: u64 = 0;
         let mut sb_features: u32 = 0;
         let mut sb_active_meta: u32 = 0;
-        let mut sb_table: u64 = PFS3_NO_SNAPSHOT_TABLE;
+        let mut sb_table: u64 = AFS3_NO_SNAPSHOT_TABLE;
         let mut sb_snap_count: u32 = 0;
         if sb_version == 3 {
-            let ext = &sb[PFS3_EXT_OFFSET..PFS3_EXT_OFFSET + 56];
+            let ext = &sb[AFS3_EXT_OFFSET..AFS3_EXT_OFFSET + 56];
             let ext_crc = u32::from_le_bytes(ext[52..56].try_into().unwrap());
-            if u32::from_le_bytes(ext[0..4].try_into().unwrap()) != PFS3_EXT_MAGIC
+            if u32::from_le_bytes(ext[0..4].try_into().unwrap()) != AFS3_EXT_MAGIC
                 || crc32(&ext[..52]) != ext_crc
             {
                 fail!("invalid v3 superblock extension");
@@ -7399,7 +7459,7 @@ impl<'a> PurpleFsV4<'a> {
                 sb_active_meta = u32::from_le_bytes(ext[16..20].try_into().unwrap());
                 sb_table = u32::from_le_bytes(ext[20..24].try_into().unwrap()) as u64;
                 sb_snap_count = u32::from_le_bytes(ext[36..40].try_into().unwrap());
-                if sb_features & !(PFS3_FEATURE_SNAPSHOTS | PFS3_FEATURE_COMPRESSION) != 0 {
+                if sb_features & !(AFS3_FEATURE_SNAPSHOTS | AFS3_FEATURE_COMPRESSION) != 0 {
                     fail!("unknown v3 feature bits");
                 }
                 if sb_active_meta > 1 {
@@ -7408,18 +7468,18 @@ impl<'a> PurpleFsV4<'a> {
                     let alt_bitmap = u32::from_le_bytes(ext[24..28].try_into().unwrap()) as u64;
                     let alt_inode = u32::from_le_bytes(ext[28..32].try_into().unwrap()) as u64;
                     let alt_root = u32::from_le_bytes(ext[32..36].try_into().unwrap()) as u64;
-                    if alt_bitmap < PFS2_FIRST_DATA_BLOCK as u64
+                    if alt_bitmap < AFS2_FIRST_DATA_BLOCK as u64
                         || alt_bitmap >= self.journal_start
-                        || alt_inode < PFS2_FIRST_DATA_BLOCK as u64
+                        || alt_inode < AFS2_FIRST_DATA_BLOCK as u64
                         || (alt_inode as u64) + 8 > self.journal_start as u64
-                        || alt_root < PFS2_FIRST_DATA_BLOCK as u64
+                        || alt_root < AFS2_FIRST_DATA_BLOCK as u64
                         || alt_root >= self.journal_start
                     {
                         fail!("invalid v3 alternate metadata location");
                     }
                 }
-                if sb_table != PFS3_NO_SNAPSHOT_TABLE
-                    && (sb_table < PFS2_FIRST_DATA_BLOCK as u64 || sb_table >= self.journal_start)
+                if sb_table != AFS3_NO_SNAPSHOT_TABLE
+                    && (sb_table < AFS2_FIRST_DATA_BLOCK as u64 || sb_table >= self.journal_start)
                 {
                     fail!("invalid v3 snapshot table location");
                 }
@@ -7428,25 +7488,25 @@ impl<'a> PurpleFsV4<'a> {
         let sb_free = u32::from_le_bytes(sb[28..32].try_into().unwrap());
         // Journal header sanity (post-mount state should be IDLE/absent).
         if self.journal_blocks >= 2 {
-            let mut hdr = [0u8; PFS2_BLOCK_SIZE];
+            let mut hdr = [0u8; AFS2_BLOCK_SIZE];
             if self.read_fs_block(self.journal_start, &mut hdr).is_err() {
                 fail!("journal header unreadable");
-            } else if &hdr[0..8] == &PFS2_JOURNAL_MAGIC {
+            } else if &hdr[0..8] == &AFS2_JOURNAL_MAGIC {
                 let hcrc = u32::from_le_bytes(hdr[56..60].try_into().unwrap());
                 if crc32(&hdr[..56]) != hcrc {
                     fail!("journal header CRC mismatch");
                 }
                 let state = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
                 let count = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
-                let max_slots = ((self.journal_blocks as usize) - 1).min(PFS2_JRNL_MAX_ENTRIES);
-                if state != PFS2_JRNL_IDLE {
+                let max_slots = ((self.journal_blocks as usize) - 1).min(AFS2_JRNL_MAX_ENTRIES);
+                if state != AFS2_JRNL_IDLE {
                     fail!("journal not idle after mount");
                 }
                 if count > max_slots {
                     fail!("journal entry count out of range");
                 }
-                let mut seen_targets = [0u64; PFS2_JRNL_MAX_ENTRIES];
-                for i in 0..count.min(PFS2_JRNL_MAX_ENTRIES) {
+                let mut seen_targets = [0u64; AFS2_JRNL_MAX_ENTRIES];
+                for i in 0..count.min(AFS2_JRNL_MAX_ENTRIES) {
                     let t = u32::from_le_bytes(hdr[24 + i * 4..28 + i * 4].try_into().unwrap()) as u64;
                     if t >= self.journal_start || seen_targets[..i].contains(&t) {
                         fail!("invalid or duplicate journal target");
@@ -7456,21 +7516,21 @@ impl<'a> PurpleFsV4<'a> {
             }
         }
         // Bitmap snapshot (heap-backed to keep this frame small).
-        let mut bitmap_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut bitmap_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => {
                 fail!("out of memory in checker");
                 return rep;
             }
         };
-        let bitmap: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
+        let bitmap: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *bitmap_page).try_into().unwrap();
         if self.read_fs_block(self.bitmap_block, bitmap).is_err() {
             fail!("allocation bitmap unreadable");
             return rep;
         }
         let bit_set = |blk: u64| bitmap[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
         let mut bitmap_free: u32 = 0;
-        for blk in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+        for blk in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
             if bit_set(blk) {
                 rep.allocated_blocks += 1;
             } else {
@@ -7481,16 +7541,16 @@ impl<'a> PurpleFsV4<'a> {
             fail!("superblock free-block count mismatch");
         }
         // Referenced-block bitset (heap-backed).
-        let mut ref_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut ref_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => {
                 fail!("out of memory in checker");
                 return rep;
             }
         };
-        let refbits: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
+        let refbits: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
         refbits.fill(0);
-        let mut refbit = |blk: u64, bits: &mut [u8; PFS2_BLOCK_SIZE]| -> bool {
+        let mut refbit = |blk: u64, bits: &mut [u8; AFS2_BLOCK_SIZE]| -> bool {
             let already = bits[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
             bits[(blk / 8) as usize] |= 1u8 << ((blk % 8) as u8);
             already
@@ -7501,26 +7561,26 @@ impl<'a> PurpleFsV4<'a> {
         let mut dir_count = 0usize;
         let mut names_ok = true;
         {
-            let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+            let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
             if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
                 fail!("root directory unreadable");
                 return rep;
             }
             let mut off = 0usize;
-            while off + 32 <= PFS2_BLOCK_SIZE {
+            while off + 32 <= AFS2_BLOCK_SIZE {
                 let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
                 let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
                 let name_len = dir_block[off + 6] as usize;
                 if rec_len == 0 {
                     break;
                 }
-                if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > PFS2_BLOCK_SIZE - off {
+                if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > AFS2_BLOCK_SIZE - off {
                     fail!("invalid root directory entry");
                     names_ok = false;
                     break;
                 }
                 if ino != 0 {
-                    if ino >= PFS2_MAX_INODES {
+                    if ino >= AFS2_MAX_INODES {
                         fail!("dirent references invalid inode");
                     } else if name_len == 0 || name_len > rec_len - 8 {
                         fail!("invalid dirent name length");
@@ -7542,7 +7602,7 @@ impl<'a> PurpleFsV4<'a> {
             let mut lens = [0usize; 128];
             let mut n = 0usize;
             let mut off = 0usize;
-            while off + 32 <= PFS2_BLOCK_SIZE && n < 128 {
+            while off + 32 <= AFS2_BLOCK_SIZE && n < 128 {
                 let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
                 let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
                 let name_len = dir_block[off + 6] as usize;
@@ -7570,10 +7630,10 @@ impl<'a> PurpleFsV4<'a> {
         // Inode walk.
         let mut live_is_dir = [false; 256];
         let mut live = [false; 256];
-        for ino in 1..PFS2_MAX_INODES {
+        for ino in 1..AFS2_MAX_INODES {
             let blk_idx = self.inode_start + (ino / 32) as u64 as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+            let mut iblock = [0u8; AFS2_BLOCK_SIZE];
             if self.read_fs_block(blk_idx, &mut iblock).is_err() {
                 fail!("inode table unreadable");
                 return rep;
@@ -7591,7 +7651,7 @@ impl<'a> PurpleFsV4<'a> {
                 continue;
             }
             live_is_dir[ino as usize] = kind == 0x4000;
-            if ino == PFS2_ROOT_INODE {
+            if ino == AFS2_ROOT_INODE {
                 continue;
             }
             // CRC over 0x00..0x7C (builder + Phase 1a stamping).
@@ -7634,16 +7694,16 @@ impl<'a> PurpleFsV4<'a> {
                     fail!("compressed inode has zero stored length");
                     0
                 } else {
-                    stored_len.div_ceil(PFS2_BLOCK_SIZE)
+                    stored_len.div_ceil(AFS2_BLOCK_SIZE)
                 }
             } else {
-                size.div_ceil(PFS2_BLOCK_SIZE)
+                size.div_ceil(AFS2_BLOCK_SIZE)
             };
             if comp_flag == 1 && self.read_compressed_logical(ino).is_none() {
                 fail!("compressed stream invalid");
             }
             // Direct
-            for i in 0..PFS2_DIRECT_BLOCKS {
+            for i in 0..AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + i * 4;
                 let ptr = (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64);
                 if i < size_blocks {
@@ -7663,7 +7723,7 @@ impl<'a> PurpleFsV4<'a> {
             // Single-indirect
             let s_off = ino_off + 0x5C;
             let stable = (u32::from_le_bytes(iblock[s_off..s_off + 4].try_into().unwrap()) as u64);
-            if size_blocks <= PFS2_DIRECT_BLOCKS {
+            if size_blocks <= AFS2_DIRECT_BLOCKS {
                 if stable != 0 {
                     fail!("stale indirect pointer beyond file size");
                 }
@@ -7677,14 +7737,14 @@ impl<'a> PurpleFsV4<'a> {
                 } else {
                     rep.referenced_blocks += 1;
                 }
-                let mut table = [0u8; PFS2_BLOCK_SIZE];
+                let mut table = [0u8; AFS2_BLOCK_SIZE];
                 if self.read_fs_block(stable, &mut table).is_err() {
                     fail!("indirect table unreadable");
                 } else {
-                    for idx in 0..PFS2_INDIRECT_POINTERS {
+                    for idx in 0..AFS2_INDIRECT_POINTERS {
                         let p = idx * 4;
                         let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
-                        if PFS2_DIRECT_BLOCKS + idx < size_blocks {
+                        if AFS2_DIRECT_BLOCKS + idx < size_blocks {
                             if !self.valid_data_block(ptr) {
                                 fail!("referenced block out of range");
                             } else if refbit(ptr, refbits) {
@@ -7703,7 +7763,7 @@ impl<'a> PurpleFsV4<'a> {
             // Double-indirect
             let d_off = s_off + 4;
             let droot = (u32::from_le_bytes(iblock[d_off..d_off + 4].try_into().unwrap()) as u64);
-            if size_blocks <= PFS2_SINGLE_END {
+            if size_blocks <= AFS2_SINGLE_END {
                 if droot != 0 {
                     fail!("stale double-indirect pointer beyond file size");
                 }
@@ -7717,14 +7777,14 @@ impl<'a> PurpleFsV4<'a> {
                 } else {
                     rep.referenced_blocks += 1;
                 }
-                let mut roots = [0u8; PFS2_BLOCK_SIZE];
+                let mut roots = [0u8; AFS2_BLOCK_SIZE];
                 if self.read_fs_block(droot, &mut roots).is_err() {
                     fail!("double-indirect root unreadable");
                 } else {
-                    for group in 0..PFS2_INDIRECT_POINTERS {
+                    for group in 0..AFS2_INDIRECT_POINTERS {
                         let rp = group * 4;
                         let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
-                        let first_logical = PFS2_SINGLE_END + group * PFS2_INDIRECT_POINTERS;
+                        let first_logical = AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS;
                         if first_logical >= size_blocks {
                             if leaf != 0 {
                                 fail!("stale leaf pointer beyond file size");
@@ -7742,12 +7802,12 @@ impl<'a> PurpleFsV4<'a> {
                         } else {
                             rep.referenced_blocks += 1;
                         }
-                        let mut table = [0u8; PFS2_BLOCK_SIZE];
+                        let mut table = [0u8; AFS2_BLOCK_SIZE];
                         if self.read_fs_block(leaf, &mut table).is_err() {
                             fail!("leaf table unreadable");
                             continue;
                         }
-                        for idx in 0..PFS2_INDIRECT_POINTERS {
+                        for idx in 0..AFS2_INDIRECT_POINTERS {
                             let p = idx * 4;
                             let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
                             if first_logical + idx < size_blocks {
@@ -7772,10 +7832,10 @@ impl<'a> PurpleFsV4<'a> {
         // snapshot bitmaps plus all snapshot metadata blocks.
         {
             let descs = self.snap_descs.clone();
-            if self.snap_table_block != PFS3_NO_SNAPSHOT_TABLE {
+            if self.snap_table_block != AFS3_NO_SNAPSHOT_TABLE {
                 Self::mark_block(refbits, self.snap_table_block);
             }
-            if self.bitmap_block >= PFS2_FIRST_DATA_BLOCK as u64 {
+            if self.bitmap_block >= AFS2_FIRST_DATA_BLOCK as u64 {
                 Self::mark_block(refbits, self.bitmap_block);
             }
             for i in 0..8u32 {
@@ -7788,12 +7848,12 @@ impl<'a> PurpleFsV4<'a> {
                     Self::mark_block(refbits, desc.inode_start + i as u64 as u64);
                 }
                 Self::mark_block(refbits, desc.root_blk);
-                let mut sbmp = [0u8; PFS2_BLOCK_SIZE];
+                let mut sbmp = [0u8; AFS2_BLOCK_SIZE];
                 if self.read_fs_block(desc.bitmap_blk, &mut sbmp).is_err() {
                     fail!("snapshot bitmap unreadable");
                     continue;
                 }
-                for blk in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+                for blk in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
                     if sbmp[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0 {
                         Self::mark_block(refbits, blk);
                     }
@@ -7803,18 +7863,18 @@ impl<'a> PurpleFsV4<'a> {
         // Snapshot count consistency + live/snapshot metadata aliasing:
         // a snapshot's frozen blocks must never be the live (writable)
         // metadata set or a table owned by another snapshot.
-        if sb_version == 3 && sb_features & PFS3_FEATURE_SNAPSHOTS != 0 {
+        if sb_version == 3 && sb_features & AFS3_FEATURE_SNAPSHOTS != 0 {
             if sb_snap_count as usize != self.snap_descs.len() {
                 fail!("snapshot count mismatch");
             }
-            let mut seen_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+            let mut seen_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => {
                     fail!("out of memory in checker");
                     return rep;
                 }
             };
-            let seen: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *seen_page).try_into().unwrap();
+            let seen: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *seen_page).try_into().unwrap();
             let mut alias_reported = false;
             let mut shared_reported = false;
             for desc in &self.snap_descs {
@@ -7828,13 +7888,13 @@ impl<'a> PurpleFsV4<'a> {
                     if (b == self.bitmap_block
                         || b == self.root_block
                         || (b >= self.inode_start && b < self.inode_start + 8)
-                        || (sb_table != PFS3_NO_SNAPSHOT_TABLE && b == sb_table))
+                        || (sb_table != AFS3_NO_SNAPSHOT_TABLE && b == sb_table))
                         && !alias_reported
                     {
                         fail!("snapshot metadata aliases live metadata");
                         alias_reported = true;
                     }
-                    if (b as usize) < PFS2_BLOCK_SIZE * 8 && Self::mark_block(seen, b) && !shared_reported {
+                    if (b as usize) < AFS2_BLOCK_SIZE * 8 && Self::mark_block(seen, b) && !shared_reported {
                         fail!("snapshot metadata blocks shared between snapshots");
                         shared_reported = true;
                     }
@@ -7843,7 +7903,7 @@ impl<'a> PurpleFsV4<'a> {
             let _ = sb_active_meta;
         }
         // Orphans: allocated but never referenced.
-        for blk in (PFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+        for blk in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
             let allocated = bit_set(blk);
             let referenced = refbits[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
             if allocated && !referenced {
@@ -7865,7 +7925,7 @@ impl<'a> PurpleFsV4<'a> {
                 fail!("dirent type does not match inode");
             }
         }
-        for ino in 2..PFS2_MAX_INODES as usize {
+        for ino in 2..AFS2_MAX_INODES as usize {
             if live[ino] && !dir_inos[..dir_count].contains(&(ino as u32)) {
                 fail!("live inode has no directory entry");
             }
@@ -7904,10 +7964,10 @@ impl<'a> BlockDevice for FaultRamDisk<'a> {
         "fault_ram0"
     }
     fn block_size(&self) -> u32 {
-        PFS2_SECTOR_SIZE as u32
+        AFS2_SECTOR_SIZE as u32
     }
     fn total_blocks(&self) -> u64 {
-        (self.data.len() / PFS2_SECTOR_SIZE) as u64
+        (self.data.len() / AFS2_SECTOR_SIZE) as u64
     }
     fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
         if let Some(fail_lba) = self.fail_read_lba {
@@ -7915,8 +7975,8 @@ impl<'a> BlockDevice for FaultRamDisk<'a> {
                 return -1;
             }
         }
-        let start = (lba as usize) * PFS2_SECTOR_SIZE;
-        let len = (count as usize) * PFS2_SECTOR_SIZE;
+        let start = (lba as usize) * AFS2_SECTOR_SIZE;
+        let len = (count as usize) * AFS2_SECTOR_SIZE;
         if start + len > self.data.len() || buf.len() < len {
             return -1;
         }
@@ -7928,8 +7988,8 @@ impl<'a> BlockDevice for FaultRamDisk<'a> {
         if self.fail_on_write == Some(self.write_ops) {
             return -1;
         }
-        let start = (lba as usize) * PFS2_SECTOR_SIZE;
-        let len = (count as usize) * PFS2_SECTOR_SIZE;
+        let start = (lba as usize) * AFS2_SECTOR_SIZE;
+        let len = (count as usize) * AFS2_SECTOR_SIZE;
         if start + len > self.data.len() || buf.len() < len {
             return -1;
         }
@@ -7975,7 +8035,7 @@ impl SparseRamDisk {
             fail_on_flush: None,
         }
     }
-    fn write_block(&mut self, blk: u64, buf: &[u8; PFS2_BLOCK_SIZE]) {
+    fn write_block(&mut self, blk: u64, buf: &[u8; AFS2_BLOCK_SIZE]) {
         let _ = self.write_blocks(blk * 8, 8, buf);
     }
 }
@@ -7985,7 +8045,7 @@ impl BlockDevice for SparseRamDisk {
         "sparse_ram0"
     }
     fn block_size(&self) -> u32 {
-        PFS2_SECTOR_SIZE as u32
+        AFS2_SECTOR_SIZE as u32
     }
     fn total_blocks(&self) -> u64 {
         self.total_sectors
@@ -7993,17 +8053,17 @@ impl BlockDevice for SparseRamDisk {
     fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
         let count64 = count as u64;
         if lba.checked_add(count64).map_or(true, |e| e > self.total_sectors)
-            || buf.len() < (count64 * PFS2_SECTOR_SIZE as u64) as usize
+            || buf.len() < (count64 * AFS2_SECTOR_SIZE as u64) as usize
         {
             return -1;
         }
         for s in lba..lba + count64 {
-            let off = ((s - lba) * PFS2_SECTOR_SIZE as u64) as usize;
+            let off = ((s - lba) * AFS2_SECTOR_SIZE as u64) as usize;
             let blk = s / 8;
-            let boff = ((s % 8) * PFS2_SECTOR_SIZE as u64) as usize;
+            let boff = ((s % 8) * AFS2_SECTOR_SIZE as u64) as usize;
             match self.blocks.get(&blk) {
-                Some(v) => buf[off..off + PFS2_SECTOR_SIZE].copy_from_slice(&v[boff..boff + PFS2_SECTOR_SIZE]),
-                None => buf[off..off + PFS2_SECTOR_SIZE].fill(0),
+                Some(v) => buf[off..off + AFS2_SECTOR_SIZE].copy_from_slice(&v[boff..boff + AFS2_SECTOR_SIZE]),
+                None => buf[off..off + AFS2_SECTOR_SIZE].fill(0),
             }
         }
         0
@@ -8015,19 +8075,19 @@ impl BlockDevice for SparseRamDisk {
         }
         let count64 = count as u64;
         if lba.checked_add(count64).map_or(true, |e| e > self.total_sectors)
-            || buf.len() < (count64 * PFS2_SECTOR_SIZE as u64) as usize
+            || buf.len() < (count64 * AFS2_SECTOR_SIZE as u64) as usize
         {
             return -1;
         }
         for s in lba..lba + count64 {
-            let off = ((s - lba) * PFS2_SECTOR_SIZE as u64) as usize;
+            let off = ((s - lba) * AFS2_SECTOR_SIZE as u64) as usize;
             let blk = s / 8;
-            let boff = ((s % 8) * PFS2_SECTOR_SIZE as u64) as usize;
+            let boff = ((s % 8) * AFS2_SECTOR_SIZE as u64) as usize;
             let entry = self
                 .blocks
                 .entry(blk)
-                .or_insert_with(|| alloc::vec![0u8; PFS2_BLOCK_SIZE]);
-            entry[boff..boff + PFS2_SECTOR_SIZE].copy_from_slice(&buf[off..off + PFS2_SECTOR_SIZE]);
+                .or_insert_with(|| alloc::vec![0u8; AFS2_BLOCK_SIZE]);
+            entry[boff..boff + AFS2_SECTOR_SIZE].copy_from_slice(&buf[off..off + AFS2_SECTOR_SIZE]);
         }
         0
     }
@@ -8072,13 +8132,13 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
     // and journal_start-1 (journal segment block).
     let allocated_in_range = (cursor - 12) + if js_seg != 0 { 1 } else { 0 };
     let free_blocks = (journal_start - 11) - allocated_in_range;
-    let mut l1 = [0u8; PFS2_BLOCK_SIZE];
+    let mut l1 = [0u8; AFS2_BLOCK_SIZE];
     l1[0..8].copy_from_slice(&l2_0_blk.to_le_bytes());
-    let mut l2_0 = [0u8; PFS2_BLOCK_SIZE];
+    let mut l2_0 = [0u8; AFS2_BLOCK_SIZE];
     l2_0[0..8].copy_from_slice(&l3_0_blk.to_le_bytes());
-    let mut l3_0 = [0u8; PFS2_BLOCK_SIZE];
+    let mut l3_0 = [0u8; AFS2_BLOCK_SIZE];
     l3_0[0..8].copy_from_slice(&seg0_blk.to_le_bytes());
-    let mut seg0 = [0u8; PFS2_BLOCK_SIZE];
+    let mut seg0 = [0u8; AFS2_BLOCK_SIZE];
     let mut set_seg0_bit = |blk: u64| {
         seg0[(blk as usize) / 8] |= 1u8 << ((blk % 8) as u8);
     };
@@ -8097,9 +8157,9 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
             set_seg0_bit(b);
         }
     }
-    let mut l2j = [0u8; PFS2_BLOCK_SIZE];
-    let mut l3j = [0u8; PFS2_BLOCK_SIZE];
-    let mut segj = [0u8; PFS2_BLOCK_SIZE];
+    let mut l2j = [0u8; AFS2_BLOCK_SIZE];
+    let mut l3j = [0u8; AFS2_BLOCK_SIZE];
+    let mut segj = [0u8; AFS2_BLOCK_SIZE];
     if js_seg != 0 {
         let l1i = (js_seg / (PFS4_PTRS_PER_BLOCK as u64 * PFS4_PTRS_PER_BLOCK as u64)) as usize;
         let l2i = ((js_seg / PFS4_PTRS_PER_BLOCK as u64) % PFS4_PTRS_PER_BLOCK as u64) as usize;
@@ -8113,18 +8173,18 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
         }
     }
     // Inode table: zero except root inode (1) in block 2.
-    let mut inode_table = [[0u8; PFS2_BLOCK_SIZE]; 8];
+    let mut inode_table = [[0u8; AFS2_BLOCK_SIZE]; 8];
     {
         let ino = &mut inode_table[0][128..128 + 128];
         ino[0..2].copy_from_slice(&0x41EDu16.to_le_bytes());
         ino[6..8].copy_from_slice(&2u16.to_le_bytes());
-        ino[8..16].copy_from_slice(&(PFS2_BLOCK_SIZE as u64).to_le_bytes());
+        ino[8..16].copy_from_slice(&(AFS2_BLOCK_SIZE as u64).to_le_bytes());
         ino[0x2C..0x30].copy_from_slice(&10u32.to_le_bytes());
         let crc = crc32(&ino[..0x7C]);
         ino[0x7C..0x80].copy_from_slice(&crc.to_le_bytes());
     }
     // Root directory block.
-    let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
+    let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
     for (off, name) in [(0usize, b"." as &[u8]), (32usize, b".." as &[u8])] {
         dir_block[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
         dir_block[off + 4..off + 6].copy_from_slice(&32u16.to_le_bytes());
@@ -8133,12 +8193,12 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
         dir_block[off + 8..off + 8 + name.len()].copy_from_slice(name);
     }
     // Superblock.
-    let mut sb = [0u8; PFS2_BLOCK_SIZE];
-    sb[0..16].copy_from_slice(b"PURPLEFS\0PFS4\0\0\0");
+    let mut sb = [0u8; AFS2_BLOCK_SIZE];
+    sb[0..16].copy_from_slice(b"AEGISFS\0PFS4\0\0\0\0");
     let clamp32 = |v: u64| v.min(u32::MAX as u64) as u32;
     let fields32 = [
         4u32,
-        PFS2_BLOCK_SIZE as u32,
+        AFS2_BLOCK_SIZE as u32,
         clamp32(total_blocks),
         clamp32(free_blocks),
         256,
@@ -8156,7 +8216,7 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
     sb[64..68].copy_from_slice(&(journal_blocks as u32).to_le_bytes());
     sb[68..72].copy_from_slice(&1u32.to_le_bytes());
     sb[92..96].copy_from_slice(&1u32.to_le_bytes());
-    PurpleFsV4::patch_sb_ext4(
+    AegisFsV4::patch_sb_ext4(
         &mut sb,
         PFS4_FEATURE_SNAPSHOTS | PFS4_FEATURE_COMPRESSION | PFS4_FEATURE_TREE | PFS4_FEATURE_SEGMAP,
         total_blocks,
@@ -8171,8 +8231,8 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
         0,
         1,
     );
-    let crc = crc32(&sb[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-    sb[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+    let crc = crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+    sb[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
         .copy_from_slice(&crc.to_le_bytes());
     dev.write_block(0, &sb);
     dev.write_block(1, &l1);
@@ -8188,7 +8248,7 @@ fn format_sparse_v4(dev: &mut SparseRamDisk, total_blocks: u64) {
         dev.write_block(l3j_blk, &l3j);
         dev.write_block(segj_blk, &segj);
     }
-    let jhdr = PurpleFsV4::encode_journal_header_v4(1, PFS2_JRNL_IDLE, &[], 0);
+    let jhdr = AegisFsV4::encode_journal_header_v4(1, AFS2_JRNL_IDLE, &[], 0);
     dev.write_block(journal_start, &jhdr);
 }
 
@@ -8206,18 +8266,18 @@ struct BoundsSamples {
 /// Verify size, retained-data readback, EOF, sample bitmap fates, and full
 /// pointer/bitmap consistency for a file truncated to `keep` blocks (Phase 1b-A).
 fn verify_bounds(
-    fs: &mut PurpleFsV4,
+    fs: &mut AegisFsV4,
     ino: u32,
     keep: usize,
     s: &BoundsSamples,
-    initial_bitmap: &[u8; PFS2_BLOCK_SIZE],
+    initial_bitmap: &[u8; AFS2_BLOCK_SIZE],
     data_ptrs: &[u32; 2061],
 ) -> bool {
-    let expected_size = keep * PFS2_BLOCK_SIZE;
+    let expected_size = keep * AFS2_BLOCK_SIZE;
     if fs.get_file_size(ino) != Some(expected_size) {
         return false;
     }
-    let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+    let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
     if fs.read_fs_block(1, &mut bitmap).is_err() {
         return false;
     }
@@ -8243,20 +8303,20 @@ fn verify_bounds(
     {
         // Heap buffers keep this verifier's stack frame small (it runs
         // nested inside the already-large fault-test frame).
-        let mut expected_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut expected_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => return false,
         };
-        let expected: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *expected_page).try_into().unwrap();
+        let expected: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *expected_page).try_into().unwrap();
         expected.copy_from_slice(initial_bitmap);
         for logical in keep..2061 {
             let blk = data_ptrs[logical];
             expected[(blk / 8) as usize] &= !(1u8 << ((blk % 8) as u8));
         }
         let freed_tables = [
-            (s.stable, keep <= PFS2_DIRECT_BLOCKS),
-            (s.root, keep <= PFS2_SINGLE_END),
-            (s.leaf0, keep <= PFS2_SINGLE_END),
+            (s.stable, keep <= AFS2_DIRECT_BLOCKS),
+            (s.root, keep <= AFS2_SINGLE_END),
+            (s.leaf0, keep <= AFS2_SINGLE_END),
             (s.leaf1, keep < 2060),
         ];
         for (blk, freed) in freed_tables {
@@ -8272,16 +8332,16 @@ fn verify_bounds(
     // pointer level (first, last-direct, first-single, last-single,
     // first-double, last-retained) - every byte compared.
     if keep > 0 {
-        let mut block_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut block_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => return false,
         };
-        let block: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *block_page).try_into().unwrap();
+        let block: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *block_page).try_into().unwrap();
         for logical in [0usize, 11, 12, 1035, 1036, keep - 1] {
             if logical >= keep {
                 continue;
             }
-            if fs.read_file_at(ino, logical * PFS2_BLOCK_SIZE, block) != PFS2_BLOCK_SIZE {
+            if fs.read_file_at(ino, logical * AFS2_BLOCK_SIZE, block) != AFS2_BLOCK_SIZE {
                 return false;
             }
             if block.iter().any(|&b| b != (logical % 251) as u8) {
@@ -8295,11 +8355,11 @@ fn verify_bounds(
     }
     let blk_idx = 2u64 + (ino / 32) as u64;
     let ino_off = ((ino % 32) * 128) as usize;
-    let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+    let mut iblock = [0u8; AFS2_BLOCK_SIZE];
     if fs.read_fs_block(blk_idx, &mut iblock).is_err() {
         return false;
     }
-    for i in 0..PFS2_DIRECT_BLOCKS {
+    for i in 0..AFS2_DIRECT_BLOCKS {
         let p = ino_off + 0x2C + i * 4;
         let ptr = (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64);
         if i < keep {
@@ -8310,20 +8370,20 @@ fn verify_bounds(
             return false;
         }
     }
-    let single_off = ino_off + 0x2C + PFS2_DIRECT_BLOCKS * 4;
+    let single_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * 4;
     let single = (u32::from_le_bytes(iblock[single_off..single_off + 4].try_into().unwrap()) as u64);
-    if keep > PFS2_DIRECT_BLOCKS {
+    if keep > AFS2_DIRECT_BLOCKS {
         if !fs.valid_data_block(single) || !bit(single) {
             return false;
         }
-        let mut table = [0u8; PFS2_BLOCK_SIZE];
+        let mut table = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(single, &mut table).is_err() {
             return false;
         }
-        for idx in 0..PFS2_INDIRECT_POINTERS {
+        for idx in 0..AFS2_INDIRECT_POINTERS {
             let p = idx * 4;
             let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
-            if PFS2_DIRECT_BLOCKS + idx < keep {
+            if AFS2_DIRECT_BLOCKS + idx < keep {
                 if !fs.valid_data_block(ptr) || !bit(ptr) {
                     return false;
                 }
@@ -8336,16 +8396,16 @@ fn verify_bounds(
     }
     let double_off = single_off + 4;
     let double = (u32::from_le_bytes(iblock[double_off..double_off + 4].try_into().unwrap()) as u64);
-    if keep > PFS2_SINGLE_END {
+    if keep > AFS2_SINGLE_END {
         if !fs.valid_data_block(double) || !bit(double) {
             return false;
         }
-        let mut roots = [0u8; PFS2_BLOCK_SIZE];
+        let mut roots = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(double, &mut roots).is_err() {
             return false;
         }
-        let keep_group = (keep - PFS2_SINGLE_END) / PFS2_INDIRECT_POINTERS;
-        for group in 0..PFS2_INDIRECT_POINTERS {
+        let keep_group = (keep - AFS2_SINGLE_END) / AFS2_INDIRECT_POINTERS;
+        for group in 0..AFS2_INDIRECT_POINTERS {
             let rp = group * 4;
             let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
             if group > keep_group {
@@ -8357,14 +8417,14 @@ fn verify_bounds(
             if !fs.valid_data_block(leaf) || !bit(leaf) {
                 return false;
             }
-            let mut table = [0u8; PFS2_BLOCK_SIZE];
+            let mut table = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(leaf, &mut table).is_err() {
                 return false;
             }
-            for idx in 0..PFS2_INDIRECT_POINTERS {
+            for idx in 0..AFS2_INDIRECT_POINTERS {
                 let p = idx * 4;
                 let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
-                if PFS2_SINGLE_END + group * PFS2_INDIRECT_POINTERS + idx < keep {
+                if AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < keep {
                     if !fs.valid_data_block(ptr) || !bit(ptr) {
                         return false;
                     }
@@ -8399,16 +8459,16 @@ impl BlockDevice for FlushTestDevice {
         "flush_test0"
     }
     fn block_size(&self) -> u32 {
-        PFS2_SECTOR_SIZE as u32
+        AFS2_SECTOR_SIZE as u32
     }
     fn total_blocks(&self) -> u64 {
         16
     }
     fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
-        if lba > 16 || (count as u64) > 16 - lba || buf.len() < (count as usize) * PFS2_SECTOR_SIZE {
+        if lba > 16 || (count as u64) > 16 - lba || buf.len() < (count as usize) * AFS2_SECTOR_SIZE {
             return crate::drivers::block_dev::BLOCK_DEV_ERR_BOUNDS;
         }
-        for b in &mut buf[..(count as usize) * PFS2_SECTOR_SIZE] {
+        for b in &mut buf[..(count as usize) * AFS2_SECTOR_SIZE] {
             *b = 0;
         }
         crate::drivers::block_dev::BLOCK_DEV_OK
@@ -8437,36 +8497,36 @@ fn format_test_volume(buf: &mut [u8]) {
     let total_blocks = 32u32;
     let journal_start = 24u32;
     let journal_blocks = 8u32;
-    let free_blocks = journal_start - PFS2_FIRST_DATA_BLOCK;
-    buf[0..8].copy_from_slice(&PFS2_MAGIC);
+    let free_blocks = journal_start - AFS2_FIRST_DATA_BLOCK;
+    buf[0..8].copy_from_slice(&AFS2_MAGIC);
     buf[9..13].copy_from_slice(b"PFS2");
     buf[16..20].copy_from_slice(&2u32.to_le_bytes());
-    buf[20..24].copy_from_slice(&(PFS2_BLOCK_SIZE as u32).to_le_bytes());
+    buf[20..24].copy_from_slice(&(AFS2_BLOCK_SIZE as u32).to_le_bytes());
     buf[24..28].copy_from_slice(&total_blocks.to_le_bytes());
     buf[28..32].copy_from_slice(&free_blocks.to_le_bytes());
-    buf[32..36].copy_from_slice(&PFS2_MAX_INODES.to_le_bytes());
+    buf[32..36].copy_from_slice(&AFS2_MAX_INODES.to_le_bytes());
     buf[60..64].copy_from_slice(&journal_start.to_le_bytes());
     buf[64..68].copy_from_slice(&journal_blocks.to_le_bytes());
-    let crc = crc32(&buf[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-    buf[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+    let crc = crc32(&buf[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+    buf[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
         .copy_from_slice(&crc.to_le_bytes());
 
     // Mark blocks 0..11 allocated in bitmap (block 1) and journal blocks 24..32.
-    let bm_off = PFS2_BLOCK_SIZE;
-    for b in 0..PFS2_FIRST_DATA_BLOCK {
+    let bm_off = AFS2_BLOCK_SIZE;
+    for b in 0..AFS2_FIRST_DATA_BLOCK {
         buf[bm_off + (b / 8) as usize] |= 1 << (b % 8);
     }
     for b in journal_start..total_blocks {
         buf[bm_off + (b / 8) as usize] |= 1 << (b % 8);
     }
     // Root inode 1 (dir)
-    let root_ino_off = 2 * PFS2_BLOCK_SIZE + 128;
+    let root_ino_off = 2 * AFS2_BLOCK_SIZE + 128;
     buf[root_ino_off..root_ino_off + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
 }
 
-/// Deterministic block-device fault-injection tests for PurpleFS v2 journal durability.
+/// Deterministic block-device fault-injection tests for AegisFS v2 journal durability.
 pub fn run_journal_fault_tests() -> bool {
-    let total_bytes = 32 * PFS2_BLOCK_SIZE;
+    let total_bytes = 32 * AFS2_BLOCK_SIZE;
     let mut backing = match crate::mm::pmm::PageBuffer::new(total_bytes) {
         Some(b) => b,
         None => return false,
@@ -8476,7 +8536,7 @@ pub fn run_journal_fault_tests() -> bool {
     format_test_volume(&mut backing);
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8484,7 +8544,7 @@ pub fn run_journal_fault_tests() -> bool {
         fs.dev.write_blocks(0, 0, &[]); // no-op to keep borrow simple
         drop(fs);
         dev.fail_on_write = Some(2);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8496,7 +8556,7 @@ pub fn run_journal_fault_tests() -> bool {
     // Remount cleanly: uncommitted.txt must NOT exist and journal must recover to IDLE.
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8511,7 +8571,7 @@ pub fn run_journal_fault_tests() -> bool {
     {
         let mut dev = FaultRamDisk::new(&mut backing);
         dev.fail_on_write = Some(5);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8523,7 +8583,7 @@ pub fn run_journal_fault_tests() -> bool {
     // Remount must replay the committed transaction so committed.txt exists!
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8532,15 +8592,15 @@ pub fn run_journal_fault_tests() -> bool {
         }
         // Corrupt journal header CRC and ensure mount rejects it safely!
         fs.read_only = false;
-        let mut bad_hdr = [0u8; PFS2_BLOCK_SIZE];
-        bad_hdr[0..8].copy_from_slice(&PFS2_JOURNAL_MAGIC);
-        bad_hdr[16..20].copy_from_slice(&PFS2_JRNL_COMMITTED.to_le_bytes());
+        let mut bad_hdr = [0u8; AFS2_BLOCK_SIZE];
+        bad_hdr[0..8].copy_from_slice(&AFS2_JOURNAL_MAGIC);
+        bad_hdr[16..20].copy_from_slice(&AFS2_JRNL_COMMITTED.to_le_bytes());
         bad_hdr[56..60].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         let _ = fs.write_raw_block(fs.journal_start, &bad_hdr);
     }
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        if PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64).is_ok() {
+        if AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64).is_ok() {
             return false;
         }
     }
@@ -8550,7 +8610,7 @@ pub fn run_journal_fault_tests() -> bool {
     {
         let mut dev = FaultRamDisk::new(&mut backing);
         dev.fail_on_flush = Some(3);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8561,7 +8621,7 @@ pub fn run_journal_fault_tests() -> bool {
     }
     {
         let mut dev = FaultRamDisk::new(&mut backing);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -8594,7 +8654,7 @@ pub fn run_journal_fault_tests() -> bool {
     // creates the destination, and corrupt block pointers are not followed.
     {
         let total2_blocks = 512usize;
-        let total2_bytes = total2_blocks * PFS2_BLOCK_SIZE;
+        let total2_bytes = total2_blocks * AFS2_BLOCK_SIZE;
         let mut backing2 = match crate::mm::pmm::PageBuffer::new(total2_bytes) {
             Some(b) => b,
             None => return false,
@@ -8602,13 +8662,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing2);
         let journal2 = 504u32;
         backing2[24..28].copy_from_slice(&(total2_blocks as u32).to_le_bytes());
-        backing2[28..32].copy_from_slice(&(journal2 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing2[28..32].copy_from_slice(&(journal2 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing2[60..64].copy_from_slice(&journal2.to_le_bytes());
         backing2[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing2[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing2[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing2[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing2[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm_off2 = PFS2_BLOCK_SIZE;
+        let bm_off2 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing2[bm_off2 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -8617,14 +8677,14 @@ pub fn run_journal_fault_tests() -> bool {
         }
 
         let mut dev = FaultRamDisk::new(&mut backing2);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total2_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total2_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let chunk = [0xA5u8; PFS2_BLOCK_SIZE];
+        let chunk = [0xA5u8; AFS2_BLOCK_SIZE];
         for i in 0..14usize {
-            if fs.write_file_at_owned("big.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("big.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
@@ -8634,7 +8694,7 @@ pub fn run_journal_fault_tests() -> bool {
         };
         let blk_idx = 2u64 + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut inode_block = [0u8; PFS2_BLOCK_SIZE];
+        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(blk_idx, &mut inode_block).is_err() {
             return false;
         }
@@ -8643,13 +8703,13 @@ pub fn run_journal_fault_tests() -> bool {
         if single_tbl == 0 || direct12 == 0 {
             return false;
         }
-        if fs.truncate_file("big.bin", PFS2_BLOCK_SIZE).is_err() {
+        if fs.truncate_file("big.bin", AFS2_BLOCK_SIZE).is_err() {
             return false;
         }
-        if fs.get_file_size(ino) != Some(PFS2_BLOCK_SIZE) {
+        if fs.get_file_size(ino) != Some(AFS2_BLOCK_SIZE) {
             return false;
         }
-        let mut bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(1, &mut bitmap).is_err() {
             return false;
         }
@@ -8658,8 +8718,8 @@ pub fn run_journal_fault_tests() -> bool {
                 return false; // indirect table / data block still allocated
             }
         }
-        let mut out = [0u8; PFS2_BLOCK_SIZE];
-        if fs.read_file(ino, &mut out) != PFS2_BLOCK_SIZE || out[0] != 0xA5 || out[PFS2_BLOCK_SIZE - 1] != 0xA5 {
+        let mut out = [0u8; AFS2_BLOCK_SIZE];
+        if fs.read_file(ino, &mut out) != AFS2_BLOCK_SIZE || out[0] != 0xA5 || out[AFS2_BLOCK_SIZE - 1] != 0xA5 {
             return false;
         }
         if fs.touch("empty.bin").is_err() || fs.copy_file_owned("empty.bin", "empty_copy.bin", 0, 0) != Ok(0) {
@@ -8679,7 +8739,7 @@ pub fn run_journal_fault_tests() -> bool {
         };
         let vblk = 2u64 + (vino / 32) as u64;
         let voff = ((vino % 32) * 128) as usize;
-        let mut vblock = [0u8; PFS2_BLOCK_SIZE];
+        let mut vblock = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(vblk, &mut vblock).is_err() {
             return false;
         }
@@ -8696,7 +8756,7 @@ pub fn run_journal_fault_tests() -> bool {
     // non-durable device commit rejection.
     {
         let total3_blocks = 512usize;
-        let total3_bytes = total3_blocks * PFS2_BLOCK_SIZE;
+        let total3_bytes = total3_blocks * AFS2_BLOCK_SIZE;
         let mut backing3 = match crate::mm::pmm::PageBuffer::new(total3_bytes) {
             Some(b) => b,
             None => return false,
@@ -8704,13 +8764,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing3);
         let journal3 = 504u32;
         backing3[24..28].copy_from_slice(&(total3_blocks as u32).to_le_bytes());
-        backing3[28..32].copy_from_slice(&(journal3 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing3[28..32].copy_from_slice(&(journal3 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing3[60..64].copy_from_slice(&journal3.to_le_bytes());
         backing3[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing3[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing3[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing3[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing3[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm3 = PFS2_BLOCK_SIZE;
+        let bm3 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing3[bm3 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -8718,18 +8778,18 @@ pub fn run_journal_fault_tests() -> bool {
             backing3[bm3 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
 
-        let chunk = [0xC3u8; PFS2_BLOCK_SIZE];
+        let chunk = [0xC3u8; AFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing3);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total3_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
             // F1: empty copy onto a longer existing destination truncates it;
             // empty copy onto a directory is rejected.
-            if fs.write_file_at_owned("dst_long.bin", 0, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-                || fs.write_file_at_owned("dst_long.bin", PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("dst_long.bin", 0, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+                || fs.write_file_at_owned("dst_long.bin", AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE)
                 || fs.touch("empty_src.bin").is_err()
             {
                 return false;
@@ -8752,7 +8812,7 @@ pub fn run_journal_fault_tests() -> bool {
             // F2: direct[0] duplicated into the retained range while the
             // same block is also the first single-indirect data block.
             for i in 0..14usize {
-                if fs.write_file_at_owned("dup.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("dup.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -8762,28 +8822,28 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let dblk = 2u64 + (dino2 / 32) as u64;
             let doff = ((dino2 % 32) * 128) as usize;
-            let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+            let mut iblock = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(dblk, &mut iblock).is_err() {
                 return false;
             }
             let single_tbl = (u32::from_le_bytes(iblock[doff + 0x5C..doff + 0x60].try_into().unwrap()) as u64);
-            let mut stable = [0u8; PFS2_BLOCK_SIZE];
+            let mut stable = [0u8; AFS2_BLOCK_SIZE];
             if single_tbl == 0 || fs.read_fs_block(single_tbl, &mut stable).is_err() {
                 return false;
             }
             let data12 = u32::from_le_bytes(stable[0..4].try_into().unwrap());
             iblock[doff + 0x2C..doff + 0x2C + 4].copy_from_slice(&data12.to_le_bytes());
             let _ = fs.write_raw_block(dblk, &iblock);
-            if fs.truncate_file("dup.bin", PFS2_BLOCK_SIZE).is_ok() {
+            if fs.truncate_file("dup.bin", AFS2_BLOCK_SIZE).is_ok() {
                 return false;
             }
-            if fs.get_file_size(dino2) != Some(14 * PFS2_BLOCK_SIZE) {
+            if fs.get_file_size(dino2) != Some(14 * AFS2_BLOCK_SIZE) {
                 return false;
             }
             // Prepare the F3 victim file (distinct pattern).
-            let chunk5a = [0x5Au8; PFS2_BLOCK_SIZE];
+            let chunk5a = [0x5Au8; AFS2_BLOCK_SIZE];
             for i in 0..14usize {
-                if fs.write_file_at_owned("trunc.bin", i * PFS2_BLOCK_SIZE, &chunk5a, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("trunc.bin", i * AFS2_BLOCK_SIZE, &chunk5a, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -8794,18 +8854,18 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing3);
             dev.fail_on_write = Some(3);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total3_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            if fs.truncate_file("trunc.bin", PFS2_BLOCK_SIZE).is_ok() {
+            if fs.truncate_file("trunc.bin", AFS2_BLOCK_SIZE).is_ok() {
                 return false;
             }
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing3);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total3_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8813,18 +8873,18 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            if fs.get_file_size(tino) != Some(14 * PFS2_BLOCK_SIZE) {
+            if fs.get_file_size(tino) != Some(14 * AFS2_BLOCK_SIZE) {
                 return false;
             }
             let mut tail = [0u8; 16];
-            if fs.read_file_at(tino, 12 * PFS2_BLOCK_SIZE, &mut tail) != 16 || tail[0] != 0x5A {
+            if fs.read_file_at(tino, 12 * AFS2_BLOCK_SIZE, &mut tail) != 16 || tail[0] != 0x5A {
                 return false;
             }
             // F4 (FS level): commits on a non-durable device are rejected
             // before any journal write, leaving no file behind.
             drop(fs);
             dev.durable = false;
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total3_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total3_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -8843,7 +8903,7 @@ pub fn run_journal_fault_tests() -> bool {
     // empty-source copy fail instead of false-succeeding.
     {
         let total4_blocks = 4096usize;
-        let total4_bytes = total4_blocks * PFS2_BLOCK_SIZE;
+        let total4_bytes = total4_blocks * AFS2_BLOCK_SIZE;
         let mut backing4 = match crate::mm::pmm::PageBuffer::new(total4_bytes) {
             Some(b) => b,
             None => return false,
@@ -8851,13 +8911,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing4);
         let journal4 = 4088u32;
         backing4[24..28].copy_from_slice(&(total4_blocks as u32).to_le_bytes());
-        backing4[28..32].copy_from_slice(&(journal4 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing4[28..32].copy_from_slice(&(journal4 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing4[60..64].copy_from_slice(&journal4.to_le_bytes());
         backing4[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing4[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing4[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing4[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing4[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm4 = PFS2_BLOCK_SIZE;
+        let bm4 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing4[bm4 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -8865,16 +8925,16 @@ pub fn run_journal_fault_tests() -> bool {
             backing4[bm4 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
 
-        let chunk = [0xD2u8; PFS2_BLOCK_SIZE];
+        let chunk = [0xD2u8; AFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing4);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total4_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total4_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
             for i in 0..1040usize {
-                if fs.write_file_at_owned("big2.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("big2.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -8884,29 +8944,29 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let blk_idx = 2u64 + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+            let mut iblock = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(blk_idx, &mut iblock).is_err() {
                 return false;
             }
             let d_root = (u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64);
-            let mut roots = [0u8; PFS2_BLOCK_SIZE];
+            let mut roots = [0u8; AFS2_BLOCK_SIZE];
             if d_root == 0 || fs.read_fs_block(d_root, &mut roots).is_err() {
                 return false;
             }
             // Alias leaf group 0 onto the root block itself (corrupt).
             roots[0..4].copy_from_slice(&(d_root as u32).to_le_bytes());
             let _ = fs.write_raw_block(d_root, &roots);
-            let mut bitmap_before = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_before = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_before).is_err() {
                 return false;
             }
-            if fs.truncate_file("big2.bin", 1039 * PFS2_BLOCK_SIZE).is_ok() {
+            if fs.truncate_file("big2.bin", 1039 * AFS2_BLOCK_SIZE).is_ok() {
                 return false;
             }
-            if fs.get_file_size(ino) != Some(1040 * PFS2_BLOCK_SIZE) {
+            if fs.get_file_size(ino) != Some(1040 * AFS2_BLOCK_SIZE) {
                 return false;
             }
-            let mut bitmap_after = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_after = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_after).is_err() || bitmap_after != bitmap_before {
                 return false;
             }
@@ -8925,13 +8985,13 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.write_file_at_owned("corrupt_dst.bin", 0, b"hello world", 0, 0) != Ok(11) {
                 return false;
             }
-            let mut dir_block = [0u8; PFS2_BLOCK_SIZE];
-            if fs.read_fs_block(PFS2_ROOT_DIR_BLOCK as u64, &mut dir_block).is_err() {
+            let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
+            if fs.read_fs_block(AFS2_ROOT_DIR_BLOCK as u64, &mut dir_block).is_err() {
                 return false;
             }
             let mut off = 0usize;
             let mut corrupted = false;
-            while off + 32 <= PFS2_BLOCK_SIZE {
+            while off + 32 <= AFS2_BLOCK_SIZE {
                 let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
                 let name_len = dir_block[off + 6] as usize;
                 if rec_len == 0 {
@@ -8947,7 +9007,7 @@ pub fn run_journal_fault_tests() -> bool {
             if !corrupted {
                 return false;
             }
-            let _ = fs.write_raw_block(PFS2_ROOT_DIR_BLOCK as u64, &dir_block);
+            let _ = fs.write_raw_block(AFS2_ROOT_DIR_BLOCK as u64, &dir_block);
             if fs.metadata("corrupt_dst.bin").is_some() {
                 return false;
             }
@@ -8962,12 +9022,12 @@ pub fn run_journal_fault_tests() -> bool {
         // transaction was committed by the rejected truncate).
         {
             let mut dev = FaultRamDisk::new(&mut backing4);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total4_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total4_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             match fs.lookup("big2.bin") {
-                Some(ino) if fs.get_file_size(ino) == Some(1040 * PFS2_BLOCK_SIZE) => {}
+                Some(ino) if fs.get_file_size(ino) == Some(1040 * AFS2_BLOCK_SIZE) => {}
                 _ => return false,
             }
         }
@@ -8978,7 +9038,7 @@ pub fn run_journal_fault_tests() -> bool {
     // error (not false-succeed, not create/truncate) and mutate nothing.
     {
         let total5_blocks = 512usize;
-        let total5_bytes = total5_blocks * PFS2_BLOCK_SIZE;
+        let total5_bytes = total5_blocks * AFS2_BLOCK_SIZE;
         let mut backing5 = match crate::mm::pmm::PageBuffer::new(total5_bytes) {
             Some(b) => b,
             None => return false,
@@ -8986,13 +9046,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing5);
         let journal5 = 504u32;
         backing5[24..28].copy_from_slice(&(total5_blocks as u32).to_le_bytes());
-        backing5[28..32].copy_from_slice(&(journal5 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing5[28..32].copy_from_slice(&(journal5 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing5[60..64].copy_from_slice(&journal5.to_le_bytes());
         backing5[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing5[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing5[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing5[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing5[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm5 = PFS2_BLOCK_SIZE;
+        let bm5 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing5[bm5 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -9003,7 +9063,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut fail_lba: u64 = 0;
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total5_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9037,7 +9097,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
             dev.fail_read_lba = Some(fail_lba);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total5_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9061,7 +9121,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total5_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total5_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9078,7 +9138,7 @@ pub fn run_journal_fault_tests() -> bool {
     // with remount verification at the double-indirect boundary and at 0.
     {
         let total6_blocks = 4096usize;
-        let total6_bytes = total6_blocks * PFS2_BLOCK_SIZE;
+        let total6_bytes = total6_blocks * AFS2_BLOCK_SIZE;
         let mut backing6 = match crate::mm::pmm::PageBuffer::new(total6_bytes) {
             Some(b) => b,
             None => return false,
@@ -9086,13 +9146,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing6);
         let journal6 = 4088u32;
         backing6[24..28].copy_from_slice(&(total6_blocks as u32).to_le_bytes());
-        backing6[28..32].copy_from_slice(&(journal6 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing6[28..32].copy_from_slice(&(journal6 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing6[60..64].copy_from_slice(&journal6.to_le_bytes());
         backing6[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing6[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing6[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing6[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing6[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm6 = PFS2_BLOCK_SIZE;
+        let bm6 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing6[bm6 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -9102,18 +9162,18 @@ pub fn run_journal_fault_tests() -> bool {
 
         let mut samples = BoundsSamples { d0: 0, d11: 0, stable: 0, sdata0: 0, root: 0, leaf0: 0, leaf1: 0 };
         let mut data_ptrs = [0u32; 2061];
-        let mut initial_bitmap = [0u8; PFS2_BLOCK_SIZE];
+        let mut initial_bitmap = [0u8; AFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total6_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let mut chunk = [0u8; PFS2_BLOCK_SIZE];
+            let mut chunk = [0u8; AFS2_BLOCK_SIZE];
             for i in 0..2061usize {
                 chunk.fill((i % 251) as u8);
-                if fs.write_file_at_owned("bounds.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("bounds.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -9123,21 +9183,21 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let blk_idx = 2u64 + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+            let mut iblock = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(blk_idx, &mut iblock).is_err() {
                 return false;
             }
-            let rd = |b: &[u8; PFS2_BLOCK_SIZE], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+            let rd = |b: &[u8; AFS2_BLOCK_SIZE], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
             samples.d0 = rd(&iblock, ino_off + 0x2C);
             samples.d11 = rd(&iblock, ino_off + 0x2C + 11 * 4);
             samples.stable = rd(&iblock, ino_off + 0x5C);
             samples.root = rd(&iblock, ino_off + 0x60);
-            let mut table = [0u8; PFS2_BLOCK_SIZE];
+            let mut table = [0u8; AFS2_BLOCK_SIZE];
             if samples.stable == 0 || fs.read_fs_block(samples.stable as u64, &mut table).is_err() {
                 return false;
             }
             samples.sdata0 = rd(&table, 0);
-            let mut roots = [0u8; PFS2_BLOCK_SIZE];
+            let mut roots = [0u8; AFS2_BLOCK_SIZE];
             if samples.root == 0 || fs.read_fs_block(samples.root as u64, &mut roots).is_err() {
                 return false;
             }
@@ -9154,7 +9214,7 @@ pub fn run_journal_fault_tests() -> bool {
             for idx in 0..1024 {
                 data_ptrs[12 + idx] = rd(&table, idx * 4);
             }
-            let mut leaf_table = [0u8; PFS2_BLOCK_SIZE];
+            let mut leaf_table = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(samples.leaf0 as u64, &mut leaf_table).is_err() {
                 return false;
             }
@@ -9168,9 +9228,9 @@ pub fn run_journal_fault_tests() -> bool {
             if data_ptrs.iter().any(|&b| b == 0) {
                 return false;
             }
-            let mut seen = [0u8; PFS2_BLOCK_SIZE];
+            let mut seen = [0u8; AFS2_BLOCK_SIZE];
             for &b in data_ptrs.iter().chain([samples.stable, samples.root, samples.leaf0, samples.leaf1].iter()) {
-                if PurpleFsV4::mark_block(&mut seen, b as u64) {
+                if AegisFsV4::mark_block(&mut seen, b as u64) {
                     return false;
                 }
             }
@@ -9180,7 +9240,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total6_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9189,12 +9249,12 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            if fs.truncate_file("bounds.bin", 2060 * PFS2_BLOCK_SIZE).is_err()
+            if fs.truncate_file("bounds.bin", 2060 * AFS2_BLOCK_SIZE).is_err()
                 || !verify_bounds(&mut fs, ino, 2060, &samples, &initial_bitmap, &data_ptrs)
             {
                 return false;
             }
-            if fs.truncate_file("bounds.bin", 1037 * PFS2_BLOCK_SIZE).is_err()
+            if fs.truncate_file("bounds.bin", 1037 * AFS2_BLOCK_SIZE).is_err()
                 || !verify_bounds(&mut fs, ino, 1037, &samples, &initial_bitmap, &data_ptrs)
             {
                 return false;
@@ -9202,7 +9262,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total6_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9215,7 +9275,7 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
             for keep in [1036usize, 13, 12, 1, 0] {
-                if fs.truncate_file("bounds.bin", keep * PFS2_BLOCK_SIZE).is_err()
+                if fs.truncate_file("bounds.bin", keep * AFS2_BLOCK_SIZE).is_err()
                     || !verify_bounds(&mut fs, ino, keep, &samples, &initial_bitmap, &data_ptrs)
                 {
                     return false;
@@ -9227,7 +9287,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing6);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total6_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total6_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9319,7 +9379,7 @@ pub fn run_journal_fault_tests() -> bool {
     // allocation exhaustion. (Simulated durability only - RAM disk.)
     {
         let total7_blocks = 512usize;
-        let total7_bytes = total7_blocks * PFS2_BLOCK_SIZE;
+        let total7_bytes = total7_blocks * AFS2_BLOCK_SIZE;
         let mut backing7 = match crate::mm::pmm::PageBuffer::new(total7_bytes) {
             Some(b) => b,
             None => return false,
@@ -9327,13 +9387,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing7);
         let journal7 = 504u32;
         backing7[24..28].copy_from_slice(&(total7_blocks as u32).to_le_bytes());
-        backing7[28..32].copy_from_slice(&(journal7 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing7[28..32].copy_from_slice(&(journal7 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing7[60..64].copy_from_slice(&journal7.to_le_bytes());
         backing7[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing7[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing7[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing7[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing7[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm7 = PFS2_BLOCK_SIZE;
+        let bm7 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing7[bm7 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -9342,34 +9402,34 @@ pub fn run_journal_fault_tests() -> bool {
         }
 
         // Heap-backed patterns keep this giant test function's frame small.
-        let mut chunk11_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut chunk11_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => return false,
         };
-        let chunk11: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *chunk11_page).try_into().unwrap();
+        let chunk11: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *chunk11_page).try_into().unwrap();
         chunk11.fill(0x11);
-        let mut chunk22_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+        let mut chunk22_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
             Some(p) => p,
             None => return false,
         };
-        let chunk22: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *chunk22_page).try_into().unwrap();
+        let chunk22: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *chunk22_page).try_into().unwrap();
         chunk22.fill(0x22);
         // Success: overwrite, partial overwrite, sparse extension, zero-len.
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
             for i in 0..14usize {
-                if fs.write_file_at_owned("w.bin", i * PFS2_BLOCK_SIZE, &chunk11[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("w.bin", i * AFS2_BLOCK_SIZE, &chunk11[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
             crate::drivers::serial::println("PHASE1BA10 w-created");
             // AUD-2/3: capture bitmap + old block5 pointer before overwrite.
-            let mut bitmap_before = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_before = [0u8; AFS2_BLOCK_SIZE];
             let ino_pre = match fs.lookup("w.bin") {
                 Some(i) => i,
                 None => return false,
@@ -9377,7 +9437,7 @@ pub fn run_journal_fault_tests() -> bool {
             let old5 = {
                 let blk_idx = 2u64 + (ino_pre / 32) as u64;
                 let ino_off = ((ino_pre % 32) * 128) as usize;
-                let mut ib = [0u8; PFS2_BLOCK_SIZE];
+                let mut ib = [0u8; AFS2_BLOCK_SIZE];
                 if fs.read_fs_block(1, &mut bitmap_before).is_err()
                     || fs.read_fs_block(blk_idx, &mut ib).is_err()
                 {
@@ -9385,38 +9445,38 @@ pub fn run_journal_fault_tests() -> bool {
                 }
                 u32::from_le_bytes(ib[ino_off + 0x2C + 5 * 4..ino_off + 0x2C + 6 * 4].try_into().unwrap())
             };
-            if fs.write_file_at_owned("w.bin", 5 * PFS2_BLOCK_SIZE, &chunk22[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("w.bin", 5 * AFS2_BLOCK_SIZE, &chunk22[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             let ino = match fs.lookup("w.bin") {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk[..] != chunk22[..]
-                || fs.read_file_at(ino, 4 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+                || fs.read_file_at(ino, 4 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk[..] != chunk11[..]
             {
                 return false;
             }
             crate::drivers::serial::println("PHASE1BA10 overwrite-ok");
             let patch = [0x33u8; 100];
-            if fs.write_file_at_owned("w.bin", 5 * PFS2_BLOCK_SIZE + 10, &patch, 0, 0) != Ok(100) {
+            if fs.write_file_at_owned("w.bin", 5 * AFS2_BLOCK_SIZE + 10, &patch, 0, 0) != Ok(100) {
                 return false;
             }
             {
                 // Full-block compare: 0x22 everywhere except patch range.
-                let mut exp_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                let mut exp_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                     Some(p) => p,
                     None => return false,
                 };
-                let exp: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *exp_page).try_into().unwrap();
+                let exp: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *exp_page).try_into().unwrap();
                 exp.fill(0x22);
                 for b in &mut exp[10..110] {
                     *b = 0x33;
                 }
-                if fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+                if fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                     || blk[..] != exp[..]
                 {
                     return false;
@@ -9426,13 +9486,13 @@ pub fn run_journal_fault_tests() -> bool {
                 let final5 = {
                     let blk_idx = 2u64 + (ino / 32) as u64;
                     let ino_off = ((ino % 32) * 128) as usize;
-                    let mut ib = [0u8; PFS2_BLOCK_SIZE];
+                    let mut ib = [0u8; AFS2_BLOCK_SIZE];
                     if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                         return false;
                     }
                     u32::from_le_bytes(ib[ino_off + 0x2C + 5 * 4..ino_off + 0x2C + 6 * 4].try_into().unwrap())
                 };
-                let mut bitmap_after = [0u8; PFS2_BLOCK_SIZE];
+                let mut bitmap_after = [0u8; AFS2_BLOCK_SIZE];
                 if final5 == 0 || fs.read_fs_block(1, &mut bitmap_after).is_err() {
                     return false;
                 }
@@ -9444,12 +9504,12 @@ pub fn run_journal_fault_tests() -> bool {
                 }
             }
             crate::drivers::serial::println("PHASE1BA10 patch-bitmap-ok");
-            if fs.write_file_at_owned("w.bin", 20 * PFS2_BLOCK_SIZE, &[0x44], 0, 0) != Ok(1)
-                || fs.get_file_size(ino) != Some(20 * PFS2_BLOCK_SIZE + 1)
+            if fs.write_file_at_owned("w.bin", 20 * AFS2_BLOCK_SIZE, &[0x44], 0, 0) != Ok(1)
+                || fs.get_file_size(ino) != Some(20 * AFS2_BLOCK_SIZE + 1)
             {
                 return false;
             }
-            if fs.read_file_at(ino, 15 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            if fs.read_file_at(ino, 15 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk.iter().any(|&b| b != 0)
             {
                 return false;
@@ -9458,21 +9518,21 @@ pub fn run_journal_fault_tests() -> bool {
                 // Sparse tail block: exactly one 0x44 byte, rest zero-fill.
                 // read_file_at returns only 1 byte at EOF, so compare the
                 // raw device block (via its single-indirect pointer) instead.
-                let mut exp_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+                let mut exp_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                     Some(p) => p,
                     None => return false,
                 };
-                let exp: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *exp_page).try_into().unwrap();
+                let exp: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *exp_page).try_into().unwrap();
                 exp.fill(0);
                 exp[0] = 0x44;
                 let blk_idx = 2u64 + (ino / 32) as u64;
                 let ino_off = ((ino % 32) * 128) as usize;
-                let mut ib = [0u8; PFS2_BLOCK_SIZE];
+                let mut ib = [0u8; AFS2_BLOCK_SIZE];
                 if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                     return false;
                 }
                 let stable = (u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
-                let mut tbl = [0u8; PFS2_BLOCK_SIZE];
+                let mut tbl = [0u8; AFS2_BLOCK_SIZE];
                 if stable == 0 || fs.read_fs_block(stable, &mut tbl).is_err() {
                     return false;
                 }
@@ -9480,23 +9540,23 @@ pub fn run_journal_fault_tests() -> bool {
                 if blk20 == 0 || fs.read_fs_block(blk20, &mut blk).is_err() || blk[..] != exp[..] {
                     return false;
                 }
-                if fs.read_file_at(ino, 20 * PFS2_BLOCK_SIZE, &mut blk[..1]) != 1 || blk[0] != 0x44 {
+                if fs.read_file_at(ino, 20 * AFS2_BLOCK_SIZE, &mut blk[..1]) != 1 || blk[0] != 0x44 {
                     return false;
                 }
             }
             crate::drivers::serial::println("PHASE1BA10 sparse-ok");
             if fs.write_file_at_owned("w.bin", 0, &[], 0, 0) != Ok(0)
-                || fs.get_file_size(ino) != Some(20 * PFS2_BLOCK_SIZE + 1)
+                || fs.get_file_size(ino) != Some(20 * AFS2_BLOCK_SIZE + 1)
             {
                 return false;
             }
             for i in 0..14usize {
-                if fs.write_file_at_owned("victim.bin", i * PFS2_BLOCK_SIZE, &chunk11[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("victim.bin", i * AFS2_BLOCK_SIZE, &chunk11[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
             for i in 0..14usize {
-                if fs.write_file_at_owned("ext.bin", i * PFS2_BLOCK_SIZE, &chunk11[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("ext.bin", i * AFS2_BLOCK_SIZE, &chunk11[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -9508,12 +9568,12 @@ pub fn run_journal_fault_tests() -> bool {
             // (new impl: 4 per-block txs; the pre-1b-B code used 1 tx total).
             let w0 = dev.write_ops;
             let f0 = dev.flush_ops;
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let mut big = match crate::mm::pmm::PageBuffer::new(4 * PFS2_BLOCK_SIZE) {
+            let mut big = match crate::mm::pmm::PageBuffer::new(4 * AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => return false,
             };
@@ -9534,26 +9594,26 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
             dev.fail_on_write = Some(4);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let mut bitmap_before = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_before = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_before).is_err() {
                 return false;
             }
-            if fs.write_file_at_owned("victim.bin", 5 * PFS2_BLOCK_SIZE, &chunk22[..], 0, 0).is_ok() {
+            if fs.write_file_at_owned("victim.bin", 5 * AFS2_BLOCK_SIZE, &chunk22[..], 0, 0).is_ok() {
                 return false;
             }
-            let mut bitmap_after = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_after = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_after).is_err() || bitmap_after != bitmap_before {
                 return false;
             }
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9562,17 +9622,17 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.get_file_size(ino) != Some(14 * PFS2_BLOCK_SIZE)
-                || fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.get_file_size(ino) != Some(14 * AFS2_BLOCK_SIZE)
+                || fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk[..] != chunk11[..]
             {
                 return false;
             }
-            if fs.write_file_at_owned("victim.bin", 5 * PFS2_BLOCK_SIZE, &chunk22[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("victim.bin", 5 * AFS2_BLOCK_SIZE, &chunk22[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
-            if fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            if fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk[..] != chunk22[..]
             {
                 return false;
@@ -9581,7 +9641,7 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
         }
-        let mut bitmap_before_ext = [0u8; PFS2_BLOCK_SIZE];
+        let mut bitmap_before_ext = [0u8; AFS2_BLOCK_SIZE];
         crate::drivers::serial::println("PHASE1BB_STAGE ext-fail");
         // Multi-block extension failure: first block commits, second fails
         // during its commit staging; remount shows the committed prefix.
@@ -9593,12 +9653,12 @@ pub fn run_journal_fault_tests() -> bool {
             // #14 aborts its tx before any payload is staged.
             let mut dev = FaultRamDisk::new(&mut backing7);
             dev.fail_on_write = Some(14);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let mut big = match crate::mm::pmm::PageBuffer::new(4 * PFS2_BLOCK_SIZE) {
+            let mut big = match crate::mm::pmm::PageBuffer::new(4 * AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => return false,
             };
@@ -9606,13 +9666,13 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.read_fs_block(1, &mut bitmap_before_ext).is_err() {
                 return false;
             }
-            if fs.write_file_at_owned("ext.bin", 14 * PFS2_BLOCK_SIZE, &big[..], 0, 0).is_ok() {
+            if fs.write_file_at_owned("ext.bin", 14 * AFS2_BLOCK_SIZE, &big[..], 0, 0).is_ok() {
                 return false;
             }
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9620,12 +9680,12 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.get_file_size(ino) != Some(15 * PFS2_BLOCK_SIZE)
-                || fs.read_file_at(ino, 14 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.get_file_size(ino) != Some(15 * AFS2_BLOCK_SIZE)
+                || fs.read_file_at(ino, 14 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk.iter().any(|&b| b != 0x77)
-                || fs.read_file_at(ino, 15 * PFS2_BLOCK_SIZE, &mut blk) != 0
-                || fs.read_file_at(ino, 13 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+                || fs.read_file_at(ino, 15 * AFS2_BLOCK_SIZE, &mut blk) != 0
+                || fs.read_file_at(ino, 13 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk[..] != chunk11[..]
             {
                 return false;
@@ -9634,8 +9694,8 @@ pub fn run_journal_fault_tests() -> bool {
                 // AUD-2: bitmap = before + exactly block14's new data block.
                 let blk_idx = 2u64 + (ino / 32) as u64;
                 let ino_off = ((ino % 32) * 128) as usize;
-                let mut ib = [0u8; PFS2_BLOCK_SIZE];
-                let mut tbl = [0u8; PFS2_BLOCK_SIZE];
+                let mut ib = [0u8; AFS2_BLOCK_SIZE];
+                let mut tbl = [0u8; AFS2_BLOCK_SIZE];
                 if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                     return false;
                 }
@@ -9644,7 +9704,7 @@ pub fn run_journal_fault_tests() -> bool {
                     return false;
                 }
                 let new14 = u32::from_le_bytes(tbl[2 * 4..3 * 4].try_into().unwrap());
-                let mut bitmap_after = [0u8; PFS2_BLOCK_SIZE];
+                let mut bitmap_after = [0u8; AFS2_BLOCK_SIZE];
                 if new14 == 0 || fs.read_fs_block(1, &mut bitmap_after).is_err() {
                     return false;
                 }
@@ -9663,7 +9723,7 @@ pub fn run_journal_fault_tests() -> bool {
         // must error and leave the old content intact.
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9674,26 +9734,26 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let blk_idx = 2u64 + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut iblock = [0u8; PFS2_BLOCK_SIZE];
+            let mut iblock = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(blk_idx, &mut iblock).is_err() {
                 return false;
             }
             let b5 = u32::from_le_bytes(iblock[ino_off + 0x2C + 5 * 4..ino_off + 0x2C + 6 * 4].try_into().unwrap());
             drop(fs);
             dev.fail_read_lba = Some(b5 as u64 * 8);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
             let patch = [0x99u8; 100];
-            if fs.write_file_at_owned("victim.bin", 5 * PFS2_BLOCK_SIZE + 10, &patch, 0, 0).is_ok() {
+            if fs.write_file_at_owned("victim.bin", 5 * AFS2_BLOCK_SIZE + 10, &patch, 0, 0).is_ok() {
                 return false;
             }
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -9701,8 +9761,8 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk[..] != chunk22[..]
             {
                 return false;
@@ -9713,20 +9773,20 @@ pub fn run_journal_fault_tests() -> bool {
         // stay coherent, and a further append fails without changing size.
         {
             let mut dev = FaultRamDisk::new(&mut backing7);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total7_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total7_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let mut chunk99_page = match crate::mm::pmm::PageBuffer::new(PFS2_BLOCK_SIZE) {
+            let mut chunk99_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => return false,
             };
-            let chunk99: &mut [u8; PFS2_BLOCK_SIZE] = (&mut *chunk99_page).try_into().unwrap();
+            let chunk99: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *chunk99_page).try_into().unwrap();
             chunk99.fill(0x99);
             let mut filled = 0usize;
             loop {
-                match fs.write_file_at_owned("fill.bin", filled * PFS2_BLOCK_SIZE, &chunk99[..], 0, 0) {
+                match fs.write_file_at_owned("fill.bin", filled * AFS2_BLOCK_SIZE, &chunk99[..], 0, 0) {
                     Ok(_) => filled += 1,
                     Err(_) => break,
                 }
@@ -9742,14 +9802,14 @@ pub fn run_journal_fault_tests() -> bool {
             if filled < 300 {
                 return false;
             }
-            let mut bitmap_full = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_full = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_full).is_err() {
                 return false;
             }
-            if fs.write_file_at_owned("fill.bin", filled * PFS2_BLOCK_SIZE, &chunk99[..], 0, 0).is_ok() {
+            if fs.write_file_at_owned("fill.bin", filled * AFS2_BLOCK_SIZE, &chunk99[..], 0, 0).is_ok() {
                 return false;
             }
-            let mut bitmap_after_fail = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_after_fail = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_after_fail).is_err() || bitmap_after_fail != bitmap_full {
                 return false;
             }
@@ -9757,12 +9817,12 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            if fs.get_file_size(ino) != Some(filled * PFS2_BLOCK_SIZE) {
+            if fs.get_file_size(ino) != Some(filled * AFS2_BLOCK_SIZE) {
                 return false;
             }
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
             if filled > 0
-                && (fs.read_file_at(ino, (filled - 1) * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+                && (fs.read_file_at(ino, (filled - 1) * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                     || blk.iter().any(|&b| b != 0x99))
             {
                 return false;
@@ -9778,7 +9838,7 @@ pub fn run_journal_fault_tests() -> bool {
     // bytes; the live mounted root filesystem also passes.
     {
         let total8_blocks = 512usize;
-        let total8_bytes = total8_blocks * PFS2_BLOCK_SIZE;
+        let total8_bytes = total8_blocks * AFS2_BLOCK_SIZE;
         let mut backing8 = match crate::mm::pmm::PageBuffer::new(total8_bytes) {
             Some(b) => b,
             None => return false,
@@ -9786,13 +9846,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing8);
         let journal8 = 504u32;
         backing8[24..28].copy_from_slice(&(total8_blocks as u32).to_le_bytes());
-        backing8[28..32].copy_from_slice(&(journal8 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing8[28..32].copy_from_slice(&(journal8 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing8[60..64].copy_from_slice(&journal8.to_le_bytes());
         backing8[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing8[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing8[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing8[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing8[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm8 = PFS2_BLOCK_SIZE;
+        let bm8 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing8[bm8 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -9800,15 +9860,15 @@ pub fn run_journal_fault_tests() -> bool {
             backing8[bm8 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
 
-        let chunk = [0x66u8; PFS2_BLOCK_SIZE];
+        let chunk = [0x66u8; AFS2_BLOCK_SIZE];
         let mut dev = FaultRamDisk::new(&mut backing8);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total8_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total8_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        if fs.write_file_at_owned("chk.bin", 0, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("chk.bin", PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("chk.bin", 0, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("chk.bin", AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -9818,16 +9878,16 @@ pub fn run_journal_fault_tests() -> bool {
         };
         let blk_idx = 2u64 + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut orig_bitmap = [0u8; PFS2_BLOCK_SIZE];
-        let mut orig_inode = [0u8; PFS2_BLOCK_SIZE];
-        let mut orig_dir = [0u8; PFS2_BLOCK_SIZE];
+        let mut orig_bitmap = [0u8; AFS2_BLOCK_SIZE];
+        let mut orig_inode = [0u8; AFS2_BLOCK_SIZE];
+        let mut orig_dir = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(1, &mut orig_bitmap).is_err()
             || fs.read_fs_block(blk_idx, &mut orig_inode).is_err()
-            || fs.read_fs_block(PFS2_ROOT_DIR_BLOCK as u64, &mut orig_dir).is_err()
+            || fs.read_fs_block(AFS2_ROOT_DIR_BLOCK as u64, &mut orig_dir).is_err()
         {
             return false;
         }
-        let healthy = |fs: &mut PurpleFsV4| {
+        let healthy = |fs: &mut AegisFsV4| {
             let rep = fs.check_integrity();
             rep.ok && rep.errors == 0 && rep.orphan_blocks == 0 && rep.checked_inodes >= 2
         };
@@ -9838,7 +9898,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut bmp = orig_bitmap;
             let mut free_blk = 0u32;
-            for b in PFS2_FIRST_DATA_BLOCK..journal8 {
+            for b in AFS2_FIRST_DATA_BLOCK..journal8 {
                 if bmp[(b / 8) as usize] & (1u8 << ((b % 8) as u8)) == 0 {
                     free_blk = b;
                     break;
@@ -9903,7 +9963,7 @@ pub fn run_journal_fault_tests() -> bool {
             let mut db = orig_dir;
             let mut off = 0usize;
             let mut corrupted = false;
-            while off + 32 <= PFS2_BLOCK_SIZE {
+            while off + 32 <= AFS2_BLOCK_SIZE {
                 let rec_len = u16::from_le_bytes(db[off + 4..off + 6].try_into().unwrap()) as usize;
                 let name_len = db[off + 6] as usize;
                 if rec_len == 0 {
@@ -9919,11 +9979,11 @@ pub fn run_journal_fault_tests() -> bool {
             if !corrupted {
                 return false;
             }
-            let _ = fs.write_raw_block(PFS2_ROOT_DIR_BLOCK as u64, &db);
+            let _ = fs.write_raw_block(AFS2_ROOT_DIR_BLOCK as u64, &db);
             if fs.check_integrity().ok {
                 return false;
             }
-            let _ = fs.write_raw_block(PFS2_ROOT_DIR_BLOCK as u64, &orig_dir);
+            let _ = fs.write_raw_block(AFS2_ROOT_DIR_BLOCK as u64, &orig_dir);
             if !healthy(&mut fs) {
                 return false;
             }
@@ -9944,7 +10004,7 @@ pub fn run_journal_fault_tests() -> bool {
     // a commit interrupted at IDLE-write replays idempotently.
     {
         let total9_blocks = 512usize;
-        let total9_bytes = total9_blocks * PFS2_BLOCK_SIZE;
+        let total9_bytes = total9_blocks * AFS2_BLOCK_SIZE;
         let mut backing9 = match crate::mm::pmm::PageBuffer::new(total9_bytes) {
             Some(b) => b,
             None => return false,
@@ -9952,35 +10012,35 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing9);
         let journal9 = 504u32;
         backing9[24..28].copy_from_slice(&(total9_blocks as u32).to_le_bytes());
-        backing9[28..32].copy_from_slice(&(journal9 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing9[28..32].copy_from_slice(&(journal9 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing9[60..64].copy_from_slice(&journal9.to_le_bytes());
         backing9[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing9[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing9[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing9[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing9[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm9 = PFS2_BLOCK_SIZE;
+        let bm9 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing9[bm9 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
         for b in journal9..(total9_blocks as u32) {
             backing9[bm9 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
-        let zeros = [0u8; PFS2_BLOCK_SIZE];
-        let chunk = [0x77u8; PFS2_BLOCK_SIZE];
+        let zeros = [0u8; AFS2_BLOCK_SIZE];
+        let chunk = [0x77u8; AFS2_BLOCK_SIZE];
         let expect_mount_err = |backing: &mut [u8]| -> bool {
             let mut dev = FaultRamDisk::new(backing);
-            PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64).is_err()
+            AegisFsV4::mount(&mut dev, 0, (total9_bytes / AFS2_SECTOR_SIZE) as u64).is_err()
         };
-        let mut orig_hdr = [0u8; PFS2_BLOCK_SIZE];
-        let mut orig_sb = [0u8; PFS2_BLOCK_SIZE];
+        let mut orig_hdr = [0u8; AFS2_BLOCK_SIZE];
+        let mut orig_sb = [0u8; AFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing9);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total9_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            if fs.write_file_at_owned("idem.bin", 0, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("idem.bin", 0, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE)
                 || fs.read_fs_block(journal9 as u64, &mut orig_hdr).is_err()
                 || fs.read_fs_block(0, &mut orig_sb).is_err()
             {
@@ -9990,68 +10050,68 @@ pub fn run_journal_fault_tests() -> bool {
         // (a) Duplicate COMMITTED targets.
         {
             let mut dev = FaultRamDisk::new(&mut backing9);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total9_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             let _ = fs.write_raw_block(journal9 as u64 + 1, &zeros);
             let _ = fs.write_raw_block(journal9 as u64 + 2, &zeros);
             drop(fs);
-            let mut payload = match crate::mm::pmm::PageBuffer::new(2 * PFS2_BLOCK_SIZE) {
+            let mut payload = match crate::mm::pmm::PageBuffer::new(2 * AFS2_BLOCK_SIZE) {
                 Some(p) => p,
                 None => return false,
             };
             payload.fill(0);
             let pcrc = crc32(&payload);
-            let hdr = PurpleFsV4::encode_journal_header(99, PFS2_JRNL_COMMITTED, &[20, 20], pcrc);
-            backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
+            let hdr = AegisFsV4::encode_journal_header(99, AFS2_JRNL_COMMITTED, &[20, 20], pcrc);
+            backing9[(journal9 as usize) * AFS2_BLOCK_SIZE..(journal9 as usize + 1) * AFS2_BLOCK_SIZE]
                 .copy_from_slice(&hdr);
             if !expect_mount_err(&mut backing9) {
                 return false;
             }
-            backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
+            backing9[(journal9 as usize) * AFS2_BLOCK_SIZE..(journal9 as usize + 1) * AFS2_BLOCK_SIZE]
                 .copy_from_slice(&orig_hdr);
         }
         crate::drivers::serial::println("PHASE1C12 dup-ok");
         // (b) Oversized COMMITTED entry count (8 > 7-slot journal).
         {
-            let hdr = PurpleFsV4::encode_journal_header(100, PFS2_JRNL_COMMITTED, &[20, 21, 22, 23, 24, 25, 26, 27], 0);
-            backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
+            let hdr = AegisFsV4::encode_journal_header(100, AFS2_JRNL_COMMITTED, &[20, 21, 22, 23, 24, 25, 26, 27], 0);
+            backing9[(journal9 as usize) * AFS2_BLOCK_SIZE..(journal9 as usize + 1) * AFS2_BLOCK_SIZE]
                 .copy_from_slice(&hdr);
             if !expect_mount_err(&mut backing9) {
                 return false;
             }
-            backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
+            backing9[(journal9 as usize) * AFS2_BLOCK_SIZE..(journal9 as usize + 1) * AFS2_BLOCK_SIZE]
                 .copy_from_slice(&orig_hdr);
         }
         crate::drivers::serial::println("PHASE1C12 count-ok");
         // (c) Payload CRC corruption (valid header CRC, wrong payload CRC).
         {
-            let hdr = PurpleFsV4::encode_journal_header(101, PFS2_JRNL_COMMITTED, &[20], 0xDEAD_BEEF);
-            backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
+            let hdr = AegisFsV4::encode_journal_header(101, AFS2_JRNL_COMMITTED, &[20], 0xDEAD_BEEF);
+            backing9[(journal9 as usize) * AFS2_BLOCK_SIZE..(journal9 as usize + 1) * AFS2_BLOCK_SIZE]
                 .copy_from_slice(&hdr);
             if !expect_mount_err(&mut backing9) {
                 return false;
             }
-            backing9[(journal9 as usize) * PFS2_BLOCK_SIZE..(journal9 as usize + 1) * PFS2_BLOCK_SIZE]
+            backing9[(journal9 as usize) * AFS2_BLOCK_SIZE..(journal9 as usize + 1) * AFS2_BLOCK_SIZE]
                 .copy_from_slice(&orig_hdr);
         }
         crate::drivers::serial::println("PHASE1C12 payload-ok");
         // (d) Superblock version 99 with recomputed CRC; then SB CRC corruption.
         {
             backing9[16..20].copy_from_slice(&99u32.to_le_bytes());
-            let c = crc32(&backing9[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-            backing9[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            let c = crc32(&backing9[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+            backing9[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
                 .copy_from_slice(&c.to_le_bytes());
             if !expect_mount_err(&mut backing9) {
                 return false;
             }
-            backing9[..PFS2_BLOCK_SIZE].copy_from_slice(&orig_sb);
+            backing9[..AFS2_BLOCK_SIZE].copy_from_slice(&orig_sb);
             backing9[0x40] ^= 0xFF;
             if !expect_mount_err(&mut backing9) {
                 return false;
             }
-            backing9[..PFS2_BLOCK_SIZE].copy_from_slice(&orig_sb);
+            backing9[..AFS2_BLOCK_SIZE].copy_from_slice(&orig_sb);
         }
         crate::drivers::serial::println("PHASE1C12 sb-ok");
         // (e) Recovery idempotence: fail the IDLE cleanup write of a
@@ -10062,12 +10122,12 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing9);
             dev.fail_on_write = Some(10);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total9_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let chunk2 = [0x55u8; PFS2_BLOCK_SIZE];
+            let chunk2 = [0x55u8; AFS2_BLOCK_SIZE];
             if fs.write_file_at_owned("idem.bin", 0, &chunk2, 0, 0).is_ok() {
                 return false;
             }
@@ -10075,7 +10135,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         for _ in 0..2 {
             let mut dev = FaultRamDisk::new(&mut backing9);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total9_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total9_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10083,9 +10143,9 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.get_file_size(ino) != Some(PFS2_BLOCK_SIZE)
-                || fs.read_file_at(ino, 0, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.get_file_size(ino) != Some(AFS2_BLOCK_SIZE)
+                || fs.read_file_at(ino, 0, &mut blk) != AFS2_BLOCK_SIZE
                 || blk.iter().any(|&b| b != 0x55)
             {
                 return false;
@@ -10100,7 +10160,7 @@ pub fn run_journal_fault_tests() -> bool {
     // failure, and recovery interrupted during replay then completed.
     {
         let total10_blocks = 512usize;
-        let total10_bytes = total10_blocks * PFS2_BLOCK_SIZE;
+        let total10_bytes = total10_blocks * AFS2_BLOCK_SIZE;
         let mut backing10 = match crate::mm::pmm::PageBuffer::new(total10_bytes) {
             Some(b) => b,
             None => return false,
@@ -10108,29 +10168,29 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing10);
         let journal10 = 504u32;
         backing10[24..28].copy_from_slice(&(total10_blocks as u32).to_le_bytes());
-        backing10[28..32].copy_from_slice(&(journal10 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing10[28..32].copy_from_slice(&(journal10 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing10[60..64].copy_from_slice(&journal10.to_le_bytes());
         backing10[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing10[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing10[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing10[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing10[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm10 = PFS2_BLOCK_SIZE;
+        let bm10 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing10[bm10 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
         for b in journal10..(total10_blocks as u32) {
             backing10[bm10 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
-        let chunk = [0x66u8; PFS2_BLOCK_SIZE];
+        let chunk = [0x66u8; AFS2_BLOCK_SIZE];
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total10_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
             for i in 0..14usize {
-                if fs.write_file_at_owned("rdup.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("rdup.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -10140,8 +10200,8 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let blk_idx = 2u64 + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut orig_inode = [0u8; PFS2_BLOCK_SIZE];
-            let mut bitmap_before = [0u8; PFS2_BLOCK_SIZE];
+            let mut orig_inode = [0u8; AFS2_BLOCK_SIZE];
+            let mut bitmap_before = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(blk_idx, &mut orig_inode).is_err()
                 || fs.read_fs_block(1, &mut bitmap_before).is_err()
             {
@@ -10150,14 +10210,14 @@ pub fn run_journal_fault_tests() -> bool {
             let mut ib = orig_inode;
             ib[ino_off + 0x30..ino_off + 0x34].copy_from_slice(&orig_inode[ino_off + 0x2C..ino_off + 0x30]);
             let _ = fs.write_raw_block(blk_idx, &ib);
-            if fs.truncate_file("rdup.bin", 12 * PFS2_BLOCK_SIZE).is_ok() {
+            if fs.truncate_file("rdup.bin", 12 * AFS2_BLOCK_SIZE).is_ok() {
                 return false;
             }
-            let mut bitmap_after = [0u8; PFS2_BLOCK_SIZE];
+            let mut bitmap_after = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(1, &mut bitmap_after).is_err() || bitmap_after != bitmap_before {
                 return false;
             }
-            if fs.get_file_size(ino) != Some(14 * PFS2_BLOCK_SIZE) {
+            if fs.get_file_size(ino) != Some(14 * AFS2_BLOCK_SIZE) {
                 return false;
             }
             if fs.check_integrity().ok {
@@ -10171,17 +10231,17 @@ pub fn run_journal_fault_tests() -> bool {
         }
         // Small journal (capacity 1): write fails cleanly, nothing created.
         {
-            let mut small = match crate::mm::pmm::PageBuffer::new(32 * PFS2_BLOCK_SIZE) {
+            let mut small = match crate::mm::pmm::PageBuffer::new(32 * AFS2_BLOCK_SIZE) {
                 Some(b) => b,
                 None => return false,
             };
             format_test_volume(&mut small);
             small[64..68].copy_from_slice(&2u32.to_le_bytes());
-            let crc = crc32(&small[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-            small[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            let crc = crc32(&small[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+            small[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
                 .copy_from_slice(&crc.to_le_bytes());
             let mut dev = FaultRamDisk::new(&mut small);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, ((32 * PFS2_BLOCK_SIZE) / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, ((32 * AFS2_BLOCK_SIZE) / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10197,13 +10257,13 @@ pub fn run_journal_fault_tests() -> bool {
         // Recovery interrupted during replay, then completed cleanly.
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total10_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let c77 = [0x77u8; PFS2_BLOCK_SIZE];
-            if fs.write_file_at_owned("idem2.bin", 0, &c77, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            let c77 = [0x77u8; AFS2_BLOCK_SIZE];
+            if fs.write_file_at_owned("idem2.bin", 0, &c77, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             crate::drivers::serial::println("PHASE1C13 setup-ok");
@@ -10211,12 +10271,12 @@ pub fn run_journal_fault_tests() -> bool {
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
             dev.fail_on_write = Some(10);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total10_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            let c55 = [0x55u8; PFS2_BLOCK_SIZE];
+            let c55 = [0x55u8; AFS2_BLOCK_SIZE];
             if fs.write_file_at_owned("idem2.bin", 0, &c55, 0, 0).is_ok() {
                 return false;
             }
@@ -10227,7 +10287,7 @@ pub fn run_journal_fault_tests() -> bool {
             // failing op 4 must fail this mount but leave replayable state.
             let mut dev = FaultRamDisk::new(&mut backing10);
             dev.fail_on_write = Some(4);
-            let mounted = PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64);
+            let mounted = AegisFsV4::mount(&mut dev, 0, (total10_bytes / AFS2_SECTOR_SIZE) as u64);
             if mounted.is_ok() {
                 return false;
             }
@@ -10235,7 +10295,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing10);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total10_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total10_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10245,9 +10305,9 @@ pub fn run_journal_fault_tests() -> bool {
                 None => return false,
             };
             crate::drivers::serial::println("PHASE1C13 final-lookup-ok");
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.get_file_size(ino) != Some(PFS2_BLOCK_SIZE)
-                || fs.read_file_at(ino, 0, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.get_file_size(ino) != Some(AFS2_BLOCK_SIZE)
+                || fs.read_file_at(ino, 0, &mut blk) != AFS2_BLOCK_SIZE
                 || blk.iter().any(|&b| b != 0x55)
             {
                 return false;
@@ -10262,7 +10322,7 @@ pub fn run_journal_fault_tests() -> bool {
     // delete + reclaim frees the snapshot's blocks.
     {
         let total11_blocks = 1024usize;
-        let total11_bytes = total11_blocks * PFS2_BLOCK_SIZE;
+        let total11_bytes = total11_blocks * AFS2_BLOCK_SIZE;
         let mut backing11 = match crate::mm::pmm::PageBuffer::new(total11_bytes) {
             Some(b) => b,
             None => return false,
@@ -10270,26 +10330,26 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing11);
         let journal11 = 1016u32;
         backing11[24..28].copy_from_slice(&(total11_blocks as u32).to_le_bytes());
-        backing11[28..32].copy_from_slice(&(journal11 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing11[28..32].copy_from_slice(&(journal11 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing11[60..64].copy_from_slice(&journal11.to_le_bytes());
         backing11[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing11[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing11[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing11[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing11[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm11 = PFS2_BLOCK_SIZE;
+        let bm11 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing11[bm11 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
         for b in journal11..(total11_blocks as u32) {
             backing11[bm11 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
-        let chunk_a = [0xA1u8; PFS2_BLOCK_SIZE];
-        let chunk_b = [0xB2u8; PFS2_BLOCK_SIZE];
+        let chunk_a = [0xA1u8; AFS2_BLOCK_SIZE];
+        let chunk_b = [0xB2u8; AFS2_BLOCK_SIZE];
         let mut snap_blk0: u32 = 0;
         let mut snap_id: u64 = 0;
         {
             let mut dev = FaultRamDisk::new(&mut backing11);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total11_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total11_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10301,7 +10361,7 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
             for i in 0..14usize {
-                if fs.write_file_at_owned("snap.bin", i * PFS2_BLOCK_SIZE, &chunk_a, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("snap.bin", i * AFS2_BLOCK_SIZE, &chunk_a, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -10321,7 +10381,7 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let blk_idx = 2u64 + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut ib = [0u8; PFS2_BLOCK_SIZE];
+            let mut ib = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                 return false;
             }
@@ -10331,11 +10391,11 @@ pub fn run_journal_fault_tests() -> bool {
             }
             crate::drivers::serial::println("PHASE1C14 captured");
             // Overwrite + new file: snapshot blocks must not be reused.
-            if fs.write_file_at_owned("snap.bin", 0, &chunk_b, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("snap.bin", 0, &chunk_b, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             for i in 0..20usize {
-                if fs.write_file_at_owned("reuse.bin", i * PFS2_BLOCK_SIZE, &chunk_b, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("reuse.bin", i * AFS2_BLOCK_SIZE, &chunk_b, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -10346,7 +10406,7 @@ pub fn run_journal_fault_tests() -> bool {
             };
             let rblk = 2u64 + (rino / 32) as u64;
             let roff = ((rino % 32) * 128) as usize;
-            let mut rib = [0u8; PFS2_BLOCK_SIZE];
+            let mut rib = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(rblk, &mut rib).is_err() {
                 return false;
             }
@@ -10361,7 +10421,7 @@ pub fn run_journal_fault_tests() -> bool {
         {
             // Remount (fresh mount reads ext active set): snapshot state.
             let mut dev = FaultRamDisk::new(&mut backing11);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total11_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total11_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10372,8 +10432,8 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.read_file_at(ino, 0, &mut blk) != PFS2_BLOCK_SIZE || blk[..] != chunk_a[..] {
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.read_file_at(ino, 0, &mut blk) != AFS2_BLOCK_SIZE || blk[..] != chunk_a[..] {
                 return false;
             }
             if !fs.check_integrity().ok {
@@ -10401,7 +10461,7 @@ pub fn run_journal_fault_tests() -> bool {
     // the compressed representation, stream-corruption detection, disable.
     {
         let total12_blocks = 512usize;
-        let total12_bytes = total12_blocks * PFS2_BLOCK_SIZE;
+        let total12_bytes = total12_blocks * AFS2_BLOCK_SIZE;
         let mut backing12 = match crate::mm::pmm::PageBuffer::new(total12_bytes) {
             Some(b) => b,
             None => return false,
@@ -10409,13 +10469,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing12);
         let journal12 = 504u32;
         backing12[24..28].copy_from_slice(&(total12_blocks as u32).to_le_bytes());
-        backing12[28..32].copy_from_slice(&(journal12 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing12[28..32].copy_from_slice(&(journal12 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing12[60..64].copy_from_slice(&journal12.to_le_bytes());
         backing12[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing12[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing12[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing12[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing12[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm12 = PFS2_BLOCK_SIZE;
+        let bm12 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing12[bm12 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -10423,7 +10483,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing12[bm12 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing12);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total12_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total12_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10431,10 +10491,10 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.upgrade_to_v3().is_err() {
             return false;
         }
-        let mut chunk = [0u8; PFS2_BLOCK_SIZE];
+        let mut chunk = [0u8; AFS2_BLOCK_SIZE];
         for i in 0..14usize {
             chunk.fill((i % 251) as u8);
-            if fs.write_file_at_owned("comp.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("comp.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
@@ -10447,9 +10507,9 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk = [0u8; AFS2_BLOCK_SIZE];
         for i in [0usize, 5, 13] {
-            if fs.read_file_at(ino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            if fs.read_file_at(ino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || blk.iter().any(|&b| b != (i % 251) as u8)
             {
                 return false;
@@ -10461,19 +10521,19 @@ pub fn run_journal_fault_tests() -> bool {
         crate::drivers::serial::println("PHASE1C15 enabled-readback-ok");
         // Partial overwrite + sparse byte through the compressed splice path.
         let patch = [0xEEu8; 100];
-        if fs.write_file_at_owned("comp.bin", 5 * PFS2_BLOCK_SIZE + 10, &patch, 0, 0) != Ok(100)
-            || fs.write_file_at_owned("comp.bin", 20 * PFS2_BLOCK_SIZE, &[0x44], 0, 0) != Ok(1)
+        if fs.write_file_at_owned("comp.bin", 5 * AFS2_BLOCK_SIZE + 10, &patch, 0, 0) != Ok(100)
+            || fs.write_file_at_owned("comp.bin", 20 * AFS2_BLOCK_SIZE, &[0x44], 0, 0) != Ok(1)
         {
             return false;
         }
-        if fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+        if fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
             || blk[9] != 5 || blk[10] != 0xEE || blk[109] != 0xEE || blk[110] != 5
         {
             return false;
         }
-        if fs.read_file_at(ino, 15 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+        if fs.read_file_at(ino, 15 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
             || blk.iter().any(|&b| b != 0)
-            || fs.read_file_at(ino, 20 * PFS2_BLOCK_SIZE, &mut blk[..1]) != 1 || blk[0] != 0x44
+            || fs.read_file_at(ino, 20 * AFS2_BLOCK_SIZE, &mut blk[..1]) != 1 || blk[0] != 0x44
         {
             return false;
         }
@@ -10481,12 +10541,12 @@ pub fn run_journal_fault_tests() -> bool {
         // Truncate compressed logical content, then verify prefix + EOF.
         // New size ends 10 bytes into block 5 (patch at +10 is excluded),
         // so a block-5 read returns exactly those 10 fill bytes.
-        if fs.truncate_file("comp.bin", 5 * PFS2_BLOCK_SIZE + 10).is_err() {
+        if fs.truncate_file("comp.bin", 5 * AFS2_BLOCK_SIZE + 10).is_err() {
             return false;
         }
-        if fs.get_file_size(ino) != Some(5 * PFS2_BLOCK_SIZE + 10)
-            || fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE + 10, &mut blk) != 0
-            || fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk[..10]) != 10
+        if fs.get_file_size(ino) != Some(5 * AFS2_BLOCK_SIZE + 10)
+            || fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE + 10, &mut blk) != 0
+            || fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk[..10]) != 10
             || blk[..10].iter().any(|&b| b != 5)
         {
             return false;
@@ -10496,12 +10556,12 @@ pub fn run_journal_fault_tests() -> bool {
         // fail (0 bytes) rather than return wrong data; restore and verify.
         let blk_idx = fs.inode_start + (ino / 32) as u64 as u64;
         let ino_off = ((ino % 32) * 128) as usize;
-        let mut ib = [0u8; PFS2_BLOCK_SIZE];
+        let mut ib = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(blk_idx, &mut ib).is_err() {
             return false;
         }
         let first_blk = (u32::from_le_bytes(ib[ino_off + 0x2C..ino_off + 0x30].try_into().unwrap()) as u64);
-        let mut raw = [0u8; PFS2_BLOCK_SIZE];
+        let mut raw = [0u8; AFS2_BLOCK_SIZE];
         if first_blk == 0 || fs.read_fs_block(first_blk, &mut raw).is_err() {
             return false;
         }
@@ -10512,7 +10572,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         let _ = fs.write_raw_block(first_blk, &saved);
-        if fs.read_file_at(ino, 0, &mut blk) != PFS2_BLOCK_SIZE || blk[10] != 0 {
+        if fs.read_file_at(ino, 0, &mut blk) != AFS2_BLOCK_SIZE || blk[10] != 0 {
             return false;
         }
         crate::drivers::serial::println("PHASE1C15 corrupt-ok");
@@ -10520,8 +10580,8 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.set_compressed("comp.bin", false).is_err() {
             return false;
         }
-        if fs.get_file_size(ino) != Some(5 * PFS2_BLOCK_SIZE + 10)
-            || fs.read_file_at(ino, 5 * PFS2_BLOCK_SIZE, &mut blk[..10]) != 10
+        if fs.get_file_size(ino) != Some(5 * AFS2_BLOCK_SIZE + 10)
+            || fs.read_file_at(ino, 5 * AFS2_BLOCK_SIZE, &mut blk[..10]) != 10
             || blk[..10].iter().any(|&b| b != 5)
             || !fs.check_integrity().ok
         {
@@ -10537,7 +10597,7 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C16 start");
     {
         let total13_blocks = 512usize;
-        let total13_bytes = total13_blocks * PFS2_BLOCK_SIZE;
+        let total13_bytes = total13_blocks * AFS2_BLOCK_SIZE;
         let mut backing13 = match crate::mm::pmm::PageBuffer::new(total13_bytes) {
             Some(b) => b,
             None => return false,
@@ -10545,13 +10605,13 @@ pub fn run_journal_fault_tests() -> bool {
         let reformat13 = |backing: &mut [u8]| {
             format_test_volume(backing);
             backing[24..28].copy_from_slice(&512u32.to_le_bytes());
-            backing[28..32].copy_from_slice(&(504u32 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+            backing[28..32].copy_from_slice(&(504u32 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
             backing[60..64].copy_from_slice(&504u32.to_le_bytes());
             backing[64..68].copy_from_slice(&8u32.to_le_bytes());
-            let crc = crc32(&backing[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-            backing[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            let crc = crc32(&backing[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+            backing[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
                 .copy_from_slice(&crc.to_le_bytes());
-            let bm = PFS2_BLOCK_SIZE;
+            let bm = AFS2_BLOCK_SIZE;
             for b in 24..32u32 {
                 backing[bm + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
             }
@@ -10559,16 +10619,16 @@ pub fn run_journal_fault_tests() -> bool {
                 backing[bm + (b / 8) as usize] |= 1 << ((b % 8) as u8);
             }
         };
-        let pat16a = [0xA0u8; PFS2_BLOCK_SIZE];
-        let pat16b = [0xB1u8; PFS2_BLOCK_SIZE];
-        let pat16c = [0xC2u8; PFS2_BLOCK_SIZE];
+        let pat16a = [0xA0u8; AFS2_BLOCK_SIZE];
+        let pat16b = [0xB1u8; AFS2_BLOCK_SIZE];
+        let pat16c = [0xC2u8; AFS2_BLOCK_SIZE];
         let pats16 = [&pat16a, &pat16b, &pat16c];
         // Enable-store sweep over write failures.
         for k in 1..=24usize {
             reformat13(&mut backing13);
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10577,7 +10637,7 @@ pub fn run_journal_fault_tests() -> bool {
                     return false;
                 }
                 for (i, p) in pats16.iter().enumerate() {
-                    if fs.write_file_at_owned("comp.bin", i * PFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                    if fs.write_file_at_owned("comp.bin", i * AFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                         return false;
                     }
                 }
@@ -10585,7 +10645,7 @@ pub fn run_journal_fault_tests() -> bool {
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
                 dev.fail_on_write = Some(k);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10594,7 +10654,7 @@ pub fn run_journal_fault_tests() -> bool {
             }
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10602,9 +10662,9 @@ pub fn run_journal_fault_tests() -> bool {
                     Some(i) => i,
                     None => return false,
                 };
-                let mut blk = [0u8; PFS2_BLOCK_SIZE];
+                let mut blk = [0u8; AFS2_BLOCK_SIZE];
                 for (i, p) in pats16.iter().enumerate() {
-                    if fs.read_file_at(ino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &p[..] {
+                    if fs.read_file_at(ino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &p[..] {
                         return false;
                     }
                 }
@@ -10618,7 +10678,7 @@ pub fn run_journal_fault_tests() -> bool {
             reformat13(&mut backing13);
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10627,7 +10687,7 @@ pub fn run_journal_fault_tests() -> bool {
                     return false;
                 }
                 for (i, p) in pats16.iter().enumerate() {
-                    if fs.write_file_at_owned("comp.bin", i * PFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                    if fs.write_file_at_owned("comp.bin", i * AFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                         return false;
                     }
                 }
@@ -10635,7 +10695,7 @@ pub fn run_journal_fault_tests() -> bool {
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
                 dev.fail_on_flush = Some(k);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10644,7 +10704,7 @@ pub fn run_journal_fault_tests() -> bool {
             }
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10652,9 +10712,9 @@ pub fn run_journal_fault_tests() -> bool {
                     Some(i) => i,
                     None => return false,
                 };
-                let mut blk = [0u8; PFS2_BLOCK_SIZE];
+                let mut blk = [0u8; AFS2_BLOCK_SIZE];
                 for (i, p) in pats16.iter().enumerate() {
-                    if fs.read_file_at(ino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &p[..] {
+                    if fs.read_file_at(ino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &p[..] {
                         return false;
                     }
                 }
@@ -10670,7 +10730,7 @@ pub fn run_journal_fault_tests() -> bool {
             reformat13(&mut backing13);
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10679,7 +10739,7 @@ pub fn run_journal_fault_tests() -> bool {
                     return false;
                 }
                 for (i, p) in pats16.iter().enumerate() {
-                    if fs.write_file_at_owned("comp.bin", i * PFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                    if fs.write_file_at_owned("comp.bin", i * AFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                         return false;
                     }
                 }
@@ -10690,16 +10750,16 @@ pub fn run_journal_fault_tests() -> bool {
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
                 dev.fail_on_write = Some(k);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
                 fs.read_only = false;
-                let _ = fs.write_file_at_owned("comp.bin", PFS2_BLOCK_SIZE + 10, &patch16, 0, 0);
+                let _ = fs.write_file_at_owned("comp.bin", AFS2_BLOCK_SIZE + 10, &patch16, 0, 0);
             }
             {
                 let mut dev = FaultRamDisk::new(&mut backing13);
-                let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total13_bytes / PFS2_SECTOR_SIZE) as u64) {
+                let mut fs = match AegisFsV4::mount(&mut dev, 0, (total13_bytes / AFS2_SECTOR_SIZE) as u64) {
                     Ok(f) => f,
                     Err(_) => return false,
                 };
@@ -10707,14 +10767,14 @@ pub fn run_journal_fault_tests() -> bool {
                     Some(i) => i,
                     None => return false,
                 };
-                let mut blk = [0u8; PFS2_BLOCK_SIZE];
-                if fs.read_file_at(ino, 0, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &pat16a[..] {
+                let mut blk = [0u8; AFS2_BLOCK_SIZE];
+                if fs.read_file_at(ino, 0, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &pat16a[..] {
                     return false;
                 }
-                if fs.read_file_at(ino, 2 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &pat16c[..] {
+                if fs.read_file_at(ino, 2 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &pat16c[..] {
                     return false;
                 }
-                if fs.read_file_at(ino, PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE {
+                if fs.read_file_at(ino, AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE {
                     return false;
                 }
                 let is_old = &blk[..] == &pat16b[..];
@@ -10738,32 +10798,32 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C17 start");
     {
         let total14_blocks = 1024usize;
-        let total14_bytes = total14_blocks * PFS2_BLOCK_SIZE;
+        let total14_bytes = total14_blocks * AFS2_BLOCK_SIZE;
         let mut backing14 = match crate::mm::pmm::PageBuffer::new(total14_bytes) {
             Some(b) => b,
             None => return false,
         };
         format_test_volume(&mut backing14);
         backing14[24..28].copy_from_slice(&(total14_blocks as u32).to_le_bytes());
-        backing14[28..32].copy_from_slice(&(1016u32 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing14[28..32].copy_from_slice(&(1016u32 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing14[60..64].copy_from_slice(&1016u32.to_le_bytes());
         backing14[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing14[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing14[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        let bm14 = PFS2_BLOCK_SIZE;
+        let crc = crc32(&backing14[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing14[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        let bm14 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing14[bm14 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
         for b in 1016..(total14_blocks as u32) {
             backing14[bm14 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
-        let ca = [0xA1u8; PFS2_BLOCK_SIZE];
-        let cb = [0xB2u8; PFS2_BLOCK_SIZE];
-        let cc = [0xC3u8; PFS2_BLOCK_SIZE];
+        let ca = [0xA1u8; AFS2_BLOCK_SIZE];
+        let cb = [0xB2u8; AFS2_BLOCK_SIZE];
+        let cc = [0xC3u8; AFS2_BLOCK_SIZE];
         let mut snap17: u64 = 0;
         {
             let mut dev = FaultRamDisk::new(&mut backing14);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total14_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total14_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10772,7 +10832,7 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
             for i in 0..14usize {
-                if fs.write_file_at_owned("snap.bin", i * PFS2_BLOCK_SIZE, &ca, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("snap.bin", i * AFS2_BLOCK_SIZE, &ca, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -10780,15 +10840,15 @@ pub fn run_journal_fault_tests() -> bool {
                 Ok(id) => id,
                 Err(_) => return false,
             };
-            if fs.write_file_at_owned("snap.bin", 0, &cb, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-                || fs.write_file_at_owned("reuse.bin", 0, &cb, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("snap.bin", 0, &cb, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+                || fs.write_file_at_owned("reuse.bin", 0, &cb, 0, 0) != Ok(AFS2_BLOCK_SIZE)
                 || fs.restore_snapshot(snap17).is_err()
             {
                 return false;
             }
             // Live mutations after restore must not touch the snapshot.
-            if fs.write_file_at_owned("snap.bin", 0, &cc, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-                || fs.write_file_at_owned("post.bin", 0, &cc, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("snap.bin", 0, &cc, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+                || fs.write_file_at_owned("post.bin", 0, &cc, 0, 0) != Ok(AFS2_BLOCK_SIZE)
                 || fs.restore_snapshot(snap17).is_err()
             {
                 return false;
@@ -10796,7 +10856,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             let mut dev = FaultRamDisk::new(&mut backing14);
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total14_bytes / PFS2_SECTOR_SIZE) as u64) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, (total14_bytes / AFS2_SECTOR_SIZE) as u64) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -10808,9 +10868,9 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
             for i in 0..14usize {
-                if fs.read_file_at(ino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &ca[..] {
+                if fs.read_file_at(ino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &ca[..] {
                     return false;
                 }
             }
@@ -10824,7 +10884,7 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.restore_snapshot(snap17).is_ok() || fs.lookup("snap.bin") != Some(ino) {
                 return false;
             }
-            if fs.read_file_at(ino, 0, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &ca[..] || !fs.check_integrity().ok {
+            if fs.read_file_at(ino, 0, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &ca[..] || !fs.check_integrity().ok {
                 return false;
             }
         }
@@ -10836,30 +10896,30 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C18 start");
     {
         let total15_blocks = 512usize;
-        let total15_bytes = total15_blocks * PFS2_BLOCK_SIZE;
+        let total15_bytes = total15_blocks * AFS2_BLOCK_SIZE;
         let mut backing15 = match crate::mm::pmm::PageBuffer::new(total15_bytes) {
             Some(b) => b,
             None => return false,
         };
         format_test_volume(&mut backing15);
         backing15[24..28].copy_from_slice(&(total15_blocks as u32).to_le_bytes());
-        backing15[28..32].copy_from_slice(&(504u32 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing15[28..32].copy_from_slice(&(504u32 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing15[60..64].copy_from_slice(&504u32.to_le_bytes());
         backing15[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing15[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing15[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        let bm15 = PFS2_BLOCK_SIZE;
+        let crc = crc32(&backing15[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing15[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        let bm15 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing15[bm15 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
         for b in 504..(total15_blocks as u32) {
             backing15[bm15 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
-        let pa = [0xA1u8; PFS2_BLOCK_SIZE];
-        let pb = [0xB2u8; PFS2_BLOCK_SIZE];
-        let pd = [0xD4u8; PFS2_BLOCK_SIZE];
+        let pa = [0xA1u8; AFS2_BLOCK_SIZE];
+        let pb = [0xB2u8; AFS2_BLOCK_SIZE];
+        let pd = [0xD4u8; AFS2_BLOCK_SIZE];
         let mut dev = FaultRamDisk::new(&mut backing15);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total15_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total15_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10868,8 +10928,8 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         for i in 0..3usize {
-            if fs.write_file_at_owned("a.bin", i * PFS2_BLOCK_SIZE, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-                || fs.write_file_at_owned("b.bin", i * PFS2_BLOCK_SIZE, &pd, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("a.bin", i * AFS2_BLOCK_SIZE, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+                || fs.write_file_at_owned("b.bin", i * AFS2_BLOCK_SIZE, &pd, 0, 0) != Ok(AFS2_BLOCK_SIZE)
             {
                 return false;
             }
@@ -10886,18 +10946,18 @@ pub fn run_journal_fault_tests() -> bool {
         let aoff = ((aino % 32) * 128) as usize;
         let bblk = fs.inode_start + (bino / 32) as u64 as u64;
         let boff = ((bino % 32) * 128) as usize;
-        let mut aib = [0u8; PFS2_BLOCK_SIZE];
-        let mut bib = [0u8; PFS2_BLOCK_SIZE];
+        let mut aib = [0u8; AFS2_BLOCK_SIZE];
+        let mut bib = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(ablk, &mut aib).is_err() || fs.read_fs_block(bblk, &mut bib).is_err() {
             return false;
         }
         let b_first = (u32::from_le_bytes(bib[boff + 0x2C..boff + 0x30].try_into().unwrap()) as u64);
         let a_saved = aib;
-        let mut blk = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk = [0u8; AFS2_BLOCK_SIZE];
         // (a) Cross-file sharing: a.direct[1] = b.direct[0]. Truncate and
         // compress of a.bin must both reject; b.bin stays intact.
         aib[aoff + 0x2C + 4..aoff + 0x2C + 8].copy_from_slice(&(b_first as u32).to_le_bytes());
-        PurpleFsV4::stamp_inode_crc(&mut aib, aoff);
+        AegisFsV4::stamp_inode_crc(&mut aib, aoff);
         if fs.write_raw_block(ablk, &aib).is_err() {
             return false;
         }
@@ -10906,11 +10966,11 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         crate::drivers::serial::println("PHASE1C18a rejected");
-        if fs.get_file_size(aino) != Some(3 * PFS2_BLOCK_SIZE) {
+        if fs.get_file_size(aino) != Some(3 * AFS2_BLOCK_SIZE) {
             return false;
         }
         for i in 0..3usize {
-            if fs.read_file_at(bino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &pd[..] {
+            if fs.read_file_at(bino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &pd[..] {
                 return false;
             }
         }
@@ -10918,7 +10978,7 @@ pub fn run_journal_fault_tests() -> bool {
         aib = a_saved;
         let a_d1 = (u32::from_le_bytes(aib[aoff + 0x2C + 4..aoff + 0x2C + 8].try_into().unwrap()) as u64);
         aib[aoff + 0x2C + 8..aoff + 0x2C + 12].copy_from_slice(&(a_d1 as u32).to_le_bytes());
-        PurpleFsV4::stamp_inode_crc(&mut aib, aoff);
+        AegisFsV4::stamp_inode_crc(&mut aib, aoff);
         if fs.write_raw_block(ablk, &aib).is_err() || fs.truncate_file("a.bin", 0).is_ok() {
             return false;
         }
@@ -10929,7 +10989,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         for i in 3..14usize {
-            if fs.write_file_at_owned("a.bin", i * PFS2_BLOCK_SIZE, &pb, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("a.bin", i * AFS2_BLOCK_SIZE, &pb, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
@@ -10938,7 +10998,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         let a_saved2 = aib;
         aib[aoff + 0x5C..aoff + 0x60].copy_from_slice(&504u32.to_le_bytes());
-        PurpleFsV4::stamp_inode_crc(&mut aib, aoff);
+        AegisFsV4::stamp_inode_crc(&mut aib, aoff);
         crate::drivers::serial::println("PHASE1C18c corrupt-written");
         if fs.write_raw_block(ablk, &aib).is_err()
             || fs.truncate_file("a.bin", 0).is_ok()
@@ -10950,7 +11010,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.write_raw_block(ablk, &a_saved2).is_err() {
             return false;
         }
-        if fs.read_file_at(bino, 0, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &pd[..] {
+        if fs.read_file_at(bino, 0, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &pd[..] {
             return false;
         }
         let _ = pb;
@@ -10962,19 +11022,19 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C19 start");
     {
         let total16_blocks = 1024usize;
-        let total16_bytes = total16_blocks * PFS2_BLOCK_SIZE;
+        let total16_bytes = total16_blocks * AFS2_BLOCK_SIZE;
         let mut backing16 = match crate::mm::pmm::PageBuffer::new(total16_bytes) {
             Some(b) => b,
             None => return false,
         };
         format_test_volume(&mut backing16);
         backing16[24..28].copy_from_slice(&(total16_blocks as u32).to_le_bytes());
-        backing16[28..32].copy_from_slice(&(1016u32 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing16[28..32].copy_from_slice(&(1016u32 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing16[60..64].copy_from_slice(&1016u32.to_le_bytes());
         backing16[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing16[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing16[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        let bm16 = PFS2_BLOCK_SIZE;
+        let crc = crc32(&backing16[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing16[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        let bm16 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing16[bm16 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -10982,7 +11042,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing16[bm16 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing16);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total16_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total16_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -10990,28 +11050,28 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.upgrade_to_v3().is_err() {
             return false;
         }
-        let cp = [0x5Au8; PFS2_BLOCK_SIZE];
-        let cq = [0x6Bu8; PFS2_BLOCK_SIZE];
+        let cp = [0x5Au8; AFS2_BLOCK_SIZE];
+        let cq = [0x6Bu8; AFS2_BLOCK_SIZE];
         for i in 0..5usize {
-            if fs.write_file_at_owned("src.bin", i * PFS2_BLOCK_SIZE, &cp, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("src.bin", i * AFS2_BLOCK_SIZE, &cp, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
         for i in 0..4usize {
-            if fs.write_file_at_owned("comp.bin", i * PFS2_BLOCK_SIZE, &cq, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("comp.bin", i * AFS2_BLOCK_SIZE, &cq, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
         if fs.set_compressed("comp.bin", true).is_err() {
             return false;
         }
-        let mut blk = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk = [0u8; AFS2_BLOCK_SIZE];
         // plain -> plain (new dest)
-        if fs.copy_file_owned("src.bin", "dst1.bin", 0, 0) != Ok(5 * PFS2_BLOCK_SIZE) {
+        if fs.copy_file_owned("src.bin", "dst1.bin", 0, 0) != Ok(5 * AFS2_BLOCK_SIZE) {
             return false;
         }
         // compressed -> plain (new dest, materialized once)
-        if fs.copy_file_owned("comp.bin", "dst2.bin", 0, 0) != Ok(4 * PFS2_BLOCK_SIZE) {
+        if fs.copy_file_owned("comp.bin", "dst2.bin", 0, 0) != Ok(4 * AFS2_BLOCK_SIZE) {
             return false;
         }
         let d2 = match fs.lookup("dst2.bin") {
@@ -11019,15 +11079,15 @@ pub fn run_journal_fault_tests() -> bool {
             None => return false,
         };
         if fs.inode_is_compressed(d2)
-            || fs.read_file_at(d2, 3 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(d2, 3 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
             || &blk[..] != &cq[..]
         {
             return false;
         }
         // plain -> existing compressed dest (converted, then overwritten)
-        if fs.write_file_at_owned("destc.bin", 0, &cq, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("destc.bin", 0, &cq, 0, 0) != Ok(AFS2_BLOCK_SIZE)
             || fs.set_compressed("destc.bin", true).is_err()
-            || fs.copy_file_owned("src.bin", "destc.bin", 0, 0) != Ok(5 * PFS2_BLOCK_SIZE)
+            || fs.copy_file_owned("src.bin", "destc.bin", 0, 0) != Ok(5 * AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -11036,15 +11096,15 @@ pub fn run_journal_fault_tests() -> bool {
             None => return false,
         };
         if fs.inode_is_compressed(dc)
-            || fs.read_file_at(dc, 4 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(dc, 4 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
             || &blk[..] != &cp[..]
         {
             return false;
         }
         // compressed -> existing compressed dest
-        if fs.write_file_at_owned("destd.bin", 0, &cp, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("destd.bin", 0, &cp, 0, 0) != Ok(AFS2_BLOCK_SIZE)
             || fs.set_compressed("destd.bin", true).is_err()
-            || fs.copy_file_owned("comp.bin", "destd.bin", 0, 0) != Ok(4 * PFS2_BLOCK_SIZE)
+            || fs.copy_file_owned("comp.bin", "destd.bin", 0, 0) != Ok(4 * AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -11053,7 +11113,7 @@ pub fn run_journal_fault_tests() -> bool {
             None => return false,
         };
         if fs.inode_is_compressed(dd)
-            || fs.read_file_at(dd, 0, &mut blk) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(dd, 0, &mut blk) != AFS2_BLOCK_SIZE
             || &blk[..] != &cq[..]
         {
             return false;
@@ -11063,26 +11123,26 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        if fs.copy_file_owned("comp.bin", "comp.bin", 0, 0) != Ok(4 * PFS2_BLOCK_SIZE)
-            || fs.copy_file_owned("src.bin", "src.bin", 0, 0) != Ok(5 * PFS2_BLOCK_SIZE)
-            || fs.read_file_at(cino, 0, &mut blk) != PFS2_BLOCK_SIZE
+        if fs.copy_file_owned("comp.bin", "comp.bin", 0, 0) != Ok(4 * AFS2_BLOCK_SIZE)
+            || fs.copy_file_owned("src.bin", "src.bin", 0, 0) != Ok(5 * AFS2_BLOCK_SIZE)
+            || fs.read_file_at(cino, 0, &mut blk) != AFS2_BLOCK_SIZE
             || &blk[..] != &cq[..]
         {
             return false;
         }
         // corrupt compressed source: copy fails, existing dest preserved,
         // absent dest stays absent.
-        if fs.write_file_at_owned("dst4.bin", 0, &cp, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+        if fs.write_file_at_owned("dst4.bin", 0, &cp, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
             return false;
         }
         let cblk_idx = fs.inode_start + (cino / 32) as u64 as u64;
         let coff = ((cino % 32) * 128) as usize;
-        let mut cib = [0u8; PFS2_BLOCK_SIZE];
+        let mut cib = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(cblk_idx, &mut cib).is_err() {
             return false;
         }
         let c_first = (u32::from_le_bytes(cib[coff + 0x2C..coff + 0x30].try_into().unwrap()) as u64);
-        let mut raw = [0u8; PFS2_BLOCK_SIZE];
+        let mut raw = [0u8; AFS2_BLOCK_SIZE];
         if c_first == 0 || fs.read_fs_block(c_first, &mut raw).is_err() {
             return false;
         }
@@ -11099,11 +11159,11 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        if fs.read_file_at(d4, 0, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &cp[..] {
+        if fs.read_file_at(d4, 0, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &cp[..] {
             return false;
         }
         let _ = fs.write_raw_block(c_first, &saved_raw);
-        if fs.copy_file_owned("comp.bin", "dst4.bin", 0, 0) != Ok(4 * PFS2_BLOCK_SIZE) {
+        if fs.copy_file_owned("comp.bin", "dst4.bin", 0, 0) != Ok(4 * AFS2_BLOCK_SIZE) {
             return false;
         }
         if !fs.check_integrity().ok {
@@ -11116,19 +11176,19 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C20 start");
     {
         let total17_blocks = 1024usize;
-        let total17_bytes = total17_blocks * PFS2_BLOCK_SIZE;
+        let total17_bytes = total17_blocks * AFS2_BLOCK_SIZE;
         let mut backing17 = match crate::mm::pmm::PageBuffer::new(total17_bytes) {
             Some(b) => b,
             None => return false,
         };
         format_test_volume(&mut backing17);
         backing17[24..28].copy_from_slice(&(total17_blocks as u32).to_le_bytes());
-        backing17[28..32].copy_from_slice(&(1016u32 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing17[28..32].copy_from_slice(&(1016u32 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing17[60..64].copy_from_slice(&1016u32.to_le_bytes());
         backing17[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing17[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing17[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        let bm17 = PFS2_BLOCK_SIZE;
+        let crc = crc32(&backing17[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing17[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        let bm17 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing17[bm17 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -11136,7 +11196,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing17[bm17 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing17);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total17_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total17_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11162,8 +11222,8 @@ pub fn run_journal_fault_tests() -> bool {
         }
         // incompressible pseudo-random 16 blocks round-trip
         let mut rnd_state: u32 = 0x1234_5678;
-        let mut chunk = [0u8; PFS2_BLOCK_SIZE];
-        let mut rnd_blocks: alloc::vec::Vec<[u8; PFS2_BLOCK_SIZE]> = alloc::vec::Vec::new();
+        let mut chunk = [0u8; AFS2_BLOCK_SIZE];
+        let mut rnd_blocks: alloc::vec::Vec<[u8; AFS2_BLOCK_SIZE]> = alloc::vec::Vec::new();
         for _ in 0..16 {
             for byte in chunk.iter_mut() {
                 rnd_state ^= rnd_state << 13;
@@ -11174,7 +11234,7 @@ pub fn run_journal_fault_tests() -> bool {
             rnd_blocks.push(chunk);
         }
         for (i, rb) in rnd_blocks.iter().enumerate() {
-            if fs.write_file_at_owned("rand.bin", i * PFS2_BLOCK_SIZE, rb, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("rand.bin", i * AFS2_BLOCK_SIZE, rb, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
@@ -11185,16 +11245,16 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk = [0u8; AFS2_BLOCK_SIZE];
         for (i, rb) in rnd_blocks.iter().enumerate() {
-            if fs.read_file_at(rino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &rb[..] {
+            if fs.read_file_at(rino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &rb[..] {
                 return false;
             }
         }
         // maximum-size logical file (1 MiB of zeros), then truncate
-        let zeros = [0u8; PFS2_BLOCK_SIZE];
+        let zeros = [0u8; AFS2_BLOCK_SIZE];
         for i in 0..256usize {
-            if fs.write_file_at_owned("zeros.bin", i * PFS2_BLOCK_SIZE, &zeros, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("zeros.bin", i * AFS2_BLOCK_SIZE, &zeros, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
@@ -11205,8 +11265,8 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        if fs.get_file_size(zino) != Some(PFS_COMP_MAX_LOGICAL)
-            || fs.read_file_at(zino, 255 * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+        if fs.get_file_size(zino) != Some(AFS_COMP_MAX_LOGICAL)
+            || fs.read_file_at(zino, 255 * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
             || blk.iter().any(|&b| b != 0)
         {
             return false;
@@ -11214,7 +11274,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.truncate_file("zeros.bin", 12345).is_err()
             || fs.get_file_size(zino) != Some(12345)
             || fs.read_file_at(zino, 12345, &mut one) != 0
-            || fs.read_file_at(zino, 3 * PFS2_BLOCK_SIZE, &mut blk[..57]) != 57
+            || fs.read_file_at(zino, 3 * AFS2_BLOCK_SIZE, &mut blk[..57]) != 57
             || blk[..57].iter().any(|&b| b != 0)
         {
             return false;
@@ -11236,7 +11296,7 @@ pub fn run_journal_fault_tests() -> bool {
         let mut dev = SparseRamDisk::new(sectors21);
         format_sparse_v4(&mut dev, total21);
         {
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors21) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors21) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -11249,9 +11309,9 @@ pub fn run_journal_fault_tests() -> bool {
             }
             crate::drivers::serial::println("PHASE1C21 checked");
             fs.read_only = false;
-            let last_off = ((PFS4_MAX_FILE_BLOCKS - 1) * PFS2_BLOCK_SIZE as u64) as usize;
-            let ab = [0xABu8; PFS2_BLOCK_SIZE];
-            if fs.write_file_at_owned("big.bin", last_off, &ab, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            let last_off = ((PFS4_MAX_FILE_BLOCKS - 1) * AFS2_BLOCK_SIZE as u64) as usize;
+            let ab = [0xABu8; AFS2_BLOCK_SIZE];
+            if fs.write_file_at_owned("big.bin", last_off, &ab, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             crate::drivers::serial::println("PHASE1C21 written");
@@ -11259,20 +11319,20 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            if fs.get_file_size(ino) != Some((PFS4_MAX_FILE_BLOCKS * PFS2_BLOCK_SIZE as u64) as usize)
-                || fs.read_file_at(ino, last_off, &mut blk) != PFS2_BLOCK_SIZE
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            if fs.get_file_size(ino) != Some((PFS4_MAX_FILE_BLOCKS * AFS2_BLOCK_SIZE as u64) as usize)
+                || fs.read_file_at(ino, last_off, &mut blk) != AFS2_BLOCK_SIZE
                 || &blk[..] != &ab[..]
             {
                 return false;
             }
             let mut one = [0u8; 1];
-            if fs.read_file_at(ino, last_off - PFS2_BLOCK_SIZE, &mut one) != 1 || one[0] != 0 {
+            if fs.read_file_at(ino, last_off - AFS2_BLOCK_SIZE, &mut one) != 1 || one[0] != 0 {
                 return false;
             }
             if fs.write_file_at_owned(
                 "big.bin",
-                (PFS4_MAX_FILE_BLOCKS * PFS2_BLOCK_SIZE as u64) as usize,
+                (PFS4_MAX_FILE_BLOCKS * AFS2_BLOCK_SIZE as u64) as usize,
                 &[1u8],
                 0,
                 0,
@@ -11287,7 +11347,7 @@ pub fn run_journal_fault_tests() -> bool {
             crate::drivers::serial::println("PHASE1C21 rechecked");
         }
         // Beyond-max total_blocks in ext4 must be rejected at mount.
-        let mut sb = [0u8; PFS2_BLOCK_SIZE];
+        let mut sb = [0u8; AFS2_BLOCK_SIZE];
         if dev.read_blocks(0, 8, &mut sb) != 0 {
             return false;
         }
@@ -11297,12 +11357,12 @@ pub fn run_journal_fault_tests() -> bool {
         let crc = crc32(&sb[e4..e4 + 120]);
         sb[e4 + 120..e4 + 124].copy_from_slice(&crc.to_le_bytes());
         dev.write_block(0, &sb);
-        if PurpleFsV4::mount(&mut dev, 0, sectors21 + 4096 * 8).is_ok() {
+        if AegisFsV4::mount(&mut dev, 0, sectors21 + 4096 * 8).is_ok() {
             return false;
         }
         crate::drivers::serial::println("PHASE1C21 beyond-rejected");
         dev.write_block(0, &good_sb);
-        if PurpleFsV4::mount(&mut dev, 0, sectors21).is_err() {
+        if AegisFsV4::mount(&mut dev, 0, sectors21).is_err() {
             return false;
         }
     }
@@ -11316,30 +11376,30 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors22 = total22 * 8;
         let mut dev = SparseRamDisk::new(sectors22);
         format_sparse_v4(&mut dev, total22);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors22) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors22) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pa = [0xA1u8; PFS2_BLOCK_SIZE];
-        let pb = [0xB2u8; PFS2_BLOCK_SIZE];
-        let pc = [0xC3u8; PFS2_BLOCK_SIZE];
-        let pd = [0xD4u8; PFS2_BLOCK_SIZE];
-        let blk_ref = |fs: &mut PurpleFsV4, ino: u32, logical: u64, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
-            fs.read_file_at(ino, (logical * PFS2_BLOCK_SIZE as u64) as usize, &mut blk) == PFS2_BLOCK_SIZE
+        let pa = [0xA1u8; AFS2_BLOCK_SIZE];
+        let pb = [0xB2u8; AFS2_BLOCK_SIZE];
+        let pc = [0xC3u8; AFS2_BLOCK_SIZE];
+        let pd = [0xD4u8; AFS2_BLOCK_SIZE];
+        let blk_ref = |fs: &mut AegisFsV4, ino: u32, logical: u64, expect: &[u8; AFS2_BLOCK_SIZE]| -> bool {
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
+            fs.read_file_at(ino, (logical * AFS2_BLOCK_SIZE as u64) as usize, &mut blk) == AFS2_BLOCK_SIZE
                 && &blk[..] == &expect[..]
         };
-        if fs.write_file_at_owned("big.bin", 0, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("big.bin", PFS2_BLOCK_SIZE, &pb, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("big.bin", 100000 * PFS2_BLOCK_SIZE, &pc, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("big.bin", 0, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", AFS2_BLOCK_SIZE, &pb, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", 100000 * AFS2_BLOCK_SIZE, &pc, 0, 0) != Ok(AFS2_BLOCK_SIZE)
             || fs.write_file_at_owned(
                 "big.bin",
-                ((PFS4_MAX_FILE_BLOCKS - 1) * PFS2_BLOCK_SIZE as u64) as usize,
+                ((PFS4_MAX_FILE_BLOCKS - 1) * AFS2_BLOCK_SIZE as u64) as usize,
                 &pd,
                 0,
                 0,
-            ) != Ok(PFS2_BLOCK_SIZE)
+            ) != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -11352,27 +11412,27 @@ pub fn run_journal_fault_tests() -> bool {
         if !blk_ref(&mut fs, ino, 0, &pa)
             || !blk_ref(&mut fs, ino, 1, &pb)
             || !blk_ref(&mut fs, ino, 100000, &pc)
-            || fs.read_file_at(ino, 50000 * PFS2_BLOCK_SIZE, &mut one) != 1
+            || fs.read_file_at(ino, 50000 * AFS2_BLOCK_SIZE, &mut one) != 1
             || one[0] != 0
         {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22 readback");
-        if fs.truncate_file("big.bin", 50 * PFS2_BLOCK_SIZE).is_err()
-            || fs.get_file_size(ino) != Some(50 * PFS2_BLOCK_SIZE)
-            || fs.read_file_at(ino, 100000 * PFS2_BLOCK_SIZE, &mut one) != 0
+        if fs.truncate_file("big.bin", 50 * AFS2_BLOCK_SIZE).is_err()
+            || fs.get_file_size(ino) != Some(50 * AFS2_BLOCK_SIZE)
+            || fs.read_file_at(ino, 100000 * AFS2_BLOCK_SIZE, &mut one) != 0
             || !blk_ref(&mut fs, ino, 1, &pb)
         {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22 truncated");
-        if fs.write_file_at_owned("sparse.bin", 0, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("sparse.bin", 100000 * PFS2_BLOCK_SIZE, &pc, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("sparse.bin", 0, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("sparse.bin", 100000 * AFS2_BLOCK_SIZE, &pc, 0, 0) != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22 sparse-written");
-        if fs.copy_file_owned("sparse.bin", "sparse_copy.bin", 0, 0) != Ok(100001 * PFS2_BLOCK_SIZE) {
+        if fs.copy_file_owned("sparse.bin", "sparse_copy.bin", 0, 0) != Ok(100001 * AFS2_BLOCK_SIZE) {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22 copied");
@@ -11380,7 +11440,7 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        if fs.get_file_size(cino) != Some(100001 * PFS2_BLOCK_SIZE) {
+        if fs.get_file_size(cino) != Some(100001 * AFS2_BLOCK_SIZE) {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22v size");
@@ -11392,7 +11452,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22v blk100000");
-        if fs.read_file_at(cino, 50000 * PFS2_BLOCK_SIZE, &mut one) != 1 || one[0] != 0 {
+        if fs.read_file_at(cino, 50000 * AFS2_BLOCK_SIZE, &mut one) != 1 || one[0] != 0 {
             return false;
         }
         crate::drivers::serial::println("PHASE1C22v hole");
@@ -11412,19 +11472,19 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors23 = total23 * 8;
         let mut dev = SparseRamDisk::new(sectors23);
         format_sparse_v4(&mut dev, total23);
-        let pa = [0xA1u8; PFS2_BLOCK_SIZE];
-        let pb = [0xB2u8; PFS2_BLOCK_SIZE];
-        let pc = [0xC3u8; PFS2_BLOCK_SIZE];
-        let pz = [0x5Au8; PFS2_BLOCK_SIZE];
+        let pa = [0xA1u8; AFS2_BLOCK_SIZE];
+        let pb = [0xB2u8; AFS2_BLOCK_SIZE];
+        let pc = [0xC3u8; AFS2_BLOCK_SIZE];
+        let pz = [0x5Au8; AFS2_BLOCK_SIZE];
         let mut snap23: u64 = 0;
         {
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors23) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors23) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
             for (i, p) in [&pa, &pb, &pc].iter().enumerate() {
-                if fs.write_file_at_owned("f.bin", i * PFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+                if fs.write_file_at_owned("f.bin", i * AFS2_BLOCK_SIZE, &p[..], 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                     return false;
                 }
             }
@@ -11445,8 +11505,8 @@ pub fn run_journal_fault_tests() -> bool {
                 Err(_) => return false,
             };
             crate::drivers::serial::println("PHASE1C23 created");
-            if fs.write_file_at_owned("f.bin", 0, &pz, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-                || fs.write_file_at_owned("g.bin", 0, &pz, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("f.bin", 0, &pz, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+                || fs.write_file_at_owned("g.bin", 0, &pz, 0, 0) != Ok(AFS2_BLOCK_SIZE)
             {
                 return false;
             }
@@ -11455,15 +11515,15 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
             crate::drivers::serial::println("PHASE1C23 restored1");
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
             if fs.lookup("g.bin").is_some()
-                || fs.read_file_at(fino, 0, &mut blk) != PFS2_BLOCK_SIZE
+                || fs.read_file_at(fino, 0, &mut blk) != AFS2_BLOCK_SIZE
                 || &blk[..] != &pa[..]
             {
                 return false;
             }
             // Mutate live tree after restore, then restore again.
-            if fs.write_file_at_owned("f.bin", PFS2_BLOCK_SIZE, &pz, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("f.bin", AFS2_BLOCK_SIZE, &pz, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             crate::drivers::serial::println("PHASE1C23 mutated2");
@@ -11471,7 +11531,7 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
             crate::drivers::serial::println("PHASE1C23 restored2");
-            if fs.read_file_at(fino, PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE
+            if fs.read_file_at(fino, AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE
                 || &blk[..] != &pb[..]
             {
                 return false;
@@ -11479,7 +11539,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         {
             // Remount: snapshot still listed and restorable identically.
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors23) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors23) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
@@ -11491,9 +11551,9 @@ pub fn run_journal_fault_tests() -> bool {
                 Some(i) => i,
                 None => return false,
             };
-            let mut blk = [0u8; PFS2_BLOCK_SIZE];
+            let mut blk = [0u8; AFS2_BLOCK_SIZE];
             for (i, p) in [&pa, &pb, &pc].iter().enumerate() {
-                if fs.read_file_at(fino, i * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &p[..] {
+                if fs.read_file_at(fino, i * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &p[..] {
                     return false;
                 }
             }
@@ -11501,7 +11561,7 @@ pub fn run_journal_fault_tests() -> bool {
                 || fs.delete_snapshot(snap23).is_err()
                 || fs.reclaim_orphan_blocks().is_err()
                 || fs.restore_snapshot(snap23).is_ok()
-                || fs.read_file_at(fino, 0, &mut blk) != PFS2_BLOCK_SIZE
+                || fs.read_file_at(fino, 0, &mut blk) != AFS2_BLOCK_SIZE
                 || &blk[..] != &pa[..]
                 || !fs.check_integrity().ok
             {
@@ -11519,16 +11579,16 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors24 = total24 * 8;
         let mut dev = SparseRamDisk::new(sectors24);
         format_sparse_v4(&mut dev, total24);
-        let pa = [0xA1u8; PFS2_BLOCK_SIZE];
-        let mut saved_ib = [0u8; PFS2_BLOCK_SIZE];
-        let mut saved_sb = [0u8; PFS2_BLOCK_SIZE];
+        let pa = [0xA1u8; AFS2_BLOCK_SIZE];
+        let mut saved_ib = [0u8; AFS2_BLOCK_SIZE];
+        let mut saved_sb = [0u8; AFS2_BLOCK_SIZE];
         {
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors24) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors24) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            if fs.write_file_at_owned("a.bin", 0, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("a.bin", 0, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             let aino = match fs.lookup("a.bin") {
@@ -11543,7 +11603,7 @@ pub fn run_journal_fault_tests() -> bool {
             // Bogus tree root -> journal_start: checker must fail and
             // truncate must refuse without freeing anything.
             saved_ib[aoff + 0x70..aoff + 0x78].copy_from_slice(&fs.journal_start.to_le_bytes());
-            PurpleFsV4::stamp_inode_crc(&mut saved_ib, aoff);
+            AegisFsV4::stamp_inode_crc(&mut saved_ib, aoff);
             if fs.write_raw_block(ablk, &saved_ib).is_err() {
                 return false;
             }
@@ -11555,11 +11615,11 @@ pub fn run_journal_fault_tests() -> bool {
         let mut sb = saved_sb;
         sb[PFS4_EXT_OFFSET] ^= 0xFF;
         dev.write_block(0, &sb);
-        if PurpleFsV4::mount(&mut dev, 0, sectors24).is_ok() {
+        if AegisFsV4::mount(&mut dev, 0, sectors24).is_ok() {
             return false;
         }
         dev.write_block(0, &saved_sb);
-        if PurpleFsV4::mount(&mut dev, 0, sectors24).is_err() {
+        if AegisFsV4::mount(&mut dev, 0, sectors24).is_err() {
             return false;
         }
     }
@@ -11574,13 +11634,13 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors25 = total25 * 8;
         let mut dev = SparseRamDisk::new(sectors25);
         format_sparse_v4(&mut dev, total25);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors25) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors25) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pa = [0xA1u8; PFS2_BLOCK_SIZE];
-        if fs.write_file_at_owned("a.bin", 0, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+        let pa = [0xA1u8; AFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("a.bin", 0, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
             return false;
         }
         let snap25 = match fs.create_snapshot("s1") {
@@ -11594,8 +11654,8 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk = [0u8; PFS2_BLOCK_SIZE];
-        if fs.read_file_at(aino, 0, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &pa[..] {
+        let mut blk = [0u8; AFS2_BLOCK_SIZE];
+        if fs.read_file_at(aino, 0, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &pa[..] {
             return false;
         }
         crate::drivers::serial::println("PHASE1C25 restored");
@@ -11607,7 +11667,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         crate::drivers::serial::println("PHASE1C25 restored2");
-        if fs.write_file_at_owned("new.bin", 0, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+        if fs.write_file_at_owned("new.bin", 0, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
             return false;
         }
         crate::drivers::serial::println("PHASE1C25 allocated");
@@ -11616,7 +11676,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         crate::drivers::serial::println("PHASE1C25 checked2");
         drop(fs);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors25) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors25) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11645,7 +11705,7 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors26 = total26 * 8;
         let mut dev = SparseRamDisk::new(sectors26);
         format_sparse_v4(&mut dev, total26);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors26) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors26) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11668,8 +11728,8 @@ pub fn run_journal_fault_tests() -> bool {
             Ok(b) => b,
             Err(_) => return false,
         };
-        let mut entries: alloc::vec::Vec<(u64, &[u8; PFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
-        PurpleFsV4::txn_append_entries(&txn, &mut entries);
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        AegisFsV4::txn_append_entries(&txn, &mut entries);
         entries.push((0, &sb));
         if fs.commit_metadata_tx(&entries).is_err() {
             return false;
@@ -11677,7 +11737,7 @@ pub fn run_journal_fault_tests() -> bool {
         drop(txn);
         drop(fs);
         // After remount the container is still not allocatable.
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors26) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors26) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11707,15 +11767,15 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors27 = total27 * 8;
         let mut dev = SparseRamDisk::new(sectors27);
         format_sparse_v4(&mut dev, total27);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors27) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors27) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let mut chunk = [0u8; PFS2_BLOCK_SIZE];
+        let mut chunk = [0u8; AFS2_BLOCK_SIZE];
         for i in 0..1024usize {
             chunk.fill((i % 251) as u8);
-            if fs.write_file_at_owned("dense.bin", i * PFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("dense.bin", i * AFS2_BLOCK_SIZE, &chunk, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
         }
@@ -11723,10 +11783,10 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk = [0u8; AFS2_BLOCK_SIZE];
         for spot in [0usize, 1, 511, 512, 1023] {
             chunk.fill((spot % 251) as u8);
-            if fs.read_file_at(dino, spot * PFS2_BLOCK_SIZE, &mut blk) != PFS2_BLOCK_SIZE || &blk[..] != &chunk[..] {
+            if fs.read_file_at(dino, spot * AFS2_BLOCK_SIZE, &mut blk) != AFS2_BLOCK_SIZE || &blk[..] != &chunk[..] {
                 return false;
             }
         }
@@ -11734,8 +11794,8 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         crate::drivers::serial::println("PHASE1C27 dense-checked");
-        if fs.truncate_file("dense.bin", 512 * PFS2_BLOCK_SIZE).is_err()
-            || fs.copy_file_owned("dense.bin", "dense_copy.bin", 0, 0) != Ok(512 * PFS2_BLOCK_SIZE)
+        if fs.truncate_file("dense.bin", 512 * AFS2_BLOCK_SIZE).is_err()
+            || fs.copy_file_owned("dense.bin", "dense_copy.bin", 0, 0) != Ok(512 * AFS2_BLOCK_SIZE)
             || !fs.check_integrity().ok
         {
             return false;
@@ -11751,14 +11811,14 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors28 = total28 * 8;
         let mut dev = SparseRamDisk::new(sectors28);
         format_sparse_v4(&mut dev, total28);
-        let pa = [0xA1u8; PFS2_BLOCK_SIZE];
+        let pa = [0xA1u8; AFS2_BLOCK_SIZE];
         let (snap28a, snap28b) = {
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors28) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors28) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            if fs.write_file_at_owned("a.bin", 0, &pa, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("a.bin", 0, &pa, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             let s1 = match fs.create_snapshot("s1") {
@@ -11773,7 +11833,7 @@ pub fn run_journal_fault_tests() -> bool {
             crate::drivers::serial::println("PHASE1C28 s2-ok");
             // Tamper s2's descriptor to share s1's inode blocks.
             let d1 = fs.snap_descs.iter().find(|d| d.id == s1).copied();
-            let mut table = [0u8; PFS2_BLOCK_SIZE];
+            let mut table = [0u8; AFS2_BLOCK_SIZE];
             if d1.is_none()
                 || fs.read_fs_block(fs.snap_table_block, &mut table).is_err()
             {
@@ -11797,7 +11857,7 @@ pub fn run_journal_fault_tests() -> bool {
         };
         let _ = (snap28a, snap28b);
         crate::drivers::serial::println("PHASE1C28 tampered");
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors28) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors28) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -11818,37 +11878,37 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors29 = total29 * 8;
         let mut dev = SparseRamDisk::new(sectors29);
         format_sparse_v4(&mut dev, total29);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors29) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors29) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let stale = [0xEEu8; PFS2_BLOCK_SIZE];
-        let pa29 = [0xAAu8; PFS2_BLOCK_SIZE];
-        let pb29 = [0xBBu8; PFS2_BLOCK_SIZE];
-        if fs.write_file_at_owned("dst.bin", 0, &stale, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("dst.bin", 5 * PFS2_BLOCK_SIZE, &stale, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("src.bin", 0, &pa29, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("src.bin", 10 * PFS2_BLOCK_SIZE, &pb29, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+        let stale = [0xEEu8; AFS2_BLOCK_SIZE];
+        let pa29 = [0xAAu8; AFS2_BLOCK_SIZE];
+        let pb29 = [0xBBu8; AFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("dst.bin", 0, &stale, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("dst.bin", 5 * AFS2_BLOCK_SIZE, &stale, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("src.bin", 0, &pa29, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("src.bin", 10 * AFS2_BLOCK_SIZE, &pb29, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
-        if fs.copy_file_owned("src.bin", "dst.bin", 0, 0) != Ok(11 * PFS2_BLOCK_SIZE) {
+        if fs.copy_file_owned("src.bin", "dst.bin", 0, 0) != Ok(11 * AFS2_BLOCK_SIZE) {
             return false;
         }
         let dino29 = match fs.lookup("dst.bin") {
             Some(i) => i,
             None => return false,
         };
-        let mut blk29 = [0u8; PFS2_BLOCK_SIZE];
-        if fs.get_file_size(dino29) != Some(11 * PFS2_BLOCK_SIZE)
-            || fs.read_file_at(dino29, 0, &mut blk29) != PFS2_BLOCK_SIZE
+        let mut blk29 = [0u8; AFS2_BLOCK_SIZE];
+        if fs.get_file_size(dino29) != Some(11 * AFS2_BLOCK_SIZE)
+            || fs.read_file_at(dino29, 0, &mut blk29) != AFS2_BLOCK_SIZE
             || &blk29[..] != &pa29[..]
-            || fs.read_file_at(dino29, 5 * PFS2_BLOCK_SIZE, &mut blk29) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(dino29, 5 * AFS2_BLOCK_SIZE, &mut blk29) != AFS2_BLOCK_SIZE
             || blk29.iter().any(|&b| b != 0)
-            || fs.read_file_at(dino29, 10 * PFS2_BLOCK_SIZE, &mut blk29) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(dino29, 10 * AFS2_BLOCK_SIZE, &mut blk29) != AFS2_BLOCK_SIZE
             || &blk29[..] != &pb29[..]
         {
             return false;
@@ -11861,8 +11921,8 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         // Rename-fallback pattern: copy then delete source.
-        if fs.write_file_at_owned("r.bin", 0, &pa29, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.copy_file_owned("r.bin", "r2.bin", 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("r.bin", 0, &pa29, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.copy_file_owned("r.bin", "r2.bin", 0, 0) != Ok(AFS2_BLOCK_SIZE)
             || fs.delete_file("r.bin").is_err()
         {
             return false;
@@ -11871,7 +11931,7 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        if fs.read_file_at(rino29, 0, &mut blk29) != PFS2_BLOCK_SIZE
+        if fs.read_file_at(rino29, 0, &mut blk29) != AFS2_BLOCK_SIZE
             || &blk29[..] != &pa29[..]
             || fs.delete_file("dst.bin").is_err()
             || fs.delete_file("r2.bin").is_err()
@@ -11891,14 +11951,14 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors30 = total30 * 8;
         let mut dev = SparseRamDisk::new(sectors30);
         format_sparse_v4(&mut dev, total30);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors30) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors30) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pat30 = [0x5Cu8; PFS2_BLOCK_SIZE];
-        let off30 = (PFS4_SEG_BLOCKS as usize) * PFS2_BLOCK_SIZE;
-        if fs.write_file_at_owned("segfile.bin", off30, &pat30, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+        let pat30 = [0x5Cu8; AFS2_BLOCK_SIZE];
+        let off30 = (PFS4_SEG_BLOCKS as usize) * AFS2_BLOCK_SIZE;
+        if fs.write_file_at_owned("segfile.bin", off30, &pat30, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
             return false;
         }
         let snap30 = match fs.create_snapshot("s30") {
@@ -11916,8 +11976,8 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk30 = [0u8; PFS2_BLOCK_SIZE];
-        if fs.read_file_at(sino30, off30, &mut blk30) != PFS2_BLOCK_SIZE
+        let mut blk30 = [0u8; AFS2_BLOCK_SIZE];
+        if fs.read_file_at(sino30, off30, &mut blk30) != AFS2_BLOCK_SIZE
             || &blk30[..] != &pat30[..]
             || !fs.check_integrity().ok
         {
@@ -11942,23 +12002,23 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors31 = total31 * 8;
         let mut dev = SparseRamDisk::new(sectors31);
         format_sparse_v4(&mut dev, total31);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors31) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors31) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
         // Locate L3 block for seg0: L1[root] -> L2 -> L3.
-        let mut l1_31 = [0u8; PFS2_BLOCK_SIZE];
+        let mut l1_31 = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(fs.bitmap_dir_root, &mut l1_31).is_err() {
             return false;
         }
         let l2_31 = u64::from_le_bytes(l1_31[0..8].try_into().unwrap());
-        let mut l2p_31 = [0u8; PFS2_BLOCK_SIZE];
+        let mut l2p_31 = [0u8; AFS2_BLOCK_SIZE];
         if l2_31 == 0 || fs.read_fs_block(l2_31, &mut l2p_31).is_err() {
             return false;
         }
         let l3_31 = u64::from_le_bytes(l2p_31[0..8].try_into().unwrap());
-        let mut l3p_31 = [0u8; PFS2_BLOCK_SIZE];
+        let mut l3p_31 = [0u8; AFS2_BLOCK_SIZE];
         if l3_31 == 0 || fs.read_fs_block(l3_31, &mut l3p_31).is_err() {
             return false;
         }
@@ -12005,7 +12065,7 @@ pub fn run_journal_fault_tests() -> bool {
             Some(b) => b,
             None => return false,
         };
-        let mut dl1_31 = [0u8; PFS2_BLOCK_SIZE];
+        let mut dl1_31 = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(droot31, &mut dl1_31).is_err() {
             return false;
         }
@@ -12014,7 +12074,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         drop(fs);
-        match PurpleFsV4::mount(&mut dev, 0, sectors31) {
+        match AegisFsV4::mount(&mut dev, 0, sectors31) {
             Ok(mut fs2) => {
                 if fs2.check_integrity().ok {
                     return false;
@@ -12036,15 +12096,15 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors32 = total32 * 8;
         let mut dev = SparseRamDisk::new(sectors32);
         format_sparse_v4(&mut dev, total32);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors32) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors32) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pat32 = [0xA5u8; PFS2_BLOCK_SIZE];
-        if fs.write_file_at_owned("leaf.bin", 0, &pat32, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("leaf.bin", 100 * PFS2_BLOCK_SIZE, &pat32, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+        let pat32 = [0xA5u8; AFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("leaf.bin", 0, &pat32, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("leaf.bin", 100 * AFS2_BLOCK_SIZE, &pat32, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -12052,11 +12112,11 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk32 = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk32 = [0u8; AFS2_BLOCK_SIZE];
         // Legitimate sparse read: hole at block 50 reads zero.
-        if fs.read_file_at(lino32, 50 * PFS2_BLOCK_SIZE, &mut blk32) != PFS2_BLOCK_SIZE
+        if fs.read_file_at(lino32, 50 * AFS2_BLOCK_SIZE, &mut blk32) != AFS2_BLOCK_SIZE
             || blk32.iter().any(|&b| b != 0)
-            || fs.read_file_at(lino32, 0, &mut blk32) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(lino32, 0, &mut blk32) != AFS2_BLOCK_SIZE
             || &blk32[..] != &pat32[..]
         {
             return false;
@@ -12065,13 +12125,13 @@ pub fn run_journal_fault_tests() -> bool {
         // Locate the leaf page/entry for logical block 0.
         let blk_idx32 = fs.inode_start + (lino32 / 32) as u64;
         let ino_off32 = ((lino32 % 32) * 128) as usize;
-        let mut ipage32 = [0u8; PFS2_BLOCK_SIZE];
+        let mut ipage32 = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(blk_idx32, &mut ipage32).is_err() {
             return false;
         }
-        let mut cur32 = PurpleFsV4::tree_root_of(&ipage32, ino_off32);
+        let mut cur32 = AegisFsV4::tree_root_of(&ipage32, ino_off32);
         let mut leaf_blk32 = 0u64;
-        let mut leaf_page32 = [0u8; PFS2_BLOCK_SIZE];
+        let mut leaf_page32 = [0u8; AFS2_BLOCK_SIZE];
         let mut walk_ok32 = cur32 != 0;
         for level32 in [4u32, 3, 2, 1] {
             if !walk_ok32 || fs.read_fs_block(cur32, &mut leaf_page32).is_err() {
@@ -12096,7 +12156,7 @@ pub fn run_journal_fault_tests() -> bool {
         if orig_leaf_entry32 == 0 {
             return false;
         }
-        let mut tamper_read32 = |fs: &mut PurpleFsV4, bad: u64| -> usize {
+        let mut tamper_read32 = |fs: &mut AegisFsV4, bad: u64| -> usize {
             let mut page = leaf_page32;
             page[0..8].copy_from_slice(&bad.to_le_bytes());
             if fs.write_raw_block(leaf_blk32, &page).is_err() {
@@ -12108,18 +12168,18 @@ pub fn run_journal_fault_tests() -> bool {
         // in-range but unallocated block must all fail closed.
         let jstart32 = fs.journal_start;
         let root32 = fs.root_block;
-        if tamper_read32(&mut fs, jstart32) >= PFS2_BLOCK_SIZE {
+        if tamper_read32(&mut fs, jstart32) >= AFS2_BLOCK_SIZE {
             return false;
         }
-        if tamper_read32(&mut fs, root32) >= PFS2_BLOCK_SIZE {
+        if tamper_read32(&mut fs, root32) >= AFS2_BLOCK_SIZE {
             return false;
         }
-        if tamper_read32(&mut fs, 400_000) >= PFS2_BLOCK_SIZE {
+        if tamper_read32(&mut fs, 400_000) >= AFS2_BLOCK_SIZE {
             return false;
         }
         // Restore the leaf entry; legitimate read works again.
         if fs.write_raw_block(leaf_blk32, &leaf_page32).is_err()
-            || fs.read_file_at(lino32, 0, &mut blk32) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(lino32, 0, &mut blk32) != AFS2_BLOCK_SIZE
             || &blk32[..] != &pat32[..]
         {
             return false;
@@ -12137,14 +12197,14 @@ pub fn run_journal_fault_tests() -> bool {
         let mut dev = SparseRamDisk::new(sectors33);
         format_sparse_v4(&mut dev, total33);
         let (jstart33, jseq33) = {
-            let fs = match PurpleFsV4::mount(&mut dev, 0, sectors33) {
+            let fs = match AegisFsV4::mount(&mut dev, 0, sectors33) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             (fs.journal_start, fs.journal_seq)
         };
-        let jlba33 = jstart33 * PFS2_SECTORS_PER_BLOCK;
-        let mut hdr33 = [0u8; PFS2_BLOCK_SIZE];
+        let jlba33 = jstart33 * AFS2_SECTORS_PER_BLOCK;
+        let mut hdr33 = [0u8; AFS2_BLOCK_SIZE];
         if dev.read_blocks(jlba33, 8, &mut hdr33) != 0 {
             return false;
         }
@@ -12154,25 +12214,25 @@ pub fn run_journal_fault_tests() -> bool {
         if dev.write_blocks(jlba33, 8, &hdr33) != 0 {
             return false;
         }
-        if PurpleFsV4::mount(&mut dev, 0, sectors33).is_ok() {
+        if AegisFsV4::mount(&mut dev, 0, sectors33).is_ok() {
             return false;
         }
         crate::drivers::serial::println("PHASE1C33 badmagic-rejected");
         // Restore valid idle header -> mount ok again.
         if dev.write_blocks(jlba33, 8, &orig33) != 0
-            || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+            || AegisFsV4::mount(&mut dev, 0, sectors33).is_err()
         {
             return false;
         }
         // Idle header with a nonzero entry count -> refuse.
         {
-            let fs = match PurpleFsV4::mount(&mut dev, 0, sectors33) {
+            let fs = match AegisFsV4::mount(&mut dev, 0, sectors33) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             let bad_idle = fs.encode_journal_header_any(
                 jseq33,
-                PFS2_JRNL_IDLE,
+                AFS2_JRNL_IDLE,
                 &[1, 2, 3],
                 0,
             );
@@ -12181,33 +12241,33 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
         }
-        if PurpleFsV4::mount(&mut dev, 0, sectors33).is_ok() {
+        if AegisFsV4::mount(&mut dev, 0, sectors33).is_ok() {
             return false;
         }
         crate::drivers::serial::println("PHASE1C33 badidle-rejected");
         // All-zero header (never-written journal) -> clean mount.
-        let zeros33 = [0u8; PFS2_BLOCK_SIZE];
+        let zeros33 = [0u8; AFS2_BLOCK_SIZE];
         if dev.write_blocks(jlba33, 8, &zeros33) != 0
-            || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+            || AegisFsV4::mount(&mut dev, 0, sectors33).is_err()
         {
             return false;
         }
         // Valid idle header again -> mount ok.
         if dev.write_blocks(jlba33, 8, &orig33) != 0
-            || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+            || AegisFsV4::mount(&mut dev, 0, sectors33).is_err()
         {
             return false;
         }
         // Legacy builder v2/v3 idle header pattern -> mount ok
         // (compatibility: builder writes u32 magic + CRC@68).
         {
-            let mut legacy33 = [0u8; PFS2_BLOCK_SIZE];
+            let mut legacy33 = [0u8; AFS2_BLOCK_SIZE];
             legacy33[0..4].copy_from_slice(&0x5046_534Au32.to_le_bytes());
             legacy33[8..16].copy_from_slice(&1u64.to_le_bytes());
             let lcrc33 = crc32(&legacy33[..68]);
             legacy33[68..72].copy_from_slice(&lcrc33.to_le_bytes());
             if dev.write_blocks(jlba33, 8, &legacy33) != 0
-                || PurpleFsV4::mount(&mut dev, 0, sectors33).is_err()
+                || AegisFsV4::mount(&mut dev, 0, sectors33).is_err()
             {
                 return false;
             }
@@ -12229,14 +12289,14 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors34 = total34 * 8;
         let mut dev = SparseRamDisk::new(sectors34);
         format_sparse_v4(&mut dev, total34);
-        let pa34 = [0xA1u8; PFS2_BLOCK_SIZE];
+        let pa34 = [0xA1u8; AFS2_BLOCK_SIZE];
         let (tid34, orig_table34, table_blk34, slot_a34, slot_b34) = {
-            let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors34) {
+            let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors34) {
                 Ok(f) => f,
                 Err(_) => return false,
             };
             fs.read_only = false;
-            if fs.write_file_at_owned("a.bin", 0, &pa34, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+            if fs.write_file_at_owned("a.bin", 0, &pa34, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
                 return false;
             }
             let sa = match fs.create_snapshot("alpha") {
@@ -12251,7 +12311,7 @@ pub fn run_journal_fault_tests() -> bool {
                 Ok(id) => id,
                 Err(_) => return false,
             };
-            let mut table = [0u8; PFS2_BLOCK_SIZE];
+            let mut table = [0u8; AFS2_BLOCK_SIZE];
             if fs.read_fs_block(fs.snap_table_block, &mut table).is_err() {
                 return false;
             }
@@ -12281,7 +12341,7 @@ pub fn run_journal_fault_tests() -> bool {
             let bb = slot_b34 * 128;
             t[bb..bb + 8].copy_from_slice(&orig_table34[ba..ba + 8]);
             if dev.write_blocks(blk34 * 8, 8, &t) != 0
-                || PurpleFsV4::mount(&mut dev, 0, sectors34).is_ok()
+                || AegisFsV4::mount(&mut dev, 0, sectors34).is_ok()
             {
                 return false;
             }
@@ -12296,7 +12356,7 @@ pub fn run_journal_fault_tests() -> bool {
             t[bb + 17] = orig_table34[ba + 17];
             t[bb..bb + 8].copy_from_slice(&orig_table34[bb..bb + 8]);
             if dev.write_blocks(blk34 * 8, 8, &t) != 0
-                || PurpleFsV4::mount(&mut dev, 0, sectors34).is_ok()
+                || AegisFsV4::mount(&mut dev, 0, sectors34).is_ok()
             {
                 return false;
             }
@@ -12308,7 +12368,7 @@ pub fn run_journal_fault_tests() -> bool {
             let bb = slot_b34 * 128;
             t[bb + 32..bb + 40].copy_from_slice(&(u64::MAX - 2).to_le_bytes());
             if dev.write_blocks(blk34 * 8, 8, &t) != 0
-                || PurpleFsV4::mount(&mut dev, 0, sectors34).is_ok()
+                || AegisFsV4::mount(&mut dev, 0, sectors34).is_ok()
             {
                 return false;
             }
@@ -12318,7 +12378,7 @@ pub fn run_journal_fault_tests() -> bool {
         if dev.write_blocks(blk34 * 8, 8, &orig_table34) != 0 {
             return false;
         }
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors34) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors34) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -12338,18 +12398,18 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors35 = total35 * 8;
         let mut dev = SparseRamDisk::new(sectors35);
         format_sparse_v4(&mut dev, total35);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors35) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors35) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pa35 = [0xA0u8; PFS2_BLOCK_SIZE];
-        let pb35 = [0xB0u8; PFS2_BLOCK_SIZE];
-        let pc35 = [0xC0u8; PFS2_BLOCK_SIZE];
-        if fs.write_file_at_owned("a.bin", 0, &pa35, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("a.bin", 100 * PFS2_BLOCK_SIZE, &pa35, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("b.bin", 0, &pb35, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        let pa35 = [0xA0u8; AFS2_BLOCK_SIZE];
+        let pb35 = [0xB0u8; AFS2_BLOCK_SIZE];
+        let pc35 = [0xC0u8; AFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("a.bin", 0, &pa35, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("a.bin", 100 * AFS2_BLOCK_SIZE, &pa35, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("b.bin", 0, &pb35, 0, 0) != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -12361,28 +12421,28 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk35 = [0u8; PFS2_BLOCK_SIZE];
-        if fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+        let mut blk35 = [0u8; AFS2_BLOCK_SIZE];
+        if fs.read_file_at(aino35, 0, &mut blk35) != AFS2_BLOCK_SIZE
             || &blk35[..] != &pa35[..]
-            || fs.read_file_at(bino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(bino35, 0, &mut blk35) != AFS2_BLOCK_SIZE
             || &blk35[..] != &pb35[..]
-            || fs.read_file_at(aino35, 50 * PFS2_BLOCK_SIZE, &mut blk35) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(aino35, 50 * AFS2_BLOCK_SIZE, &mut blk35) != AFS2_BLOCK_SIZE
             || blk35.iter().any(|&b| b != 0)
         {
             return false;
         }
         crate::drivers::serial::println("PHASE1C35 legit-ok");
         // Walk logical block 0 to (leaf block, leaf page) for an inode.
-        let leaf_of35 = |fs: &mut PurpleFsV4, ino: u32| -> Option<(u64, [u8; PFS2_BLOCK_SIZE])> {
+        let leaf_of35 = |fs: &mut AegisFsV4, ino: u32| -> Option<(u64, [u8; AFS2_BLOCK_SIZE])> {
             let blk_idx = fs.inode_start + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
-            let mut ipage = [0u8; PFS2_BLOCK_SIZE];
+            let mut ipage = [0u8; AFS2_BLOCK_SIZE];
             fs.read_fs_block(blk_idx, &mut ipage).ok()?;
-            let mut cur = PurpleFsV4::tree_root_of(&ipage, ino_off);
+            let mut cur = AegisFsV4::tree_root_of(&ipage, ino_off);
             if cur == 0 {
                 return None;
             }
-            let mut page = [0u8; PFS2_BLOCK_SIZE];
+            let mut page = [0u8; AFS2_BLOCK_SIZE];
             for level in [4u32, 3, 2, 1] {
                 fs.read_fs_block(cur, &mut page).ok()?;
                 if level == 1 {
@@ -12415,13 +12475,13 @@ pub fn run_journal_fault_tests() -> bool {
                 return false;
             }
         }
-        if fs.read_file_at(aino35, 0, &mut blk35) >= PFS2_BLOCK_SIZE {
+        if fs.read_file_at(aino35, 0, &mut blk35) >= AFS2_BLOCK_SIZE {
             return false;
         }
         crate::drivers::serial::println("PHASE1C35 alias-rejected");
         // Restore; legitimate reads and snapshot/COW still work.
         if fs.write_raw_block(leaf_a35, &page_a35).is_err()
-            || fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(aino35, 0, &mut blk35) != AFS2_BLOCK_SIZE
             || &blk35[..] != &pa35[..]
         {
             return false;
@@ -12433,17 +12493,17 @@ pub fn run_journal_fault_tests() -> bool {
         };
         // Mutate in place (plain tree overwrite): pointer pages shared
         // with the snapshot must be COW-cloned, not modified.
-        if fs.write_file_at_owned("a.bin", 0, &pc35, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+        if fs.write_file_at_owned("a.bin", 0, &pc35, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.read_file_at(aino35, 0, &mut blk35) != AFS2_BLOCK_SIZE
             || &blk35[..] != &pc35[..]
         {
             return false;
         }
         crate::drivers::serial::println("PHASE1C35 writeC-ok");
         if fs.restore_snapshot(snap35).is_err()
-            || fs.read_file_at(aino35, 0, &mut blk35) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(aino35, 0, &mut blk35) != AFS2_BLOCK_SIZE
             || &blk35[..] != &pa35[..]
-            || fs.read_file_at(aino35, 100 * PFS2_BLOCK_SIZE, &mut blk35) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(aino35, 100 * AFS2_BLOCK_SIZE, &mut blk35) != AFS2_BLOCK_SIZE
             || &blk35[..] != &pa35[..]
             || !fs.check_integrity().ok
         {
@@ -12461,13 +12521,13 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors36 = total36 * 8;
         let mut dev = SparseRamDisk::new(sectors36);
         format_sparse_v4(&mut dev, total36);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors36) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors36) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pat36 = [0xD0u8; PFS2_BLOCK_SIZE];
-        if fs.write_file_at_owned("c.bin", 0, &pat36, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+        let pat36 = [0xD0u8; AFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("c.bin", 0, &pat36, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
             return false;
         }
         let cino36 = match fs.lookup("c.bin") {
@@ -12476,21 +12536,21 @@ pub fn run_journal_fault_tests() -> bool {
         };
         let blk_idx36 = fs.inode_start + (cino36 / 32) as u64;
         let ino_off36 = ((cino36 % 32) * 128) as usize;
-        let mut ipage36 = [0u8; PFS2_BLOCK_SIZE];
+        let mut ipage36 = [0u8; AFS2_BLOCK_SIZE];
         if fs.read_fs_block(blk_idx36, &mut ipage36).is_err() {
             return false;
         }
-        let root36 = PurpleFsV4::tree_root_of(&ipage36, ino_off36);
-        let mut root_page36 = [0u8; PFS2_BLOCK_SIZE];
+        let root36 = AegisFsV4::tree_root_of(&ipage36, ino_off36);
+        let mut root_page36 = [0u8; AFS2_BLOCK_SIZE];
         if root36 == 0 || fs.read_fs_block(root36, &mut root_page36).is_err() {
             return false;
         }
         let l3_blk36 = u64::from_le_bytes(root_page36[0..8].try_into().unwrap());
-        let mut l3_page36 = [0u8; PFS2_BLOCK_SIZE];
+        let mut l3_page36 = [0u8; AFS2_BLOCK_SIZE];
         if l3_blk36 == 0 || fs.read_fs_block(l3_blk36, &mut l3_page36).is_err() {
             return false;
         }
-        let mut blk36 = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk36 = [0u8; AFS2_BLOCK_SIZE];
         let root_blk36 = fs.root_block;
         let inode_blk36 = fs.inode_start;
         // L4 entry0 := root directory block (metadata alias).
@@ -12498,7 +12558,7 @@ pub fn run_journal_fault_tests() -> bool {
             let mut page = root_page36;
             page[0..8].copy_from_slice(&root_blk36.to_le_bytes());
             if fs.write_raw_block(root36, &page).is_err()
-                || fs.read_file_at(cino36, 0, &mut blk36) >= PFS2_BLOCK_SIZE
+                || fs.read_file_at(cino36, 0, &mut blk36) >= AFS2_BLOCK_SIZE
             {
                 return false;
             }
@@ -12512,13 +12572,13 @@ pub fn run_journal_fault_tests() -> bool {
             let mut page = l3_page36;
             page[0..8].copy_from_slice(&inode_blk36.to_le_bytes());
             if fs.write_raw_block(l3_blk36, &page).is_err()
-                || fs.read_file_at(cino36, 0, &mut blk36) >= PFS2_BLOCK_SIZE
+                || fs.read_file_at(cino36, 0, &mut blk36) >= AFS2_BLOCK_SIZE
             {
                 return false;
             }
         }
         if fs.write_raw_block(l3_blk36, &l3_page36).is_err()
-            || fs.read_file_at(cino36, 0, &mut blk36) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(cino36, 0, &mut blk36) != AFS2_BLOCK_SIZE
             || &blk36[..] != &pat36[..]
         {
             return false;
@@ -12534,13 +12594,13 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors37 = total37 * 8;
         let mut dev = SparseRamDisk::new(sectors37);
         format_sparse_v4(&mut dev, total37);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors37) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors37) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pat37 = [0xE0u8; PFS2_BLOCK_SIZE];
-        if fs.write_file_at_owned("g.bin", 0, &pat37, 0, 0) != Ok(PFS2_BLOCK_SIZE) {
+        let pat37 = [0xE0u8; AFS2_BLOCK_SIZE];
+        if fs.write_file_at_owned("g.bin", 0, &pat37, 0, 0) != Ok(AFS2_BLOCK_SIZE) {
             return false;
         }
         let keep37 = match fs.create_snapshot("keep") {
@@ -12557,10 +12617,10 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk37 = [0u8; PFS2_BLOCK_SIZE];
+        let mut blk37 = [0u8; AFS2_BLOCK_SIZE];
         if fs.list_snapshots().len() != 1
             || fs.restore_snapshot(keep37).is_err()
-            || fs.read_file_at(gino37, 0, &mut blk37) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(gino37, 0, &mut blk37) != AFS2_BLOCK_SIZE
             || &blk37[..] != &pat37[..]
             || !fs.check_integrity().ok
         {
@@ -12579,31 +12639,31 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors38 = total38 * 8;
         let mut dev = SparseRamDisk::new(sectors38);
         format_sparse_v4(&mut dev, total38);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors38) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors38) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
         let (pa38, pb38, pc38, pd38) = (
-            [0xA1u8; PFS2_BLOCK_SIZE],
-            [0xB2u8; PFS2_BLOCK_SIZE],
-            [0xC3u8; PFS2_BLOCK_SIZE],
-            [0xD4u8; PFS2_BLOCK_SIZE],
+            [0xA1u8; AFS2_BLOCK_SIZE],
+            [0xB2u8; AFS2_BLOCK_SIZE],
+            [0xC3u8; AFS2_BLOCK_SIZE],
+            [0xD4u8; AFS2_BLOCK_SIZE],
         );
         let (pa2_38, pb2_38, pa3_38, pa9_38) = (
-            [0xA2u8; PFS2_BLOCK_SIZE],
-            [0xB3u8; PFS2_BLOCK_SIZE],
-            [0xA3u8; PFS2_BLOCK_SIZE],
-            [0xA9u8; PFS2_BLOCK_SIZE],
+            [0xA2u8; AFS2_BLOCK_SIZE],
+            [0xB3u8; AFS2_BLOCK_SIZE],
+            [0xA3u8; AFS2_BLOCK_SIZE],
+            [0xA9u8; AFS2_BLOCK_SIZE],
         );
-        let ps38 = [0x51u8; PFS2_BLOCK_SIZE];
-        let ph38 = [0x48u8; PFS2_BLOCK_SIZE];
+        let ps38 = [0x51u8; AFS2_BLOCK_SIZE];
+        let ph38 = [0x48u8; AFS2_BLOCK_SIZE];
         let huge38 = 200_000_000usize;
-        if fs.write_file_at_owned("m.bin", 0, &pa38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("m.bin", PFS2_BLOCK_SIZE, &pb38, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("m.bin", 2 * PFS2_BLOCK_SIZE, &pc38, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("m.bin", 0, &pa38, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", AFS2_BLOCK_SIZE, &pb38, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", 2 * AFS2_BLOCK_SIZE, &pc38, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -12612,15 +12672,15 @@ pub fn run_journal_fault_tests() -> bool {
             Err(_) => return false,
         };
         // In-place overwrites + append + sparse writes (shallow + deep).
-        if fs.write_file_at_owned("m.bin", 0, &pa2_38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("m.bin", PFS2_BLOCK_SIZE, &pb2_38, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("m.bin", 3 * PFS2_BLOCK_SIZE, &pd38, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("m.bin", 100 * PFS2_BLOCK_SIZE, &ps38, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("m.bin", huge38 * PFS2_BLOCK_SIZE, &ph38, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("m.bin", 0, &pa2_38, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", AFS2_BLOCK_SIZE, &pb2_38, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", 3 * AFS2_BLOCK_SIZE, &pd38, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", 100 * AFS2_BLOCK_SIZE, &ps38, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("m.bin", huge38 * AFS2_BLOCK_SIZE, &ph38, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -12630,8 +12690,8 @@ pub fn run_journal_fault_tests() -> bool {
         };
         crate::drivers::serial::println("PHASE1C38 snaps-ok");
         // Live mutations after genb: in-place overwrite + truncate.
-        if fs.write_file_at_owned("m.bin", 0, &pa3_38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.truncate_file("m.bin", 2 * PFS2_BLOCK_SIZE).is_err()
+        if fs.write_file_at_owned("m.bin", 0, &pa3_38, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.truncate_file("m.bin", 2 * AFS2_BLOCK_SIZE).is_err()
         {
             return false;
         }
@@ -12639,10 +12699,10 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let mut blk38 = [0u8; PFS2_BLOCK_SIZE];
-        let rd38 = |fs: &mut PurpleFsV4, ino: u32, logical: usize, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
-            let mut b = [0u8; PFS2_BLOCK_SIZE];
-            fs.read_file_at(ino, logical * PFS2_BLOCK_SIZE, &mut b) == PFS2_BLOCK_SIZE
+        let mut blk38 = [0u8; AFS2_BLOCK_SIZE];
+        let rd38 = |fs: &mut AegisFsV4, ino: u32, logical: usize, expect: &[u8; AFS2_BLOCK_SIZE]| -> bool {
+            let mut b = [0u8; AFS2_BLOCK_SIZE];
+            fs.read_file_at(ino, logical * AFS2_BLOCK_SIZE, &mut b) == AFS2_BLOCK_SIZE
                 && &b[..] == &expect[..]
         };
         if !rd38(&mut fs, mino38, 0, &pa3_38) || !rd38(&mut fs, mino38, 1, &pb2_38) {
@@ -12666,15 +12726,15 @@ pub fn run_journal_fault_tests() -> bool {
             || !rd38(&mut fs, mino38, 0, &pa38)
             || !rd38(&mut fs, mino38, 1, &pb38)
             || !rd38(&mut fs, mino38, 2, &pc38)
-            || fs.get_file_size(mino38) != Some(3 * PFS2_BLOCK_SIZE)
-            || fs.read_file_at(mino38, 3 * PFS2_BLOCK_SIZE, &mut blk38) != 0
+            || fs.get_file_size(mino38) != Some(3 * AFS2_BLOCK_SIZE)
+            || fs.read_file_at(mino38, 3 * AFS2_BLOCK_SIZE, &mut blk38) != 0
             || !fs.check_integrity().ok
         {
             return false;
         }
         crate::drivers::serial::println("PHASE1C38 gena-ok");
         // Mutate again in place; gena still restores identically.
-        if fs.write_file_at_owned("m.bin", 0, &pa9_38, 0, 0) != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("m.bin", 0, &pa9_38, 0, 0) != Ok(AFS2_BLOCK_SIZE)
             || fs.restore_snapshot(snap38a).is_err()
             || !rd38(&mut fs, mino38, 0, &pa38)
             || fs.delete_snapshot(snap38b).is_err()
@@ -12707,22 +12767,22 @@ pub fn run_journal_fault_tests() -> bool {
         let sectors39 = total39 * 8;
         let mut dev = SparseRamDisk::new(sectors39);
         format_sparse_v4(&mut dev, total39);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, sectors39) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors39) {
             Ok(f) => f,
             Err(_) => return false,
         };
         fs.read_only = false;
-        let pats39: [[u8; PFS2_BLOCK_SIZE]; 6] = [
-            [0x10u8; PFS2_BLOCK_SIZE],
-            [0x11u8; PFS2_BLOCK_SIZE],
-            [0x12u8; PFS2_BLOCK_SIZE],
-            [0x13u8; PFS2_BLOCK_SIZE],
-            [0x14u8; PFS2_BLOCK_SIZE],
-            [0x15u8; PFS2_BLOCK_SIZE],
+        let pats39: [[u8; AFS2_BLOCK_SIZE]; 6] = [
+            [0x10u8; AFS2_BLOCK_SIZE],
+            [0x11u8; AFS2_BLOCK_SIZE],
+            [0x12u8; AFS2_BLOCK_SIZE],
+            [0x13u8; AFS2_BLOCK_SIZE],
+            [0x14u8; AFS2_BLOCK_SIZE],
+            [0x15u8; AFS2_BLOCK_SIZE],
         ];
         for (i, p) in pats39.iter().enumerate() {
-            if fs.write_file_at_owned("p.bin", i * PFS2_BLOCK_SIZE, p, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+            if fs.write_file_at_owned("p.bin", i * AFS2_BLOCK_SIZE, p, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
             {
                 return false;
             }
@@ -12736,18 +12796,18 @@ pub fn run_journal_fault_tests() -> bool {
             None => return false,
         };
         // Truncate into the middle of block 2 (partial-boundary prune).
-        let new_size39 = 2 * PFS2_BLOCK_SIZE + 10;
+        let new_size39 = 2 * AFS2_BLOCK_SIZE + 10;
         if fs.truncate_file("p.bin", new_size39).is_err()
             || fs.get_file_size(pino39) != Some(new_size39)
         {
             return false;
         }
-        let mut blk39 = [0u8; PFS2_BLOCK_SIZE];
-        if fs.read_file_at(pino39, 0, &mut blk39) != PFS2_BLOCK_SIZE
+        let mut blk39 = [0u8; AFS2_BLOCK_SIZE];
+        if fs.read_file_at(pino39, 0, &mut blk39) != AFS2_BLOCK_SIZE
             || &blk39[..] != &pats39[0][..]
-            || fs.read_file_at(pino39, PFS2_BLOCK_SIZE, &mut blk39) != PFS2_BLOCK_SIZE
+            || fs.read_file_at(pino39, AFS2_BLOCK_SIZE, &mut blk39) != AFS2_BLOCK_SIZE
             || &blk39[..] != &pats39[1][..]
-            || fs.read_file_at(pino39, 2 * PFS2_BLOCK_SIZE, &mut blk39[..10]) != 10
+            || fs.read_file_at(pino39, 2 * AFS2_BLOCK_SIZE, &mut blk39[..10]) != 10
             || &blk39[..10] != &pats39[2][..10]
             || fs.read_file_at(pino39, new_size39, &mut blk39[..1]) != 0
         {
@@ -12756,12 +12816,12 @@ pub fn run_journal_fault_tests() -> bool {
         crate::drivers::serial::println("PHASE1C39 truncated-ok");
         // Restore: full original contents recovered despite prune.
         if fs.restore_snapshot(snap39).is_err()
-            || fs.get_file_size(pino39) != Some(6 * PFS2_BLOCK_SIZE)
+            || fs.get_file_size(pino39) != Some(6 * AFS2_BLOCK_SIZE)
         {
             return false;
         }
         for (i, p) in pats39.iter().enumerate() {
-            if fs.read_file_at(pino39, i * PFS2_BLOCK_SIZE, &mut blk39) != PFS2_BLOCK_SIZE
+            if fs.read_file_at(pino39, i * AFS2_BLOCK_SIZE, &mut blk39) != AFS2_BLOCK_SIZE
                 || &blk39[..] != &p[..]
             {
                 return false;
@@ -12775,7 +12835,7 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         for (i, p) in pats39.iter().enumerate() {
-            if fs.read_file_at(pino39, i * PFS2_BLOCK_SIZE, &mut blk39) != PFS2_BLOCK_SIZE
+            if fs.read_file_at(pino39, i * AFS2_BLOCK_SIZE, &mut blk39) != AFS2_BLOCK_SIZE
                 || &blk39[..] != &p[..]
             {
                 return false;
@@ -12792,7 +12852,7 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C40 start");
     {
         let total40_blocks = 8192usize;
-        let total40_bytes = total40_blocks * PFS2_BLOCK_SIZE;
+        let total40_bytes = total40_blocks * AFS2_BLOCK_SIZE;
         let mut backing40 = match crate::mm::pmm::PageBuffer::new(total40_bytes) {
             Some(b) => b,
             None => return false,
@@ -12800,13 +12860,13 @@ pub fn run_journal_fault_tests() -> bool {
         format_test_volume(&mut backing40);
         let journal40 = (total40_blocks - 8) as u32;
         backing40[24..28].copy_from_slice(&(total40_blocks as u32).to_le_bytes());
-        backing40[28..32].copy_from_slice(&(journal40 - PFS2_FIRST_DATA_BLOCK).to_le_bytes());
+        backing40[28..32].copy_from_slice(&(journal40 - AFS2_FIRST_DATA_BLOCK).to_le_bytes());
         backing40[60..64].copy_from_slice(&journal40.to_le_bytes());
         backing40[64..68].copy_from_slice(&8u32.to_le_bytes());
-        let crc = crc32(&backing40[..PFS2_SUPERBLOCK_CRC_OFFSET]);
-        backing40[PFS2_SUPERBLOCK_CRC_OFFSET..PFS2_SUPERBLOCK_CRC_OFFSET + 4]
+        let crc = crc32(&backing40[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        backing40[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        let bm40 = PFS2_BLOCK_SIZE;
+        let bm40 = AFS2_BLOCK_SIZE;
         for b in 24..32u32 {
             backing40[bm40 + (b / 8) as usize] &= !(1 << ((b % 8) as u8));
         }
@@ -12814,7 +12874,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing40[bm40 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
         let mut dev = FaultRamDisk::new(&mut backing40);
-        let mut fs = match PurpleFsV4::mount(&mut dev, 0, (total40_bytes / PFS2_SECTOR_SIZE) as u64) {
+        let mut fs = match AegisFsV4::mount(&mut dev, 0, (total40_bytes / AFS2_SECTOR_SIZE) as u64) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -12823,22 +12883,22 @@ pub fn run_journal_fault_tests() -> bool {
             return false;
         }
         let (pdir, pind, pdbl) = (
-            [0xD0u8; PFS2_BLOCK_SIZE],
-            [0xD1u8; PFS2_BLOCK_SIZE],
-            [0xD2u8; PFS2_BLOCK_SIZE],
+            [0xD0u8; AFS2_BLOCK_SIZE],
+            [0xD1u8; AFS2_BLOCK_SIZE],
+            [0xD2u8; AFS2_BLOCK_SIZE],
         );
         let (ndir, nind, ndbl) = (
-            [0xE0u8; PFS2_BLOCK_SIZE],
-            [0xE1u8; PFS2_BLOCK_SIZE],
-            [0xE2u8; PFS2_BLOCK_SIZE],
+            [0xE0u8; AFS2_BLOCK_SIZE],
+            [0xE1u8; AFS2_BLOCK_SIZE],
+            [0xE2u8; AFS2_BLOCK_SIZE],
         );
-        let single_logical = PFS2_DIRECT_BLOCKS;
-        let double_logical = PFS2_SINGLE_END;
-        if fs.write_file_at_owned("big.bin", 0, &pdir, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("big.bin", single_logical * PFS2_BLOCK_SIZE, &pind, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("big.bin", double_logical * PFS2_BLOCK_SIZE, &pdbl, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+        let single_logical = AFS2_DIRECT_BLOCKS;
+        let double_logical = AFS2_SINGLE_END;
+        if fs.write_file_at_owned("big.bin", 0, &pdir, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", single_logical * AFS2_BLOCK_SIZE, &pind, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", double_logical * AFS2_BLOCK_SIZE, &pdbl, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
         {
             return false;
         }
@@ -12850,17 +12910,17 @@ pub fn run_journal_fault_tests() -> bool {
             Some(i) => i,
             None => return false,
         };
-        let rd40 = |fs: &mut PurpleFsV4, ino: u32, logical: usize, expect: &[u8; PFS2_BLOCK_SIZE]| -> bool {
-            let mut b = [0u8; PFS2_BLOCK_SIZE];
-            fs.read_file_at(ino, logical * PFS2_BLOCK_SIZE, &mut b) == PFS2_BLOCK_SIZE
+        let rd40 = |fs: &mut AegisFsV4, ino: u32, logical: usize, expect: &[u8; AFS2_BLOCK_SIZE]| -> bool {
+            let mut b = [0u8; AFS2_BLOCK_SIZE];
+            fs.read_file_at(ino, logical * AFS2_BLOCK_SIZE, &mut b) == AFS2_BLOCK_SIZE
                 && &b[..] == &expect[..]
         };
         // Live overwrites at direct, indirect and double-indirect positions.
-        if fs.write_file_at_owned("big.bin", 0, &ndir, 0, 0) != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("big.bin", single_logical * PFS2_BLOCK_SIZE, &nind, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
-            || fs.write_file_at_owned("big.bin", double_logical * PFS2_BLOCK_SIZE, &ndbl, 0, 0)
-                != Ok(PFS2_BLOCK_SIZE)
+        if fs.write_file_at_owned("big.bin", 0, &ndir, 0, 0) != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", single_logical * AFS2_BLOCK_SIZE, &nind, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
+            || fs.write_file_at_owned("big.bin", double_logical * AFS2_BLOCK_SIZE, &ndbl, 0, 0)
+                != Ok(AFS2_BLOCK_SIZE)
             || !rd40(&mut fs, ino40, 0, &ndir)
             || !rd40(&mut fs, ino40, single_logical, &nind)
             || !rd40(&mut fs, ino40, double_logical, &ndbl)

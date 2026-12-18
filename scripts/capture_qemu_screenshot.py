@@ -71,7 +71,7 @@ def main():
     disk_path = "build/purple_gpt.img"
     if not os.path.exists(disk_path):
         print(f"Creating disk at {disk_path}...")
-        subprocess.check_call([sys.executable, "build/mkpfs2_disk", disk_path])
+        subprocess.check_call([sys.executable, "build/mkaegisfs_disk", disk_path])
 
     qmp_port = 4477
     cmd = [

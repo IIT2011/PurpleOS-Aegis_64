@@ -5,56 +5,117 @@ pub mod rsa;
 pub mod sha256;
 
 #[cfg(target_os = "none")]
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(target_os = "none")]
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
-/// Fill `out` with hardware RDRAND bytes when available, or a SHA-256
-/// RDTSC/PIT/counter-mixed stream on CPUs without RDRAND.
+/// Retries per word before a hardware RNG is considered unavailable. Some AMD
+/// CPUs have shipped RDRAND bugs that report success (CF=1) while returning 0,
+/// so a zero result is treated as a failure and retried.
 #[cfg(target_os = "none")]
-pub fn fill_random(out: &mut [u8]) {
-    if out.is_empty() {
-        return;
-    }
-    let has_rdrand = crate::arch::x86_64::cpu::cpuid(0, 0).eax >= 1
-        && (crate::arch::x86_64::cpu::cpuid(1, 0).ecx & (1 << 30)) != 0;
+const HW_RNG_RETRIES: usize = 10;
 
-    if has_rdrand {
-        let mut offset = 0usize;
-        let mut ok = true;
-        while offset < out.len() {
-            let mut success = 0u8;
-            let mut val = 0u32;
-            for _ in 0..10 {
-                unsafe {
-                    core::arch::asm!(
-                        "rdrand {v:e}",
-                        "setc {ok}",
-                        v = out(reg) val,
-                        ok = out(reg_byte) success,
-                        options(nostack, nomem)
-                    );
-                }
-                let _ = val;
-                if success != 0 {
+#[cfg(target_os = "none")]
+#[inline]
+fn has_rdrand() -> bool {
+    crate::arch::x86_64::cpu::cpuid(0, 0).eax >= 1
+        && (crate::arch::x86_64::cpu::cpuid(1, 0).ecx & (1 << 30)) != 0
+}
+
+#[cfg(target_os = "none")]
+#[inline]
+fn has_rdseed() -> bool {
+    crate::arch::x86_64::cpu::cpuid(0, 0).eax >= 7
+        && (crate::arch::x86_64::cpu::cpuid(7, 0).ebx & (1 << 18)) != 0
+}
+
+/// One RDSEED word, rejecting an all-zero result even when CF=1.
+#[cfg(target_os = "none")]
+#[inline]
+fn rdseed_word() -> Option<u32> {
+    let mut value = 0u32;
+    let mut ok = 0u8;
+    unsafe {
+        core::arch::asm!(
+            "rdseed {v:e}",
+            "setc {ok}",
+            v = out(reg) value,
+            ok = out(reg_byte) ok,
+            options(nostack, nomem)
+        );
+    }
+    if ok != 0 && value != 0 { Some(value) } else { None }
+}
+
+/// One RDRAND word, rejecting an all-zero result even when CF=1.
+#[cfg(target_os = "none")]
+#[inline]
+fn rdrand_word() -> Option<u32> {
+    let mut value = 0u32;
+    let mut ok = 0u8;
+    unsafe {
+        core::arch::asm!(
+            "rdrand {v:e}",
+            "setc {ok}",
+            v = out(reg) value,
+            ok = out(reg_byte) ok,
+            options(nostack, nomem)
+        );
+    }
+    if ok != 0 && value != 0 { Some(value) } else { None }
+}
+
+/// Fill `out` purely from CPU hardware entropy (RDSEED, falling back to
+/// RDRAND). Returns `false` if no hardware source is present or it keeps
+/// failing; `out` may then be partially written and must not be used.
+#[cfg(target_os = "none")]
+fn fill_random_hw(out: &mut [u8]) -> bool {
+    let rdseed = has_rdseed();
+    let rdrand = has_rdrand();
+    if !rdseed && !rdrand {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset < out.len() {
+        let mut word = None;
+        for _ in 0..HW_RNG_RETRIES {
+            word = if rdseed { rdseed_word() } else { rdrand_word() };
+            if word.is_some() {
+                break;
+            }
+        }
+        if word.is_none() && rdseed && rdrand {
+            for _ in 0..HW_RNG_RETRIES {
+                word = rdrand_word();
+                if word.is_some() {
                     break;
                 }
             }
-            if success == 0 {
-                ok = false;
-                break;
-            }
-            let bytes = val.to_le_bytes();
-            let take = (out.len() - offset).min(4);
-            out[offset..offset + take].copy_from_slice(&bytes[..take]);
-            offset += take;
         }
-        if ok {
-            return;
-        }
+        let value = match word {
+            Some(v) => v,
+            None => return false,
+        };
+        let bytes = value.to_le_bytes();
+        let take = (out.len() - offset).min(4);
+        out[offset..offset + take].copy_from_slice(&bytes[..take]);
+        offset += take;
     }
+    true
+}
 
+/// Non-cryptographic fallback: SHA-256 over a counter, TSC, PIT ticks and the
+/// wall clock. This has *no secret entropy*; it only provides per-boot
+/// uniqueness and must never be used for keys, ASLR, ISNs, DNS/DHCP ids, etc.
+#[cfg(target_os = "none")]
+fn fill_random_weak(out: &mut [u8]) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        crate::drivers::serial::println(
+            "[crypto] WARNING: no usable hardware RNG; using a NON-CRYPTOGRAPHIC time/counter stream",
+        );
+    }
     let mut offset = 0usize;
     let wall = crate::drivers::rtc::get_time();
     while offset < out.len() {
@@ -89,4 +150,35 @@ pub fn fill_random(out: &mut [u8]) {
         out[offset..offset + take].copy_from_slice(&digest[..take]);
         offset += take;
     }
+}
+
+/// Best-effort random fill. Uses hardware entropy (RDSEED/RDRAND) when
+/// available, otherwise the weak, non-cryptographic fallback (with a one-time
+/// warning).
+///
+/// Security-sensitive callers (TLS ephemeral keys, ASLR, TCP ISNs, ...) must
+/// use [`fill_random_crypto`] and fail closed when it returns `false`.
+#[cfg(target_os = "none")]
+pub fn fill_random(out: &mut [u8]) {
+    if out.is_empty() {
+        return;
+    }
+    if fill_random_hw(out) {
+        return;
+    }
+    fill_random_weak(out);
+}
+
+/// Cryptographically strong random fill: succeeds only when the CPU provides
+/// hardware entropy (RDSEED/RDRAND). On `false`, `out` must not be used.
+#[cfg(target_os = "none")]
+pub fn fill_random_crypto(out: &mut [u8]) -> bool {
+    out.is_empty() || fill_random_hw(out)
+}
+
+/// Whether the CPU exposes a hardware entropy source usable by
+/// [`fill_random_crypto`].
+#[cfg(target_os = "none")]
+pub fn hardware_rng_available() -> bool {
+    has_rdseed() || has_rdrand()
 }

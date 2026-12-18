@@ -9,16 +9,16 @@ Aegis64 is a monolithic, 64-bit native operating system kernel developed for x86
 ```mermaid
 graph TD
     Firmware[UEFI firmware] --> Loader[AegisX64 on the EFI System Partition]
-    Loader --> Verify[Read and verify kernel.elf and kernel.sig on PurpleFS]
+    Loader --> Verify[Read and verify kernel.elf and kernel.sig on AegisFS]
     Verify --> Entry[aegis_uefi_entry and _start_rust]
     Entry --> Memory[Physical and virtual memory initialization]
     Memory --> Scheduler[SMP and preemptive scheduler]
-    Scheduler --> Trust[Mount PurpleFS and enforce AegisDetect boot policy]
+    Scheduler --> Trust[Mount AegisFS and enforce AegisDetect boot policy]
     Trust --> Desktop[Software compositor and AegisShell]
 ```
 
 AegisX64 reads `/System/Kernel/kernel.elf` and `/System/Kernel/kernel.sig` from
-the PurpleFS partition on the same GPT disk as the EFI System Partition. It
+the AegisFS partition on the same GPT disk as the EFI System Partition. It
 verifies the kernel signature before mapping the ELF. Aegis64 requires that
 disk-backed UEFI handoff. See [boot trust](docs/AEGISDETECT_BOOT_TRUST.md) for
 the signing and packaging workflow.
@@ -39,7 +39,7 @@ the signing and packaging workflow.
 ## 3. Virtual File System (VFS) & Storage Architecture
 
 Aegis64 implements a hierarchical Virtual File System (`src/fs/vfs.rs`) multiplexing multiple storage drivers:
-- `/` -> PurpleFS (unified v2/v3/v4) journaled persistent storage on GPT block devices (ATA, AHCI SATA, NVMe PCIe).
+- `/` -> AegisFS (unified v2/v3/v4) journaled persistent storage on GPT block devices (ATA, AHCI SATA, NVMe PCIe).
 - `/dev` -> DevFS providing character/block device interfaces (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/compositor`).
 - `/proc` -> ProcFS exposing dynamic kernel state (`/proc/version`, `/proc/meminfo`, `/proc/uptime`, `/proc/cpuinfo`, `/proc/tasks`).
 - `/tmp` -> Volatile TmpFS with eight file slots and a 4 KiB limit per file. Copying a larger file to this mount returns an error before changing the destination.

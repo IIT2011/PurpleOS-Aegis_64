@@ -3,13 +3,58 @@ use crate::mm::pmm::{alloc_frames, free_frames, PAGE_SIZE};
 use crate::sync::Spinlock;
 
 pub const MAX_TASKS: usize = 32;
+
+/// U-02 per-user task quota: one uid may hold at most this many live
+/// tasks (threads + processes), so a fork/thread bomb cannot take
+/// every slot from other users or kernel spawns. Root (uid 0) and
+/// kernel tasks are exempt.
+pub const MAX_TASKS_PER_UID: usize = 16;
+
+/// U-02 per-user charged user-memory quota (mmap + brk + native heap
+/// + fork copies, summed over the uid's live tasks).
+pub const PER_UID_MEM_LIMIT: u64 = 256 * 1024 * 1024;
+
+fn uid_live_count_locked(s: &SchedState, uid: u16) -> usize {
+    if uid == 0 {
+        return 0;
+    }
+    s.tasks
+        .iter()
+        .filter(|t| {
+            t.uid == uid
+                && !matches!(t.state, TaskState::Unused | TaskState::Terminated)
+        })
+        .count()
+}
+
+fn uid_mem_used_locked(s: &SchedState, uid: u16) -> u64 {
+    if uid == 0 {
+        return 0;
+    }
+    s.tasks
+        .iter()
+        .filter(|t| {
+            t.uid == uid
+                && !matches!(t.state, TaskState::Unused | TaskState::Terminated)
+        })
+        .fold(0u64, |acc, t| acc.saturating_add(t.user_mem_bytes))
+}
+
+/// True when the calling task has a pending deferred kill.
+pub fn current_force_exit() -> bool {
+    let cpu_id = get_current_cpu();
+    let s = SCHED.lock();
+    s.current[cpu_id]
+        .map(|idx| s.tasks[idx].force_exit)
+        .unwrap_or(false)
+}
 pub const MAX_CPUS: usize = 8;
 // Native GUI tasks can enter the filesystem and shell from a syscall on
 // their kernel stack, including while other application stacks are live.
 // 64 pages (256 KiB): filesystem call chains (e.g. compressed write:
 // test/shell -> splice -> store -> truncate-physical -> transactional
 // write -> journal commit) legitimately nest many multi-KiB frames in
-// debug builds; 16/32 pages overflowed in PurpleFS fault tests (measured
+// debug builds; 16/32 pages overflowed in AegisFS fault tests (measured
 // RSP crossing boot_stack_bottom). Matches the 256 KiB boot stack.
 pub(crate) const TASK_STACK_PAGES: usize = 64;
 const TASK_STACK_SIZE: usize = TASK_STACK_PAGES * PAGE_SIZE;
@@ -65,6 +110,11 @@ impl SimdState {
 pub struct NativeContext {
     pub capabilities: u32,
     pub app_id: crate::kernel::app_runtime::AppId,
+    /// Placement scope proven at verified launch (U-01): privileged
+    /// dispatch arms and the SYSADMIN manifest bit require System.
+    /// Derived from where the bundle was resolved, never from the
+    /// bundle's own claims.
+    pub scope: crate::kernel::apapplication::Scope,
 }
 
 #[derive(Clone, Copy)]
@@ -139,6 +189,11 @@ pub struct Task {
     pub in_syscall: bool,
     pub native: Option<NativeContext>,
     pub(crate) native_heap: alloc::vec::Vec<(u64, u64)>,
+    /// U-02: user-mapping bytes charged to this task (mmap/brk/native
+    /// heap/fork copy). Per-uid quota sums this over the uid's live
+    /// tasks. Threads sharing a CR3 charge 0 (charged once to the
+    /// space owner); terminated tasks stop counting at exit.
+    pub user_mem_bytes: u64,
     simd: SimdState,
 }
 
@@ -198,6 +253,7 @@ impl Task {
             in_syscall: false,
             native: None,
             native_heap: alloc::vec::Vec::new(),
+            user_mem_bytes: 0,
             simd: SimdState::initial(),
         }
     }
@@ -354,6 +410,9 @@ pub(crate) fn reclaim_task_at(s: &mut SchedState, idx: usize) {
     if tid != 0 {
         crate::kernel::events::unsubscribe(tid);
         crate::kernel::purple_abi::release_fb_for_task(tid);
+        // K-07: SCHED is held here, so channel/timer/SHM release is
+        // queued and drained lock-free of SCHED by exit/epilogue paths.
+        crate::kernel::purple_abi::queue_task_release(tid);
     }
     crate::kernel::containers::unregister_task(s.tasks[idx].cgroup_id);
     crate::kernel::posix::release_fd_indices(&fd_indices);
@@ -389,8 +448,23 @@ pub(crate) fn alloc_task_slot(s: &mut SchedState) -> Option<usize> {
             if s.current.iter().any(|current| *current == Some(i)) {
                 continue;
             }
+            // Keep wait4 zombies: a terminated task whose parent (reaper) is
+            // still alive must not be reclaimed here, or wait4 would lose the
+            // exit status and return ECHILD. Orphans (ppid gone) are fair game.
+            let ppid = s.tasks[i].ppid;
+            if ppid != 0
+                && s.tasks.iter().any(|parent| {
+                    parent.id == ppid
+                        && !matches!(parent.state, TaskState::Unused | TaskState::Terminated)
+                })
+            {
+                continue;
+            }
             reclaim_task_at(s, i);
-            s.tasks[i].state = TaskState::Unused;
+            // Fully reset the slot so stale fields (native context, heap,
+            // fds, ppid) cannot leak into the next task, including AP idle
+            // tasks that init_ap fills in directly.
+            s.tasks[i] = Task::empty();
             return Some(i);
         }
     }
@@ -584,7 +658,12 @@ fn spawn_user_program_impl(
         }
         let vaddr = USER_CODE_BASE + (i * 4096) as u64;
         if let Err(_) =
-            crate::mm::vmm::map_page(pml4, vaddr, code_frame as u64, crate::mm::vmm::PAGE_USER)
+            crate::mm::vmm::map_page(
+                pml4,
+                vaddr,
+                code_frame as u64,
+                crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_SW_OWNED,
+            )
         {
             let _ = free_frames(code_frame, 1);
             crate::mm::vmm::destroy_pml4(pml4);
@@ -613,7 +692,8 @@ fn spawn_user_program_impl(
             stack_frame as u64,
             crate::mm::vmm::PAGE_USER
                 | crate::mm::vmm::PAGE_WRITABLE
-                | crate::mm::vmm::PAGE_NO_EXECUTE,
+                | crate::mm::vmm::PAGE_NO_EXECUTE
+                | crate::mm::vmm::PAGE_SW_OWNED,
         ) {
             let _ = free_frames(stack_frame, 1);
             crate::mm::vmm::destroy_pml4(pml4);
@@ -659,6 +739,30 @@ pub(crate) fn install_user_task_with_parent(
 ) -> Option<u32> {
     let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
     let mut s = SCHED.lock();
+    // U-02: per-user task quota, checked against the identity this
+    // task will carry (override > parent > active profile), before a
+    // slot is consumed. Root/kernel spawns are exempt.
+    let prospective_uid = match account_override {
+        Some((u, _, _, _)) => u,
+        None => s
+            .tasks
+            .iter()
+            .find(|pt| {
+                pt.id == parent_pid
+                    && parent_pid != 0
+                    && !matches!(pt.state, TaskState::Unused | TaskState::Terminated)
+            })
+            .map(|pt| pt.uid)
+            .unwrap_or_else(|| crate::kernel::accounts::local().uid),
+    };
+    if prospective_uid != 0
+        && uid_live_count_locked(&s, prospective_uid) >= MAX_TASKS_PER_UID
+    {
+        drop(s);
+        crate::mm::vmm::destroy_pml4(pml4);
+        let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+        return None;
+    }
     let idx = match alloc_task_slot(&mut s) {
         Some(idx) => idx,
         None => {
@@ -702,6 +806,20 @@ pub(crate) fn install_user_task_with_parent(
             .iter()
             .find(|pt| pt.id == parent_pid && !matches!(pt.state, TaskState::Unused | TaskState::Terminated))
             .map(|pt| pt.fd_table)
+    } else {
+        None
+    };
+
+    // Identity inheritance lookup (before the mutable borrow of the
+    // new task below): parent's uid/gid/home if it still exists.
+    let parent_identity = if parent_pid != 0 {
+        s.tasks
+            .iter()
+            .find(|pt| {
+                pt.id == parent_pid
+                    && !matches!(pt.state, TaskState::Unused | TaskState::Terminated)
+            })
+            .map(|pt| (pt.uid, pt.gid, pt.home, pt.home_len))
     } else {
         None
     };
@@ -754,12 +872,22 @@ pub(crate) fn install_user_task_with_parent(
     let (t_uid, t_gid, home_buf, home_len) = match account_override {
         Some((uid, gid, buf, len)) => (uid, gid, buf, len),
         None => {
-            let account = crate::kernel::accounts::local();
-            let mut tmp = [0u8; 28];
-            let h = account.home(&mut tmp);
-            let mut buf = [0u8; 64];
-            buf[..h.len()].copy_from_slice(h.as_bytes());
-            (account.uid, account.gid, buf, h.len())
+            // Identity inheritance: a spawned child runs as its
+            // parent task's user, not the globally active profile
+            // (which may have switched since the parent spawned).
+            // Only parentless spawns (boot/demo paths) fall back to
+            // the active profile.
+            match parent_identity {
+                Some(v) => v,
+                None => {
+                    let account = crate::kernel::accounts::local();
+                    let mut tmp = [0u8; 28];
+                    let h = account.home(&mut tmp);
+                    let mut buf = [0u8; 64];
+                    buf[..h.len()].copy_from_slice(h.as_bytes());
+                    (account.uid, account.gid, buf, h.len())
+                }
+            }
         }
     };
     t.uid = t_uid;
@@ -768,9 +896,30 @@ pub(crate) fn install_user_task_with_parent(
     t.cwd_len = home_len;
     t.home = home_buf;
     t.home_len = home_len;
-    t.cap_mask = crate::kernel::purple_abi::PURPLE_CAP_DIRECT_AUDIO
-        | crate::kernel::purple_abi::PURPLE_CAP_DIRECT_GPU
-        | crate::kernel::purple_abi::PURPLE_CAP_MULTI_CORE;
+    // Capabilities derive from the verified bundle manifest, never
+    // blanket-granted: generic/unsigned spawns receive none. GUI
+    // bundles (signature-verified before launch) get the hardware caps
+    // GUI presentation needs; the SYSADMIN manifest bit (only issuable
+    // at System scope) maps to PURPLE_CAP_SYS_ADMIN.
+    let manifest_caps = native.as_ref().map(|c| c.capabilities).unwrap_or(0);
+    t.cap_mask = if manifest_caps & crate::kernel::apapplication::NETWORK != 0 {
+        crate::kernel::purple_abi::PURPLE_CAP_RAW_NET
+    } else {
+        0
+    } | if manifest_caps & crate::kernel::apapplication::GUI != 0 {
+        crate::kernel::purple_abi::PURPLE_CAP_DIRECT_GPU
+            | crate::kernel::purple_abi::PURPLE_CAP_DIRECT_AUDIO
+            | crate::kernel::purple_abi::PURPLE_CAP_MULTI_CORE
+    } else {
+        0
+    } | if manifest_caps & crate::kernel::apapplication::SYSADMIN != 0
+        && native.is_some_and(|c| c.scope == crate::kernel::apapplication::Scope::System)
+    {
+        // U-01: SYSADMIN is only honored at proven System placement.
+        crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN
+    } else {
+        0
+    };
     t.native = native;
     t.cr3 = pml4 as u64;
     t.owns_cr3 = true;
@@ -892,10 +1041,12 @@ pub fn native_alive(id: u32) -> bool {
 }
 
 pub fn reap_native() {
+    // K-07: reap ANY terminated orphan (native or POSIX) whose parent
+    // is gone; zombies with a live parent stay for wait4. Previously
+    // non-native orphans leaked slots until spawn pressure.
     let mut scheduler = SCHED.lock();
     for index in 0..MAX_TASKS {
-        if scheduler.tasks[index].native.is_none()
-            || scheduler.tasks[index].state != TaskState::Terminated
+        if scheduler.tasks[index].state != TaskState::Terminated
             || scheduler.current.contains(&Some(index))
         {
             continue;
@@ -1028,6 +1179,12 @@ pub fn spawn_user_thread(
             let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
             return Err(-EINVAL);
         }
+        // U-02: per-user task quota for clone/thread spawns.
+        if parent_uid != 0 && uid_live_count_locked(&s, parent_uid) >= MAX_TASKS_PER_UID {
+            drop(s);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+            return Err(-EAGAIN);
+        }
 
         let idx = match alloc_task_slot(&mut s) {
             Some(i) => i,
@@ -1149,6 +1306,16 @@ pub fn spawn_fork_child(
     }
     validate_user_range(user_rsp - 8, 8, true)?;
 
+    // fork() must duplicate the parent's x87/SSE state: the child resumes in
+    // userspace with the same FPU registers. The kernel is built without
+    // SIMD, so at this point the hardware registers still hold the parent's
+    // user state; capture it live (the per-task `simd` field is only refreshed
+    // on context switches and may be stale).
+    let mut parent_simd = SimdState::initial();
+    unsafe {
+        core::arch::asm!("fxsave64 [{}]", in(reg) parent_simd.0.as_mut_ptr(), options(nostack));
+    }
+
     let cpu_id = get_current_cpu();
     let parent_cr3: u64 = {
         let s = SCHED.lock();
@@ -1207,6 +1374,26 @@ pub fn spawn_fork_child(
         let parent_sig_handlers = parent.sig_handlers;
         let parent_sig_mask = parent.sig_mask;
 
+        // U-02: per-user task + memory quotas for fork. The child
+        // gets its own address-space copy, charged at the parent's
+        // VMA footprint; check before consuming a slot.
+        if parent_uid != 0 {
+            let child_bytes: u64 = parent_vmas
+                .iter()
+                .filter(|v| v.in_use)
+                .map(|v| v.end.saturating_sub(v.start))
+                .sum();
+            if uid_live_count_locked(&s, parent_uid) >= MAX_TASKS_PER_UID
+                || uid_mem_used_locked(&s, parent_uid).saturating_add(child_bytes)
+                    > PER_UID_MEM_LIMIT
+            {
+                drop(s);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+                vmm::destroy_pml4(cloned);
+                return Err(-EAGAIN);
+            }
+        }
+
         let idx = match alloc_task_slot(&mut s) {
             Some(i) => i,
             None => {
@@ -1264,6 +1451,7 @@ pub fn spawn_fork_child(
         t.native = parent_native;
         t.fd_table = parent_fds;
         t.vmas = parent_vmas;
+        t.simd = parent_simd;
         // Fork semantics: the child inherits handlers/mask but no pending
         // signals, and starts with a clean syscall/cpu accounting slate
         // (Task::empty above already zeroed the counters).
@@ -1276,6 +1464,7 @@ pub fn spawn_fork_child(
             .filter(|v| v.in_use)
             .map(|v| v.end.saturating_sub(v.start))
             .sum();
+        t.user_mem_bytes = fork_vma_bytes; // U-02: child charged for its copy
 
         unsafe {
             let mut sp = kernel_stack_top as *mut u64;
@@ -1330,8 +1519,10 @@ pub fn exit_with_code(code: i32) -> ! {
     let mut s = SCHED.lock();
     let mut fd_indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
     let mut clear_tid: u64 = 0;
+    let mut self_tid: u32 = 0;
     if let Some(cur_idx) = s.current[cpu_id] {
         let tid = s.tasks[cur_idx].id;
+        self_tid = tid;
         clear_tid = s.tasks[cur_idx].clear_child_tid;
         s.tasks[cur_idx].clear_child_tid = 0;
         s.tasks[cur_idx].exit_code = code;
@@ -1345,6 +1536,13 @@ pub fn exit_with_code(code: i32) -> ! {
         // Do NOT free stack while still executing on it; alloc_task_slot/wait4 reaps it safely
     }
     drop(s);
+    // K-07: reclaim this task's channels/timers/SHM attachments and
+    // any releases queued by reclaim_task_at (SCHED no longer held).
+    if self_tid != 0 {
+        crate::kernel::purple_abi::release_task_resources(self_tid);
+        crate::kernel::posix::release_futex_for_task(self_tid);
+    }
+    crate::kernel::purple_abi::drain_pending_releases();
     if clear_tid != 0 {
         if crate::kernel::uaccess::validate_user_range(clear_tid, 4, true).is_ok() {
             let _ = crate::kernel::uaccess::copy_to_user(&0u32.to_ne_bytes(), clear_tid);
@@ -1457,7 +1655,9 @@ pub fn kill_native(task_id: u32) -> Result<(), &'static str> {
         return Err("Application task not found");
     };
     task.force_exit = true;
-    if task.state == TaskState::Sleeping {
+    // K-07: wake Stopped tasks too — a stopped task never reaches a
+    // syscall boundary, so without this the deferred kill never fires.
+    if matches!(task.state, TaskState::Sleeping | TaskState::Stopped) {
         task.state = TaskState::Ready;
         task.sleep_until_ticks = 0;
     }
@@ -1492,6 +1692,10 @@ pub fn syscall_exit_check() {
     if force {
         exit_with_code(137);
     }
+    // K-07: opportunistically drain deferred resource releases here
+    // (post-handler, locks unwound) for tasks reclaimed via wait4 /
+    // slot pressure whose owners never exited through exit_with_code.
+    crate::kernel::purple_abi::drain_pending_releases();
 }
 
 pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
@@ -1517,9 +1721,19 @@ pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
 fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
     let now = s.ticks;
 
-    // Wake sleeping tasks
+    // Wake sleeping tasks. `sleep()` drops the scheduler lock before
+    // calling `schedule()`, so a sleeping task may still be executing on
+    // its CPU. Waking it on *another* CPU in that window would resume it
+    // from its stale saved context and run the same task twice,
+    // corrupting its kernel stack. Its own CPU may wake it (it simply
+    // continues); other CPUs must wait until it has switched out.
     for i in 0..MAX_TASKS {
         if s.tasks[i].state == TaskState::Sleeping && now >= s.tasks[i].sleep_until_ticks {
+            let running_elsewhere =
+                (0..MAX_CPUS).any(|c| c != cpu_id && s.current[c] == Some(i));
+            if running_elsewhere {
+                continue;
+            }
             s.tasks[i].state = TaskState::Ready;
         }
     }
@@ -1566,6 +1780,13 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
 pub fn schedule() {
     let cpu_id = get_current_cpu();
     crate::sync::rcu_quiescent_state(cpu_id);
+    // switch_context abandons the SCHED guard and releases the raw lock word
+    // itself, so the guard's saved RFLAGS are never restored. The `popfq` in
+    // switch.s restores the flags pushed when *this* task was switched out,
+    // which are always IF=0 (the switch happens with SCHED held). Capture the
+    // caller's real interrupt state here and re-establish it once this task is
+    // resumed below, so yielding with IF=1 never returns with IRQs disabled.
+    let saved_flags = crate::arch::x86_64::cpu::read_rflags();
     let mut s = SCHED.lock();
 
     let cur_idx_opt = s.current[cpu_id];
@@ -1588,6 +1809,9 @@ pub fn schedule() {
     };
 
     if cur_idx_opt == Some(next_idx) {
+        // Re-picked (e.g. a sleeper woken on its own CPU before switching
+        // out): it is executing, so it is Running, not Ready/Sleeping.
+        s.tasks[next_idx].state = TaskState::Running;
         return;
     }
 
@@ -1652,6 +1876,11 @@ pub fn schedule() {
             switch_context(&mut discard_prev_rsp, new_rsp, raw_lock);
         }
     }
+    // Resumed on this task's own stack: switch.s already released SCHED for
+    // the task that switched away. Re-establish the interrupt state this task
+    // had before it entered schedule() (popfq left us at the switch-out flags,
+    // i.e. IF=0).
+    crate::arch::x86_64::cpu::restore_interrupts(saved_flags);
 }
 
 static SCHED_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1661,11 +1890,19 @@ pub fn get_ticks() -> u64 {
 }
 
 pub fn timer_tick() {
-    let mut s = SCHED.lock();
-    s.ticks += 1;
-    SCHED_TICKS.store(s.ticks, core::sync::atomic::Ordering::Relaxed);
-
     let cpu_id = get_current_cpu();
+    let mut s = SCHED.lock();
+    // Each CPU can have its own timer IRQ (PIT on the BSP plus one LAPIC
+    // timer per CPU), so advancing the shared tick on every one of them makes
+    // time run N times too fast and sleep()/tick-based timeouts shrink with
+    // the CPU count. The BSP (CPU 0 by kernel convention) is the single
+    // timekeeper for the global clock; per-CPU preemption accounting below
+    // still runs on every CPU.
+    if cpu_id == 0 {
+        s.ticks += 1;
+        SCHED_TICKS.store(s.ticks, core::sync::atomic::Ordering::Relaxed);
+    }
+
     let mut needs_sched = false;
     if let Some(cur_idx) = s.current[cpu_id] {
         s.tasks[cur_idx].cpu_ticks = s.tasks[cur_idx].cpu_ticks.saturating_add(1);

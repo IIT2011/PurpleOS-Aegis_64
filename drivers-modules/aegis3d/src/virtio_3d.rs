@@ -60,7 +60,10 @@ pub struct VirtioGpu3d<Q: ControlQueue> {
     base: VirtioGpu2d<Q>,
     contexts: [Option<ContextSlot>; MAX_3D_CONTEXTS],
     resources: [Option<Resource3d>; MAX_3D_RESOURCES],
-    next_resource: u32,
+    /// Total bytes attached behind each 3D resource slot.
+    backing_bytes: [u64; MAX_3D_RESOURCES],
+    /// Last mip level declared at creation, parallel to `resources`.
+    levels: [u32; MAX_3D_RESOURCES],
     /// Serialization scratch, heap-backed so the driver never occupies the
     /// kernel stack with control-buffer-sized arrays.
     request: alloc::vec::Vec<u8>,
@@ -72,7 +75,8 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
             base: VirtioGpu2d::new(queue, features),
             contexts: [None; MAX_3D_CONTEXTS],
             resources: [None; MAX_3D_RESOURCES],
-            next_resource: 1,
+            backing_bytes: [0; MAX_3D_RESOURCES],
+            levels: [0; MAX_3D_RESOURCES],
             request: alloc::vec![0u8; SUBMIT_REQUEST_MAX],
         }
     }
@@ -88,9 +92,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
     /// Reserve the resource-id range below `next` so the 3D table never
     /// collides with ids owned by another layer of the same device.
     pub fn reserve_resource_ids(&mut self, next: u32) {
-        if next > self.next_resource {
-            self.next_resource = next;
-        }
+        self.base.reserve_resource_ids(next);
     }
 
     pub const fn features(&self) -> GpuFeatures {
@@ -165,7 +167,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
             writer.u32(version);
             writer.len()
         };
-        let mut response = [0u8; 24 + CAPSET_DATA_MAX];
+        let mut response = alloc::vec![0u8; 24 + CAPSET_DATA_MAX];
         let len = self.base.submit_control_raw(
             &self.request[..length],
             &mut response,
@@ -433,11 +435,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
             .iter()
             .position(|entry| entry.is_none())
             .ok_or(VirtioGpuError::OutOfResources)?;
-        let id = self.next_resource;
-        self.next_resource = self
-            .next_resource
-            .checked_add(1)
-            .ok_or(VirtioGpuError::OutOfResources)?;
+        let id = self.base.allocate_resource_id()?;
         let fence = self.base.next_fence();
         let length = {
             let mut writer = Writer::new(&mut self.request);
@@ -475,6 +473,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
             context: None,
             scanout: None,
         });
+        self.levels[slot] = last_level;
         Ok(id)
     }
 
@@ -502,10 +501,14 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
         if entries.is_empty() || entries.len() > 16 {
             return Err(VirtioGpuError::InvalidBacking);
         }
+        let mut total = 0u64;
         for entry in entries {
             if entry.length == 0 || entry.addr.checked_add(entry.length as u64).is_none() {
                 return Err(VirtioGpuError::InvalidBacking);
             }
+            total = total
+                .checked_add(entry.length as u64)
+                .ok_or(VirtioGpuError::InvalidBacking)?;
         }
         let slot = self.resource_slot(resource)?;
         if self.resources[slot].is_some_and(|entry| entry.attached) {
@@ -534,6 +537,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
         if let Some(entry) = self.resources[slot].as_mut() {
             entry.attached = true;
         }
+        self.backing_bytes[slot] = total;
         Ok(())
     }
 
@@ -560,6 +564,8 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
             fence,
         )?;
         self.resources[slot] = None;
+        self.backing_bytes[slot] = 0;
+        self.levels[slot] = 0;
         Ok(())
     }
 
@@ -663,6 +669,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
         kind: u32,
     ) -> Result<(), VirtioGpuError> {
         let entry = self.attached_resource(resource)?;
+        let slot = self.resource_slot(resource)?;
         if box_.w == 0 || box_.h == 0 || box_.d == 0 {
             return Err(VirtioGpuError::InvalidRect);
         }
@@ -680,6 +687,40 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
                 .is_none_or(|z| z > entry.depth)
         {
             return Err(VirtioGpuError::InvalidRect);
+        }
+        let levels = 32 - entry.width.max(entry.height).max(entry.depth).leading_zeros();
+        if level >= levels || level > self.levels[slot] {
+            return Err(VirtioGpuError::InvalidRect);
+        }
+        if stride != 0 && stride < box_.w {
+            return Err(VirtioGpuError::InvalidRect);
+        }
+        let row_pitch = if stride != 0 { stride } else { box_.w };
+        let layer_pitch = if layer_stride != 0 {
+            let minimum = row_pitch
+                .checked_mul(box_.h)
+                .ok_or(VirtioGpuError::InvalidRect)?;
+            if layer_stride < minimum {
+                return Err(VirtioGpuError::InvalidRect);
+            }
+            layer_stride
+        } else {
+            row_pitch
+                .checked_mul(box_.h)
+                .ok_or(VirtioGpuError::InvalidRect)?
+        };
+        let span = (box_.d - 1)
+            .checked_mul(layer_pitch)
+            .and_then(|bytes| {
+                (box_.h - 1)
+                    .checked_mul(row_pitch)
+                    .and_then(|rows| bytes.checked_add(rows))
+            })
+            .and_then(|bytes| bytes.checked_add(box_.w))
+            .and_then(|bytes| offset.checked_add(bytes as u64))
+            .ok_or(VirtioGpuError::InvalidRect)?;
+        if span > self.backing_bytes[slot] {
+            return Err(VirtioGpuError::InvalidBacking);
         }
         let fence = self.base.next_fence();
         let length = {
@@ -751,32 +792,45 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
         Ok(())
     }
 
-    /// Capability block for a device with a working Virgl context.
+    /// Capability block for a Virtio-GPU device.  The 2D path is always
+    /// present, but 3D, shader and Virgl bits are only advertised after the
+    /// feature was negotiated, a context exists and a submission succeeded.
     pub fn capabilities(&self) -> crate::capability::Capabilities {
-        let mut caps = crate::capability::Capabilities::unverified(
-            crate::capability::DeviceIdentity::virtio(0x1050),
-        );
-        caps.features = crate::capability::feature::PRESENT_2D
-            | crate::capability::feature::PRESENT_3D
-            | crate::capability::feature::SHARED_MEMORY
-            | crate::capability::feature::TEXTURE_2D
-            | crate::capability::feature::RENDER_TARGET
-            | crate::capability::feature::DEPTH_TEST
-            | crate::capability::feature::ALPHA_BLEND
-            | crate::capability::feature::VERTEX_SHADER
-            | crate::capability::feature::FRAGMENT_SHADER
-            | crate::capability::feature::TEXTURE_SAMPLING
-            | crate::capability::feature::UNIFORM_BUFFER
-            | crate::capability::feature::FENCES
-            | crate::capability::feature::BUFFER_OBJECTS
-            | crate::capability::feature::VIRTIO_VIRGL;
-        caps.max_texture_2d = 4096;
-        caps.max_render_target = 4096;
-        caps.max_buffer_bytes = 256 * 1024 * 1024;
-        caps.shared_memory_bytes = 256 * 1024 * 1024;
+        use crate::capability::{feature, Capabilities, DeviceIdentity};
+        let mut caps = Capabilities::unverified(DeviceIdentity::virtio(0x1050));
+        caps.features = feature::PRESENT_2D
+            | feature::SHARED_MEMORY
+            | feature::TEXTURE_2D
+            | feature::FENCES;
+        caps.shared_memory_bytes = 64 * 1024 * 1024;
+        caps.max_buffer_bytes = 64 * 1024 * 1024;
+        caps.max_texture_2d = 1920;
+        caps.max_render_target = 1920;
         caps.max_queues = 1;
         caps.queue_count = 1;
-        caps.shader_model = 1;
+        let verified_3d = self.virgl_negotiated()
+            && self
+                .contexts
+                .iter()
+                .flatten()
+                .any(|slot| slot.context.attached > 0 && slot.context.submits > 0);
+        if verified_3d {
+            caps.features |= feature::PRESENT_3D
+                | feature::RENDER_TARGET
+                | feature::DEPTH_TEST
+                | feature::ALPHA_BLEND
+                | feature::VERTEX_SHADER
+                | feature::FRAGMENT_SHADER
+                | feature::TEXTURE_SAMPLING
+                | feature::UNIFORM_BUFFER
+                | feature::BUFFER_OBJECTS
+                | feature::VIRTIO_VIRGL;
+            caps.max_texture_2d = 4096;
+            caps.max_render_target = 4096;
+            caps.max_buffer_bytes = 256 * 1024 * 1024;
+            caps.shared_memory_bytes = 256 * 1024 * 1024;
+            caps.shader_model = 1;
+        }
         caps
     }
 

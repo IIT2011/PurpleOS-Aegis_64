@@ -33,10 +33,23 @@ pub trait BlockDevice: Send + Sync {
     }
 }
 
+/// Ownership record for a module-provided block device.
+#[derive(Copy, Clone)]
+struct ModuleOwner {
+    ops: *const BlockOpsV1,
+    ctx: *mut core::ffi::c_void,
+}
+
+// Access is serialized by the registry lock; the module owns the context.
+unsafe impl Send for ModuleOwner {}
+
 pub struct BlockDevRegistry {
     devices: [Option<&'static mut dyn BlockDevice>; 16],
     canonical_paths: [[u8; 32]; 16],
     canonical_lens: [usize; 16],
+    /// For slots owned by an ABI v3 module: its ops table and context,
+    /// so unregister can run quiesce/release exactly once.
+    module_ops: [Option<ModuleOwner>; 16],
     count: usize,
     ssd_count: usize,
     hdd_count: usize,
@@ -52,6 +65,7 @@ pub static REGISTRY: Spinlock<BlockDevRegistry> = Spinlock::new(BlockDevRegistry
     ],
     canonical_paths: [[0; 32]; 16],
     canonical_lens: [0; 16],
+    module_ops: [None; 16],
     count: 0,
     ssd_count: 0,
     hdd_count: 0,
@@ -91,52 +105,74 @@ fn format_canon_path(prefix: &[u8], num: usize, out: &mut [u8]) -> usize {
     pos
 }
 
+fn register_locked(
+    reg: &mut BlockDevRegistry,
+    dev: &'static mut dyn BlockDevice,
+    module: Option<ModuleOwner>,
+) -> Option<usize> {
+    if reg.count >= reg.devices.len() {
+        return None;
+    }
+    let idx = reg.count;
+    let dname = dev.name().trim_matches(char::from(0)).trim();
+    crate::drivers::serial::print("BlockDev: Registered '");
+    crate::drivers::serial::print(dname);
+    crate::drivers::serial::print("', Blocks=");
+    crate::drivers::serial::print_u64(dev.total_blocks());
+    crate::drivers::serial::println("");
+
+    // Assign dedicated storage hierarchy path (/ssd/ssd1, /hdd/hdd1, /usb/usb1, ...)
+    let (prefix, num) = match dev.category() {
+        StorageCategory::Ssd => {
+            reg.ssd_count += 1;
+            (b"/ssd/ssd" as &[u8], reg.ssd_count)
+        }
+        StorageCategory::Hdd => {
+            reg.hdd_count += 1;
+            (b"/hdd/hdd" as &[u8], reg.hdd_count)
+        }
+        StorageCategory::Usb => {
+            reg.usb_count += 1;
+            (b"/usb/usb" as &[u8], reg.usb_count)
+        }
+        StorageCategory::Sdxc => {
+            reg.sdxc_count += 1;
+            (b"/sdxc/card" as &[u8], reg.sdxc_count)
+        }
+        StorageCategory::Sdhc => {
+            reg.sdhc_count += 1;
+            (b"/sdhc/card" as &[u8], reg.sdhc_count)
+        }
+    };
+
+    let canon_len = format_canon_path(prefix, num, &mut reg.canonical_paths[idx]);
+    reg.canonical_lens[idx] = canon_len;
+
+    if let Ok(canon_str) = core::str::from_utf8(&reg.canonical_paths[idx][..canon_len]) {
+        crate::drivers::serial::print("  -> Assigned canonical path: ");
+        crate::drivers::serial::println(canon_str);
+    }
+
+    reg.devices[idx] = Some(dev);
+    reg.module_ops[idx] = module;
+    reg.count += 1;
+    Some(idx)
+}
+
 pub fn register(dev: &'static mut dyn BlockDevice) {
     let mut reg = REGISTRY.lock();
-    if reg.count < reg.devices.len() {
-        let idx = reg.count;
-        let dname = dev.name().trim_matches(char::from(0)).trim();
-        crate::drivers::serial::print("BlockDev: Registered '");
-        crate::drivers::serial::print(dname);
-        crate::drivers::serial::print("', Blocks=");
-        crate::drivers::serial::print_u64(dev.total_blocks());
-        crate::drivers::serial::println("");
+    let _ = register_locked(&mut reg, dev, None);
+}
 
-        // Assign dedicated storage hierarchy path (/ssd/ssd1, /hdd/hdd1, /usb/usb1, ...)
-        let (prefix, num) = match dev.category() {
-            StorageCategory::Ssd => {
-                reg.ssd_count += 1;
-                (b"/ssd/ssd" as &[u8], reg.ssd_count)
-            }
-            StorageCategory::Hdd => {
-                reg.hdd_count += 1;
-                (b"/hdd/hdd" as &[u8], reg.hdd_count)
-            }
-            StorageCategory::Usb => {
-                reg.usb_count += 1;
-                (b"/usb/usb" as &[u8], reg.usb_count)
-            }
-            StorageCategory::Sdxc => {
-                reg.sdxc_count += 1;
-                (b"/sdxc/card" as &[u8], reg.sdxc_count)
-            }
-            StorageCategory::Sdhc => {
-                reg.sdhc_count += 1;
-                (b"/sdhc/card" as &[u8], reg.sdhc_count)
-            }
-        };
-
-        let canon_len = format_canon_path(prefix, num, &mut reg.canonical_paths[idx]);
-        reg.canonical_lens[idx] = canon_len;
-
-        if let Ok(canon_str) = core::str::from_utf8(&reg.canonical_paths[idx][..canon_len]) {
-            crate::drivers::serial::print("  -> Assigned canonical path: ");
-            crate::drivers::serial::println(canon_str);
-        }
-
-        reg.devices[idx] = Some(dev);
-        reg.count += 1;
-    }
+/// Register a module-owned device and return its exact slot while the
+/// registry lock is still held, so no other registration can race it.
+fn register_module(
+    dev: &'static mut dyn BlockDevice,
+    ops: *const BlockOpsV1,
+    ctx: *mut core::ffi::c_void,
+) -> Option<usize> {
+    let mut reg = REGISTRY.lock();
+    register_locked(&mut reg, dev, Some(ModuleOwner { ops, ctx }))
 }
 
 pub(crate) fn has_capacity() -> bool {
@@ -415,6 +451,7 @@ pub fn unregister_by_name(name: &str) -> bool {
     }
     let norm = clean.trim_start_matches('/');
     let mut removed_idx = None;
+    let mut module: Option<ModuleOwner> = None;
     {
         let mut reg = REGISTRY.lock();
         for i in 0..reg.count {
@@ -428,12 +465,21 @@ pub fn unregister_by_name(name: &str) -> bool {
                 .as_ref()
                 .is_some_and(|d| d.name() == clean || d.name() == norm);
             if reg.devices[i].is_some() && (matches_canon || matches_name) {
+                module = reg.module_ops[i].take();
                 reg.devices[i] = None;
                 reg.canonical_lens[i] = 0;
                 reg.canonical_paths[i].fill(0);
                 removed_idx = Some(i);
                 break;
             }
+        }
+    }
+    if let Some(owner) = module {
+        if let Some(quiesce) = unsafe { (*owner.ops).quiesce } {
+            let _ = quiesce(owner.ctx);
+        }
+        if let Some(release) = unsafe { (*owner.ops).release } {
+            let _ = release(owner.ctx);
         }
     }
     if let Some(dev_idx) = removed_idx {
@@ -446,5 +492,205 @@ pub fn unregister_by_name(name: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+// ---- ABI v3 module block devices ---------------------------------------
+
+/// C-compatible block-device operations table exported by driver modules
+/// (ABI v3, `CAP_BLOCK`). The kernel wraps this in a `BlockDevice` and
+/// registers it in the normal registry, so filesystems see no difference.
+#[repr(C)]
+pub struct BlockOpsV1 {
+    /// Set to `size_of::<BlockOpsV1>()` (88) to pin the layout.
+    pub size: u32,
+    pub version: u32,
+    pub read: Option<extern "C" fn(*mut core::ffi::c_void, u64, u32, *mut u8, usize) -> i32>,
+    pub write: Option<extern "C" fn(*mut core::ffi::c_void, u64, u32, *const u8, usize) -> i32>,
+    pub flush: Option<extern "C" fn(*mut core::ffi::c_void) -> i32>,
+    pub block_size: Option<extern "C" fn(*mut core::ffi::c_void) -> u32>,
+    pub total_blocks: Option<extern "C" fn(*mut core::ffi::c_void) -> u64>,
+    pub quiesce: Option<extern "C" fn(*mut core::ffi::c_void) -> i32>,
+    pub release: Option<extern "C" fn(*mut core::ffi::c_void) -> i32>,
+    pub name: *const u8,
+    pub name_len: u32,
+    /// 0=Ssd 1=Hdd 2=Usb 3=Sdxc 4=Sdhc.
+    pub category: u32,
+    pub reserved: u32,
+}
+
+struct ModuleBlock {
+    ops: *const BlockOpsV1,
+    ctx: *mut core::ffi::c_void,
+    name: [u8; 32],
+    name_len: usize,
+    category: StorageCategory,
+}
+
+// Modules are trusted Ring-0 kernel code (see SECURITY_MODEL); the
+// kernel serializes calls through the block registry lock and the
+// module's own internal locking.
+unsafe impl Send for ModuleBlock {}
+unsafe impl Sync for ModuleBlock {}
+
+impl ModuleBlock {
+    fn ops(&self) -> &BlockOpsV1 {
+        unsafe { &*self.ops }
+    }
+}
+
+impl BlockDevice for ModuleBlock {
+    fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("moduleblk")
+    }
+    fn block_size(&self) -> u32 {
+        match self.ops().block_size {
+            Some(f) => f(self.ctx),
+            None => 0,
+        }
+    }
+    fn total_blocks(&self) -> u64 {
+        match self.ops().total_blocks {
+            Some(f) => f(self.ctx),
+            None => 0,
+        }
+    }
+    fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        match self.ops().read {
+            Some(f) => {
+                let rc = f(self.ctx, lba, count, buf.as_mut_ptr(), buf.len());
+                if rc == 0 { BLOCK_DEV_OK } else { rc }
+            }
+            None => BLOCK_DEV_ERR_IO,
+        }
+    }
+    fn write_blocks(&mut self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        match self.ops().write {
+            Some(f) => {
+                let rc = f(self.ctx, lba, count, buf.as_ptr(), buf.len());
+                if rc == 0 { BLOCK_DEV_OK } else { rc }
+            }
+            None => BLOCK_DEV_ERR_IO,
+        }
+    }
+    fn flush(&mut self) -> i32 {
+        match self.ops().flush {
+            Some(f) => {
+                let rc = f(self.ctx);
+                if rc == 0 { BLOCK_DEV_OK } else { rc }
+            }
+            None => BLOCK_DEV_OK,
+        }
+    }
+    fn flush_is_durable(&self) -> bool {
+        self.ops().flush.is_some()
+    }
+    fn category(&self) -> StorageCategory {
+        self.category
+    }
+}
+
+/// `blk_register(ops, ctx, out_slot: *mut u32) -> i32` (ABI v3, CAP_BLOCK).
+pub extern "C" fn driver_blk_register(
+    ops: *const BlockOpsV1,
+    ctx: *mut core::ffi::c_void,
+    out_slot: *mut u32,
+) -> i32 {
+    if ops.is_null() || out_slot.is_null() {
+        return BLOCK_DEV_ERR_BOUNDS;
+    }
+    let table = unsafe { &*ops };
+    if table.version != 1 || table.size as usize != core::mem::size_of::<BlockOpsV1>() {
+        return BLOCK_DEV_ERR_BOUNDS;
+    }
+    if table.read.is_none()
+        || table.block_size.is_none()
+        || table.total_blocks.is_none()
+        || table.name.is_null()
+        || table.name_len == 0
+        || table.name_len > 31
+    {
+        return BLOCK_DEV_ERR_BOUNDS;
+    }
+    let mut name = [0u8; 32];
+    unsafe {
+        core::ptr::copy_nonoverlapping(table.name, name.as_mut_ptr(), table.name_len as usize);
+    }
+    let dev = ModuleBlock {
+        ops,
+        ctx,
+        name,
+        name_len: table.name_len as usize,
+        category: match table.category {
+            0 => StorageCategory::Ssd,
+            2 => StorageCategory::Usb,
+            3 => StorageCategory::Sdxc,
+            4 => StorageCategory::Sdhc,
+            _ => StorageCategory::Hdd,
+        },
+    };
+    // Insert and obtain the slot under one registry lock. On failure the
+    // boxed device is reclaimed instead of being leaked.
+    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(dev));
+    match register_module(unsafe { &mut *raw }, ops, ctx) {
+        Some(slot) => {
+            unsafe { out_slot.write(slot as u32) };
+            BLOCK_DEV_OK
+        }
+        None => {
+            unsafe { drop(alloc::boxed::Box::from_raw(raw)) };
+            BLOCK_DEV_ERR_IO
+        }
+    }
+}
+
+/// `blk_unregister(slot: u32) -> i32`: detach a module block device.
+/// Only the module that registered the slot may detach it; quiesce and
+/// release callbacks are invoked exactly once.
+pub extern "C" fn driver_blk_unregister(slot: u32) -> i32 {
+    let idx = slot as usize;
+    let owner = {
+        let mut reg = REGISTRY.lock();
+        if idx >= reg.count || reg.devices[idx].is_none() {
+            return BLOCK_DEV_ERR_BOUNDS;
+        }
+        // Claim the module ownership entry; a second unregister finds None.
+        match reg.module_ops[idx].take() {
+            Some(owner) => owner,
+            None => return BLOCK_DEV_ERR_BOUNDS,
+        }
+    };
+
+    // Quiesce outside the registry lock: the module may take its own locks
+    // (or call back into the block layer).
+    if let Some(quiesce) = unsafe { (*owner.ops).quiesce } {
+        let _ = quiesce(owner.ctx);
+    }
+
+    let mut removed = false;
+    {
+        let mut reg = REGISTRY.lock();
+        if idx < reg.count && reg.devices[idx].is_some() {
+            reg.devices[idx] = None;
+            reg.canonical_lens[idx] = 0;
+            reg.canonical_paths[idx].fill(0);
+            removed = true;
+        }
+    }
+
+    if let Some(release) = unsafe { (*owner.ops).release } {
+        let _ = release(owner.ctx);
+    }
+
+    if removed {
+        let mut cache = BLOCK_CACHE.lock();
+        for entry in cache.slots.iter_mut() {
+            if entry.valid && entry.dev_idx == idx {
+                entry.valid = false;
+            }
+        }
+        BLOCK_DEV_OK
+    } else {
+        BLOCK_DEV_ERR_BOUNDS
     }
 }

@@ -102,7 +102,7 @@ impl Widget for Toggle<'_> {
         let f = d.step(ui.ctx, target, follow, r.held, rest, lifted);
         store_thumb(ui.ctx, id, d);
 
-        let t = ((d.pos.value - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let t = ((d.pos.value - x0) / (x1 - x0).max(1e-4)).clamp(0.0, 1.0);
         let off = ui.surface.strong_fill_color();
         let knob = ui.surface.thumb_color();
         let thumb = thumb_rect(ui.ctx, vec2(ox + d.pos.value, track.center().y), &f);

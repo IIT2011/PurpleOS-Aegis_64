@@ -148,9 +148,15 @@ impl GpuController {
 
     /// Set video resolution and bpp via VBE Dispi
     pub fn set_vbe_mode(&mut self, width: u16, height: u16, bpp: u16) -> bool {
-        if !Self::is_vbe_available() {
+        if !Self::is_vbe_available() || width == 0 || height == 0 || bpp == 0 {
             return false;
         }
+
+        // Double buffering needs a virtual height of 2*height.  If that does
+        // not fit in the 16-bit VBE register, keep a single buffer instead of
+        // wrapping the value.
+        let virt_height = height.saturating_mul(2);
+        let double_buffered = height.checked_mul(2).is_some();
 
         unsafe {
             // 1. Disable display while programming
@@ -164,7 +170,7 @@ impl GpuController {
 
             // Virtual height double of visible height allows hardware page flipping
             Self::vbe_write(VBE_DISPI_INDEX_VIRT_WIDTH, width);
-            Self::vbe_write(VBE_DISPI_INDEX_VIRT_HEIGHT, height * 2);
+            Self::vbe_write(VBE_DISPI_INDEX_VIRT_HEIGHT, virt_height);
             Self::vbe_write(VBE_DISPI_INDEX_X_OFFSET, 0);
             Self::vbe_write(VBE_DISPI_INDEX_Y_OFFSET, 0);
 
@@ -179,7 +185,7 @@ impl GpuController {
         self.height = height as usize;
         self.bpp = bpp as usize;
         self.pitch = width as usize;
-        self.double_buffered = true;
+        self.double_buffered = double_buffered;
         self.current_front_buffer = 0;
         true
     }
@@ -265,22 +271,31 @@ pub fn init() {
     if let Some(dev) = find_device(GPU_VENDOR_BOCHS, GPU_DEV_BOCHS_VGA) {
         crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
         let bar0 = dev.bar_addr_64(0);
-        let _ = crate::mm::vmm::map_framebuffer_range(bar0, 16 * 1024 * 1024);
+        // Do not hand out fb_ptr unless the aperture is actually mapped:
+        // blit/fill would otherwise write through an unmapped address.
+        let mapped = bar0 != 0
+            && crate::mm::vmm::map_framebuffer_range(bar0, 16 * 1024 * 1024).is_ok();
         gpu.gpu_type = GpuType::BochsVga;
         gpu.vendor_id = GPU_VENDOR_BOCHS;
         gpu.device_id = GPU_DEV_BOCHS_VGA;
-        gpu.fb_phys = bar0;
-        gpu.fb_ptr = bar0 as *mut u32; // Identity mapped in early 4 GiB page tables
-        gpu.fb_size = 16 * 1024 * 1024; // 16 MiB Standard VRAM
+        if mapped {
+            gpu.fb_phys = bar0;
+            gpu.fb_ptr = bar0 as *mut u32; // Identity mapped in early 4 GiB page tables
+            gpu.fb_size = 16 * 1024 * 1024; // 16 MiB Standard VRAM
 
-        if gpu.set_vbe_mode(1024, 768, 32) {
-            gpu.is_ready = true;
-            crate::drivers::serial::print(
-                "GPU: Bochs / QEMU Standard VGA Display Adapter online (PCI 1234:1111, FB: 0x",
+            if gpu.set_vbe_mode(1024, 768, 32) {
+                gpu.is_ready = true;
+                crate::drivers::serial::print(
+                    "GPU: Bochs / QEMU Standard VGA Display Adapter online (PCI 1234:1111, FB: 0x",
+                );
+                crate::drivers::serial::print_hex(bar0);
+                crate::drivers::serial::println(", 1024x768@32bpp, Hardware Page Flipping Enabled)");
+                return;
+            }
+        } else {
+            crate::drivers::serial::println(
+                "GPU: Bochs VGA framebuffer aperture could not be mapped; not using it",
             );
-            crate::drivers::serial::print_hex(bar0);
-            crate::drivers::serial::println(", 1024x768@32bpp, Hardware Page Flipping Enabled)");
-            return;
         }
     }
 
@@ -298,15 +313,18 @@ pub fn init() {
         gpu.gpu_type = GpuType::IntelHd;
         gpu.vendor_id = GPU_VENDOR_INTEL;
         gpu.device_id = dev.device_id;
-        gpu.fb_phys = bar2;
+        // Only publish the aperture pointer when the mapping succeeded.
         if bar2 != 0 && crate::mm::vmm::map_framebuffer_range(bar2, 64 * 1024 * 1024).is_ok() {
+            gpu.fb_phys = bar2;
             gpu.fb_ptr = bar2 as *mut u32;
             gpu.fb_size = 64 * 1024 * 1024;
         }
         crate::drivers::serial::print("GPU: Intel HD Graphics detected (PCI 8086:");
         crate::drivers::serial::print_hex(dev.device_id as u64);
         crate::drivers::serial::println(", Display Engine unconfigured; using VBE fallback)");
-        return;
+        // Do not return: this driver cannot configure the Intel display
+        // engine or its planes, so leave is_ready=false and let the
+        // VirtIO/VBE fallback paths below still get a chance to run.
     }
 
     // 3. Scan PCI for VirtIO-GPU
@@ -320,7 +338,9 @@ pub fn init() {
         return;
     }
 
-    crate::drivers::serial::println("GPU: Standard VGA BIOS / VBE fallback initialized");
+    crate::drivers::serial::println(
+        "GPU: no display engine configured; firmware VBE/VGA fallback remains in use",
+    );
 }
 
 /// Fallback video activator for video.rs when Multiboot does not supply framebuffer info
@@ -334,7 +354,11 @@ pub fn init_hardware_display() -> Option<(*mut u32, usize, usize, usize, usize)>
     if let Some(dev) = find_device(GPU_VENDOR_BOCHS, GPU_DEV_BOCHS_VGA) {
         crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
         let bar0 = dev.bar_addr_64(0);
-        let _ = crate::mm::vmm::map_framebuffer_range(bar0, 16 * 1024 * 1024);
+        if bar0 == 0
+            || crate::mm::vmm::map_framebuffer_range(bar0, 16 * 1024 * 1024).is_err()
+        {
+            return None;
+        }
         gpu.gpu_type = GpuType::BochsVga;
         gpu.vendor_id = GPU_VENDOR_BOCHS;
         gpu.device_id = GPU_DEV_BOCHS_VGA;

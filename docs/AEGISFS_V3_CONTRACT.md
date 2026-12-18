@@ -1,13 +1,23 @@
-# PurpleFS v4 — Implemented Contract (locked in)
+# AegisFS v4 — Implemented Contract (locked in)
+
+**Filesystem:** AegisFS · **Codename:** AegisFS64V4
+
+> **Signature history (2026-12-18).** The filesystem was renamed from
+> PurpleFS to AegisFS. The 16-byte on-disk signature is now
+> `AEGISFS\0PFS<version>\0\0\0\0`. Volumes written before the rename carry
+> `PURPLEFS\0PFS<version>\0\0\0` and are rejected by the current loader and
+> driver; rebuild and re-sign the image to migrate. The version field and
+> every other on-disk structure are unchanged - this is a name change, not a
+> new format version.
 
 Describes only behavior implemented and tested in the current tree
-(`src/fs/purplefs_v4.rs`, UEFI loader in `boot/uefi/system_disk.rs`, builder
-`build/mkpfs2_disk`). Hardware power-loss behavior is **not** claimed:
+(`src/fs/aegisfs_v4.rs`, UEFI loader in `boot/uefi/system_disk.rs`, builder
+`build/mkaegisfs_disk`). Hardware power-loss behavior is **not** claimed:
 evidence is RAM-disk fault injection + QEMU emulator flush semantics.
 This document supersedes the Phase 1a/1b v2 contract; all v2 guarantees
 below remain in force unless a v3 section says otherwise.
 
-**Terminology:** “PurpleFS v4 — Locked In” means the v4 architecture and
+**Terminology:** “AegisFS v4 — Locked In” means the v4 architecture and
 implementation are finalized for now following adversarial review and
 QEMU validation. It does not mean immutable, formally proven bug-free,
 or permanently unchangeable; documented limitations and
@@ -17,7 +27,7 @@ hardware-validation caveats below remain in force.
 
 - v2 geometry, layout, and partition GUID (`PURPLE-OS-FS-V20`) are unchanged.
   v3 is an extension, not a re-layout: superblock version field `3`,
-  signature suffix `PFS3` (full signature `PURPLEFS\0PFS3\0\0\0`), and a
+  signature suffix `PFS3` (full signature `AEGISFS\0PFS3\0\0\0\0`), and a
   64-byte superblock extension at offset `0x90`:
   magic `PFSX` (`0x58534650`), features (bit0 snapshots, bit1 compression),
   generation `u64`, active-metadata selector (0 = standard locations,
@@ -25,16 +35,18 @@ hardware-validation caveats below remain in force.
   bitmap/inode-start/root blocks, snapshot count, reserved words, and its
   own CRC32 over the first 52 bytes. The v2 superblock CRC covers
   `[0..0x80]` and is unaffected by the extension.
-- Kernel mount and the UEFI loader accept **both** v2 and v3 images and
-  validate fail-closed: version ∈ {2,3} matching the signature suffix,
+- Kernel mount and the UEFI loader accept **v2, v3 and v4** images and
+  validate fail-closed: version ∈ {2,3,4} matching the signature suffix,
   superblock CRC, and for v3 the extension magic/CRC, feature bits,
   active-metadata selector, alternate locations, and snapshot-table
-  location. The loader resolves root files through the active metadata set.
+  location (for v4 the extension at `0xC8`, its CRC and the u64 geometry).
+  The loader resolves root files through the active metadata set on v3 and
+  the tree-mapped root on v4.
 - `upgrade_to_v3()` upgrades a mounted v2 volume in place: allocates the
   snapshot-table block and publishes version 3 + extension (features
   snapshots|compression, generation 1) in one journal transaction.
   Idempotent on v3. Existing files/data are untouched.
-- Builder (`build/mkpfs2_disk`) defaults to `--format v3`; `--format v2`
+- Builder (`build/mkaegisfs_disk`) defaults to `--format v3`; `--format v2`
   still produces v2 images. v3 images are not mountable by v2-only kernels.
 - V4 (`--format v4`, sparse builder images via `--v4-total-blocks`):
   ext4 at `0xC8` (u64 geometry), segmented bitmap (3-level directory),
@@ -42,8 +54,8 @@ hardware-validation caveats below remain in force.
   `+0x70`), 63-entry u64-target journal. Format limits 64 TiB volume /
   8 TiB file. There is **no in-place v2/v3→v4 converter**; migration is
   per-file copy (legacy-mapped files on v4 are readable, writes return
-  a migration error). See `docs/PURPLEFS_V3_ARCHITECTURE_EXPLANATION.md`
-  for tested-vs-theoretical limits.
+  a migration error). Tested-vs-theoretical bounds are recorded in the
+  `## Limits` section below and in `AI_RESUME_AEGISFS_V4.md`.
 
 ## Transactional write contract (`write_file_at_owned`) — unchanged from v2
 
@@ -89,7 +101,7 @@ States: `ACTIVE` (staging) → `COMMITTED` (durable publish point) → applied �
 `IDLE`. Ordering per transaction: write ACTIVE + payloads, flush, write
 COMMITTED, flush, apply home blocks, flush, write IDLE, flush. Recovery on
 every mount: ACTIVE is discarded; COMMITTED is payload-CRC-verified, its
-targets range/dup-checked (`Duplicate PurpleFS committed journal target`),
+targets range/dup-checked (`Duplicate AegisFS committed journal target`),
 replayed idempotently, then cleared. Commits also reject duplicate targets
 upfront. Header/payload CRCs are corruption detection, not authentication.
 
@@ -136,7 +148,7 @@ assumes 512-byte sector atomicity for the commit-critical first sector.
   snapshot and data blocks only it referenced), or returns `Err` without
   mutation on malformed metadata.
 - Snapshot operations require v3 with the snapshots feature and a
-  writable mount; on v2 they return `"Snapshots require PurpleFS v3"`.
+  writable mount; on v2 they return `"Snapshots require AegisFS v3"`.
 
 ## Per-file compression (`set_compressed(name, enable)`) — new in v3
 
@@ -148,10 +160,10 @@ assumes 512-byte sector atomicity for the commit-critical first sector.
   deterministic). Inode flag at `+0x64` (`1` = compressed), stored stream
   length `u32` at `+0x68`, inode generation (low 32 bits) at `+0x6C`
   (stamped on inode creation, covered by the inode CRC).
-- Maximum logical size is **1 MiB** (`PFS_COMP_MAX_LOGICAL`); enabling,
+- Maximum logical size is **1 MiB** (`AFS_COMP_MAX_LOGICAL`); enabling,
   splicing, or truncating beyond it fails. Read-side sanity caps reject
   stored/logical lengths beyond the writer policy caps
-  (`PFS_COMP_MAX_STREAM` / `PFS_COMP_MAX_LOGICAL`).
+  (`AFS_COMP_MAX_STREAM` / `AFS_COMP_MAX_LOGICAL`).
 - Transparency: `read_file_at` on a compressed file decompresses the whole
   file and serves the requested range; `write_file_at_owned` on a
   compressed file decompresses, splices the write (including sparse
@@ -174,7 +186,7 @@ assumes 512-byte sector atomicity for the commit-critical first sector.
   flush failure before publication leaves the old file unchanged.
   Disabling compression uses the same publish with plain contents.
 - Compression requires v3 with the compression feature and a writable
-  mount (`"Compression requires PurpleFS v3"` otherwise).
+  mount (`"Compression requires AegisFS v3"` otherwise).
 - Copy (`copy_file_owned`): destination receives the source's logical
   contents; self-copy is a no-op success. A compressed source is
   materialized once (corruption detected before the destination is

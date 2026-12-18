@@ -82,7 +82,7 @@ Inside the upstream VLC repository ([References/vlc/](file:///data/data/com.term
    - Generated publisher key [keys/vlc_publisher.pem](file:///data/data/com.termux/files/home/OS%20Development/OS/keys/vlc_publisher.pem) (`b0de26cb9d3d192db8356e14a57217a3cd84bb0ed9fce882411a48aa0ee7de3f`).
    - Packaged with [scripts/package_gui_app.py](file:///data/data/com.termux/files/home/OS%20Development/OS/scripts/package_gui_app.py) into `build/vlc.apapplication`.
    - Appended entry to `trust.policy` and signed with Creator RSA-2048 private key.
-   - Deployed into root partition via [build/mkpfs2_disk](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkpfs2_disk).
+   - Deployed into root partition via [build/mkaegisfs_disk](file:///data/data/com.termux/files/home/OS%20Development/OS/build/mkaegisfs_disk).
 
 3. **Live Execution in QEMU:**
    - Tested in QEMU:

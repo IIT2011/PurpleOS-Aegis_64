@@ -164,6 +164,10 @@ pub struct LoadedModule {
     pub target_device: u16,
     pub bound_devices: u32,
     pub wx_enforced: bool,
+    /// Number of kernel call paths currently executing module code
+    /// without holding MODULE_REGISTRY. `unload_module` refuses while
+    /// non-zero so module text cannot be freed under a live call.
+    pub callers: u32,
 }
 
 impl LoadedModule {
@@ -189,6 +193,7 @@ impl LoadedModule {
             target_device: 0,
             bound_devices: 0,
             wx_enforced: false,
+            callers: 0,
         }
     }
 }
@@ -748,6 +753,33 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                                 return Err("APDRV import name is not valid UTF-8");
                             }
                         };
+                        // K-04: kernel-side import gating. Service-pool
+                        // symbols (svc_*/vg_*) are never APDRV imports;
+                        // hardware classes require the matching declared
+                        // capability (major >= 1; legacy major-0 fixtures
+                        // predate negotiation and remain exempt).
+                        if name.starts_with("svc_") || name.starts_with("vg_") {
+                            let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+                            return Err("APDRV import crosses into service symbol pool");
+                        }
+                        let required_cap = if name == "dma_alloc_coherent"
+                            || name == "dma_free_coherent"
+                        {
+                            APDRV_CAP_DMA_COHERENT
+                        } else if name.starts_with("pci_")
+                            || name.starts_with("dev_")
+                            || name.starts_with("port_")
+                        {
+                            APDRV_CAP_PCI // PIO and device handles ride the PCI bit
+                        } else if name.starts_with("mmio_") {
+                            APDRV_CAP_MMIO
+                        } else {
+                            0
+                        };
+                        if abi_major >= 1 && required_cap != 0 && (abi_caps & required_cap) == 0 {
+                            let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
+                            return Err("APDRV import exceeds declared driver capabilities");
+                        }
                         match crate::kernel::ksym::lookup(name) {
                             Some(address) => address,
                             None => {
@@ -863,6 +895,11 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
             let nlen = sym.name.iter().position(|&c| c == 0).unwrap_or(sym.name.len());
             let name = core::str::from_utf8(&sym.name[..nlen]).unwrap_or("");
             let addr = text_addr + sym.address as usize;
+            // K-04: net exports are honored only under the declared
+            // APDRV_CAP_NET_EXPORTS capability.
+            if (abi_caps & APDRV_CAP_NET_EXPORTS) == 0 {
+                continue;
+            }
             match name {
                 "net_send" => {
                     net_send = Some(unsafe {
@@ -915,6 +952,9 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                 slot.target_device = hdr.target_device;
                 slot.bound_devices = 0;
                 slot.wx_enforced = (hdr.flags & APDRV_FLAG_ENFORCE_WX) != 0;
+                // Pin across the init callback below, which runs after
+                // the registry lock is released.
+                slot.callers = 1;
                 chosen_idx = Some(idx);
                 break;
             }
@@ -922,6 +962,7 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
     }
 
     let Some(idx) = chosen_idx else {
+        restore_default_perms(pml4, base_addr as u64, total_pages);
         let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
         return Err("Module registry full");
     };
@@ -942,6 +983,7 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
     if init_succeeded {
         let mut mods = MODULE_REGISTRY.lock();
         mods[idx].state = ModuleState::Running;
+        mods[idx].callers = 0;
         drop(mods);
         if let Some(source) = source {
             crate::kprintln!("APDRV: loaded module {} from {}", name_str, source);
@@ -994,7 +1036,8 @@ impl NetOps {
     pub fn recv(&self, buf: &mut [u8]) -> usize {
         let n = (self.recv)(buf.as_mut_ptr(), buf.len());
         if n > 0 {
-            n as usize
+            // Never trust a driver's count beyond the caller's buffer.
+            (n as usize).min(buf.len())
         } else {
             0
         }
@@ -1057,6 +1100,14 @@ pub fn probe_pci_device(vendor: u16, device: u16) -> bool {
 }
 
 pub fn insmod(name: &str) {
+    // K-04 defense in depth: driver loading is a privileged ring-0
+    // operation; user tasks need SYS_ADMIN (serial shell is uid 0).
+    if crate::kernel::posix::current_task_is_user()
+        && !crate::kernel::purple_abi::task_has_cap(crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN)
+    {
+        crate::drivers::serial::println("APDRV: insmod permission denied");
+        return;
+    }
     crate::drivers::serial::print("APDRV: Loading module '");
     crate::drivers::serial::print(name);
     crate::drivers::serial::println("' via dynamic APDRV v3 loader");
@@ -1147,6 +1198,7 @@ pub fn insmod(name: &str) {
 }
 
 pub fn list_modules() {
+    let mask_base = crate::kernel::posix::current_task_is_user();
     let mods = MODULE_REGISTRY.lock();
     crate::drivers::serial::println("=== APDRV v3 Loaded Native Modules ===");
     crate::drivers::serial::println(
@@ -1173,7 +1225,10 @@ pub fn list_modules() {
                 _ => crate::drivers::serial::print("UNKNOWN  "),
             }
             crate::drivers::serial::print("0x");
-            crate::drivers::serial::print_hex(slot.base_addr as u64);
+            // K-04: module base addresses only for kernel (serial)
+            // callers; user-shell `modules` output masks them.
+            let shown_base = if mask_base { 0 } else { slot.base_addr as u64 };
+            crate::drivers::serial::print_hex(shown_base);
             crate::drivers::serial::print("  ");
             crate::drivers::serial::print_u64(slot.total_pages as u64);
             crate::drivers::serial::print("       ");
@@ -1189,6 +1244,11 @@ pub fn list_modules() {
 }
 
 pub fn unload_module(name: &str) -> Result<(), &'static str> {
+    if crate::kernel::posix::current_task_is_user()
+        && !crate::kernel::purple_abi::task_has_cap(crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN)
+    {
+        return Err("unload requires SYS_ADMIN");
+    }
     let clean = name.trim().trim_end_matches(".apdrv");
     let (slot_idx, fn_fini, base_addr, total_pages) = {
         let mut mods = MODULE_REGISTRY.lock();
@@ -1205,9 +1265,17 @@ pub fn unload_module(name: &str) -> Result<(), &'static str> {
                 if slot.bound_devices > 0 {
                     return Err("Module has bound devices; unload refused");
                 }
+                // A probe/ioctl call may be executing module text
+                // outside the registry lock. Never free it under such
+                // a call.
+                if slot.callers > 0 {
+                    return Err("Module has active callers; unload refused");
+                }
                 let fini = slot.fn_fini;
                 let base = slot.base_addr;
                 let pages = slot.total_pages;
+                // Teardown pin: a second unload cannot enter the same slot.
+                slot.callers = 1;
                 slot.state = ModuleState::Loaded;
                 found = Some((idx, fini, base, pages));
                 break;
@@ -1221,6 +1289,7 @@ pub fn unload_module(name: &str) -> Result<(), &'static str> {
         if rc != 0 {
             let mut mods = MODULE_REGISTRY.lock();
             mods[slot_idx].state = ModuleState::Error;
+            mods[slot_idx].callers = 0;
             return Err("Module fini() refused unload");
         }
     }

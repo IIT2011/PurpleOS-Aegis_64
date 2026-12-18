@@ -3,7 +3,7 @@
 ## Current graphics and app checks
 
 - `cargo build --locked --offline` and `cargo check --locked --offline --features signed-components` verify the kernel configurations.
-- PurpleFS regression evidence: the in-kernel `native test` suite (PurpleFS journal fault-injection is test 21/22, cases #1–#40 in `src/fs/purplefs_v4.rs`) passes on both v3 and v4 boot images; the only tolerated failure is the pre-existing network telemetry test (6/10). See `docs/PURPLEFS_V3_CONTRACT.md`.
+- AegisFS regression evidence: the in-kernel `native test` suite (AegisFS journal fault-injection is test 21/22, cases #1–#40 in `src/fs/aegisfs_v4.rs`) passes on both v3 and v4 boot images; the only tolerated failure is the pre-existing network telemetry test (6/10). See `docs/AEGISFS_V3_CONTRACT.md`.
 - Driver regression evidence: boot log must show APDRV bundles/members loaded with 0 failed on a Creator-signed image (data-driven discovery in `/System/Drivers/`); missing/corrupt modules fail closed with reasons and boot continues on compiled-in fallbacks. Genuine e1000/RTL8139 module binding + MAC/TX/RX proof on a signed QEMU image is still pending — see `docs/DRIVER_ABI.md`. The ABI v3 foundation and `virtio-blk`/`virtio-net` modules are exercised by `python3 scripts/test_qemu_virtio_drivers.py --disk build/aegis64-uefi.img`.
 - Aegis3D host evidence: `cargo test` in `drivers-modules/aegis3d/` (160 unit + 3 adversarial integration tests per the journal). In the guest, `gpu3d diag` reports the backend; the boot self-test prints `software self-test PASS pixel=0xffff0000` when the software path works. No hardware 3D claim follows from these.
 - rust-glass kernel UI evidence: in `third_party/rust-glass/`, `cargo test -p rust-glass --lib`, `cargo test -p purple-glass`, and the kernel checks `RUSTC_BOOTSTRAP=1 cargo check -p rust-glass --no-default-features --features kernel --target x86_64-unknown-none -Z build-std=core,alloc` and the same for `-p purple-glass`. The ports' verification table is in `PURPLE_PORT.md`.
@@ -36,7 +36,7 @@ then boots the disk in QEMU before running the POSIX guest checks.
 | **Native UEFI Loader** | `rustc --edition=2021 --target x86_64-unknown-uefi -C panic=abort -o target/Aegisx64.efi boot/uefi/main.rs` | Produces the loader, separately from the kernel. |
 | **UEFI POSIX guest checks** | `python3 scripts/test_qemu_posix.py --disk build/ci-uefi.img` | Boots the packaged disk through OVMF and checks the POSIX shell output. Requires QEMU and OVMF. |
 | **APDRV Package Build** | `python scripts/build_apdrv.py` | Generates unsigned fixtures. Supply `--signing-key` to produce packages the kernel can authenticate. |
-| **QEMU Multi-Core Boot** | `make run-headless` with `UEFI_CODE`, `UEFI_VARS`, and a disk from the [boot trust guide](docs/AEGISDETECT_BOOT_TRUST.md) | AegisX64 verifies the kernel on PurpleFS, then the guest starts its CPUs and reaches the shell. |
+| **QEMU Multi-Core Boot** | `make run-headless` with `UEFI_CODE`, `UEFI_VARS`, and a disk from the [boot trust guide](docs/AEGISDETECT_BOOT_TRUST.md) | AegisX64 verifies the kernel on AegisFS, then the guest starts its CPUs and reaches the shell. |
 
 ---
 
@@ -57,12 +57,12 @@ Once booted into AegisShell, the following automated kernel commands verify hard
 ## 3. Boot and device regression checks
 
 - Boot a signed development image with 3 or 5 vCPUs. Check the discovered and
-  online CPU counts, the PCI inventory, the PurpleFS mount, and the shell prompt.
+  online CPU counts, the PCI inventory, the AegisFS mount, and the shell prompt.
 - Boot isolated copies of the development image with the kernel file missing or
   with an invalid kernel signature. Expect a loader error before the kernel starts.
 - For the command database check, use a development image with a valid kernel
   signature and omit `/System/CLI/cmd.dtbase` from the system volume. Expect
-  PurpleFS to mount and AegisDetect to halt before the shell.
+  AegisFS to mount and AegisDetect to halt before the shell.
 - Copy a file larger than 4 KiB to `/tmp`. Expect a size error and verify any
   existing destination is intact. A file exactly 4 KiB should copy successfully.
 

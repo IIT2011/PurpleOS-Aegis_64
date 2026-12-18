@@ -73,7 +73,11 @@ impl SoftTarget<'_> {
 
     #[inline]
     fn get(&self, x: usize, y: usize) -> u32 {
-        if x < self.width && y < self.height { self.pixels[y * self.stride + x] } else { 0 }
+        if x < self.width && y < self.height {
+            self.pixels.get(y * self.stride + x).copied().unwrap_or(0)
+        } else {
+            0
+        }
     }
 }
 
@@ -198,6 +202,7 @@ impl SoftRenderer {
                 grown[y * size as usize..y * size as usize + old as usize].copy_from_slice(src);
             }
             self.glyph = grown;
+            self.glyph_size = size;
         }
         if self.glyph_size != size || self.glyph.len() != (size * size) as usize {
             self.glyph = vec![0; (size * size) as usize];
@@ -222,7 +227,7 @@ impl SoftRenderer {
             let entry = StoredImage { id: u.id, w: u.w, h: u.h, rgba: u.rgba };
             if let Some(slot) = self.images.iter_mut().find(|i| i.id == u.id) {
                 *slot = entry;
-            } else if self.images.len() < 64 {
+            } else {
                 self.images.push(entry);
             }
         }
@@ -500,11 +505,6 @@ impl SoftRenderer {
 
         let center = (a + b) * 0.5;
         let half = (b - a) * 0.5;
-        let full_clip = s.clip[0] <= lo.x && s.clip[1] <= lo.y && s.clip[2] >= hi.x && s.clip[3] >= hi.y;
-        if false && s.kind == RRECT && s.stroke <= 0.0 && s.soft <= 0.0 && s.mask == 0 && full_clip {
-            self.solid_rrect(s, target, a, b, region);
-            return;
-        }
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = vec2(x as f32 + 0.5, y as f32 + 0.5);
@@ -596,107 +596,6 @@ impl SoftRenderer {
                 let alpha = color[3] * cov * clip * m;
                 if alpha > 0.002 {
                     target.put(x, y, color[0], color[1], color[2], alpha);
-                }
-            }
-        }
-    }
-
-    /// Fills a rounded rectangle row by row: the horizontal extent is
-    /// computed once per row instead of a per-pixel signed distance. Large
-    /// gradients use a 256-entry color LUT; flat fills skip color math.
-    fn solid_rrect(&self, s: &ShapeInst, target: &mut SoftTarget, a: Vec2, b: Vec2, region: Option<Rect>) {
-        let center = (a + b) * 0.5;
-        let half = (b - a) * 0.5;
-        let r = s.radius[0].max(s.radius[1]).clamp(0.0, half.x.min(half.y));
-        let color = s.color;
-        let soft = s.soft.max(0.0);
-        let denom = vec2((half.x * 2.0).max(1.0), (half.y * 2.0).max(1.0));
-        let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-        let flat = (s.color2[0] - color[0]).abs() < 1e-4
-            && (s.color2[1] - color[1]).abs() < 1e-4
-            && (s.color2[2] - color[2]).abs() < 1e-4;
-        let flat_rgb = (to8(color[0]) << 16) | (to8(color[1]) << 8) | to8(color[2]);
-        let area = (half.x * 2.0 * half.y * 2.0) as usize;
-        let use_lut = !flat && area > 2048;
-        let mut lut = [0u32; 256];
-        if use_lut {
-            for (i, slot) in lut.iter_mut().enumerate() {
-                let t = i as f32 / 255.0;
-                *slot = (to8(color[0] + (s.color2[0] - color[0]) * t) << 16)
-                    | (to8(color[1] + (s.color2[1] - color[1]) * t) << 8)
-                    | to8(color[2] + (s.color2[2] - color[2]) * t);
-            }
-        }
-        let spread = if soft > 0.0 { soft * 3.0 } else { 0.5 };
-        let alpha = color[3];
-        let mut y_start = (a.y - spread).max(0.0) as usize;
-        let mut y_end = (((b.y + spread).min(target.height as f32) as usize) + 1).min(target.height);
-        let (mut rx0, mut rx1) = (0usize, target.width);
-        if let Some(r) = region {
-            y_start = y_start.max(r.min.y.max(0.0) as usize);
-            y_end = y_end.min(r.max.y.min(target.height as f32) as usize + 1).min(target.height);
-            rx0 = (r.min.x.max(0.0) as usize).min(target.width);
-            rx1 = (r.max.x.max(0.0) as usize + 1).min(target.width);
-        }
-        for y in y_start..y_end {
-            let py = y as f32 + 0.5;
-            let dy = (py - center.y).abs();
-            if dy > half.y + spread {
-                continue;
-            }
-            let row_cov = if soft > 0.0 {
-                let t = ((dy - half.y) / spread).clamp(0.0, 1.0);
-                (1.0 - t) * (1.0 - t)
-            } else {
-                (half.y + 0.5 - dy).clamp(0.0, 1.0)
-            };
-            if row_cov <= 0.0 {
-                continue;
-            }
-            let extent = if dy <= half.y - r {
-                half.x
-            } else {
-                let k = half.y - r - dy;
-                let t = r * r - k * k;
-                if t <= 0.0 { half.x - r } else { half.x - r + t.sqrt() }
-            };
-            let left = center.x - extent;
-            let right = center.x + extent;
-            let x_start = ((left - spread).max(0.0) as usize).max(rx0);
-            let x_end = (((right + spread).min(target.width as f32) as usize) + 1).min(target.width).min(rx1);
-            let t_step = s.uv[0] / denom.x;
-            let mut t = ((x_start as f32 + 0.5 - a.x) / denom.x) * s.uv[0] + ((py - a.y) / denom.y) * s.uv[1];
-            let row_idx = y * target.stride;
-            for x in x_start..x_end {
-                let px = x as f32 + 0.5;
-                let x_cov = if soft > 0.0 {
-                    let t = ((px - center.x).abs() - half.x) / spread;
-                    let t = t.clamp(0.0, 1.0);
-                    (1.0 - t) * (1.0 - t)
-                } else {
-                    (extent + 0.5 - (px - center.x).abs()).clamp(0.0, 1.0)
-                };
-                let cov = row_cov * x_cov;
-                if cov > 0.001 {
-                    let rgb = if flat {
-                        flat_rgb
-                    } else if use_lut {
-                        lut[((t.clamp(0.0, 1.0) * 255.0) as usize).min(255)]
-                    } else {
-                        let tc = t.clamp(0.0, 1.0);
-                        (to8(color[0] + (s.color2[0] - color[0]) * tc) << 16)
-                            | (to8(color[1] + (s.color2[1] - color[1]) * tc) << 8)
-                            | to8(color[2] + (s.color2[2] - color[2]) * tc)
-                    };
-                    let a8 = (alpha * cov * 255.0 + 0.5) as u32;
-                    if a8 >= 255 {
-                        target.pixels[row_idx + x] = 0xFF00_0000 | rgb;
-                    } else {
-                        put_packed(target, x, y, rgb, a8);
-                    }
-                }
-                if !flat {
-                    t += t_step;
                 }
             }
         }
@@ -1077,24 +976,6 @@ pub fn render_frame(ctx: &mut Context, renderer: &mut SoftRenderer, target: &mut
     renderer.render(&ctx.paint.data, target);
 }
 
-/// Blends a packed 24-bit RGB color with 8-bit alpha into the target.
-#[inline]
-fn put_packed(target: &mut SoftTarget, x: usize, y: usize, rgb: u32, a8: u32) {
-    if x >= target.width || y >= target.height || a8 == 0 {
-        return;
-    }
-    let idx = y * target.stride + x;
-    let Some(dst) = target.pixels.get_mut(idx) else {
-        return;
-    };
-    let inv = 255 - a8;
-    let d = *dst;
-    let r = (((rgb >> 16) & 0xFF) * a8) / 255 + (((d >> 16) & 0xFF) * inv) / 255;
-    let g = (((rgb >> 8) & 0xFF) * a8) / 255 + (((d >> 8) & 0xFF) * inv) / 255;
-    let b = ((rgb & 0xFF) * a8) / 255 + ((d & 0xFF) * inv) / 255;
-    *dst = 0xFF00_0000 | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
-}
-
 #[inline]
 fn pack(c: [f32; 4]) -> u32 {
     let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -1130,11 +1011,14 @@ fn sample_image(img: &StoredImage, t: Vec2) -> (f32, f32, f32, f32) {
     let x = ((t.x * img.w as f32) as i32).clamp(0, img.w as i32 - 1) as usize;
     let y = ((t.y * img.h as f32) as i32).clamp(0, img.h as i32 - 1) as usize;
     let i = (y * img.w as usize + x) * 4;
+    let Some(px) = img.rgba.get(i..i + 4) else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
     (
-        img.rgba[i] as f32 / 255.0,
-        img.rgba[i + 1] as f32 / 255.0,
-        img.rgba[i + 2] as f32 / 255.0,
-        img.rgba[i + 3] as f32 / 255.0,
+        px[0] as f32 / 255.0,
+        px[1] as f32 / 255.0,
+        px[2] as f32 / 255.0,
+        px[3] as f32 / 255.0,
     )
 }
 
@@ -1228,7 +1112,7 @@ fn box_blur(buf: &mut [u32], tmp: &mut [u32], w: usize, h: usize, radius: usize)
             add_px(&mut sr, &mut sg, &mut sb, &mut sa, row[k]);
         }
         for x in 0..w {
-            if x + radius < w {
+            if x > 0 && x + radius < w {
                 add_px(&mut sr, &mut sg, &mut sb, &mut sa, row[x + radius]);
             }
             if x > radius {
@@ -1246,7 +1130,7 @@ fn box_blur(buf: &mut [u32], tmp: &mut [u32], w: usize, h: usize, radius: usize)
             add_px(&mut sr, &mut sg, &mut sb, &mut sa, tmp[k * w + x]);
         }
         for y in 0..h {
-            if y + radius < h {
+            if y > 0 && y + radius < h {
                 add_px(&mut sr, &mut sg, &mut sb, &mut sa, tmp[(y + radius) * w + x]);
             }
             if y > radius {

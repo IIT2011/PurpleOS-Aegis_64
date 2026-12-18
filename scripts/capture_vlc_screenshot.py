@@ -72,7 +72,7 @@ def main():
     print(f"Ensuring disk at {disk_path} with applications...")
     subprocess.check_call([
         sys.executable,
-        "build/mkpfs2_disk",
+        "build/mkaegisfs_disk",
         disk_path,
         "--applications-dir", "build/applications"
     ])

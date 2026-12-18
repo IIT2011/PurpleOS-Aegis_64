@@ -155,7 +155,11 @@ fn parse_ipv4(s: &str) -> Result<[u8; 4], &'static str> {
 }
 
 /// Canonical VOIDGATE1 encode (deterministic order, CRC32 trailer).
-pub fn encode(snap: &Snapshot, prev_sha256_hex: &str) -> String {
+/// Fails when the result would exceed `MAX_POLICY_BYTES`, the same cap
+/// `decode` enforces: a text that cannot load back must never be
+/// persisted into a slot (it would silently turn into "no policy" on the
+/// next boot).
+pub fn encode(snap: &Snapshot, prev_sha256_hex: &str) -> Result<String, &'static str> {
     let mut out = String::new();
     out.push_str("VOIDGATE1\n");
     out.push_str(&format!("generation={}\n", snap.generation));
@@ -199,7 +203,10 @@ pub fn encode(snap: &Snapshot, prev_sha256_hex: &str) -> String {
     }
     let crc = crc32_ieee(out.as_bytes());
     out.push_str(&format!("crc32={crc:08x}\n"));
-    out
+    if out.len() > MAX_POLICY_BYTES {
+        return Err("policy file too large");
+    }
+    Ok(out)
 }
 
 pub struct Decoded {
@@ -581,7 +588,7 @@ mod tests {
     #[test]
     fn roundtrip_desktop() {
         let snap = Snapshot::desktop();
-        let text = encode(&snap, GENESIS_PREV_HEX);
+        let text = encode(&snap, GENESIS_PREV_HEX).unwrap();
         let decoded = decode(&text).unwrap();
         assert!(decoded.crc_ok);
         assert_eq!(decoded.snapshot.rules.len(), 1);
@@ -592,7 +599,7 @@ mod tests {
     #[test]
     fn corrupt_crc_rejected() {
         let snap = Snapshot::desktop();
-        let text = encode(&snap, GENESIS_PREV_HEX);
+        let text = encode(&snap, GENESIS_PREV_HEX).unwrap();
         let tampered = text.replace("ping-in", "ping-ou");
         assert!(decode(&tampered).is_err());
     }
@@ -601,10 +608,10 @@ mod tests {
     fn slot_selection_prefers_newer_and_chain() {
         let mut gen1 = Snapshot::desktop();
         gen1.generation = 1;
-        let a_text = encode(&gen1, GENESIS_PREV_HEX);
+        let a_text = encode(&gen1, GENESIS_PREV_HEX).unwrap();
         let mut gen2 = gen1.clone();
         gen2.generation = 2;
-        let b_text = encode(&gen2, &sha256_of(&a_text));
+        let b_text = encode(&gen2, &sha256_of(&a_text)).unwrap();
         let (slot, decoded) = select_slot(Some(&a_text), Some(&b_text)).unwrap();
         assert_eq!(slot, 1);
         assert_eq!(decoded.generation, 2);
@@ -624,13 +631,13 @@ mod tests {
             owner: OwnerMatch::System(voidgate_abi::SVC_DNS), iface: vg_policy::IfaceMatch::Any,
             len_min: 0, len_max: 0, action: Action::Allow, log: false, hits: 0,
         });
-        let text = encode(&snap, GENESIS_PREV_HEX);
+        let text = encode(&snap, GENESIS_PREV_HEX).unwrap();
         let decoded = decode(&text).unwrap();
         assert_eq!(decoded.snapshot.rules[0].owner, OwnerMatch::System(voidgate_abi::SVC_DNS));
     }
 
     fn desktop_text() -> String {
-        encode(&Snapshot::desktop(), GENESIS_PREV_HEX)
+        encode(&Snapshot::desktop(), GENESIS_PREV_HEX).unwrap()
     }
 
     #[test]
@@ -669,15 +676,38 @@ mod tests {
     }
 
     #[test]
+    fn encode_rejects_what_decode_would_reject() {
+        // ~40 fully-populated rules encode well past MAX_POLICY_BYTES.
+        let mut snap = Snapshot::empty();
+        for id in 1..=40u64 {
+            snap.rules.push(Rule {
+                id, enabled: true, output: id % 2 == 0,
+                label: "012345678901234567890123".into(), proto: 6,
+                src: AddrMatch::Any, dst: AddrMatch::Any,
+                sport: PortMatch::Any, dport: PortMatch::Single(443),
+                tcp_require: 0, tcp_mask: 0, icmp_type: 255, icmp_code: 255,
+                state_mask: STATE_ANY, owner: OwnerMatch::Any,
+                iface: vg_policy::IfaceMatch::Any, len_min: 0, len_max: 0,
+                action: Action::Allow, log: false, hits: 0,
+            });
+        }
+        let out = encode(&snap, GENESIS_PREV_HEX);
+        assert!(out.is_err(), "encode must not emit text decode rejects");
+        if let Ok(text) = out {
+            assert!(text.len() <= MAX_POLICY_BYTES);
+        }
+    }
+
+    #[test]
     fn unchained_ab_pair_is_rejected() {
         let a = desktop_text();
         let mut other = Snapshot::desktop();
         other.generation = 9;
         // Neither slot's prev points at the other's bytes.
-        let b = encode(&other, GENESIS_PREV_HEX);
+        let b = encode(&other, GENESIS_PREV_HEX).unwrap();
         assert!(select_slot(Some(&a), Some(&b)).is_none(), "unchained pair must fail closed");
         // A genuine chain is still accepted.
-        let chained = encode(&other, &sha256_of(&a));
+        let chained = encode(&other, &sha256_of(&a)).unwrap();
         let (slot, dec) = select_slot(Some(&a), Some(&chained)).unwrap();
         assert_eq!(slot, 1);
         assert_eq!(dec.generation, 9);

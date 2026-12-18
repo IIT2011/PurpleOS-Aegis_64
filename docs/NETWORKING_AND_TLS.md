@@ -99,7 +99,7 @@ X25519). Public entry points: `https_get`, `https_get_accept`,
   validated + staged to `build/https-roots.pem` by
   `scripts/stage_https_roots.py`). The signed pipeline Creator-signs it
   (domain `PurpleOS/HTTPS-ROOTS/v1\0`) and stages it with
-  `mkpfs2_disk --https-roots` automatically.
+  `mkaegisfs_disk --https-roots` automatically.
 - Record I/O bounded (`MAX_RECORD = 18432 + 2048`, 500 ms I/O timeout);
   oversized or malformed records abort the connection.
 - **No plaintext HTTP path exists in the TLS module.** Any handshake,

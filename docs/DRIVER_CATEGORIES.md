@@ -2,7 +2,7 @@
 
 Registry version 1. 1113 standard categories.
 
-> **2026-12-16:** registry is live — `mkpfs2_disk` stages the bundles
+> **2026-12-16:** registry is live — `mkaegisfs_disk` stages the bundles
 > for CPU/RAM/GPU/Storage/Network/Input/Audio/USB/Filesystems/ME;
 > unknown category IDs warn and load on member metadata (no kernel
 > rebuild). Format: `docs/APDRVB_FORMAT_SPECIFICATION.md`.

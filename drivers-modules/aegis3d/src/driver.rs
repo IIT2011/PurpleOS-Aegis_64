@@ -124,6 +124,7 @@ pub enum DriverError {
     BadMagic,
     IncompatibleAbi,
     InvalidDescriptor,
+    InvalidState,
     Duplicate,
     Full,
     NotFound,
@@ -187,6 +188,14 @@ impl DriverRegistry {
             .flatten()
             .find(|e| e.descriptor.backend == backend)
             .ok_or(DriverError::NotFound)?;
+        // A failed or quarantined driver must be re-registered (or explicitly
+        // recovered) before it can become ready again.
+        if matches!(
+            entry.state,
+            DriverState::Failed | DriverState::Quarantined
+        ) {
+            return Err(DriverError::InvalidState);
+        }
         entry.state = DriverState::Ready;
         entry.init_result = 0;
         Ok(())
@@ -207,6 +216,12 @@ impl DriverRegistry {
     pub fn match_device(&self, vendor_id: u16, device_id: u16) -> Option<RegisteredDriver> {
         let mut best: Option<(u8, RegisteredDriver)> = None;
         for entry in self.entries.iter().flatten() {
+            if matches!(
+                entry.state,
+                DriverState::Failed | DriverState::Quarantined
+            ) {
+                continue;
+            }
             let score = entry.descriptor.match_score(vendor_id, device_id);
             if score != 0 && best.is_none_or(|(best_score, _)| score > best_score) {
                 best = Some((score, *entry));

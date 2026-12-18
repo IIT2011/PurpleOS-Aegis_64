@@ -1610,11 +1610,23 @@ pub fn render_panel(
             }
         }
         Panel::Detail(item) => {
+            // Total lookup: QuickItem::Resources is a valid detail page but
+            // is not one of the Quick Settings tiles, so it has no entry in
+            // QUICK_ITEMS. Never unwrap here.
             let (_, title, icon, _, accent) = QUICK_ITEMS
                 .iter()
                 .copied()
                 .find(|entry| entry.0 == item)
-                .unwrap();
+                .unwrap_or_else(|| match item {
+                    QuickItem::Resources => (
+                        QuickItem::Resources,
+                        "Resources",
+                        ShellIcon::Resources,
+                        "System",
+                        0xFFCBB0FF,
+                    ),
+                    _ => (item, "Details", ShellIcon::Settings, "", 0xFFCBB0FF),
+                });
             text(target, x, y, title, COLOR_TEXT_PRIMARY, true);
             shell_icon(target, icon, area.right() - 41, y, 24, accent);
             match item {

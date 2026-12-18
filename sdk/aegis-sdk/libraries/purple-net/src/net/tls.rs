@@ -275,6 +275,44 @@ fn verify_signed_by(child: &CertInfo, issuer: &CertInfo) -> bool {
     }
 }
 
+const EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const EKU_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
+
+fn key_usage_bit(bits: &[u8], index: usize) -> bool {
+    bits.get(index / 8)
+        .map(|b| b & (0x80 >> (index % 8)) != 0)
+        .unwrap_or(false)
+}
+
+fn cert_valid_at(cert: &CertInfo, now: i64) -> bool {
+    now >= cert.not_before && now <= cert.not_after
+}
+
+/// If EKU is present it must include serverAuth (or anyExtendedKeyUsage).
+fn cert_eku_allows_server(cert: &CertInfo) -> bool {
+    cert.ext_key_usage.is_empty()
+        || cert
+            .ext_key_usage
+            .iter()
+            .any(|oid| oid.as_slice() == EKU_SERVER_AUTH || oid.as_slice() == EKU_ANY)
+}
+
+/// Leaf keyUsage, when present, must allow digitalSignature.
+fn cert_ku_allows_leaf(cert: &CertInfo) -> bool {
+    match &cert.key_usage {
+        Some(bits) => key_usage_bit(bits, 0),
+        None => true,
+    }
+}
+
+/// CA keyUsage, when present, must allow keyCertSign.
+fn cert_ku_allows_ca(cert: &CertInfo) -> bool {
+    match &cert.key_usage {
+        Some(bits) => key_usage_bit(bits, 5),
+        None => true,
+    }
+}
+
 pub(crate) fn verify_chain(
     certs: &[CertInfo],
     hostname: &str,
@@ -287,8 +325,14 @@ pub(crate) fn verify_chain(
     if !tls_prim::cert_matches_hostname(leaf, hostname) {
         return Err("certificate hostname mismatch");
     }
-    if now < leaf.not_before || now > leaf.not_after {
+    if !cert_valid_at(leaf, now) {
         return Err("certificate expired or not yet valid");
+    }
+    if !cert_eku_allows_server(leaf) {
+        return Err("certificate not valid for TLS server authentication");
+    }
+    if !cert_ku_allows_leaf(leaf) {
+        return Err("certificate key usage forbids digital signatures");
     }
     let bundle = roots_pem.ok_or("CA bundle unavailable")?;
     let roots: Vec<CertInfo> = tls_prim::pem_certificates(&bundle)
@@ -301,10 +345,20 @@ pub(crate) fn verify_chain(
     let mut current = leaf.clone();
     for _ in 0..10 {
         for root in &roots {
-            if current.issuer_der == root.subject_der {
-                if verify_signed_by(&current, root) && verify_signed_by(root, root) {
-                    return Ok(());
-                }
+            if current.issuer_der != root.subject_der {
+                continue;
+            }
+            // A trust anchor must be a CA, be within its validity
+            // window, and be allowed to sign certificates.
+            if !root.is_ca
+                || !cert_valid_at(root, now)
+                || !cert_ku_allows_ca(root)
+                || !cert_eku_allows_server(root)
+            {
+                continue;
+            }
+            if verify_signed_by(&current, root) && verify_signed_by(root, root) {
+                return Ok(());
             }
         }
         let Some(issuer) = certs[1..]
@@ -316,6 +370,15 @@ pub(crate) fn verify_chain(
         };
         if !issuer.is_ca {
             return Err("intermediate is not a CA");
+        }
+        if !cert_valid_at(&issuer, now) {
+            return Err("intermediate certificate expired or not yet valid");
+        }
+        if !cert_ku_allows_ca(&issuer) {
+            return Err("intermediate key usage forbids certificate signing");
+        }
+        if !cert_eku_allows_server(&issuer) {
+            return Err("intermediate not valid for TLS server authentication");
         }
         if !verify_signed_by(&current, &issuer) {
             return Err("certificate signature invalid");

@@ -66,7 +66,13 @@ def main():
     pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     key_id = hashlib.sha256(pub).digest()
 
-    image = executable(args.elf, args.stack, abi=1)
+    # package_gui_app.executable() emits the ABI v1 native startup record
+    # and takes no ABI argument; the ZMET min_abi field carries the
+    # manifest's ABI requirement instead.
+    min_abi = int(zy.get("min_abi", 1))
+    if min_abi < 1:
+        raise SystemExit("zyrix.min_abi must be at least 1")
+    image = executable(args.elf, args.stack)
 
     out = bytearray(b"ZMET1")
     out += struct.pack("<HH", 1, 0)
@@ -81,7 +87,7 @@ def main():
     out += key_id
     out += struct.pack("<IIII", *version)
     out += bytes([1, 1])  # GuiApp, X86_64
-    out += struct.pack("<I", int(zy.get("min_abi", 1)))
+    out += struct.pack("<I", min_abi)
     out += struct.pack("<I", int(zy.get("min_kernel", 0)))
     out += struct.pack("<I", 0)  # kernel_iface_max (0 = unbounded in core checks use min only if set)
     out += struct.pack("<I", caps)

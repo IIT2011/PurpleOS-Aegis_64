@@ -233,9 +233,17 @@ impl<const N: usize> Pm4Builder<N> {
     }
 
     pub fn type7(&mut self, opcode: u16, payload: &[u32]) -> Result<(), AdrenoError> {
+        if payload.len() > PM4_MAX_PAYLOAD as usize {
+            return Err(AdrenoError::PacketTooLarge);
+        }
         let header =
             pm4_type7_header(opcode, payload.len() as u16).ok_or(AdrenoError::PacketTooLarge)?;
-        if self.len + 1 + payload.len() > N {
+        let needed = self
+            .len
+            .checked_add(1)
+            .and_then(|value| value.checked_add(payload.len()))
+            .ok_or(AdrenoError::RingOverflow)?;
+        if needed > N {
             return Err(AdrenoError::RingOverflow);
         }
         self.push(header)?;
@@ -246,9 +254,17 @@ impl<const N: usize> Pm4Builder<N> {
     }
 
     pub fn type4(&mut self, opcode: u16, payload: &[u32]) -> Result<(), AdrenoError> {
+        if payload.len() > PM4_MAX_PAYLOAD as usize {
+            return Err(AdrenoError::PacketTooLarge);
+        }
         let header =
             pm4_type4_header(opcode, payload.len() as u16).ok_or(AdrenoError::PacketTooLarge)?;
-        if self.len + 1 + payload.len() > N {
+        let needed = self
+            .len
+            .checked_add(1)
+            .and_then(|value| value.checked_add(payload.len()))
+            .ok_or(AdrenoError::RingOverflow)?;
+        if needed > N {
             return Err(AdrenoError::RingOverflow);
         }
         self.push(header)?;
@@ -273,6 +289,7 @@ pub struct AdrenoRingCursor {
     size: u32,
     head: u32,
     tail: u32,
+    used: u32,
 }
 
 impl AdrenoRingCursor {
@@ -284,6 +301,7 @@ impl AdrenoRingCursor {
             size,
             head: 0,
             tail: 0,
+            used: 0,
         })
     }
 
@@ -299,13 +317,10 @@ impl AdrenoRingCursor {
         self.tail
     }
 
+    /// Free space in bytes, tracked explicitly so a full ring is not
+    /// mistaken for an empty one when head == tail.
     pub const fn free(&self) -> u32 {
-        let used = if self.tail >= self.head {
-            self.tail - self.head
-        } else {
-            self.size - (self.head - self.tail)
-        };
-        self.size - used
+        self.size - self.used
     }
 
     pub fn commit(&mut self, bytes: u32) -> Result<u32, AdrenoError> {
@@ -316,6 +331,7 @@ impl AdrenoRingCursor {
             return Err(AdrenoError::RingOverflow);
         }
         self.tail = (self.tail + bytes) % self.size;
+        self.used += bytes;
         Ok(self.tail)
     }
 
@@ -323,11 +339,11 @@ impl AdrenoRingCursor {
         if !bytes.is_multiple_of(4) {
             return Err(AdrenoError::RingMisaligned);
         }
-        let used = self.size - self.free();
-        if bytes > used {
+        if bytes > self.used {
             return Err(AdrenoError::RingOverflow);
         }
         self.head = (self.head + bytes) % self.size;
+        self.used -= bytes;
         Ok(self.head)
     }
 }
@@ -536,6 +552,13 @@ pub struct AdrenoFence {
     pub ring_tail: u32,
 }
 
+/// Wrap-aware "`completed` is at or after `sequence`" comparison for the
+/// 32-bit GPU sequence counter.  A plain `>=` would either complete fresh
+/// fences immediately after a wrap or leave old ones pending forever.
+fn sequence_reached(completed: u32, sequence: u32) -> bool {
+    completed.wrapping_sub(sequence) < (1 << 31)
+}
+
 pub struct AdrenoQueue<D: AdrenoCommandDevice> {
     device: D,
     ring: [u32; ADRENO_RING_WORDS],
@@ -675,10 +698,13 @@ impl<D: AdrenoCommandDevice> AdrenoQueue<D> {
         let completed = self.device.completed_batches();
         let mut newest_completed: Option<(u32, u32)> = None;
         for slot in self.fences.iter_mut().flatten() {
-            if slot.state == AdrenoFenceState::Pending && completed >= slot.sequence {
+            if slot.state == AdrenoFenceState::Pending && sequence_reached(completed, slot.sequence)
+            {
                 slot.state = AdrenoFenceState::Completed;
                 self.completed = self.completed.saturating_add(1);
-                if newest_completed.is_none_or(|(sequence, _)| slot.sequence > sequence) {
+                if newest_completed.is_none_or(|(sequence, _)| {
+                    slot.sequence != sequence && sequence_reached(slot.sequence, sequence)
+                }) {
                     newest_completed = Some((slot.sequence, slot.ring_tail));
                 }
             }

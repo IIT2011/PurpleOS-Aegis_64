@@ -312,13 +312,22 @@ pub fn power_profile() -> u8 {
 
 /// Update a preference in memory and persist it when the system volume is writable.
 /// Returns `true` when the update reached disk, `false` when it is session-only.
-pub fn set(key: &[u8], value: &[u8]) -> Result<bool, &'static str> {
-    if !valid_key(key) || !valid_value(value) {
-        return Err("Invalid preference key or value");
+/// Apply several key/value updates as one transaction and persist the result
+/// once. Returns `Ok(true)` when the snapshot reached disk and `Ok(false)`
+/// when it stayed session-only because another writer is persisting.
+pub fn set_batch(entries: &[(&[u8], &[u8])]) -> Result<bool, &'static str> {
+    for &(key, value) in entries {
+        if !valid_key(key) || !valid_value(value) {
+            return Err("Invalid preference key or value");
+        }
     }
     {
         let mut store = STORE.lock();
-        store.set(key, value)?;
+        let mut next = *store;
+        for &(key, value) in entries {
+            next.set(key, value)?;
+        }
+        *store = next;
     }
     GENERATION.fetch_add(1, Ordering::Release);
     if PERSISTING
@@ -338,4 +347,8 @@ pub fn set(key: &[u8], value: &[u8]) -> Result<bool, &'static str> {
         Ok(length) if length == encoded.len()
     ) && crate::kernel::storage::sync().is_ok();
     Ok(written)
+}
+
+pub fn set(key: &[u8], value: &[u8]) -> Result<bool, &'static str> {
+    set_batch(&[(key, value)])
 }

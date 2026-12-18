@@ -77,7 +77,7 @@ pub fn charge_memory(cgroup_id: u16, bytes: u64) -> Result<(), &'static str> {
     let mut cg = CGROUPS.lock();
     let idx = cgroup_id as usize;
     if idx >= MAX_CGROUPS || !cg[idx].active {
-        return Ok(());
+        return Err("Invalid cgroup ID");
     }
     let next = cg[idx].mem_used_bytes.saturating_add(bytes);
     if cg[idx].mem_limit_bytes != u64::MAX && next > cg[idx].mem_limit_bytes {
@@ -87,6 +87,8 @@ pub fn charge_memory(cgroup_id: u16, bytes: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Best-effort release used from teardown paths that cannot fail: an
+/// invalid or already-destroyed cgroup has nothing left to uncharge.
 pub fn uncharge_memory(cgroup_id: u16, bytes: u64) {
     let mut cg = CGROUPS.lock();
     let idx = cgroup_id as usize;
@@ -99,7 +101,7 @@ pub fn register_task(cgroup_id: u16) -> Result<(), &'static str> {
     let mut cg = CGROUPS.lock();
     let idx = cgroup_id as usize;
     if idx >= MAX_CGROUPS || !cg[idx].active {
-        return Ok(());
+        return Err("Invalid cgroup ID");
     }
     if cg[idx].active_tasks >= cg[idx].max_tasks {
         return Err("Cgroup task limit exceeded");
@@ -108,6 +110,28 @@ pub fn register_task(cgroup_id: u16) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Deactivate a cgroup. There was no teardown path at all before this:
+/// a cgroup could only ever be reused by `create()` after its slot was
+/// freed, which never happened. Callers must have unregistered every task
+/// and uncharged every byte first; the root cgroup cannot be destroyed.
+pub fn destroy(cgroup_id: u16) -> Result<(), &'static str> {
+    let mut cg = CGROUPS.lock();
+    let idx = cgroup_id as usize;
+    if idx == 0 || idx >= MAX_CGROUPS || !cg[idx].active {
+        return Err("Invalid cgroup ID");
+    }
+    if cg[idx].active_tasks != 0 {
+        return Err("Cgroup still has active tasks");
+    }
+    if cg[idx].mem_used_bytes != 0 {
+        return Err("Cgroup still has charged memory");
+    }
+    cg[idx] = Cgroup::EMPTY;
+    Ok(())
+}
+
+/// Best-effort counterpart to `register_task` for task teardown, which
+/// cannot report an error; an invalid id simply decrements nothing.
 pub fn unregister_task(cgroup_id: u16) {
     let mut cg = CGROUPS.lock();
     let idx = cgroup_id as usize;

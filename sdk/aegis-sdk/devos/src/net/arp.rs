@@ -92,7 +92,12 @@ pub const ARP_CACHE_SIZE: usize = 16;
 const ARP_CACHE_LIFETIME_MS: u64 = 60_000;
 static ARP_CACHE: Spinlock<[Option<ArpEntry>; ARP_CACHE_SIZE]> =
     Spinlock::new([None; ARP_CACHE_SIZE]);
-static PENDING: Spinlock<Option<([u8; 4], u64)>> = Spinlock::new(None);
+/// Outstanding requests (target IP, send tick). A queue keeps concurrent
+/// resolutions from clobbering each other; replies are accepted for any
+/// live entry.
+const ARP_PENDING_SIZE: usize = 8;
+static PENDING: Spinlock<[Option<([u8; 4], u64)>; ARP_PENDING_SIZE]> =
+    Spinlock::new([None; ARP_PENDING_SIZE]);
 const ARP_REQUEST_TIMEOUT_MS: u64 = 1_000;
 
 fn current(entry: ArpEntry, now: u64) -> bool {
@@ -139,23 +144,25 @@ pub fn update_arp_cache(ip: [u8; 4], mac: [u8; 6]) {
 
 pub fn clear() {
     ARP_CACHE.lock().fill(None);
-    *PENDING.lock() = None;
+    PENDING.lock().fill(None);
 }
 
 pub fn accept_reply(ip: [u8; 4], mac: [u8; 6]) {
     let now = crate::drivers::pit::get_ticks();
     let accepted = {
         let mut pending = PENDING.lock();
-        if pending.is_some_and(|(target, sent)| {
-            target == ip
-                && crate::drivers::pit::ticks_to_millis(now.saturating_sub(sent))
-                    < ARP_REQUEST_TIMEOUT_MS
-        }) {
-            *pending = None;
-            true
-        } else {
-            false
+        let mut accepted = false;
+        for slot in pending.iter_mut() {
+            if let Some((target, sent)) = *slot {
+                if target == ip {
+                    *slot = None;
+                    accepted = crate::drivers::pit::ticks_to_millis(now.saturating_sub(sent))
+                        < ARP_REQUEST_TIMEOUT_MS;
+                    break;
+                }
+            }
         }
+        accepted
     };
     if accepted {
         update_arp_cache(ip, mac);
@@ -191,13 +198,59 @@ pub fn send_arp_request(target_ip: [u8; 4]) -> Result<(), &'static str> {
     let eth_len = eth_hdr.write_to(&mut buf);
     let arp_len = arp_req.write_to(&mut buf[eth_len..]);
     let total = (eth_len + arp_len).max(60);
-    let request = (target_ip, crate::drivers::pit::get_ticks());
-    *PENDING.lock() = Some(request);
+    let now = crate::drivers::pit::get_ticks();
+    {
+        let mut pending = PENDING.lock();
+        // Refresh an existing entry for the same target, else take a free /
+        // expired slot, else evict the oldest request.
+        let mut placed = false;
+        for slot in pending.iter_mut() {
+            if let Some((target, sent)) = slot {
+                if *target == target_ip {
+                    *sent = now;
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if !placed {
+            let idx = pending
+                .iter()
+                .position(|s| s.is_none())
+                .or_else(|| {
+                    pending.iter().position(|s| match s {
+                        Some((_, sent)) => {
+                            crate::drivers::pit::ticks_to_millis(now.saturating_sub(*sent))
+                                >= ARP_REQUEST_TIMEOUT_MS
+                        }
+                        None => false,
+                    })
+                })
+                .or_else(|| {
+                    let mut best: Option<(usize, u64)> = None;
+                    for (i, s) in pending.iter().enumerate() {
+                        if let Some((_, sent)) = s {
+                            if best.map_or(true, |(_, t)| *sent < t) {
+                                best = Some((i, *sent));
+                            }
+                        }
+                    }
+                    best.map(|(i, _)| i)
+                });
+            if let Some(i) = idx {
+                pending[i] = Some((target_ip, now));
+            } else {
+                return Err("Too many pending ARP requests");
+            }
+        }
+    }
     let result = crate::net::send_raw(&buf[..total]);
     if result.is_err() {
         let mut pending = PENDING.lock();
-        if *pending == Some(request) {
-            *pending = None;
+        for slot in pending.iter_mut() {
+            if *slot == Some((target_ip, now)) {
+                *slot = None;
+            }
         }
     }
     result

@@ -1,15 +1,15 @@
 # Purple OS / Aegis64 — Full System Architecture and Bootable SATA Image Architecture Plan (Final Pass)
 
-This document records the earlier image proposal. The implemented boot path uses AegisX64 on the EFI System Partition and a signed kernel under `/System/Kernel` on PurpleFS v2. Use the [boot trust guide](AEGISDETECT_BOOT_TRUST.md) for current image instructions.
+This document records the earlier image proposal. The implemented boot path uses AegisX64 on the EFI System Partition and a signed kernel under `/System/Kernel` on AegisFS v2. Use the [boot trust guide](AEGISDETECT_BOOT_TRUST.md) for current image instructions. Section 1.2's "Verified Repository Implementation (Fact)" column is a 2026-10-22 snapshot and is historical: several rows (AegisFS v2-only, HMAC trust anchor, Multiboot boot) no longer describe the tree.
 
-> **Update:** the kernel filesystem driver is now the unified PurpleFS v2/v3/v4 driver in `src/fs/purplefs_v4.rs` (renamed from `purplefs_v2.rs` 2026-12-13; boot loader in `boot/uefi/system_disk.rs` reads v2/v3/v4). See `docs/PURPLEFS_V3_CONTRACT.md`. Historical `.c` references below are as-found at plan time.
+> **Update:** the kernel filesystem driver is now the unified AegisFS v2/v3/v4 driver in `src/fs/aegisfs_v4.rs` (renamed from `aegisfs_v2.rs` 2026-12-13; boot loader in `boot/uefi/system_disk.rs` reads v2/v3/v4). See `docs/AEGISFS_V3_CONTRACT.md`. Historical `.c` references below are as-found at plan time.
 
 **Document:** `docs/PURPLE_OS_BOOTABLE_IMAGE_ARCHITECTURE_PLAN.md`  
 **Classification:** Engineering Architecture & Staged Implementation Plan (Planning Only)  
 **Target Repository:** `<repository-root>`
 **Target Branch:** `Aegis_Purple`  
 **Kernel:** Aegis64 Monolithic Kernel (`src/kernel/main.c`, `src/kernel/boot.S`)  
-**Subsystems:** AegisSched, AegisDetect, PurpleDetect, APDRV, Unified Storage Layer, GPT, PurpleFS  
+**Subsystems:** AegisSched, AegisDetect, PurpleDetect, APDRV, Unified Storage Layer, GPT, AegisFS  
 **Revision Date:** 2026-10-22  
 **Status:** PROPOSED ARCHITECTURE — FINAL REVISED SPECIFICATION — AWAITING HUMAN REVIEW (Zero implementation code modified)
 
@@ -28,7 +28,7 @@ A comprehensive inspection of the working tree using non-paging Git checks (`git
   - `include/shell.h`: Path normalization helper function declarations.
   - `src/kernel/shell.c`: Shell-side path normalization logic for root-level files.
   - `scripts/test_qemu_storage.py`: Storage test runner.
-  - `tests/test_purplefs_v2.c`: Expanded PurpleFS v2 unit test fixtures.
+  - `tests/test_aegisfs_v2.c`: Expanded AegisFS v2 unit test fixtures.
 - **Tracked Checkpoints:**
   - `checkpoints/20261022-shell-path-normalization/`: Historical snapshot and manifest.
   - `checkpoints/20261022-architecture-plan-review/`: Initial plan review checkpoint.
@@ -37,9 +37,9 @@ A comprehensive inspection of the working tree using non-paging Git checks (`git
   - `checkpoints/20261022-arithmetic-consistency-pass/`: Pre-arithmetic pass checkpoint.
   - `checkpoints/20261022-final-specification-pass/`: Created prior to this revision; preserves pre-pass drafts and Git manifest.
 - **Documentation & Verification Evidence:**
-  - `docs/CHECKPOINT_20261022_PURPLEFS_AUDIT.md`: Pre-audit state record.
-  - `docs/PURPLEFS_VERIFICATION_AUDIT_REPORT.md`: Filesystem verification audit.
-  - `docs/PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md`: Companion 64-bit addressing specification.
+  - `docs/CHECKPOINT_20261022_AEGISFS_AUDIT.md`: Pre-audit state record.
+  - `docs/AEGISFS_VERIFICATION_AUDIT_REPORT.md`: Filesystem verification audit.
+  - `docs/AEGISFS_V3_64BIT_ADDRESSING_REVIEW.md`: Companion 64-bit addressing specification.
   - `scripts/test_qemu_persistence.py`: Cold-reboot test script.
   - `tests/test_shell_path.c`: Unit tests for path normalization.
 
@@ -48,8 +48,8 @@ A comprehensive inspection of the working tree using non-paging Git checks (`git
 | Subsystem | Verified Repository Implementation (Fact) | Proposed Future Design [PROPOSED — NOT YET IMPLEMENTED OR VERIFIED] |
 | :--- | :--- | :--- |
 | **Boot Protocol** | Monolithic kernel entered via 32-bit Multiboot 1 (`_start` in `src/kernel/boot.S`), sets up early identity page tables (4 GiB via 2 MiB huge pages), loads 64-bit GDT, jumps to `kernel_main_64` in `src/kernel/main.c`. | Dual boot menu options (Normal vs. Recovery) and command-line root parameter parsing (`root=UUID=... recovery=1`) are **[PROPOSED — NOT IMPLEMENTED]**. |
-| **Storage Architecture** | `storage_init()` in `src/kernel/storage.c` initializes ATA PIO, AHCI SATA (`src/drivers/storage/ahci.c`), and NVMe PCIe, parses GPT, and mounts only the **first** detected PurpleFS partition. | Dual mounting of `/` and `/Recovery`, runtime read-only boundary locking on Partition 3, and automated fallback to recovery are **[PROPOSED — NOT IMPLEMENTED]**. |
-| **Filesystem (PFS2 vs PFS3)** | `src/fs/purplefs_v2.c` is hardcoded to 128 MiB (1 block bitmap), 128 root entries (1 block directory table), 4.047 MiB max file (1036 blocks), and flat lookup. | PurpleFS v3 with 64-bit block addressing, 256-byte inodes, multi-block bitmaps, and hierarchical directories is **[PROPOSED — NOT IMPLEMENTED]**. |
+| **Storage Architecture** | `storage_init()` in `src/kernel/storage.c` initializes ATA PIO, AHCI SATA (`src/drivers/storage/ahci.c`), and NVMe PCIe, parses GPT, and mounts only the **first** detected AegisFS partition. | Dual mounting of `/` and `/Recovery`, runtime read-only boundary locking on Partition 3, and automated fallback to recovery are **[PROPOSED — NOT IMPLEMENTED]**. |
+| **Filesystem (PFS2 vs PFS3)** | `src/fs/aegisfs_v2.c` is hardcoded to 128 MiB (1 block bitmap), 128 root entries (1 block directory table), 4.047 MiB max file (1036 blocks), and flat lookup. | AegisFS v3 with 64-bit block addressing, 256-byte inodes, multi-block bitmaps, and hierarchical directories is **[PROPOSED — NOT IMPLEMENTED]**. |
 | **Driver Framework** | `src/drivers/apdrv.c` dynamically loads relocatable v3 `.apdrv` modules with W^X page protection and resolves symbols via `ksym.c` *after* storage is mounted. | Loading peripheral drivers from a hierarchical `/System/Drivers/` directory tree is **[PROPOSED — NOT IMPLEMENTED]**. |
 | **Integrity Protection** | `src/security/aegis_detect.c` authenticates a manifest using a compiled-in symmetric 32-byte HMAC-SHA256 key (`default_trust_key`). | Asymmetric public-key signature verification (Ed25519/RSA-2048 with private key off-device) is **[PROPOSED — NOT IMPLEMENTED]**. |
 
@@ -59,13 +59,13 @@ A comprehensive inspection of the working tree using non-paging Git checks (`git
 
 ### 2.1 Distinction Between Device Sectors and Filesystem Blocks
 
-To eliminate structural ambiguity, PurpleFS v3 strictly distinguishes between physical storage sectors and filesystem-level logical blocks:
+To eliminate structural ambiguity, AegisFS v3 strictly distinguishes between physical storage sectors and filesystem-level logical blocks:
 
 1. **Device Logical Sector ($S_{dev}$):**
    - The hardware sector size exposed by the SATA/AHCI controller: $S_{dev} = 512\text{ bytes}$.
    - Addressed by device LBA: $\text{device\_lba} \in [0, D_{sectors} - 1]$, where $D_{sectors}$ is the total device capacity in sectors.
 2. **Filesystem Logical Block ($B_{fs}$):**
-   - The fundamental allocation and transfer unit of PurpleFS v3: $B_{fs} = 4096\text{ bytes}$ ($4\text{ KiB}$).
+   - The fundamental allocation and transfer unit of AegisFS v3: $B_{fs} = 4096\text{ bytes}$ ($4\text{ KiB}$).
    - Sectors per block ratio:
      $$k_{sec} = \frac{B_{fs}}{S_{dev}} = \frac{4096}{512} = 8\text{ sectors per block}$$
 3. **Filesystem-Relative Block Number (FS-Block $b$):**
@@ -94,10 +94,10 @@ Where $P_{start}$ is the partition's starting sector from the GPT entry.
 #### Precondition 1: Overflow-Safe Partition Validation against Device Capacity
 During mount (`pfs3_mount`), the partition geometry is verified using subtraction-based checks that do not themselves overflow:
 ```c
-if (D_sectors == 0 || P_sectors == 0) return PFS3_ERR_INVALID_PARTITION;
-if (P_start >= D_sectors) return PFS3_ERR_INVALID_PARTITION;
-if (P_sectors > D_sectors - P_start) return PFS3_ERR_INVALID_PARTITION; /* Overflow-free */
-if (P_sectors < 8) return PFS3_ERR_INVALID_PARTITION; /* Must hold at least 1 full block */
+if (D_sectors == 0 || P_sectors == 0) return AFS3_ERR_INVALID_PARTITION;
+if (P_start >= D_sectors) return AFS3_ERR_INVALID_PARTITION;
+if (P_sectors > D_sectors - P_start) return AFS3_ERR_INVALID_PARTITION; /* Overflow-free */
+if (P_sectors < 8) return AFS3_ERR_INVALID_PARTITION; /* Must hold at least 1 full block */
 ```
 *Proof:* Because $P_{start} < D_{sectors}$, the difference $D_{sectors} - P_{start}$ is well-defined and positive. Enforcing $P_{sectors} \le D_{sectors} - P_{start}$ guarantees that $P_{start} + P_{sectors} \le D_{sectors}$ without any intermediate addition overflow.
 
@@ -110,8 +110,8 @@ $$\text{Partial Trailing Sectors } R = P_{sectors} \pmod 8$$
 #### Precondition 3: Overflow-Safe Block Bounds & Multiplication Check on Access
 For every block read, write, or traversal:
 ```c
-if (b == 0 || b >= N_blocks) return PFS3_ERR_OUT_OF_BOUNDS;
-if (b > UINT64_MAX / 8) return PFS3_ERR_OVERFLOW; /* Checked multiplication guard */
+if (b == 0 || b >= N_blocks) return AFS3_ERR_OUT_OF_BOUNDS;
+if (b > UINT64_MAX / 8) return AFS3_ERR_OVERFLOW; /* Checked multiplication guard */
 ```
 *Mathematical Proof of Multiplication Safety:*  
 Because $N_{blocks} = \lfloor P_{sectors} / 8 \rfloor \le D_{sectors} / 8 \le \text{UINT64\_MAX} / 8$, and $b < N_{blocks}$, $b$ is strictly less than $\text{UINT64\_MAX} / 8$. Thus `b * 8` can never overflow `uint64_t`.
@@ -120,7 +120,7 @@ Because $N_{blocks} = \lfloor P_{sectors} / 8 \rfloor \le D_{sectors} / 8 \le \t
 Before issuing I/O to the block device, the full 8-sector block $[\text{device\_lba}, \text{device\_lba} + 7]$ is verified using subtraction:
 ```c
 uint64_t p_rel_sector = b * 8;
-if (p_rel_sector > P_sectors - 8) return PFS3_ERR_OUT_OF_BOUNDS; /* Subtraction-based */
+if (p_rel_sector > P_sectors - 8) return AFS3_ERR_OUT_OF_BOUNDS; /* Subtraction-based */
 
 uint64_t device_lba = P_start + p_rel_sector;
 if (device_lba > D_sectors - 8) return BLOCK_DEV_ERR_IO; /* Subtraction-based */
@@ -187,7 +187,7 @@ PARTITION 1: EFI System Partition (ESP) [FAT32]
   Partition Type GUID          : C12A7328-F81F-11D2-BA4B-00A0C93EC93B
   Role                         : UEFI boot binaries, GRUB/AegisBootloader, kernel ELF, boot config.
 ----------------------------------------------------------------------------------------------------
-PARTITION 2: PurpleSystem (Root '/') [PurpleFS v3 - 64-bit Addressing]
+PARTITION 2: PurpleSystem (Root '/') [AegisFS v3 - 64-bit Addressing]
   Start LBA                    : 1,050,624 (513 MiB boundary)
   End LBA                      : 62,912,511
   Sector Count                 : 61,861,888 sectors (exactly 30,206 MiB = 29.50 GiB)
@@ -204,7 +204,7 @@ PARTITION 2: PurpleSystem (Root '/') [PurpleFS v3 - 64-bit Addressing]
     - Total Reserved Metadata  : Exactly 10,480 blocks (Blocks 0..10479, ~40.938 MiB)
     - Blocks 10480 .. 7732735  : General Data Blocks (7,722,256 blocks ~ 29.458 GiB)
 ----------------------------------------------------------------------------------------------------
-PARTITION 3: PurpleRecovery ('/Recovery') [PurpleFS v3 - Read-Only]
+PARTITION 3: PurpleRecovery ('/Recovery') [AegisFS v3 - Read-Only]
   Start LBA                    : 62,912,512 (30,719 MiB boundary)
   End LBA                      : 67,106,815
   Sector Count                 : 4,194,304 sectors (exactly 2,048 MiB = 2.00 GiB)
@@ -291,8 +291,8 @@ typedef struct {
    - If $\text{name\_len} < 50$, `name[name_len]` must be set to `\0` on disk.
    - If $\text{name\_len} == 50$, all 50 bytes are significant data. Readers MUST NOT perform unbounded string reads (`strlen(name)`) but must use `name_len`. Kernel string helpers copy `name_len` bytes into a separate 51-byte kernel buffer and append `\0`.
 4. **Invalid Name Handling:**
-   - Creating/renaming a file with $\text{name\_len} == 0$, $\text{name\_len} > 50$, containing `/`, or containing embedded control characters ($0\text{x01} \dots 0\text{x1F}$) returns `PFS3_ERR_INVALID_NAME`.
-   - Encountering a dirent on disk with $\text{inode\_num} \ne 0$ and invalid $\text{name\_len}$ halts traversal with `PFS3_ERR_DIR_CORRUPT`.
+   - Creating/renaming a file with $\text{name\_len} == 0$, $\text{name\_len} > 50$, containing `/`, or containing embedded control characters ($0\text{x01} \dots 0\text{x1F}$) returns `AFS3_ERR_INVALID_NAME`.
+   - Encountering a dirent on disk with $\text{inode\_num} \ne 0$ and invalid $\text{name\_len}$ halts traversal with `AFS3_ERR_DIR_CORRUPT`.
 5. **Special Directory Invariants:**
    - Slot 0 of directory data block 0: `.` (`name_len = 1`, `name = "."`, points to self inode).
    - Slot 1 of directory data block 0: `..` (`name_len = 2`, `name = ".."`, points to parent directory inode; in Root inode 2, `..` points to Inode 2).
@@ -306,14 +306,14 @@ typedef struct {
 
 1. **Layer 0 (UEFI Firmware):** Boots from Partition 1 (FAT32 ESP). Loads `/EFI/BOOT/BOOTX64.EFI`.
 2. **Layer 1 (Bootloader):** Reads `/EFI/BOOT/KERNEL.ELF` into RAM and jumps to `_start`.
-3. **Layer 2 (Monolithic Kernel Core):** The SATA/AHCI driver (`src/drivers/storage/ahci.c`), GPT parser (`src/fs/gpt.c`), and PurpleFS v3 reader are compiled directly into the monolithic kernel binary. **They do not depend on loading external `.apdrv` driver modules from the filesystem.**
+3. **Layer 2 (Monolithic Kernel Core):** The SATA/AHCI driver (`src/drivers/storage/ahci.c`), GPT parser (`src/fs/gpt.c`), and AegisFS v3 reader are compiled directly into the monolithic kernel binary. **They do not depend on loading external `.apdrv` driver modules from the filesystem.**
 4. **Layer 3 (AegisDetect Verification):** Once root is mounted, the kernel reads `/System/manifest.aegis` and verifies secondary drivers before execution.
 5. **Layer 4 (APDRV Peripheral Loading):** Peripheral drivers (Audio, Network, USB HID) in `/System/Drivers/` are verified and dynamically loaded.
 
 ### 5.2 Independent Recovery Bootability: Proposed vs. Repository Status
 
 - **Repository Baseline (Fact):**  
-  In the current source code (`src/kernel/storage.c`), `storage_init()` only discovers block devices and mounts the *first* detected PurpleFS partition. There is currently no command-line root selection (`root=UUID=... recovery=1`) and no dual-mount logic for `/Recovery`.
+  In the current source code (`src/kernel/storage.c`), `storage_init()` only discovers block devices and mounts the *first* detected AegisFS partition. There is currently no command-line root selection (`root=UUID=... recovery=1`) and no dual-mount logic for `/Recovery`.
 - **Proposed Architecture [PROPOSED — NOT YET IMPLEMENTED OR VERIFIED]:**
   - **Independent EFI Boot Menu Item:** A dedicated GRUB menu entry passes `root=UUID=<PurpleRecovery-UUID> recovery=1`.
   - **Independent Root Mounting:** When `recovery=1` is specified, the kernel's built-in storage engine mounts Partition 3 (`PurpleRecovery`) directly as the root filesystem, completely bypassing Partition 2. Because Partition 3 has its own independent superblock, bitmaps, inode table, and directory tree, recovery remains fully functional even if Partition 2 is corrupted or erased.
@@ -324,7 +324,7 @@ typedef struct {
 
 ## 6. Consistent 64-Bit Pointer Design Across All Structures & APIs
 
-Every on-disk structure and public C API function in the PurpleFS v3 specification uses consistent 64-bit pointers and block numbers:
+Every on-disk structure and public C API function in the AegisFS v3 specification uses consistent 64-bit pointers and block numbers:
 
 ### 6.1 Structures
 - **Superblock (`pfs3_superblock_t`):** 4096 bytes. `total_blocks`, `free_blocks`, `total_inodes`, `free_inodes`, `root_inode`, `block_bitmap_start`, `block_bitmap_blocks`, `inode_bitmap_start`, `inode_bitmap_blocks`, `inode_table_start`, `inode_table_blocks`, `journal_start`, `journal_blocks` are all `uint64_t`.
@@ -379,10 +379,10 @@ Every milestone represents an independent, gated engineering increment. **No imp
 ```
 [M1: Repository & Planning Audit] 
      └── Gate: Plan approved, working tree preserved (COMPLETED)
-[M2: PurpleFS v3 Format Specification & Header Definitions]
+[M2: AegisFS v3 Format Specification & Header Definitions]
      └── Gate: Compile-time static assertions verify sizeof(pfs3_inode_t)==256, sizeof(pfs3_dirent_t)==64,
                sizeof(pfs3_superblock_t)==4096, field offsets match specification exactly.
-[M3: Standalone PurpleFS v3 Host Prototype & Unit Tests]
+[M3: Standalone AegisFS v3 Host Prototype & Unit Tests]
      └── Gate: In-memory volume creation, block format, 64-bit out-of-range pointer rejection,
                100% pass under host GCC AddressSanitizer (ASan) and UBSan.
 [M4: Hierarchical Directory & Path Resolution APIs]
@@ -399,7 +399,7 @@ Every milestone represents an independent, gated engineering increment. **No imp
 [M8: Purple Shell Directory Command Integration]
      └── Gate: Host harness validates interactive commands (cd, ls, mkdir, peek, write, rm) with path traversal.
 [M9: 32 GiB Sparse Disk Builder & ESP Packaging]
-     └── Gate: Python script creates 32 GiB sparse image with FAT32 ESP and PurpleFS v3 partitions;
+     └── Gate: Python script creates 32 GiB sparse image with FAT32 ESP and AegisFS v3 partitions;
                asserts actual allocated host storage <= 500 MiB; GPT aligned to 1 MiB boundaries.
 [M10: Single Virtual SATA Disk QEMU AHCI Boot]
      └── Gate: QEMU boots from sata0 alone without -kernel or auxiliary disks; launches AegisShell.

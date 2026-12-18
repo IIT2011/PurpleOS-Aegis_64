@@ -163,14 +163,16 @@ impl ScrollArea {
     ) -> R {
         let inset = self.inset_top;
         self.show_inner(ui, |ui, visible| {
-            let stride = row_height + ui.spacing;
+            let stride = (row_height + ui.spacing).max(1e-3);
             let top = (visible.min.y - inset).max(0.0);
             let first = ((top / stride).floor() as usize).min(count);
             let n = (visible.height() / stride).ceil() as usize + 2;
             let last = (first + n).min(count);
-            ui.space(first as f32 * stride);
-            let out = f(ui, first..last);
             let total = (count as f32 * stride - ui.spacing).max(0.0);
+            // Overscan rows and a rubber-banded offset must not inflate the
+            // content height past the real total.
+            ui.space((first as f32 * stride).min(total));
+            let out = f(ui, first..last);
             ui.reserve(vec2(0.0, total));
             out
         })

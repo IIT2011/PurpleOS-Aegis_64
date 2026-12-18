@@ -229,14 +229,16 @@ impl NvmeController {
         submit(command(ADMIN_IDENTIFY, self.nsid, prp, 0, 0, 0))?;
         self.blocks = u64::from(read_reg(prp, 0)) | (u64::from(read_reg(prp, 4)) << 32);
         let geometry = read_reg(prp, 24);
-        let format_count = (geometry >> 8) & 0xff;
+        let format_count = ((geometry >> 8) & 0xff) as usize; // NLBAF is 0's based
         let flbas = (geometry >> 16) & 0xff;
-        let format = (flbas & 0xf) | ((flbas & 0x60) >> 1);
+        // LBAF index is FLBAS[3:0]; bits 6:5 are the metadata setting.
+        let format = (flbas & 0xf) as usize;
+        // DPS lives in byte 29 (bits 8..10 of the word at offset 28).
         let protection = (read_reg(prp, 28) >> 8) & 7;
-        if format > format_count || format >= 64 || protection != 0 {
+        if format > format_count || protection != 0 {
             return Err("NVMe namespace format is unsupported");
         }
-        let lbaf = read_reg(prp, 128 + format as usize * 4);
+        let lbaf = read_reg(prp, 128 + format * 4);
         let sector_shift = (lbaf >> 16) & 0xff;
         if lbaf & 0xffff != 0
             || !(9..=DMA_PAGE.trailing_zeros()).contains(&sector_shift)

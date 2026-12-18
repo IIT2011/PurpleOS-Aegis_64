@@ -1,6 +1,7 @@
 //! Per-application graphics contexts and their lightweight resource tables.
 
 use crate::abi::{BufferId, ContextId, Handle, PixelFormat, StatusCode, SurfaceId};
+use crate::capability::feature;
 
 pub const MAX_CONTEXTS: usize = 16;
 pub const MAX_SURFACES: usize = 64;
@@ -102,6 +103,9 @@ impl Surface {
         if self.stride < min_stride {
             return Err(StatusCode::OutOfRange);
         }
+        if !self.stride.is_multiple_of(self.format.bytes_per_pixel()) {
+            return Err(StatusCode::InvalidArgument);
+        }
         self.height
             .checked_mul(self.stride)
             .ok_or(StatusCode::OutOfRange)?;
@@ -156,6 +160,29 @@ impl Pipeline {
         }
         Ok(())
     }
+
+    /// Validate the pipeline against the state and granted features of the
+    /// context that owns it.  [`Self::validate`] remains available for
+    /// callers that only have the pipeline record.
+    pub fn validate_in(&self, context: &Context) -> Result<(), StatusCode> {
+        self.validate()?;
+        if context.id != self.owner {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if context.state != ContextState::Active {
+            return Err(StatusCode::InvalidState);
+        }
+        if !context.can_use(self.features) {
+            return Err(StatusCode::Unsupported);
+        }
+        if (self.stages & stage::VERTEX != 0 && !context.can_use(feature::VERTEX_SHADER))
+            || (self.stages & stage::FRAGMENT != 0 && !context.can_use(feature::FRAGMENT_SHADER))
+            || (self.stages & stage::COMPUTE != 0 && !context.can_use(feature::COMPUTE_SHADER))
+        {
+            return Err(StatusCode::Unsupported);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +212,56 @@ mod tests {
     fn zero_sized_surface_is_invalid() {
         let s = Surface::default();
         assert_eq!(s.validate(), Err(StatusCode::InvalidArgument));
+    }
+
+    #[test]
+    fn surface_stride_must_be_pixel_aligned() {
+        let s = Surface {
+            id: Handle(1),
+            owner: Handle(2),
+            buffer: Handle(3),
+            width: 2,
+            height: 2,
+            stride: 10,
+            format: PixelFormat::Rgba8Unorm,
+            presented: 0,
+            state: SurfaceState::Ready,
+        };
+        assert_eq!(s.validate(), Err(StatusCode::InvalidArgument));
+        assert_eq!(Surface { stride: 8, ..s }.validate(), Ok(()));
+    }
+
+    #[test]
+    fn pipeline_validation_uses_its_context() {
+        let context = Context::new(
+            Handle(1),
+            7,
+            1000,
+            crate::capability::feature::VERTEX_SHADER,
+            4096,
+            0,
+        );
+        let pipeline = Pipeline {
+            id: Handle(2),
+            owner: Handle(1),
+            stages: stage::DRAW,
+            features: 0,
+            shader_checksum: 1,
+            state: PipelineState::Ready,
+        };
+        // The context granted vertex but not fragment shaders.
+        assert_eq!(pipeline.validate_in(&context), Err(StatusCode::Unsupported));
+        let vertex_only = Pipeline {
+            stages: stage::VERTEX,
+            ..pipeline
+        };
+        assert_eq!(vertex_only.validate_in(&context), Ok(()));
+        let mut closed = context;
+        closed.state = ContextState::Closed;
+        assert_eq!(
+            vertex_only.validate_in(&closed),
+            Err(StatusCode::InvalidState)
+        );
     }
 
     #[test]

@@ -794,7 +794,7 @@ fn next_gui_arg(input: &str) -> Option<(&str, &str)> {
 
 fn ensure_gui_parent(path: &str) -> Result<(), &'static str> {
     if path.len() > 55 {
-        return Err("Path exceeds the 55-byte PurpleFS limit.");
+        return Err("Path exceeds the 55-byte AegisFS limit.");
     }
     let parent = path
         .rsplit_once('/')
@@ -816,7 +816,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             let mut buffer = [0; 128];
             let resolved = shell.resolve_path(path, &mut buffer);
             if resolved.len() > 55 {
-                return Err("Directory path exceeds the PurpleFS limit.");
+                return Err("Directory path exceeds the AegisFS limit.");
             }
             if !super::posix::normal_home_child(resolved) {
                 return Err("You can create directories only inside your home.");
@@ -2937,10 +2937,10 @@ impl Shell {
 
                 if mode == "rw" || mode == "read-write" {
                     crate::kernel::storage::set_read_write(true);
-                    serial::println("PurpleFS volume remounted READ-WRITE.");
+                    serial::println("AegisFS volume remounted READ-WRITE.");
                 } else {
                     crate::kernel::storage::set_read_write(false);
-                    serial::println("PurpleFS volume remounted READ-ONLY.");
+                    serial::println("AegisFS volume remounted READ-ONLY.");
                 }
             }
             "ring0:sync" => {
@@ -4022,7 +4022,7 @@ impl Shell {
 
         con::print("  Storage:     ");
         if crate::kernel::storage::is_mounted() {
-            con::println("PurpleFS Mounted (/), GPT Active");
+            con::println("AegisFS Mounted (/), GPT Active");
         } else {
             con::println("Read-Only RAM VFS Active");
         }
@@ -4849,7 +4849,7 @@ impl Shell {
                 }
             });
             serial::print(found_canon);
-            serial::print(" (PurpleFS v2 block storage, ");
+            serial::print(" (AegisFS v2 block storage, ");
             if st.read_write {
                 serial::println("read-write)");
             } else {
@@ -5669,8 +5669,8 @@ impl Shell {
                         serial::print_u64(p.end_lba);
                         serial::print(", ");
                         serial::print_u64(p.end_lba.saturating_sub(p.start_lba) + 1);
-                        serial::print(" sectors] PurpleFS=");
-                        serial::print_u64(if p.is_purplefs { 1 } else { 0 });
+                        serial::print(" sectors] AegisFS=");
+                        serial::print_u64(if p.is_aegisfs { 1 } else { 0 });
                         serial::println("");
                     }
                 }
@@ -5680,7 +5680,7 @@ impl Shell {
     }
 
     fn show_df(&self) {
-        serial::println("\nFilesystem Status (PurpleFS v3 / v2):");
+        serial::println("\nFilesystem Status (AegisFS v3 / v2):");
         let st = crate::kernel::storage::STORAGE.lock();
         if st.fs_mounted {
             if st.read_write {
@@ -5738,7 +5738,7 @@ impl Shell {
         }
 
         if path == "/" {
-            serial::println("\nDirectory Listing of / (PurpleFS Root):");
+            serial::println("\nDirectory Listing of / (AegisFS Root):");
             serial::println("  INODE   TYPE    SIZE (BYTES)  NAME");
             serial::println("  --------------------------------------------------");
 
@@ -6637,8 +6637,8 @@ impl Shell {
                 };
                 let mut sb = [0u8; 512];
                 fs_res = if d.read_blocks(0, 1, &mut sb) == 0 {
-                    if &sb[0..8] == b"PURPLEFS" {
-                        "purplefs"
+                    if &sb[0..8] == b"AEGISFS" {
+                        "aegisfs"
                     } else if let Some(ft) = crate::fs::fat::FatDriver::probe_sector(&sb) {
                         ft.as_str()
                     } else if &sb[510..512] == [0x55, 0xAA] {

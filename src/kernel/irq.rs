@@ -10,6 +10,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::x86_64::idt::{self, InterruptFrame};
 use crate::sync::Spinlock;
@@ -28,7 +29,19 @@ struct IrqSlot {
     used: bool,
     handler: Option<extern "C" fn(*mut c_void)>,
     ctx: *mut c_void,
+    /// Handlers currently executing for this slot (possibly on other CPUs).
+    inflight: usize,
+    /// release_vector() was called while a handler was still running; the
+    /// last handler to exit finalizes the slot.
+    release_pending: bool,
 }
+
+const IRQ_MAX_CPUS: usize = 8;
+
+/// Vector currently being serviced by each CPU, used to detect a release
+/// issued from inside its own handler (where waiting would deadlock).
+static CURRENT_VECTOR: [AtomicU32; IRQ_MAX_CPUS] =
+    [const { AtomicU32::new(u32::MAX) }; IRQ_MAX_CPUS];
 
 // Context pointers are owned by the owning module and serialized by the
 // IRQ table lock; the handler runs with interrupts disabled.
@@ -40,6 +53,8 @@ impl IrqSlot {
             used: false,
             handler: None,
             ctx: ptr::null_mut(),
+            inflight: 0,
+            release_pending: false,
         }
     }
 }
@@ -64,9 +79,10 @@ fn alloc_slot() -> Option<u32> {
     let mut table = IRQ_TABLE.lock();
     for (i, slot) in table.slots.iter_mut().enumerate() {
         if !slot.used {
-            slot.used = true;
-            slot.handler = None;
-            slot.ctx = ptr::null_mut();
+            *slot = IrqSlot {
+                used: true,
+                ..IrqSlot::empty()
+            };
             return Some(VECTOR_BASE + i as u32);
         }
     }
@@ -76,7 +92,14 @@ fn alloc_slot() -> Option<u32> {
 fn free_slot(vector: u32) {
     if let Some(idx) = vector_to_index(vector) {
         let mut table = IRQ_TABLE.lock();
-        table.slots[idx] = IrqSlot::empty();
+        let slot = &mut table.slots[idx];
+        slot.handler = None;
+        slot.ctx = ptr::null_mut();
+        if slot.inflight == 0 {
+            *slot = IrqSlot::empty();
+        } else {
+            slot.release_pending = true;
+        }
     }
 }
 
@@ -86,13 +109,26 @@ fn irq_dispatch(frame: &mut InterruptFrame) {
     let Some(idx) = vector_to_index(vector) else {
         return;
     };
+    let cpu = crate::kernel::smp::get_cpu_id().min(IRQ_MAX_CPUS - 1);
     let (handler, ctx) = {
-        let table = IRQ_TABLE.lock();
-        let slot = &table.slots[idx];
-        (slot.handler, slot.ctx)
+        let mut table = IRQ_TABLE.lock();
+        let slot = &mut table.slots[idx];
+        match slot.handler {
+            Some(handler) => {
+                slot.inflight += 1;
+                (handler, slot.ctx)
+            }
+            None => return,
+        }
     };
-    if let Some(handler) = handler {
-        handler(ctx);
+    CURRENT_VECTOR[cpu].store(vector, Ordering::Relaxed);
+    handler(ctx);
+    CURRENT_VECTOR[cpu].store(u32::MAX, Ordering::Relaxed);
+    let mut table = IRQ_TABLE.lock();
+    let slot = &mut table.slots[idx];
+    slot.inflight = slot.inflight.saturating_sub(1);
+    if slot.inflight == 0 && slot.release_pending {
+        *slot = IrqSlot::empty();
     }
 }
 
@@ -111,11 +147,12 @@ pub extern "C" fn driver_irq_register(
     };
     {
         let mut table = IRQ_TABLE.lock();
-        if !table.slots[idx].used {
+        let slot = &mut table.slots[idx];
+        if !slot.used || slot.inflight != 0 {
             return IRQ_ERR_INVALID;
         }
-        table.slots[idx].handler = Some(handler);
-        table.slots[idx].ctx = ctx;
+        slot.handler = Some(handler);
+        slot.ctx = ctx;
     }
     idt::register_handler(vector as usize, irq_dispatch);
     IRQ_OK
@@ -161,6 +198,48 @@ fn cfg_write_word(bus: u8, slot: u8, func: u8, offset: u8, value: u16) {
     dword &= !(0xFFFFu32 << shift);
     dword |= (value as u32) << shift;
     crate::drivers::pci::write_config_u32(bus, slot, func, aligned, dword);
+}
+
+/// Probe a memory BAR's size by writing all-ones and restoring the original
+/// value. Returns 0 when the BAR is absent/I/O or the size is not decodable.
+fn pci_bar_size(bus: u8, slot: u8, func: u8, bir: u32) -> u64 {
+    if bir > 5 {
+        return 0;
+    }
+    let offset = (0x10 + bir * 4) as u8;
+    let orig_low = crate::drivers::pci::read_config_u32(bus, slot, func, offset);
+    if orig_low == 0 || orig_low == 0xFFFF_FFFF || (orig_low & 1) != 0 {
+        return 0;
+    }
+    let is_64bit = ((orig_low >> 1) & 3) == 2 && bir < 5;
+    let orig_high = if is_64bit {
+        crate::drivers::pci::read_config_u32(bus, slot, func, offset + 4)
+    } else {
+        0
+    };
+    crate::drivers::pci::write_config_u32(bus, slot, func, offset, 0xFFFF_FFFF);
+    if is_64bit {
+        crate::drivers::pci::write_config_u32(bus, slot, func, offset + 4, 0xFFFF_FFFF);
+    }
+    let mask_low = crate::drivers::pci::read_config_u32(bus, slot, func, offset);
+    let mask_high = if is_64bit {
+        crate::drivers::pci::read_config_u32(bus, slot, func, offset + 4)
+    } else {
+        0
+    };
+    crate::drivers::pci::write_config_u32(bus, slot, func, offset, orig_low);
+    if is_64bit {
+        crate::drivers::pci::write_config_u32(bus, slot, func, offset + 4, orig_high);
+    }
+    let mask = if is_64bit {
+        ((mask_high as u64) << 32) | (mask_low & !0xF) as u64
+    } else {
+        (mask_low & !0xF) as u64
+    };
+    if mask == 0 {
+        return 0;
+    }
+    (!mask).wrapping_add(1)
 }
 
 fn capability_pointer(bus: u8, slot: u8, func: u8) -> Option<u8> {
@@ -267,16 +346,31 @@ fn alloc_msix_vector(handle: u32, count: u32) -> Result<u32, i32> {
     }
     let table = crate::drivers::pci::read_config_u32(bus, slot, func, cap + 4);
     let bir = (table & 0x7) as u32;
-    let table_offset = table & !0x7;
+    if bir > 5 {
+        return Err(IRQ_ERR_NODEV);
+    }
+    let table_offset = u64::from(table & !0x7);
     let mut bar = 0u64;
     let kind = crate::kernel::driver_model::driver_dev_get_bar(handle, bir, &mut bar);
     if kind != 0 || bar == 0 {
         return Err(IRQ_ERR_NODEV);
     }
-    // Map enough of the BAR to cover the MSI-X table entry.
-    let map_len = 4096usize;
-    let phys = bar + table_offset as u64;
-    let _ = crate::mm::vmm::map_mmio_range(phys, map_len);
+    // The table entry must lie inside the BAR's actual decode window.
+    let bar_size = pci_bar_size(bus, slot, func, bir);
+    if bar_size == 0
+        || table_offset
+            .checked_add(16)
+            .is_none_or(|end| end > bar_size)
+    {
+        return Err(IRQ_ERR_NODEV);
+    }
+    let Some(phys) = bar.checked_add(table_offset) else {
+        return Err(IRQ_ERR_NODEV);
+    };
+    // Map the page containing the MSI-X table entry.
+    if crate::mm::vmm::map_mmio_range(phys, 16).is_err() {
+        return Err(IRQ_ERR_NODEV);
+    }
     let vector = alloc_slot().ok_or(IRQ_ERR_NOSPACE)?;
     crate::drivers::pci::enable_bus_mastering(bus, slot, func);
     // Disable MSI-X while programming entry 0.
@@ -329,6 +423,45 @@ pub extern "C" fn driver_irq_alloc_msix(handle: u32, count: u32, out_vec: *mut u
 }
 
 /// Release a vector's slot (used on module unload/cleanup).
+///
+/// The slot is never recycled while its handler is still executing. When
+/// called from outside that handler we wait for in-flight execution to
+/// drain before returning, so the owner may safely free its context.
 pub fn release_vector(vector: u32) {
-    free_slot(vector);
+    let Some(idx) = vector_to_index(vector) else {
+        return;
+    };
+    let cpu = crate::kernel::smp::get_cpu_id().min(IRQ_MAX_CPUS - 1);
+    let in_own_handler = CURRENT_VECTOR[cpu].load(Ordering::Relaxed) == vector;
+    {
+        let mut table = IRQ_TABLE.lock();
+        let slot = &mut table.slots[idx];
+        if !slot.used {
+            return;
+        }
+        slot.handler = None;
+        slot.ctx = ptr::null_mut();
+        if slot.inflight == 0 {
+            *slot = IrqSlot::empty();
+            return;
+        }
+        slot.release_pending = true;
+    }
+    if in_own_handler {
+        // The dispatch exit path finalizes the slot after this handler.
+        return;
+    }
+    // Bounded wait for handlers running on other CPUs. On timeout the last
+    // exiting handler finalizes the slot (no reuse happens either way).
+    for _ in 0..10_000_000u32 {
+        {
+            let mut table = IRQ_TABLE.lock();
+            let slot = &mut table.slots[idx];
+            if slot.inflight == 0 {
+                *slot = IrqSlot::empty();
+                return;
+            }
+        }
+        core::hint::spin_loop();
+    }
 }

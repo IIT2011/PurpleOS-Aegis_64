@@ -15,7 +15,7 @@ fn put_u32(output: &mut [u8], offset: usize, value: u32) {
 }
 
 /// Save a scaled desktop frame under the active user's Desktop directory.
-/// The 3:3:2 palette keeps output bounded below PurpleFS's direct-block limit.
+/// The 3:3:2 palette keeps output bounded below AegisFS's direct-block limit.
 pub fn capture(surface: &Surface, path_output: &mut [u8]) -> Result<usize, &'static str> {
     if !surface.is_valid() || surface.width == 0 || surface.height == 0 {
         return Err("No desktop frame is available");

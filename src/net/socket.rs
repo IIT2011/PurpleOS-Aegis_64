@@ -149,6 +149,18 @@ pub fn create(domain: i32, sock_type: i32) -> Result<usize, i64> {
     Ok(idx)
 }
 
+/// True when an existing socket contends for `port` with a socket of
+/// `kind` bound to `ip`: same transport, and overlapping addresses (a
+/// wildcard address covers every specific address).
+fn bind_conflicts(existing: &KernelSocket, ip: IpAddr, kind: SocketKind, port: u16) -> bool {
+    existing.local_port == port
+        && existing.kind == kind
+        && (existing.local_ip.is_unspecified()
+            || ip.is_unspecified()
+            || existing.local_ip == ip
+            || (existing.local_ip.as_v4().is_some() && existing.local_ip.as_v4() == ip.as_v4()))
+}
+
 pub fn bind(sid: usize, ip: IpAddr, port: u16) -> Result<(), i64> {
     let mut socks = SOCKETS.lock();
     if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
@@ -156,6 +168,30 @@ pub fn bind(sid: usize, ip: IpAddr, port: u16) -> Result<(), i64> {
     }
     let family = socks[sid].family;
     let ip = ip.for_family(family).ok_or(-22i64)?; // -EINVAL: address family mismatch
+    if port != 0 {
+        // Enforce port uniqueness; SO_REUSEADDR on both sockets opts out
+        // (e.g. multicast receivers). TCP and UDP port spaces are separate.
+        let kind = socks[sid].kind;
+        let reuse = socks[sid].reuse_addr;
+        for i in 0..MAX_SOCKETS {
+            if i == sid {
+                continue;
+            }
+            let other = socks[i];
+            // Sockets that actually own the port: bound/listening ones and
+            // connected datagram sockets (which still receive via
+            // deliver_udp). Accepted stream children share the listener's
+            // port but do not contend with it.
+            let uses_port = matches!(other.state, SocketState::Bound | SocketState::Listening)
+                || (other.kind == SocketKind::Dgram && other.state == SocketState::Connected);
+            if !uses_port {
+                continue;
+            }
+            if bind_conflicts(&other, ip, kind, port) && !(reuse && other.reuse_addr) {
+                return Err(-98); // -EADDRINUSE
+            }
+        }
+    }
     socks[sid].local_ip = ip;
     if port != 0 {
         socks[sid].local_port = port;
@@ -174,6 +210,22 @@ pub fn listen(sid: usize, _backlog: i32) -> Result<(), i64> {
     }
     if socks[sid].state != SocketState::Bound && socks[sid].state != SocketState::Listening {
         return Err(-22); // -EINVAL
+    }
+    if socks[sid].state == SocketState::Bound {
+        // Two active listeners on one address/port are never allowed,
+        // even with SO_REUSEADDR (that is SO_REUSEPORT semantics).
+        let ip = socks[sid].local_ip;
+        let port = socks[sid].local_port;
+        for i in 0..MAX_SOCKETS {
+            if i == sid {
+                continue;
+            }
+            if socks[i].state == SocketState::Listening
+                && bind_conflicts(&socks[i], ip, SocketKind::Stream, port)
+            {
+                return Err(-98); // -EADDRINUSE
+            }
+        }
     }
     socks[sid].state = SocketState::Listening;
     Ok(())
@@ -333,11 +385,17 @@ fn dgram_peer(
     port: u16,
 ) -> Option<usize> {
     socks.iter().enumerate().position(|(i, s)| {
+        let family_ok = match s.family {
+            f if f == AF_INET as u16 => ip.as_v4().is_some(),
+            f if f == AF_INET6 as u16 => true,
+            _ => false,
+        };
         i != self_sid
             && s.state != SocketState::Unused
             && s.kind == SocketKind::Dgram
             && s.peer_sid.is_none()
             && s.local_port == port
+            && family_ok
             && (s.local_ip.is_unspecified()
                 || s.local_ip == ip
                 || (s.local_ip.as_v4().is_some() && s.local_ip.as_v4() == ip.as_v4()))
@@ -626,6 +684,13 @@ pub fn deliver_udp(
                 || (s.remote_port == src_port
                     && (s.remote_ip == src_ip
                         || (s.remote_ip.as_v4().is_some() && s.remote_ip.as_v4() == src_ip.as_v4())));
+            // AF_INET sockets are IPv4-only; AF_INET6 sockets are
+            // dual-stack (IPv4 arrives as v4-mapped).
+            let family_ok = match s.family {
+                f if f == AF_INET as u16 => dst_ip.as_v4().is_some(),
+                f if f == AF_INET6 as u16 => true,
+                _ => false,
+            };
             (
                 s.family,
                 s.state != SocketState::Unused
@@ -633,6 +698,7 @@ pub fn deliver_udp(
                     && s.peer_sid.is_none()
                     && s.local_port == dst_port
                     && bound
+                    && family_ok
                     && local_ok
                     && peer_ok,
             )
@@ -1097,44 +1163,56 @@ pub fn selftest() -> alloc::vec::Vec<(&'static str, bool)> {
 }
 
 pub fn close(sid: usize) {
-    let passed = {
+    // Every queued SCM_RIGHTS descriptor must be released: the listener's
+    // own queue plus the queues of not-yet-accepted children (which are
+    // discarded here). Collect first, release outside the socket lock.
+    let passed: alloc::vec::Vec<usize> = {
         let mut socks = SOCKETS.lock();
-        if sid < MAX_SOCKETS {
-        if let Some(peer) = socks[sid].peer_sid {
-            if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
-                socks[peer].closed_by_peer = true;
-                if socks[peer].peer_sid == Some(sid) {
-                    socks[peer].peer_sid = None;
+        if sid >= MAX_SOCKETS {
+            alloc::vec::Vec::new()
+        } else {
+            if let Some(peer) = socks[sid].peer_sid {
+                if peer < MAX_SOCKETS && socks[peer].state != SocketState::Unused {
+                    socks[peer].closed_by_peer = true;
+                    if socks[peer].peer_sid == Some(sid) {
+                        socks[peer].peer_sid = None;
+                    }
                 }
             }
-        }
-        let pending = socks[sid].pending_accept;
-        for child_opt in pending {
-            if let Some(child) = child_opt {
-                if child < MAX_SOCKETS && socks[child].state != SocketState::Unused {
-                    if let Some(cpeer) = socks[child].peer_sid {
-                        if cpeer < MAX_SOCKETS && socks[cpeer].state != SocketState::Unused {
-                            socks[cpeer].closed_by_peer = true;
-                            if socks[cpeer].peer_sid == Some(child) {
-                                socks[cpeer].peer_sid = None;
+            let pending = socks[sid].pending_accept;
+            let mut queued = alloc::vec::Vec::new();
+            for child_opt in pending {
+                if let Some(child) = child_opt {
+                    if child < MAX_SOCKETS && socks[child].state != SocketState::Unused {
+                        if let Some(cpeer) = socks[child].peer_sid {
+                            if cpeer < MAX_SOCKETS && socks[cpeer].state != SocketState::Unused {
+                                socks[cpeer].closed_by_peer = true;
+                                if socks[cpeer].peer_sid == Some(child) {
+                                    socks[cpeer].peer_sid = None;
+                                }
                             }
                         }
+                        queued.extend(socks[child].pending_fds.iter().flatten().copied());
+                        socks[child] = KernelSocket::EMPTY;
                     }
-                    socks[child] = KernelSocket::EMPTY;
                 }
             }
-        }
-            let passed = socks[sid].pending_fds;
+            queued.extend(socks[sid].pending_fds.iter().flatten().copied());
             socks[sid] = KernelSocket::EMPTY;
-            passed
-        } else {
-            [None; 8]
+            queued
         }
     };
-    // Release queued SCM_RIGHTS references that were never received.
-    let mut indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
-    for (i, d) in passed.iter().flatten().enumerate() {
-        indices[i] = Some(*d);
+    // Release in batches of MAX_FD_PER_TASK (release_fd_indices works on
+    // one fixed-size array at a time).
+    let mut at = 0usize;
+    while at < passed.len() {
+        let mut indices = [None; crate::kernel::posix::MAX_FD_PER_TASK];
+        let mut n = 0usize;
+        while at < passed.len() && n < indices.len() {
+            indices[n] = Some(passed[at]);
+            n += 1;
+            at += 1;
+        }
+        crate::kernel::posix::release_fd_indices(&indices);
     }
-    crate::kernel::posix::release_fd_indices(&indices);
 }

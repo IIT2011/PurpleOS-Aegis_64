@@ -1,7 +1,7 @@
 # Engineering Journal: Multi-Core TSS, MMIO Caching Flags, Fast Double-Buffered Video, and AegisDetect SHA-256 Verification
 
 **Date:** November 16, 2026  
-**Subsystems Affected:** GDT / TSS (`gdt.rs`), SMP (`smp.rs`), Task Scheduler (`task.rs`), IDT (`idt.rs`), Storage (`storage.rs`), MMIO Paging (`vmm.rs`, `e1000.rs`, `audio.rs`, `usb.rs`, `gpu.rs`, `gpu_accel.rs`), Video Console (`video.rs`), PurpleFS v3 (`purplefs_v3.rs`), AegisDetect (`aegis_detect.rs`), GitHub Linguist (`.gitattributes`).
+**Subsystems Affected:** GDT / TSS (`gdt.rs`), SMP (`smp.rs`), Task Scheduler (`task.rs`), IDT (`idt.rs`), Storage (`storage.rs`), MMIO Paging (`vmm.rs`, `e1000.rs`, `audio.rs`, `usb.rs`, `gpu.rs`, `gpu_accel.rs`), Video Console (`video.rs`), AegisFS v3 (`aegisfs_v3.rs`), AegisDetect (`aegis_detect.rs`), GitHub Linguist (`.gitattributes`).
 
 ---
 
@@ -16,7 +16,7 @@
 4. **Console Framebuffer PCIe Stalls:**
    - Graphical console scrolling previously read back pixels from VRAM across the slow PCIe bus to shift rows up, introducing severe frame delays.
 5. **Cryptographic Integrity & Filesystem Driver Inodes:**
-   - PurpleFS v3 lacked inode definitions for secondary driver modules (`wifi.apdrv`, `camera.apdrv`, `bluetooth.apdrv`, `input.apdrv`, `network.apdrv`, `Graphics.apdrv`).
+   - AegisFS v3 lacked inode definitions for secondary driver modules (`wifi.apdrv`, `camera.apdrv`, `bluetooth.apdrv`, `input.apdrv`, `network.apdrv`, `Graphics.apdrv`).
    - `AegisDetect` verification was previously static; it required genuine SHA-256 cryptographic hashing across filesystem components.
 6. **GitHub Language Statistics Cache Artifact:**
    - GitHub's repository language card displayed `C: 92.3%` due to cached Linguist statistics from the pre-rewrite commit `b1945a78` (which held 13,098,377 bytes of legacy C files). The working tree now contains zero `.c` or `.h` files.
@@ -44,8 +44,8 @@
 4. **Fast RAM-Buffered Console (`src/drivers/video.rs`):**
    - Introduced `text_buf: [u8; 128 * 64]` in RAM.
    - Replaced PCIe VRAM readbacks during scrolling with in-memory buffer shifts (`copy_within`) and a clean write-stream redraw.
-5. **AegisDetect SHA-256 Cryptographic Verification (`src/security/aegis_detect.rs`, `src/fs/purplefs_v3.rs`):**
-   - Populated complete inode mappings for all 16 driver packages in `PurpleFsV3`.
+5. **AegisDetect SHA-256 Cryptographic Verification (`src/security/aegis_detect.rs`, `src/fs/aegisfs_v3.rs`):**
+   - Populated complete inode mappings for all 16 driver packages in `AegisFsV3`.
    - Connected `AegisDetect` to `crate::crypto::sha256::hash()` to cryptographically hash each system component on boot and verify integrity against trusted baseline digests.
 6. **GitHub Linguist Overrides (`.gitattributes`):**
    - Configured `*.rs linguist-language=Rust`, excluded auxiliary Python build utilities with `scripts/** linguist-vendored=true`, and marked binary packages.
@@ -59,7 +59,7 @@
 - **QEMU Bare-Metal SMP Boot:**
   - 4/4 SMP cores initialized and operational.
   - Local APIC timer calibrated via PIT (63.26 MHz base, 100 Hz tick).
-  - Storage & PurpleFS mounted volume `PurpleSystem`.
+  - Storage & AegisFS mounted volume `PurpleSystem`.
   - AegisDetect: 12/12 components SHA-256 verified and trusted.
 
 ---

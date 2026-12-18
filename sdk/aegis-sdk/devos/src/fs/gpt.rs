@@ -4,7 +4,7 @@ pub const GPT_SIGNATURE: u64 = 0x5452_4150_2049_4645; // "EFI PART"
 pub const GPT_SECTOR_SIZE: usize = 512;
 pub const GPT_MAX_PARTITION_ENTRIES: usize = 128;
 pub const GPT_MAX_PARTITIONS: usize = 32;
-pub const PURPLEFS_GUID: [u8; 16] = [
+pub const AEGISFS_GUID: [u8; 16] = [
     0x50, 0x55, 0x52, 0x50, 0x4C, 0x45, 0x2D, 0x4F, 0x53, 0x2D, 0x46, 0x53, 0x2D, 0x56, 0x32, 0x30,
 ];
 
@@ -16,7 +16,7 @@ pub struct GptPartition {
     pub end_lba: u64,
     pub attributes: u64,
     pub name: [u8; 36],
-    pub is_purplefs: bool,
+    pub is_aegisfs: bool,
 }
 
 impl Default for GptPartition {
@@ -28,7 +28,7 @@ impl Default for GptPartition {
             end_lba: 0,
             attributes: 0,
             name: [0; 36],
-            is_purplefs: false,
+            is_aegisfs: false,
         }
     }
 }
@@ -37,7 +37,7 @@ pub struct GptInfo {
     pub valid_header: bool,
     pub partition_count: usize,
     pub partitions: [GptPartition; GPT_MAX_PARTITIONS],
-    pub purplefs_part_index: Option<usize>,
+    pub aegisfs_part_index: Option<usize>,
 }
 
 impl GptInfo {
@@ -52,9 +52,9 @@ impl GptInfo {
                 end_lba: 0,
                 attributes: 0,
                 name: [0; 36],
-                is_purplefs: false,
+                is_aegisfs: false,
             }; GPT_MAX_PARTITIONS],
-            purplefs_part_index: None,
+            aegisfs_part_index: None,
         }
     }
 }
@@ -96,9 +96,9 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc32_update(u32::MAX, bytes)
 }
 
-fn check_purplefs_superblock(bdev: &mut dyn BlockDevice, start_lba: u64) -> bool {
+fn check_aegisfs_superblock(bdev: &mut dyn BlockDevice, start_lba: u64) -> bool {
     let mut sb = [0u8; GPT_SECTOR_SIZE];
-    bdev.read_blocks(start_lba, 1, &mut sb) == 0 && &sb[0..8] == b"PURPLEFS"
+    bdev.read_blocks(start_lba, 1, &mut sb) == 0 && &sb[0..8] == b"AEGISFS"
 }
 
 fn read_gpt_entry_table(
@@ -252,7 +252,7 @@ pub fn parse(bdev: &mut dyn BlockDevice) -> Result<GptInfo, &'static str> {
             *byte = if high == 0 { low } else { b'?' };
         }
 
-        let is_purplefs = type_guid == PURPLEFS_GUID || check_purplefs_superblock(bdev, start_lba);
+        let is_aegisfs = type_guid == AEGISFS_GUID || check_aegisfs_superblock(bdev, start_lba);
         if info.partition_count == info.partitions.len() {
             return Err("GPT contains more partitions than this kernel supports");
         }
@@ -264,10 +264,10 @@ pub fn parse(bdev: &mut dyn BlockDevice) -> Result<GptInfo, &'static str> {
             end_lba,
             attributes,
             name,
-            is_purplefs,
+            is_aegisfs,
         };
-        if is_purplefs && info.purplefs_part_index.is_none() {
-            info.purplefs_part_index = Some(idx);
+        if is_aegisfs && info.aegisfs_part_index.is_none() {
+            info.aegisfs_part_index = Some(idx);
         }
         info.partition_count += 1;
 
@@ -283,8 +283,8 @@ pub fn parse(bdev: &mut dyn BlockDevice) -> Result<GptInfo, &'static str> {
         crate::drivers::serial::print_u64(end_lba);
         crate::drivers::serial::print(", ");
         crate::drivers::serial::print_u64(end_lba - start_lba + 1);
-        crate::drivers::serial::print(" sectors] PurpleFS=");
-        crate::drivers::serial::println(if is_purplefs { "1" } else { "0" });
+        crate::drivers::serial::print(" sectors] AegisFS=");
+        crate::drivers::serial::println(if is_aegisfs { "1" } else { "0" });
     }
 
     Ok(info)

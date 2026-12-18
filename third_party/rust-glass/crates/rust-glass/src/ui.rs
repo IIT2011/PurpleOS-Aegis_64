@@ -455,6 +455,9 @@ impl<'a> Ui<'a> {
     /// them. `f` is called once per column with its index.
     pub fn grid(&mut self, columns: usize, gap: f32, mut f: impl FnMut(&mut Ui, usize)) {
         let n = columns;
+        if n == 0 {
+            return;
+        }
         let id = self.next_id();
         let w = ((self.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
         let g = if self.first { 0.0 } else { self.spacing };
@@ -477,7 +480,12 @@ impl<'a> Ui<'a> {
         let id = self.next_id();
         let gap = if self.first || self.is_horizontal() { 0.0 } else { self.spacing };
         let start = self.cursor + vec2(0.0, gap);
-        let max = Rect { min: start + pad, max: vec2(self.max_rect.max.x - pad.x, self.max_rect.max.y) };
+        let min = vec2(
+            (start.x + pad.x).min(self.max_rect.max.x),
+            (start.y + pad.y).min(self.max_rect.max.y),
+        );
+        let max = vec2((self.max_rect.max.x - pad.x).max(min.x), self.max_rect.max.y);
+        let max = Rect { min, max };
         let mut ui = self.sub(id, max, Dir::Vertical);
         let out = f(&mut ui);
         let used = ui.content.size();

@@ -92,6 +92,14 @@ fn swap_modulus(devos: &Path, key: &Path) -> CliResult<()> {
         .trim()
         .strip_prefix("Modulus=")
         .ok_or_else(|| CliError::new("unexpected openssl modulus output"))?;
+    if hex_modulus.is_empty()
+        || hex_modulus.len() % 2 != 0
+        || !hex_modulus.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CliError::new(
+            "bad modulus hex (expected an even-length hex string)",
+        ));
+    }
     let modulus: Vec<u8> = (0..hex_modulus.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex_modulus[i..i + 2], 16))
@@ -142,7 +150,17 @@ fn regenerate_embedded_registry(
             let path = entry.path();
             if path.extension().map_or(false, |e| e == "apapplication") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    bundles.push((stem.to_string(), path));
+                    // The id is embedded verbatim in generated Rust
+                    // (include_bytes! path + tuple key): only canonical ids
+                    // may reach code generation.
+                    if manifest::validate_id(stem).is_ok() {
+                        bundles.push((stem.to_string(), path));
+                    } else {
+                        println!(
+                            "note: ignoring devapps entry {:?} (not a canonical app id)",
+                            path.file_name().unwrap_or_default()
+                        );
+                    }
                 }
             }
         }
@@ -171,6 +189,9 @@ fn build_and_assemble(
     main_app: bool,
 ) -> CliResult<(String, Vec<u8>)> {
     let manifest = manifest::load(&app_dir.join("app.toml"))?;
+    // The id becomes a file name under devos/devapps and is embedded in
+    // generated Rust: reject traversal/injection before any path use.
+    manifest::validate_id(&manifest.id).map_err(|e| CliError::usage(e))?;
     if !(main_app && args.has("skip-app-build")) {
         let mut plan = crate::build_cmd::plan(app_dir, "x86_64-unknown-none")?;
         if main_app {
@@ -184,19 +205,16 @@ fn build_and_assemble(
     }
     let elf_path = match if main_app { args.get("elf") } else { None } {
         Some(p) => PathBuf::from(p),
-        None => crate::build_cmd::locate_elf(
-            app_dir,
-            &manifest.binary_name(),
-            "x86_64-unknown-none",
-            true,
-        )
-        .ok_or_else(|| {
-            CliError::new(format!(
-                "built ELF '{}' not found (searched cargo target_directory, {} and workspace ancestors) — did the build output go elsewhere? pass --elf <path>",
-                manifest.binary_name(),
-                app_dir.display()
-            ))
-        })?,
+        None => {
+            let binary_name = manifest.binary_name()?;
+            crate::build_cmd::locate_elf(app_dir, &binary_name, "x86_64-unknown-none", true)
+                .ok_or_else(|| {
+                    CliError::new(format!(
+                        "built ELF '{binary_name}' not found (searched cargo target_directory, {} and workspace ancestors) — did the build output go elsewhere? pass --elf <path>",
+                        app_dir.display()
+                    ))
+                })?
+        }
     };
     let elf = std::fs::read(&elf_path).map_err(|e| {
         CliError::new(format!(
@@ -204,7 +222,7 @@ fn build_and_assemble(
             elf_path.display()
         ))
     })?;
-    let stack = if manifest.stack == 0 { 262144 } else { manifest.stack };
+    let stack = manifest.stack_or_default();
     let apexec_bytes = apexec::elf_to_apexec_v1(&elf, stack)?;
     let resources = if main_app {
         match args.get("resources") {
@@ -219,17 +237,7 @@ fn build_and_assemble(
     // exceed them (terminal's description is 91 chars) — truncate on
     // a char boundary like the canonical packer instead of failing
     // the whole compile with "malformed bundle".
-    fn trunc(s: &str, max: usize) -> String {
-        let mut out = String::new();
-        for c in s.chars() {
-            if out.len() + c.len_utf8() > max {
-                break;
-            }
-            out.push(c);
-        }
-        out
-    }
-    let desc_owned = trunc(
+    let desc_owned = manifest::truncate_field(
         if manifest.description.is_empty() {
             &manifest.name
         } else {
@@ -237,10 +245,10 @@ fn build_and_assemble(
         },
         63,
     );
-    let id_owned = trunc(&manifest.id, 31);
-    let name_owned = trunc(&manifest.name, 31);
-    let version_owned = trunc(&manifest.version, 15);
-    let author_owned = trunc(&manifest.author, 31);
+    let id_owned = manifest::truncate_field(&manifest.id, 31);
+    let name_owned = manifest::truncate_field(&manifest.name, 31);
+    let version_owned = manifest::truncate_field(&manifest.version, 15);
+    let author_owned = manifest::truncate_field(&manifest.author, 31);
     let fields = ManifestFields {
         id: &id_owned,
         name: &name_owned,
@@ -356,6 +364,7 @@ pub fn run(args: &Args) -> CliResult<()> {
     let root = sdk_root()
         .ok_or_else(|| CliError::environment("SDK root not found (set AEGIS_SDK_ROOT)"))?;
     let manifest = manifest::load(&app_dir.join("app.toml"))?;
+    manifest::validate_id(&manifest.id).map_err(|e| CliError::usage(e))?;
     let app_id = manifest.id.clone();
     if args.dry_run {
         let _ = crate::build_cmd::plan(&app_dir, "x86_64-unknown-none")?;
@@ -451,7 +460,7 @@ pub fn run(args: &Args) -> CliResult<()> {
         .current_dir(&devos);
     run_checked(&mut gen, "generate_cmd_dtbase.py")?;
     let mut disk = Command::new("python3");
-    disk.arg(devos.join("build/mkpfs2_disk"))
+    disk.arg(devos.join("build/mkaegisfs_disk"))
         .arg("build/dev-system.img")
         .args(["--signing-key"])
         .arg(&key)
@@ -462,7 +471,7 @@ pub fn run(args: &Args) -> CliResult<()> {
             "target/kernel.sig",
         ])
         .current_dir(&devos);
-    run_checked(&mut disk, "mkpfs2_disk (dev system image)")?;
+    run_checked(&mut disk, "mkaegisfs_disk (dev system image)")?;
     let mut uefi = Command::new("python3");
     uefi.arg(devos.join("scripts/build_uefi_disk.py"))
         .args([
@@ -514,6 +523,46 @@ mod tests {
     }
 }
 
+/// Copy OVMF vars into a private temp file created with O_EXCL, so a
+/// pre-existing (possibly symlinked) path cannot redirect the write.
+fn copy_ovmf_vars(src: &Path) -> CliResult<PathBuf> {
+    let dir = std::env::temp_dir();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut source = std::fs::File::open(src)
+        .map_err(|e| CliError::new(format!("open OVMF vars {}: {e}", src.display())))?;
+    for attempt in 0..64 {
+        let candidate = dir.join(format!(
+            "aegis-devos-ovmf-vars-{}-{nonce}-{attempt}.fd",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut dest) => {
+                if let Err(e) = std::io::copy(&mut source, &mut dest) {
+                    drop(dest);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(CliError::new(format!("copy OVMF vars: {e}")));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CliError::new(format!(
+                    "create OVMF vars copy {}: {e}",
+                    candidate.display()
+                )))
+            }
+        }
+    }
+    Err(CliError::new("could not create a unique OVMF vars copy"))
+}
+
 pub fn run_qemu(devos: &Path, args: &Args) -> CliResult<()> {
     let image = devos.join("build/dev-uefi.img");
     if !image.exists() {
@@ -531,16 +580,7 @@ pub fn run_qemu(devos: &Path, args: &Args) -> CliResult<()> {
     })?;
     let display = args.get("display").unwrap_or("none");
     let memory = args.get("memory").unwrap_or("256M");
-    let vars_copy = std::env::temp_dir().join(format!(
-        "aegis-devos-ovmf-vars-{}-{}.fd",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::copy(&vars_src, &vars_copy)
-        .map_err(|e| CliError::new(format!("copy OVMF vars: {e}")))?;
+    let vars_copy = copy_ovmf_vars(&vars_src)?;
     println!("booting dev OS in QEMU (display={display}, memory={memory}) — type `zyrix list`, then `launch <id>`, confirm the prompt with Y");
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args(["-machine", "q35", "-m", memory])
@@ -565,9 +605,9 @@ pub fn run_qemu(devos: &Path, args: &Args) -> CliResult<()> {
             cmd.arg(part);
         }
     }
-    let status = cmd
-        .status()
-        .map_err(|e| CliError::new(format!("run qemu-system-x86_64: {e}")))?;
+    let status = cmd.status();
+    let _ = std::fs::remove_file(&vars_copy);
+    let status = status.map_err(|e| CliError::new(format!("run qemu-system-x86_64: {e}")))?;
     println!("qemu exited with status {status}");
     Ok(())
 }

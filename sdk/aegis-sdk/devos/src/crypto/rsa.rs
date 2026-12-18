@@ -156,6 +156,108 @@ pub fn mod_pow_65537(s: &[u64; 32], n: &[u64; 32]) -> [u64; 32] {
     mul_mod(&x, s, n)
 }
 
+/// Multiply two 4096-bit numbers to produce an 8192-bit product.
+pub fn mul_wide_4096(a: &[u64; 64], b: &[u64; 64]) -> [u64; 128] {
+    let mut out = [0u64; 128];
+    for i in 0..64 {
+        let mut carry = 0u128;
+        for j in 0..64 {
+            let prod = (a[i] as u128) * (b[j] as u128) + (out[i + j] as u128) + carry;
+            out[i + j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let mut k = i + 64;
+        while carry > 0 && k < 128 {
+            let sum = (out[k] as u128) + carry;
+            out[k] = sum as u64;
+            carry = sum >> 64;
+            k += 1;
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn ge_65_64(rem: &[u64; 65], n: &[u64; 64]) -> bool {
+    if rem[64] > 0 {
+        return true;
+    }
+    for i in (0..64).rev() {
+        if rem[i] > n[i] {
+            return true;
+        } else if rem[i] < n[i] {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn sub_65_64(rem: &mut [u64; 65], n: &[u64; 64]) {
+    let mut borrow = 0u64;
+    for i in 0..64 {
+        let (d1, b1) = rem[i].overflowing_sub(n[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        rem[i] = d2;
+        borrow = (b1 as u64) + (b2 as u64);
+    }
+    rem[64] = rem[64].wrapping_sub(borrow);
+}
+
+/// Compute 8192-bit number modulo 4096-bit modulus N (bitwise long
+/// division; public-exponent verification only, not constant-time).
+pub fn rem_wide_4096(a: &[u64; 128], n: &[u64; 64]) -> [u64; 64] {
+    let mut rem = [0u64; 65];
+    for w_idx in (0..128).rev() {
+        let word = a[w_idx];
+        for bit_idx in (0..64).rev() {
+            let bit = (word >> bit_idx) & 1;
+            let mut carry = bit;
+            for i in 0..65 {
+                let next_carry = rem[i] >> 63;
+                rem[i] = (rem[i] << 1) | carry;
+                carry = next_carry;
+            }
+            if ge_65_64(&rem, n) {
+                sub_65_64(&mut rem, n);
+            }
+        }
+    }
+    let mut out = [0u64; 64];
+    out.copy_from_slice(&rem[..64]);
+    out
+}
+
+/// Multiply two 4096-bit numbers modulo N.
+pub fn mul_mod_4096(a: &[u64; 64], b: &[u64; 64], n: &[u64; 64]) -> [u64; 64] {
+    if n.iter().all(|&w| w == 0) {
+        return [0u64; 64];
+    }
+    let wide = mul_wide_4096(a, b);
+    rem_wide_4096(&wide, n)
+}
+
+/// Modular exponentiation s^exp mod N (4096-bit, generic u32 exponent).
+pub fn mod_pow_4096(s: &[u64; 64], n: &[u64; 64], exp: u32) -> [u64; 64] {
+    let mut result = [0u64; 64];
+    result[0] = 1;
+    if exp == 0 || n.iter().all(|&w| w == 0) {
+        return result;
+    }
+    let mut base = *s;
+    let mut e = exp;
+    while e > 0 {
+        if e & 1 == 1 {
+            result = mul_mod_4096(&result, &base, n);
+        }
+        e >>= 1;
+        if e > 0 {
+            base = mul_mod_4096(&base, &base, n);
+        }
+    }
+    result
+}
+
 /// Verify an RSA-2048 PKCS#1 v1.5 signature with SHA-256
 pub fn verify_rsa_2048_pkcs1_v15(
     n_bytes: &[u8; RSA_2048_BYTES],

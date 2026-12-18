@@ -3,7 +3,7 @@
 **Date:** 19-11-2026  
 **System:** PurpleOS / Aegis64 (Pure Rust x86_64 Bare-Metal Architecture)  
 **Author:** Antigravity AI Assistant & Creator Core Engineering  
-**Subsystems Involved:** Compositor Desktop Shell (`src/compositor/desktop.rs`), Anti-Aliased Icon Engine (`src/compositor/icons.rs`), Disk Image Generator (`build/mkpfs2_disk`), Asset Subsystem (`assets/icons/`).
+**Subsystems Involved:** Compositor Desktop Shell (`src/compositor/desktop.rs`), Anti-Aliased Icon Engine (`src/compositor/icons.rs`), Disk Image Generator (`build/mkaegisfs_disk`), Asset Subsystem (`assets/icons/`).
 
 ---
 
@@ -15,7 +15,7 @@ Under the explicit architectural mandate from the Creator:
 Three major refinements were engineered and integrated into the PurpleOS Desktop shell:
 1. **Stylish Brand Logo:** Replaced the basic glyph with the **Amethyst Prism P** emblem featuring multi-shade crystalline shading, aerodynamic stem bevels, and specular crest highlights.
 2. **Centered Digital Clock (Green Dot Removed):** Eliminated the green heartbeat activity dot from the center capsule. Replaced the clock display with a beautifully centered date & time string (`Thu Nov 19  06:18`) rendered in anti-aliased Inter bold typography with symmetrical horizontal and vertical padding.
-3. **Internet Vector Icon Assets & Bare-Metal Raster Engine:** Downloaded official modern SVG vector icons (Lucide Icon set, MIT License) for Wi-Fi, battery, sound/volume, control center sliders, search, etc., embedded them into `/System/Resources/Icons/` in PurpleFS v2, and implemented a high-performance $4\times 4$ subpixel anti-aliasing icon renderer in `src/compositor/icons.rs`.
+3. **Internet Vector Icon Assets & Bare-Metal Raster Engine:** Downloaded official modern SVG vector icons (Lucide Icon set, MIT License) for Wi-Fi, battery, sound/volume, control center sliders, search, etc., embedded them into `/System/Resources/Icons/` in AegisFS v2, and implemented a high-performance $4\times 4$ subpixel anti-aliasing icon renderer in `src/compositor/icons.rs`.
 
 ---
 
@@ -52,7 +52,7 @@ Three major refinements were engineered and integrated into the PurpleOS Desktop
 - **Downloaded Internet Assets:**
   - Downloaded 22 official SVG icons from the Lucide Icon repository into `assets/icons/`:
     `wifi.svg`, `wifi-off.svg`, `battery.svg`, `battery-charging.svg`, `volume-2.svg`, `volume-x.svg`, `bluetooth.svg`, `sliders-horizontal.svg`, `search.svg`, `bell.svg`, `shield.svg`, `power.svg`, `settings.svg`, `cpu.svg`, `folder.svg`, `terminal.svg`, etc.
-  - Injected all SVGs directly into `/System/Resources/Icons/` in PurpleFS v2 during disk image creation (`build/mkpfs2_disk`).
+  - Injected all SVGs directly into `/System/Resources/Icons/` in AegisFS v2 during disk image creation (`build/mkaegisfs_disk`).
 - **Bare-Metal Anti-Aliased Icon Engine (`src/compositor/icons.rs`):**
   - Generated $4\times 4$ subpixel anti-aliased alpha coverage masks for $16\times 16$ and $20\times 12$ icons:
     - `ICON_WIFI_FULL`, `ICON_WIFI_ARC1`, `ICON_WIFI_ARC2`, `ICON_WIFI_ARC3`, `ICON_WIFI_DOT`

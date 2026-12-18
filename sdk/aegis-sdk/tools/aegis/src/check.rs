@@ -46,7 +46,7 @@ pub fn run(args: &Args) -> CliResult<()> {
         if m.id.len() > 21 {
             err(
                 &mut findings,
-                format!("id {:?} exceeds 21 bytes (PurpleFS path limit)", m.id),
+                format!("id {:?} exceeds 21 bytes (AegisFS path limit)", m.id),
             );
         }
         if m.name.is_empty() || m.name.len() >= 32 {

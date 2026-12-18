@@ -1,14 +1,14 @@
-# PurpleFS v3 64-Bit Addressing Architecture Review & Verification Report (Final Pass)
+# AegisFS v3 64-Bit Addressing Architecture Review & Verification Report (Final Pass)
 
 > **Historical review (2026-12-16):** the proposed 64-bit addressing
-> design was implemented as PurpleFS **v4** (locked in). Normative
-> contract: `docs/PURPLEFS_V3_CONTRACT.md`.
+> design was implemented as AegisFS **v4** (locked in). Normative
+> contract: `docs/AEGISFS_V3_CONTRACT.md`.
 
-This is a design and verification review for a proposed format. Current desktop and GPU bring-up use PurpleFS v2.
+This is a design and verification review for a proposed format. (At review time, desktop and GPU bring-up used AegisFS v2; the current tree ships v4 — see the banners above.)
 
-> **Superseded:** PurpleFS v3 and v4 (64-bit addressing) were subsequently implemented in the unified driver `src/fs/purplefs_v4.rs` (the former `purplefs_v2.rs`, renamed 2026-12-13; the design-only `purplefs_v3.rs` stub was deleted). See `docs/PURPLEFS_V3_CONTRACT.md` for the current format contract. Historical `src/fs/purplefs_v2.c` references below are as-found at review time.
+> **Superseded:** AegisFS v3 and v4 (64-bit addressing) were subsequently implemented in the unified driver `src/fs/aegisfs_v4.rs` (the former `aegisfs_v2.rs`, renamed 2026-12-13; the design-only `aegisfs_v3.rs` stub was deleted). See `docs/AEGISFS_V3_CONTRACT.md` for the current format contract. Historical `src/fs/aegisfs_v2.c` references below are as-found at review time.
 
-**Document:** `docs/PURPLEFS_V3_64BIT_ADDRESSING_REVIEW.md`  
+**Document:** `docs/AEGISFS_V3_64BIT_ADDRESSING_REVIEW.md`  
 **Classification:** Technical Architecture Review & Verification Report (Planning Only)  
 **Target Repository:** `<repository-root>`
 **Target Branch:** `Aegis_Purple`  
@@ -23,9 +23,9 @@ To ensure technical integrity, verified repository facts are strictly distinguis
 
 | Area | Current Verified Repository Source (Fact) | Architecture Proposal [PROPOSED — NOT IMPLEMENTED] |
 | :--- | :--- | :--- |
-| **Independent Recovery Boot** | In `src/kernel/storage.c`, `storage_init()` only mounts the *first* detected PurpleFS partition. No command-line root parameter parser (`root=UUID=... recovery=1`) exists in `kernel_main_64`. | Dual boot menu options (Normal vs. Recovery) and direct mounting of Partition 3 as emergency root are **[PROPOSED — NOT IMPLEMENTED]**. |
+| **Independent Recovery Boot** | In `src/kernel/storage.c`, `storage_init()` only mounts the *first* detected AegisFS partition. No command-line root parameter parser (`root=UUID=... recovery=1`) exists in `kernel_main_64`. | Dual boot menu options (Normal vs. Recovery) and direct mounting of Partition 3 as emergency root are **[PROPOSED — NOT IMPLEMENTED]**. |
 | **Recovery Partition Protection** | `partition_dev_t.read_only` flag exists in `src/fs/partition_dev.c`, but no partition is currently marked read-only at runtime by `storage_init()`. | Partition 3 write-boundary locking and authenticated unlock protocol are **[PROPOSED — NOT IMPLEMENTED]**. |
-| **Filesystem Architecture** | `src/fs/purplefs_v2.c` and `include/fs/purplefs_v2.h` implement PurpleFS v2 (128 MiB volume limit, 128 root entries, max file 4.047 MiB). | PurpleFS v3 with 64-bit block pointers, 256-byte inodes, and multi-block bitmaps is **[PROPOSED — NOT IMPLEMENTED]**. |
+| **Filesystem Architecture** | `src/fs/aegisfs_v2.c` and `include/fs/aegisfs_v2.h` implement AegisFS v2 (128 MiB volume limit, 128 root entries, max file 4.047 MiB). | AegisFS v3 with 64-bit block pointers, 256-byte inodes, and multi-block bitmaps is **[PROPOSED — NOT IMPLEMENTED]**. |
 | **Integrity Keying** | `src/security/aegis_detect.c` uses a compiled-in symmetric 32-byte key (`default_trust_key`) for HMAC-SHA256. | Transition to asymmetric public-key cryptography (Ed25519/RSA-2048) with private keys off-device is **[PROPOSED — NOT IMPLEMENTED]**. |
 
 ---
@@ -55,10 +55,10 @@ Where $P_{start}$ is the partition's starting sector from the GPT entry.
 #### Precondition 1: Overflow-Safe Partition Validation against Device Capacity
 During mount (`pfs3_mount`), the partition geometry is verified using subtraction-based checks that do not themselves overflow:
 ```c
-if (D_sectors == 0 || P_sectors == 0) return PFS3_ERR_INVALID_PARTITION;
-if (P_start >= D_sectors) return PFS3_ERR_INVALID_PARTITION;
-if (P_sectors > D_sectors - P_start) return PFS3_ERR_INVALID_PARTITION; /* Overflow-free */
-if (P_sectors < 8) return PFS3_ERR_INVALID_PARTITION; /* Must hold at least 1 full block */
+if (D_sectors == 0 || P_sectors == 0) return AFS3_ERR_INVALID_PARTITION;
+if (P_start >= D_sectors) return AFS3_ERR_INVALID_PARTITION;
+if (P_sectors > D_sectors - P_start) return AFS3_ERR_INVALID_PARTITION; /* Overflow-free */
+if (P_sectors < 8) return AFS3_ERR_INVALID_PARTITION; /* Must hold at least 1 full block */
 ```
 *Proof:* Because $P_{start} < D_{sectors}$, the difference $D_{sectors} - P_{start}$ is well-defined and positive. Enforcing $P_{sectors} \le D_{sectors} - P_{start}$ guarantees that $P_{start} + P_{sectors} \le D_{sectors}$ without any intermediate addition overflow.
 
@@ -71,8 +71,8 @@ $$\text{Partial Trailing Sectors } R = P_{sectors} \pmod 8$$
 #### Precondition 3: Overflow-Safe Block Bounds & Multiplication Check on Access
 For every block read, write, or traversal:
 ```c
-if (b == 0 || b >= N_blocks) return PFS3_ERR_OUT_OF_BOUNDS;
-if (b > UINT64_MAX / 8) return PFS3_ERR_OVERFLOW; /* Checked multiplication guard */
+if (b == 0 || b >= N_blocks) return AFS3_ERR_OUT_OF_BOUNDS;
+if (b > UINT64_MAX / 8) return AFS3_ERR_OVERFLOW; /* Checked multiplication guard */
 ```
 *Mathematical Proof of Multiplication Safety:*  
 Because $N_{blocks} = \lfloor P_{sectors} / 8 \rfloor \le D_{sectors} / 8 \le \text{UINT64\_MAX} / 8$, and $b < N_{blocks}$, $b$ is strictly less than $\text{UINT64\_MAX} / 8$. Thus `b * 8` can never overflow `uint64_t`.
@@ -81,7 +81,7 @@ Because $N_{blocks} = \lfloor P_{sectors} / 8 \rfloor \le D_{sectors} / 8 \le \t
 Before issuing I/O to the block device, the full 8-sector block $[\text{device\_lba}, \text{device\_lba} + 7]$ is verified using subtraction:
 ```c
 uint64_t p_rel_sector = b * 8;
-if (p_rel_sector > P_sectors - 8) return PFS3_ERR_OUT_OF_BOUNDS; /* Subtraction-based */
+if (p_rel_sector > P_sectors - 8) return AFS3_ERR_OUT_OF_BOUNDS; /* Subtraction-based */
 
 uint64_t device_lba = P_start + p_rel_sector;
 if (device_lba > D_sectors - 8) return BLOCK_DEV_ERR_IO; /* Subtraction-based */
@@ -181,8 +181,8 @@ Total Size: 64 bytes (0x40). Entries per 4096-byte block: 4096 / 64 = 64 entries
    - If $\text{name\_len} < 50$, `name[name_len]` must be set to `\0` on disk.
    - If $\text{name\_len} == 50$, all 50 bytes are significant data. Readers MUST NOT perform unbounded string reads (`strlen(name)`) but must use `name_len`. Kernel string helpers copy `name_len` bytes into a separate 51-byte kernel buffer and append `\0`.
 4. **Invalid Name Handling:**
-   - Creating/renaming a file with $\text{name\_len} == 0$, $\text{name\_len} > 50$, containing `/`, or containing embedded control characters ($0\text{x01} \dots 0\text{x1F}$) returns `PFS3_ERR_INVALID_NAME`.
-   - Encountering a dirent on disk with $\text{inode\_num} \ne 0$ and invalid $\text{name\_len}$ halts traversal with `PFS3_ERR_DIR_CORRUPT`.
+   - Creating/renaming a file with $\text{name\_len} == 0$, $\text{name\_len} > 50$, containing `/`, or containing embedded control characters ($0\text{x01} \dots 0\text{x1F}$) returns `AFS3_ERR_INVALID_NAME`.
+   - Encountering a dirent on disk with $\text{inode\_num} \ne 0$ and invalid $\text{name\_len}$ halts traversal with `AFS3_ERR_DIR_CORRUPT`.
 5. **Special Directory Invariants:**
    - Slot 0 of directory data block 0: `.` (`name_len = 1`, `name = "."`, points to self inode).
    - Slot 1 of directory data block 0: `..` (`name_len = 2`, `name = ".."`, points to parent directory inode; in Root inode 2, `..` points to Inode 2).

@@ -12,8 +12,8 @@ def main():
     # Ensure disk.img exists
     disk_path = "build/disk.img"
     if not os.path.exists(disk_path):
-        print(f"Generating PurpleFS GPT disk at {disk_path}...")
-        subprocess.check_call([sys.executable, "build/mkpfs2_disk", disk_path])
+        print(f"Generating AegisFS GPT disk at {disk_path}...")
+        subprocess.check_call([sys.executable, "build/mkaegisfs_disk", disk_path])
 
     cmd = [
         "qemu-system-x86_64",
@@ -75,8 +75,8 @@ def main():
         # Group 3: Directory & Navigation
         ("pwd", "/"),
         ("dir", "Volume in drive is PurpleSystem"),
-        ("ls", "Directory Listing of / (PurpleFS Root):"),
-        ("ls -l", "Directory Listing of / (PurpleFS Root):"),
+        ("ls", "Directory Listing of / (AegisFS Root):"),
+        ("ls -l", "Directory Listing of / (AegisFS Root):"),
         ("tree", "Folder PATH listing for Volume PurpleSystem"),
         ("cd /dev", ""),
         ("pwd", "/dev"),
@@ -106,7 +106,7 @@ def main():
         ("dump motd", "Hexdump of /motd"),
 
         # Group 5: File Operations & Redirection
-        ("remount rw", "PurpleFS volume remounted READ-WRITE"),
+        ("remount rw", "AegisFS volume remounted READ-WRITE"),
         ("touch newfile.txt", "Successfully created file 'newfile.txt'"),
         ("write newfile.txt TestingWriteCommand", "Successfully wrote"),
         ("cat newfile.txt", "TestingWriteCommand"),
@@ -124,17 +124,17 @@ def main():
         ("delete moved.txt", "Successfully removed 'moved.txt'"),
         ("del echofile.txt", "Successfully removed 'echofile.txt'"),
         ("rm newfile.txt", "Successfully removed 'newfile.txt'"),
-        ("remount ro", "PurpleFS volume remounted READ-ONLY"),
+        ("remount ro", "AegisFS volume remounted READ-ONLY"),
 
         # Group 6: Storage & Filesystem Status
         ("disks", "Storage Devices & GPT Partition Status:"),
         ("disk status", "sectors"),
         ("disk list", "sectors"),
-        ("df", "Filesystem Status (PurpleFS v3 / v2):"),
+        ("df", "Filesystem Status (AegisFS v3 / v2):"),
         ("filesystem status", "Total Blocks:"),
         ("mount", "Active VFS Mountpoints & Filesystems:"),
         ("sync", "Filesystem transactions committed"),
-        ("list files", "Directory Listing of / (PurpleFS Root):"),
+        ("list files", "Directory Listing of / (AegisFS Root):"),
 
         # Group 7: Hardware & Devices (PurpleDetect, PCI, Display, Network)
         ("devices", "PurpleDetect Hardware & Removable Device Registry"),
@@ -181,7 +181,7 @@ def main():
 
         # Group 11: Natural Grammar Aliases
         ("show disks", "Storage Devices & GPT Partition Status:"),
-        ("show filesystem", "Filesystem Status (PurpleFS v3 / v2):"),
+        ("show filesystem", "Filesystem Status (AegisFS v3 / v2):"),
         ("show memory", "Memory Accounting & Physical Memory Status (PMM):"),
         ("show cpu", "CPU Information:"),
         ("show system", "OS Name:     Purple OS"),
@@ -196,7 +196,7 @@ def main():
         ("show video", "Video Display Configuration:"),
         ("show 3d", "Purple OS 3D Hardware Acceleration Engine"),
         ("show mouse", "PS/2 Mouse Subsystem Active"),
-        ("show files", "Directory Listing of / (PurpleFS Root):"),
+        ("show files", "Directory Listing of / (AegisFS Root):"),
 
         # Group 12: Console & Error Handling
         ("clear", ""),

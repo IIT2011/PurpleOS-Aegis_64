@@ -19,6 +19,7 @@ use std::process::Command;
 pub fn run(args: &Args) -> CliResult<()> {
     let dir = PathBuf::from(args.get("app").unwrap_or("."));
     let manifest = manifest::load(&dir.join("app.toml"))?;
+    manifest::validate_id(&manifest.id).map_err(|e| CliError::usage(e))?;
     let out = PathBuf::from(
         args.get("out")
             .unwrap_or(&format!("{}.apapplication", manifest.id)),
@@ -48,16 +49,26 @@ pub fn run(args: &Args) -> CliResult<()> {
     let (signing, dev_key) = signing_key(args)?;
     let verifying = VerifyingKey::from(&signing);
     let key_id = key_id_for_pubkey(&verifying.to_bytes());
-    let fields = ManifestFields {
-        id: &manifest.id,
-        name: &manifest.name,
-        version_label: &manifest.version,
-        author_label: &manifest.author,
-        description: if manifest.description.is_empty() {
+    // Fixed-size bundle fields: truncate on a char boundary exactly like
+    // the compile (dev OS) path and the canonical packer.
+    let id_field = manifest::truncate_field(&manifest.id, 31);
+    let name_field = manifest::truncate_field(&manifest.name, 31);
+    let version_field = manifest::truncate_field(&manifest.version, 15);
+    let author_field = manifest::truncate_field(&manifest.author, 31);
+    let description_field = manifest::truncate_field(
+        if manifest.description.is_empty() {
             &manifest.name
         } else {
             &manifest.description
         },
+        63,
+    );
+    let fields = ManifestFields {
+        id: &id_field,
+        name: &name_field,
+        version_label: &version_field,
+        author_label: &author_field,
+        description: &description_field,
         capabilities: manifest.caps()?,
         priority: manifest.priority,
         width: manifest.width,
@@ -160,7 +171,7 @@ fn package_via_kernel_packer(
         Some(p) => PathBuf::from(p),
         None => dir
             .join("target/x86_64-unknown-none/release")
-            .join(manifest.binary_name()),
+            .join(manifest.binary_name()?),
     };
     let mut cmd = Command::new("python3");
     cmd.arg(kernel.join("scripts/package_gui_app.py"))
@@ -183,7 +194,7 @@ fn package_via_kernel_packer(
             "--height",
             &manifest.height.to_string(),
             "--stack",
-            &manifest.stack.max(1).to_string(),
+            &manifest.stack_or_default().to_string(),
             "--key",
             pem,
         ]);

@@ -8,7 +8,7 @@ Purple Desktop owns the framebuffer. Native clients run in isolated x86-64 Ring 
 
 An unprotected debug kernel can opt into `development-sudo` for Terminal testing. The matching Terminal build prompts for a test password without echoing or recording it. It authenticates one invocation at a time. The broker accepts normal Terminal commands and explicit administrative handlers for identity, filesystem operations, network configuration, and command database and search path maintenance. Protected and release kernels reject builds with this feature enabled.
 
-To configure local profiles, pass a text file to `build/mkpfs2_disk --account-profile <file> --signing-key <creator-key>`. The file starts with `APACCOUNT1`, followed by one `<username> <uid> <gid>` record per line (a single-line `APACCOUNT1 <username> <uid> <gid>` remains supported). Use nonzero, unique UIDs and GIDs, and unique usernames of up to 21 ASCII letters, digits, hyphens, or underscores. The image builder signs the complete file and the kernel verifies it before starting native apps. Settings can switch between the signed profiles, close other GUI apps, and load the selected profile's preferences and app catalog. Filesystem access is not yet isolated between profiles. Older images without a profile use `User` with UID and GID 1000.
+To configure local profiles, pass a text file to `build/mkaegisfs_disk --account-profile <file> --signing-key <creator-key>`. The file starts with `APACCOUNT1`, followed by one `<username> <uid> <gid>` record per line (a single-line `APACCOUNT1 <username> <uid> <gid>` remains supported). Use nonzero, unique UIDs and GIDs, and unique usernames of up to 21 ASCII letters, digits, hyphens, or underscores. The image builder signs the complete file and the kernel verifies it before starting native apps. Settings can switch between the signed profiles, close other GUI apps, and load the selected profile's preferences and app catalog. Filesystem access is not yet isolated between profiles. Older images without a profile use `User` with UID and GID 1000.
 
 Build a freestanding, statically linked x86-64 ELF with entry symbol `_start` using `sdk/gui/purple_gui.ld`. Use `sdk/gui/purple_gui.h` for the C interface. The entry point starts with a 16-byte-aligned stack and cleared general registers. Query the ABI version and startup record with syscalls before using the desktop. The kernel preserves x87 and SSE state between userspace tasks. AVX, ELF TLS, dynamic libraries, and a hosted C runtime are outside ABI v1.
 
@@ -16,9 +16,9 @@ Use `scripts/package_gui_app.py pack` to convert the ELF to APEXEC and sign its 
 
 The policy is UTF-8 ASCII text. Its first line is `APTRUST1`. Each subsequent line contains the application ID, the 64 lowercase hex digits of the publisher's raw Ed25519 public key, a hexadecimal capability ceiling, and the decimal priority ceiling, separated by whitespace. The Creator signs `PurpleOS/APP-TRUST/v1`, a NUL byte, then the complete policy bytes. The detached signature is 512 ASCII hex digits. The kernel loads a verified boot-scoped snapshot. Key removal takes effect on reboot with the updated signed policy. The format has no hardware-backed rollback counter.
 
-Stage the bundle, `trust.policy` and `trust.policy.sig` using `build/mkpfs2_disk --applications-dir <directory> --signing-key <creator-key>`. The disk builder installs the files in `/System/Applications/` and includes them in the signed system component manifest. Rebuild the system image to deploy changes. Launch with the P menu or `launch <app-id>` in AegisShell. Menu entries come from the boot policy and installed filenames. Every launch still verifies the actual bundle and executable. The system launches with an empty application catalog when no trust policy is installed.
+Stage the bundle, `trust.policy` and `trust.policy.sig` using `build/mkaegisfs_disk --applications-dir <directory> --signing-key <creator-key>`. The disk builder installs the files in `/System/Applications/` and includes them in the signed system component manifest. Rebuild the system image to deploy changes. Launch with the P menu or `launch <app-id>` in AegisShell. Menu entries come from the boot policy and installed filenames. Every launch still verifies the actual bundle and executable. The system launches with an empty application catalog when no trust policy is installed.
 
-PurpleFS v2 limits the canonical app ID to 21 bytes. The signed bundle limit is 32 MiB, including the executable, resources, metadata and manifest. The first client window uses the signed title and dimensions, constrained by the active framebuffer. Up to four windows per task share the compositor's global window limit.
+AegisFS v2 limits the canonical app ID to 21 bytes. Bundle size limits differ by stage: the packer (`scripts/package_gui_app.py`) caps a signed bundle at 32 MiB including executable, resources, metadata and manifest; the kernel launcher/installer accepts up to 128 MiB (`apapplication::MAX_BUNDLE_BYTES`, a fixed cap independent of the AegisFS format); a standalone APEX image passed to `execve` is capped at 32 MiB. The first client window uses the signed title and dimensions, constrained by the active framebuffer. Up to four windows per task share the compositor's global window limit.
 
 ## Calls
 
@@ -73,7 +73,8 @@ Purple Files uses `0x1113` after the user chooses Install App from an
 user's home. The kernel accepts only app IDs and Ed25519 publisher keys
 authorized by the Creator-signed system trust policy, verifies the signed
 bundle before copying it, and places it in a per-user catalog. Signed user bundles
-can use up to the PurpleFS volume capacity (format-dependent; see PurpleFS contract). User-installed overrides and removals
+are bounded by the kernel's 128 MiB bundle cap (`apapplication::MAX_BUNDLE_BYTES`),
+not by the mounted volume size (the packer itself caps at 32 MiB). User-installed overrides and removals
 never modify the signed system application files. There are no unsigned
 exceptions: every bundled application must verify against the trust policy.
 `0x1114` removes a per-user application selected from the account's `/A`

@@ -122,6 +122,16 @@ mod con {
     }
 
     #[inline]
+    pub fn print_i64(n: i64) {
+        if n < 0 {
+            print("-");
+            print_u64(n.unsigned_abs());
+        } else {
+            print_u64(n as u64);
+        }
+    }
+
+    #[inline]
     pub fn print_hex(n: u64) {
         {
             let mut cap = CAPTURE.lock();
@@ -395,6 +405,8 @@ pub(crate) fn gui_prompt(owner: u32, output: &mut [u8; GUI_PROMPT_CAPACITY]) -> 
 }
 
 pub(crate) fn gui_command(owner: u32, command: &str, output: &mut [u8]) -> usize {
+    // DEV-OS (SDK copy): ZYRIX is offline-only and handled by the serial
+    // shell builtin; the online zyrix-kernel GUI path is not part of devos.
     let mut session = gui_session(owner);
     session.1.history_push(command);
     run_gui_command(&mut session.1, command, output)
@@ -670,7 +682,7 @@ fn next_gui_arg(input: &str) -> Option<(&str, &str)> {
 
 fn ensure_gui_parent(path: &str) -> Result<(), &'static str> {
     if path.len() > 55 {
-        return Err("Path exceeds the 55-byte PurpleFS limit.");
+        return Err("Path exceeds the 55-byte AegisFS limit.");
     }
     let parent = path
         .rsplit_once('/')
@@ -692,7 +704,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             let mut buffer = [0; 128];
             let resolved = shell.resolve_path(path, &mut buffer);
             if resolved.len() > 55 {
-                return Err("Directory path exceeds the PurpleFS limit.");
+                return Err("Directory path exceeds the AegisFS limit.");
             }
             if !super::posix::normal_home_child(resolved) {
                 return Err("You can create directories only inside your home.");
@@ -2156,7 +2168,9 @@ impl Shell {
         }
 
         // Echo with redirection handling: echo <text> > <file> or >> <file>
-        if line.starts_with("echo ") || line == "echo" {
+        if (line.starts_with("echo ") || line == "echo")
+            && crate::kernel::cmddb::lookup("echo").is_some()
+        {
             self.handle_echo(line);
             return;
         }
@@ -2164,8 +2178,33 @@ impl Shell {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
 
-        match cmd {
-            "help" | "?" => {
+        // DEV-OS ONLY (SDK copy): offline-only zyrix shell builtin.
+        // The zyrix-kernel feature is not part of devos; online
+        // repositories are disabled by design and only pre-seeded
+        // embedded bundles (`aegis compile`) can be installed.
+        #[cfg(feature = "dev-os")]
+        if cmd == "zyrix" {
+            self.do_dev_zyrix(parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            return;
+        }
+
+        // Command availability and dispatch come from the signed
+        // /System/CLI/cmd.dtbase record target (AGENTS.md): handlers
+        // bind by target string, never by hardcoded command name.
+        // No record -> fall through to file execution / unknown.
+        let target_owned: alloc::string::String =
+            crate::kernel::cmddb::lookup(cmd)
+                .map(|r| alloc::string::String::from(r.target()))
+                .unwrap_or_default();
+
+        match target_owned.as_str() {
+            "ring0:voidgate" => {
+                let rest = line[cmd.len()..].trim_start();
+                let out = crate::kernel::sys_services::shell_command(rest);
+                serial::print(&out);
+                return;
+            }
+            "ring0:help" => {
                 let target = parts.next().unwrap_or("");
                 if target.is_empty() {
                     crate::kernel::cmddb::print_categorized_help();
@@ -2179,25 +2218,25 @@ impl Shell {
             }
 
             // Navigation: cd / chdir
-            "cd" | "chdir" => {
+            "ring0:cd" => {
                 let target = parts.next().unwrap_or("/");
                 self.do_cd(target);
             }
 
             // Navigation: pwd
-            "pwd" => {
+            "ring0:pwd" => {
                 let cwd_str = core::str::from_utf8(&self.cwd[..self.cwd_len]).unwrap_or("/");
                 serial::println(cwd_str);
             }
 
             // MS-DOS: dir
-            "dir" => {
+            "ring0:dir" => {
                 let target = parts.next().unwrap_or("");
                 self.show_dos_dir(target);
             }
 
             // Linux: ls
-            "ls" => {
+            "ring0:ls" => {
                 let mut long_fmt = false;
                 let mut machine_la = false;
                 let mut arg = "";
@@ -2218,7 +2257,7 @@ impl Shell {
             "tree" => self.show_tree(),
 
             // Stat / file info
-            "stat" => {
+            "ring0:stat" => {
                 if let Some(file) = parts.next() {
                     self.show_stat(file);
                 } else {
@@ -2227,7 +2266,7 @@ impl Shell {
             }
 
             // Viewing: cat / type / read / view
-            "cat" | "type" => {
+            "ring0:cat" => {
                 if let Some(file) = parts.next() {
                     self.do_cat(file);
                 } else {
@@ -2236,19 +2275,19 @@ impl Shell {
             }
 
             // Head & Tail
-            "head" => {
+            "ring0:head" => {
                 let first = parts.next().unwrap_or("");
                 let second = parts.next().unwrap_or("");
                 self.do_head(first, second);
             }
-            "tail" => {
+            "ring0:tail" => {
                 let first = parts.next().unwrap_or("");
                 let second = parts.next().unwrap_or("");
                 self.do_tail(first, second);
             }
 
             // Hex dump / dump / xxd
-            "dump" | "hex" | "hexdump" | "xxd" => {
+            "ring0:dump" => {
                 if let Some(target) = parts.next() {
                     self.do_hexdump(target);
                 } else {
@@ -2259,12 +2298,12 @@ impl Shell {
             }
 
             // Search: grep / find
-            "grep" => {
+            "ring0:grep" => {
                 let pattern = parts.next().unwrap_or("");
                 let file = parts.next().unwrap_or("");
                 self.do_grep(pattern, file);
             }
-            "find" => {
+            "ring0:grep" => {
                 let mut pattern = parts.next().unwrap_or("");
                 let mut file = parts.next().unwrap_or("");
                 if file == "in" {
@@ -2277,7 +2316,7 @@ impl Shell {
             }
 
             // Word count: wc
-            "wc" => {
+            "ring0:wc" => {
                 if let Some(file) = parts.next() {
                     self.do_wc(file);
                 } else {
@@ -2286,7 +2325,7 @@ impl Shell {
             }
 
             // Directory management: mkdir / md
-            "mkdir" | "md" => {
+            "ring0:mkdir" => {
                 let dir_name = parts.next().unwrap_or("");
                 if dir_name.is_empty() {
                     serial::println("Usage: mkdir <directory_name>");
@@ -2308,7 +2347,7 @@ impl Shell {
                     }
                 }
             }
-            "rmdir" | "rd" => {
+            "ring0:rmdir" => {
                 let dir_name = parts.next().unwrap_or("");
                 if dir_name.is_empty() {
                     serial::println("Usage: rmdir <directory_name>");
@@ -2332,7 +2371,7 @@ impl Shell {
             }
 
             // Natural Grammar: show <category>
-            "show" | "get" => {
+            "ring0:show" => {
                 let sub = parts.next().unwrap_or("");
                 match sub {
                     "disks" | "disk" | "storage" => self.show_disks(),
@@ -2370,7 +2409,7 @@ impl Shell {
             "mount" => self.show_mounts(),
 
             // Version
-            "ver" | "version" | "uname" => {
+            "ring0:ver" => {
                 serial::println(
                     "Purple OS / Aegis64 Kernel v0.5.0 (x86_64-unknown-none, Pure Rust)",
                 );
@@ -2383,13 +2422,26 @@ impl Shell {
             "date" | "time" => self.show_clock(),
 
             // Whoami
-            "whoami" | "id" => {
+            "ring0:uname" => {
+                serial::println(
+                    "Purple OS / Aegis64 Kernel v0.5.0 (x86_64-unknown-none, Pure Rust)",
+                );
+                serial::println(
+                    "CLI Environment: AegisShell 2.5 (MS-DOS & Linux POSIX Hybrid Engine)",
+                );
+            }
+
+            // CMOS Date & Time
+            "date" | "time" => self.show_clock(),
+
+            // Whoami
+            "ring0:whoami" => {
                 serial::print(SHELL_USER);
                 serial::println(" (uid=0 gid=0) - Aegis64 Ring 0 Kernel Supervisor");
             }
 
             // Natural Grammar: copy <source> to <destination>
-            "copy" | "cp" => {
+            "ring0:copy" => {
                 let src = parts.next().unwrap_or("");
                 let mut dst = parts.next().unwrap_or("");
                 if dst == "to" {
@@ -2399,7 +2451,7 @@ impl Shell {
             }
 
             // Natural Grammar: move <source> to <destination>
-            "move" | "mv" | "ren" | "rename" => {
+            "ring0:move" => {
                 let src = parts.next().unwrap_or("");
                 let mut dst = parts.next().unwrap_or("");
                 if dst == "to" {
@@ -2409,20 +2461,20 @@ impl Shell {
             }
 
             // Natural Grammar: delete <file> / remove <file>
-            "delete" | "remove" | "rm" | "del" | "erase" => {
+            "ring0:del" => {
                 let file = parts.next().unwrap_or("");
                 self.do_delete(file);
             }
 
             // Natural Grammar: read <file> / peek <file>
-            "peek" => {
+            "ring0:peek" => {
                 if let Some(file) = parts.next() {
                     self.do_peek(file);
                 } else {
                     serial::println("Usage: peek <filename>");
                 }
             }
-            "read" => {
+            "ring0:cat" => {
                 if let Some(file) = parts.next() {
                     self.do_cat(file);
                 } else {
@@ -2431,7 +2483,7 @@ impl Shell {
             }
 
             // Natural Grammar: create <file> / touch <file>
-            "create" | "touch" => {
+            "ring0:touch" => {
                 if let Some(file) = parts.next() {
                     self.do_create(file);
                 } else {
@@ -2440,7 +2492,7 @@ impl Shell {
             }
 
             // Natural Grammar: write [to] <file> <content>
-            "write" => {
+            "ring0:write" => {
                 let mut filename = parts.next().unwrap_or("");
                 let has_to = filename == "to";
                 if has_to {
@@ -2469,7 +2521,7 @@ impl Shell {
             }
 
             // Append command
-            "append" => {
+            "ring0:append" => {
                 let mut filename = parts.next().unwrap_or("");
                 let has_to = filename == "to";
                 if has_to {
@@ -2489,7 +2541,7 @@ impl Shell {
             }
 
             // Natural Grammar: load module <name>
-            "load" => {
+            "ring0:load" => {
                 let mut mod_name = parts.next().unwrap_or("e1000");
                 if mod_name == "module" {
                     mod_name = parts.next().unwrap_or("e1000");
@@ -2498,13 +2550,80 @@ impl Shell {
             }
 
             // Natural Grammar: verify security / integrity
-            "verify" => {
+            "ring0:aegisdetect" => {
                 let _ = parts.next();
                 self.do_aegisdetect();
             }
 
             // Natural Grammar: ping to <ip>
-            "ping" => {
+            "ring0:ping6" => {
+                let target = parts.next().unwrap_or("");
+                if target.is_empty() {
+                    serial::println("Usage: ping6 <IPv6 address or hostname>");
+                } else {
+                    serial::print("PING6 ");
+                    serial::println(target);
+                    match crate::net::ping6_host(target) {
+                        Ok(ms) => {
+                            serial::print("Reply from ");
+                            serial::print(target);
+                            serial::print(": time=");
+                            serial::print_u64(ms);
+                            serial::println("ms (ICMPv6 Echo Active)");
+                        }
+                        Err(e) => {
+                            serial::print("Ping6 failed: ");
+                            serial::println(e);
+                        }
+                    }
+                }
+            }
+            "ring0:ipv6config" => {
+                let address = parts.next();
+                match address {
+                    None => serial::print(&crate::net::ipv6_config_text()),
+                    Some(text) => {
+                        let (addr_part, prefix) = match text.split_once('/') {
+                            Some((a, p)) => (a, p.parse::<u8>().unwrap_or(64)),
+                            None => (text, 64),
+                        };
+                        let Some(addr) = crate::net::ipv6::parse_addr(addr_part) else {
+                            serial::println("Invalid IPv6 address");
+                            return;
+                        };
+                        let gateway = parts.next().and_then(crate::net::ipv6::parse_addr);
+                        match crate::net::ndp::configure_static(addr, prefix, gateway) {
+                            Ok(()) => serial::print(&crate::net::ipv6_config_text()),
+                            Err(e) => serial::println(e),
+                        }
+                    }
+                }
+            }
+            "ring0:netget" => {
+                let url = parts.next().unwrap_or("");
+                if url.is_empty() {
+                    serial::println("Usage: netget <https-url>");
+                } else {
+                    self.do_netget(url);
+                }
+            }
+            "ring0:sock6" => {
+                let results = crate::net::socket::selftest();
+                let mut passed = 0u64;
+                for (name, ok) in &results {
+                    serial::print(if *ok { "PASS " } else { "FAIL " });
+                    serial::println(name);
+                    if *ok {
+                        passed += 1;
+                    }
+                }
+                serial::print("sock6: ");
+                serial::print_u64(passed);
+                serial::print("/");
+                serial::print_u64(results.len() as u64);
+                serial::println(" checks passed");
+            }
+            "ring0:ping" => {
                 let mut target = parts.next().unwrap_or("");
                 if target == "to" {
                     target = parts.next().unwrap_or("");
@@ -2520,11 +2639,19 @@ impl Shell {
             "netstat" => self.do_netstat(),
             "route" => self.do_route(),
             "dhcp" => self.do_dhcp(),
-            "nslookup" | "dig" => {
+            "ring0:nslookup" => {
                 let host = parts.next().unwrap_or("");
                 let server = parts.next();
                 self.do_nslookup(host, server);
             }
+            // Migrated network targets (handlers existed in the legacy
+            // hardcoded match; bind by dtbase target per AGENTS.md).
+            "ring0:dhcp" => self.do_dhcp(),
+            "ring0:httpget" => self.do_httpget(parts.next().unwrap_or("")),
+            "ring0:httpsget" => self.do_httpsget(parts.next().unwrap_or("")),
+            "ring0:netstat" => self.do_netstat(),
+            "ring0:route" => self.do_route(),
+            "ring0:date" | "ring0:time" => self.show_clock(),
             "httpget" | "curl" => self.do_httpget(parts.next().unwrap_or("")),
             "dmesg" => self.do_dmesg(),
             "memdiag" => self.do_memdiag(),
@@ -2558,7 +2685,7 @@ impl Shell {
             "cpuinfo" => self.show_cpuinfo(),
             "mem" | "memory" | "free" => self.show_mem(),
             "uptime" => self.show_uptime(),
-            "smp" => {
+            "ring0:smp" => {
                 let madt = crate::kernel::acpi::get_madt_info();
                 let online = crate::kernel::smp::get_online_count();
                 serial::println("\nSymmetric Multiprocessing (SMP) Topology:");
@@ -2574,7 +2701,7 @@ impl Shell {
                 serial::print_u64(online as u64);
                 serial::println(" cores online and active\n");
             }
-            "smptest" => {
+            "ring0:smptest" => {
                 let online = crate::kernel::smp::get_online_count();
                 serial::print("SMP topology reports ");
                 serial::print_u64(online as u64);
@@ -2583,7 +2710,7 @@ impl Shell {
             }
 
             // Multitasking
-            "task" | "tasks" | "ps" => {
+            "ring0:tasks" => {
                 let sub = parts.next().unwrap_or("");
                 match sub {
                     "test" => {
@@ -2660,7 +2787,7 @@ impl Shell {
 
             // Storage & Filesystem
             "disks" | "diskutil" | "diskpart" => self.show_disks(),
-            "disk" => {
+            "ring0:disk" => {
                 let sub = parts.next().unwrap_or("");
                 if sub.is_empty() || sub == "status" || sub == "list" {
                     self.show_disks();
@@ -2668,7 +2795,7 @@ impl Shell {
                     serial::println("Usage: disk [status|list]");
                 }
             }
-            "filesystem" => {
+            "ring0:df" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "status" || sub == "df" {
                     self.show_df();
@@ -2680,7 +2807,7 @@ impl Shell {
             }
             "filesystems" => crate::fs::fs_registry::print_driver_table(),
             "df" => self.show_df(),
-            "list" => {
+            "ring0:list" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "disk" || sub == "disks" || sub == "storage" {
                     self.show_disks();
@@ -2690,7 +2817,7 @@ impl Shell {
                     serial::println("Usage: list <files|disks>");
                 }
             }
-            "remount" => {
+            "ring0:remount" => {
                 let mut mode = parts.next().unwrap_or("ro");
                 if mode == "volume" {
                     mode = parts.next().unwrap_or("ro");
@@ -2701,13 +2828,13 @@ impl Shell {
 
                 if mode == "rw" || mode == "read-write" {
                     crate::kernel::storage::set_read_write(true);
-                    serial::println("PurpleFS volume remounted READ-WRITE.");
+                    serial::println("AegisFS volume remounted READ-WRITE.");
                 } else {
                     crate::kernel::storage::set_read_write(false);
-                    serial::println("PurpleFS volume remounted READ-ONLY.");
+                    serial::println("AegisFS volume remounted READ-ONLY.");
                 }
             }
-            "sync" => {
+            "ring0:sync" => {
                 let res = crate::kernel::storage::with_fs(|fs| fs.sync());
                 match res {
                     Some(Ok(())) => {
@@ -2725,7 +2852,7 @@ impl Shell {
             "aegisdetect" => self.do_aegisdetect(),
 
             // Hardware & Peripherals
-            "devices" | "hwinfo" => {
+            "ring0:devices" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "scan" || sub == "rescan" {
                     serial::println(
@@ -2739,7 +2866,7 @@ impl Shell {
             }
             "lspci" | "pci" => self.show_pci(),
             "mouse" => self.show_mouse(),
-            "video" => {
+            "ring0:video" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "mode" {
                     let w_str = parts.next().unwrap_or("1024");
@@ -2749,11 +2876,11 @@ impl Shell {
                     self.show_video(None);
                 }
             }
-            "3d" | "gpu3d" => self.show_gpu3d(parts.next()),
+            "ring0:gpu3d" | "3d" | "gpu3d" => self.show_gpu3d(parts.next()),
             "compositor" | "gui" => self.show_compositor(&mut parts),
             "window" => self.show_window(&mut parts),
             "font" | "fonts" => self.show_font(&mut parts),
-            "ifconfig" => {
+            "ring0:ifconfig" => {
                 if let Some(address) = parts.next() {
                     let route = parts.next().and_then(crate::net::parse_ipv4);
                     let mask = parts.next().and_then(crate::net::parse_ipv4);
@@ -2774,11 +2901,11 @@ impl Shell {
 
             // Driver Modules & Symbols
             "lsmod" | "modules" => crate::kernel::apdrv::list_modules(),
-            "insmod" => {
+            "ring0:insmod" => {
                 let mod_name = parts.next().unwrap_or("e1000");
                 crate::kernel::apdrv::insmod(mod_name);
             }
-            "usersep" => {
+            "ring0:usersep" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "test" {
                     crate::kernel::posix::run_user_separation_tests();
@@ -2788,7 +2915,7 @@ impl Shell {
                     );
                 }
             }
-            "posix" | "posixtest" => {
+            "ring0:posix" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "test" || cmd == "posixtest" {
                     crate::kernel::posix::run_posix_self_test();
@@ -2816,7 +2943,7 @@ impl Shell {
                     );
                 }
             }
-            "native" | "nativetest" | "purple" | "purpletest" => {
+            "ring0:native" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "test" || cmd == "nativetest" || cmd == "purpletest" {
                     crate::kernel::purple_abi::run_native_syscall_self_test();
@@ -2880,7 +3007,7 @@ impl Shell {
                     serial::println("  native list  - Display complete native system call catalog");
                 }
             }
-            "ring3" | "userland" => {
+            "ring3:control" => {
                 let sub = parts.next().unwrap_or("info");
                 match sub {
                     "info" | "status" | "" => {
@@ -2904,7 +3031,7 @@ impl Shell {
                     }
                 }
             }
-            "cmd" => {
+            "ring0:cmd" => {
                 let sub = parts.next().unwrap_or("info");
                 match sub {
                     "reload" => match crate::kernel::cmddb::reload() {
@@ -2961,7 +3088,7 @@ impl Shell {
                     }
                 }
             }
-            "path" => {
+            "ring0:path" => {
                 let sub = parts.next().unwrap_or("list");
                 match sub {
                     "list" | "show" | "" => {
@@ -3020,11 +3147,11 @@ impl Shell {
             "ksym" => self.show_symbols(),
 
             // Console & System Control
-            "clear" | "cls" => {
+            "ring0:clear" => {
                 video::clear_screen(video::COLOR_PURPLE_BG);
                 serial::print("\x1b[2J\x1b[H");
             }
-            "reboot" | "restart" => {
+            "ring0:reboot" => {
                 if let Err(reason) =
                     crate::kernel::power::execute(crate::kernel::power::Action::Restart)
                 {
@@ -3032,10 +3159,10 @@ impl Shell {
                     serial::println(reason);
                 }
             }
-            "exit" => {
+            "ring0:exit" => {
                 serial::println("Exiting shell.");
             }
-            "panic" => {
+            "ring0:panic" => {
                 panic!("User invoked kernel panic from AegisShell");
             }
 
@@ -3046,8 +3173,6 @@ impl Shell {
             "export" | "set" => self.do_export(line),
             "env" => self.do_env(),
             "calc" | "expr" => self.do_calc(line),
-            #[cfg(feature = "dev-os")]
-            "zyrix" => self.do_dev_zyrix(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
             "which" => self.do_which(parts.next().unwrap_or("")),
             "edit" | "nano" => self.do_edit(parts.next().unwrap_or("")),
             "source" | "run" | "batch" => self.do_source(parts.next().unwrap_or("")),
@@ -3829,7 +3954,7 @@ impl Shell {
 
         con::print("  Storage:     ");
         if crate::kernel::storage::is_mounted() {
-            con::println("PurpleFS Mounted (/), GPT Active");
+            con::println("AegisFS Mounted (/), GPT Active");
         } else {
             con::println("Read-Only RAM VFS Active");
         }
@@ -4656,7 +4781,7 @@ impl Shell {
                 }
             });
             serial::print(found_canon);
-            serial::print(" (PurpleFS v2 block storage, ");
+            serial::print(" (AegisFS v2 block storage, ");
             if st.read_write {
                 serial::println("read-write)");
             } else {
@@ -4705,6 +4830,16 @@ impl Shell {
         }
         serial::print_u64(t.second as u64);
         serial::println(" UTC");
+        let unix_now = crate::net::sntp::unix_now();
+        serial::print("Unix (SNTP-disciplined): ");
+        serial::print_i64(unix_now);
+        if crate::net::sntp::synced() {
+            serial::print(" (synced, offset ");
+            serial::print_i64(crate::net::sntp::offset_secs());
+            serial::println("s)");
+        } else {
+            serial::println(" (RTC only, not yet SNTP-synced)");
+        }
     }
 
     fn show_sysinfo(&self) {
@@ -4769,9 +4904,16 @@ impl Shell {
     fn show_tasks(&self) {
         serial::println("\n=== AegisSched_64 Active Tasks (Pure Rust) ===");
         serial::println("ID   NAME             STATE      PRIORITY TICKS  AFFINITY   CPU#");
+        // K-03: same per-user visibility as /proc/tasks (computed
+        // before taking SCHED, which posix_geteuid locks itself).
+        let caller_uid =
+            crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
         let s = crate::kernel::task::SCHED.lock();
         for i in 0..crate::kernel::task::MAX_TASKS {
             let t = &s.tasks[i];
+            if caller_uid != 0 && t.uid != caller_uid {
+                continue;
+            }
             if t.state != crate::kernel::task::TaskState::Unused {
                 serial::print_u64(t.id as u64);
                 serial::print("    ");
@@ -4884,6 +5026,11 @@ impl Shell {
 
     fn show_gpu3d(&self, subcmd: Option<&str>) {
         let sub = subcmd.unwrap_or("").trim();
+        if sub == "diag" || sub == "diagnostics" {
+            let report = crate::drivers::aegis3d::diagnostics::<4096>();
+            serial::print(report.as_str());
+            return;
+        }
         if sub == "bench" || sub == "test" {
             let stats = crate::drivers::gpu3d::run_benchmark();
             serial::println("\n=== Aegis3D Pipeline Benchmark Complete ===");
@@ -5454,8 +5601,8 @@ impl Shell {
                         serial::print_u64(p.end_lba);
                         serial::print(", ");
                         serial::print_u64(p.end_lba.saturating_sub(p.start_lba) + 1);
-                        serial::print(" sectors] PurpleFS=");
-                        serial::print_u64(if p.is_purplefs { 1 } else { 0 });
+                        serial::print(" sectors] AegisFS=");
+                        serial::print_u64(if p.is_aegisfs { 1 } else { 0 });
                         serial::println("");
                     }
                 }
@@ -5465,7 +5612,7 @@ impl Shell {
     }
 
     fn show_df(&self) {
-        serial::println("\nFilesystem Status (PurpleFS v3 / v2):");
+        serial::println("\nFilesystem Status (AegisFS v3 / v2):");
         let st = crate::kernel::storage::STORAGE.lock();
         if st.fs_mounted {
             if st.read_write {
@@ -5523,7 +5670,7 @@ impl Shell {
         }
 
         if path == "/" {
-            serial::println("\nDirectory Listing of / (PurpleFS Root):");
+            serial::println("\nDirectory Listing of / (AegisFS Root):");
             serial::println("  INODE   TYPE    SIZE (BYTES)  NAME");
             serial::println("  --------------------------------------------------");
 
@@ -5894,6 +6041,17 @@ impl Shell {
     }
 
     fn do_dmesg(&self) {
+        // K-03: kernel log mirrors /dev/kmsg (RAW_STORAGE-gated in
+        // VFS); the shell path must not bypass it for user callers.
+        // Serial-console (uid 0 / SYS_ADMIN) use is unaffected.
+        if crate::kernel::posix::posix_geteuid() != 0
+            && !crate::kernel::purple_abi::task_has_cap(
+                crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN,
+            )
+        {
+            serial::println("dmesg: permission denied (requires SYS_ADMIN)");
+            return;
+        }
         let total = crate::drivers::serial::kmsg_len();
         let mut buf = [0u8; 512];
         let mut off = 0usize;
@@ -5989,6 +6147,17 @@ impl Shell {
     }
 
     fn do_secaudit(&self) {
+        // Defense in depth: audit read requires SYS_ADMIN (or root),
+        // matching SYS_PURPLE_SEC_AUDIT_READ — the shell path must not
+        // bypass the syscall gate if it ever becomes GUI-reachable.
+        if crate::kernel::posix::posix_geteuid() != 0
+            && !crate::kernel::purple_abi::task_has_cap(
+                crate::kernel::purple_abi::PURPLE_CAP_SYS_ADMIN,
+            )
+        {
+            serial::println("secaudit: permission denied (requires SYS_ADMIN)");
+            return;
+        }
         let (total, denials) = crate::crypto::audit::stats();
         let mut entries = [crate::crypto::audit::AuditEntry::EMPTY; 16];
         let n = crate::crypto::audit::read_recent(&mut entries);
@@ -6094,6 +6263,58 @@ impl Shell {
             }
             serial::print_u64(*octet as u64);
         }
+    }
+
+    /// Fetch an HTTPS URL through the Ring 3 `netd` service (loopback
+    /// 127.0.0.1:7777) and print what it returns. Fallback-free: when the
+    /// service is not running the user is told to launch it.
+    fn do_netget(&self, url: &str) {
+        use crate::net::addr::IpAddr;
+        use crate::net::socket;
+        let sid = match socket::create(socket::AF_INET, socket::SOCK_STREAM) {
+            Ok(s) => s,
+            Err(e) => {
+                serial::print("netget: socket failed: ");
+                serial::print_i64(e);
+                serial::println("");
+                return;
+            }
+        };
+        match socket::connect(sid, IpAddr::V4([127, 0, 0, 1]), 7777) {
+            Ok(()) => {
+                let mut line = alloc::string::String::from("GET ");
+                line.push_str(url);
+                line.push('\n');
+                let _ = socket::send(sid, line.as_bytes());
+                // Bounded wait: a stuck daemon must not hang the shell.
+                let _ = socket::set_option(
+                    sid,
+                    socket::SOL_SOCKET,
+                    socket::SO_RCVTIMEO,
+                    0,
+                    300,
+                );
+                let mut buf = [0u8; 512];
+                loop {
+                    match socket::recv(sid, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for &b in &buf[..n] {
+                                serial::putchar(b);
+                            }
+                        }
+                        Err(_) => {
+                            serial::println("\nnetget: receive timed out");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                serial::println("netget: netd is not running (run 'launch netd' first)");
+            }
+        }
+        socket::close(sid);
     }
 
     fn do_netstat(&self) {
@@ -6244,6 +6465,62 @@ impl Shell {
         }
     }
 
+    fn do_httpsget(&self, url: &str) {
+        // HTTPS via the kernel TLS 1.3 client (same path ZYRIX uses):
+        // chain terminates at the AegisDetect-authenticated Mozilla
+        // bundle, hostname/SAN verified, validity vs SNTP clock.
+        // Fail-closed: any TLS error aborts, no plaintext fallback.
+        let Some(rest) = url.strip_prefix("https://") else {
+            serial::println("Usage: httpsget https://<host>[:port]/path");
+            return;
+        };
+        let (hostport, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if hostport.is_empty()
+            || hostport.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            serial::println("httpsget failed: invalid URL");
+            return;
+        }
+        let (host, port) = match hostport.split_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h, port),
+                Err(_) => {
+                    serial::println("httpsget failed: invalid port");
+                    return;
+                }
+            },
+            None => (hostport, 443u16),
+        };
+        // 4 MiB cap covers modern homepages (www.cloudflare.com ~1.4 MB).
+        // Display is truncated so serial output stays usable.
+        const MAX_BODY: usize = 4 * 1024 * 1024;
+        const MAX_DISPLAY: usize = 4096;
+        match crate::net::tls::https_get_vec(host, port, path, MAX_BODY, 30_000) {
+            Ok(body) => {
+                serial::print("[HTTPS] Received ");
+                serial::print_u64(body.len() as u64);
+                serial::println(" bytes (TLS verified):");
+                let shown = body.len().min(MAX_DISPLAY);
+                if let Ok(text) = core::str::from_utf8(&body[..shown]) {
+                    serial::print(text);
+                    if body.len() > shown {
+                        serial::println("\n[... display truncated; use the ZYRIX download path for full bodies]");
+                    }
+                } else {
+                    serial::println("[Binary HTTPS payload]");
+                }
+            }
+            Err(e) => {
+                serial::print("httpsget failed: ");
+                serial::println(e);
+            }
+        }
+    }
+
     fn do_httpget(&self, url: &str) {
         if url.is_empty() {
             serial::println("Usage: httpget http://<host>[:port]/path");
@@ -6292,8 +6569,8 @@ impl Shell {
                 };
                 let mut sb = [0u8; 512];
                 fs_res = if d.read_blocks(0, 1, &mut sb) == 0 {
-                    if &sb[0..8] == b"PURPLEFS" {
-                        "purplefs"
+                    if &sb[0..8] == b"AEGISFS" {
+                        "aegisfs"
                     } else if let Some(ft) = crate::fs::fat::FatDriver::probe_sector(&sb) {
                         ft.as_str()
                     } else if &sb[510..512] == [0x55, 0xAA] {
@@ -6734,6 +7011,7 @@ impl Shell {
             if network_tick != Some(tick) {
                 network_tick = Some(tick);
                 crate::net::poll();
+                crate::net::sntp::maybe_sync();
             }
             crate::compositor::service();
             self.step();

@@ -64,7 +64,13 @@ const CONTROLS: [(WindowHitArea, u32); 3] = [
     (WindowHitArea::MinimizeButton, COLOR_BTN_MIN),
 ];
 
-fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitArea, focused: bool) {
+fn draw_control(
+    target: &mut Surface,
+    bounds: Rect,
+    color: u32,
+    kind: WindowHitArea,
+    focused: bool,
+) {
     const SAMPLES: i32 = 4;
     let radius = CONTROL_DIAMETER as i32 * SAMPLES;
     for y in 0..CONTROL_DIAMETER as i32 {
@@ -82,7 +88,11 @@ fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitA
                 }
             }
             if hits > 0 {
-                let c = if focused { color } else { super::blend::interpolate_color(color, 0xFF443B52, 2, 3) };
+                let c = if focused {
+                    color
+                } else {
+                    super::blend::interpolate_color(color, 0xFF443B52, 2, 3)
+                };
                 target.blend_pixel(
                     px as usize,
                     py as usize,
@@ -98,8 +108,16 @@ fn draw_control(target: &mut Surface, bounds: Rect, color: u32, kind: WindowHitA
         match kind {
             WindowHitArea::CloseButton => {
                 for d in -2i32..=2 {
-                    target.blend_pixel((cx as i32 + d) as usize, (cy as i32 + d) as usize, glyph_col);
-                    target.blend_pixel((cx as i32 + d) as usize, (cy as i32 - d) as usize, glyph_col);
+                    target.blend_pixel(
+                        (cx as i32 + d) as usize,
+                        (cy as i32 + d) as usize,
+                        glyph_col,
+                    );
+                    target.blend_pixel(
+                        (cx as i32 + d) as usize,
+                        (cy as i32 - d) as usize,
+                        glyph_col,
+                    );
                 }
             }
             WindowHitArea::MaximizeButton => {
@@ -162,7 +180,7 @@ impl Window {
         client_w: usize,
         client_h: usize,
     ) -> Option<Self> {
-        let mut surface = Surface::new(client_w, client_h)?;
+        let mut surface = Surface::new_window(client_w, client_h)?;
         surface.clear(COLOR_CLIENT_BG);
 
         let mut win = Self {
@@ -213,7 +231,7 @@ impl Window {
         if width == self.client_w && height == self.client_h {
             return true;
         }
-        let Some(mut surface) = Surface::new(width, height) else {
+        let Some(mut surface) = Surface::new_window(width, height) else {
             return false;
         };
         surface.clear(if self.is_glass { 0 } else { COLOR_CLIENT_BG });
@@ -274,6 +292,21 @@ impl Window {
         )
     }
 
+    /// Total rect including the animation offset: what the user actually sees.
+    pub fn animated_total_rect(&self) -> Rect {
+        let mut rect = self.total_rect();
+        rect.x += self.anim_x_offset();
+        rect.y += self.anim_y_offset();
+        rect
+    }
+
+    pub fn animated_client_rect(&self) -> Rect {
+        let mut rect = self.client_rect();
+        rect.x += self.anim_x_offset();
+        rect.y += self.anim_y_offset();
+        rect
+    }
+
     /// Full invalidation rectangle including outer drop shadows
     pub fn damage_rect(&self) -> Rect {
         let m = SHADOW_MARGIN as i32;
@@ -303,10 +336,11 @@ impl Window {
         if !self.is_visible || self.is_minimized {
             return WindowHitArea::None;
         }
-        let total = self.total_rect();
+        let total = self.animated_total_rect();
         if !total.contains(mx, my) {
             return WindowHitArea::None;
         }
+        let (dx, dy) = (self.anim_x_offset(), self.anim_y_offset());
 
         let left = mx - total.x < RESIZE_GRAB;
         let right = total.right() - mx <= RESIZE_GRAB;
@@ -337,10 +371,11 @@ impl Window {
             return WindowHitArea::ResizeBorder(ResizeEdge::South);
         }
 
-        let title_bottom = self.y + (self.titlebar_height() + BORDER_WIDTH) as i32;
+        let title_bottom = self.y + dy + (self.titlebar_height() + BORDER_WIDTH) as i32;
         if !self.is_csd && my < title_bottom {
             for (index, (action, _)) in CONTROLS.iter().enumerate() {
                 let bounds = self.control_bounds(index);
+                let bounds = Rect::new(bounds.x + dx, bounds.y + dy, bounds.w, bounds.h);
                 if bounds.contains(mx, my) {
                     let dx = 2 * (mx - bounds.x) + 1 - CONTROL_DIAMETER as i32;
                     let dy = 2 * (my - bounds.y) + 1 - CONTROL_DIAMETER as i32;
@@ -352,30 +387,13 @@ impl Window {
             return WindowHitArea::Titlebar;
         }
 
-        let client = self.client_rect();
+        let client = self.animated_client_rect();
         if client.contains(mx, my) {
             let cx = (mx - client.x) as usize;
             let cy = (my - client.y) as usize;
-            if self.is_csd && cy < 44 {
-                let w = self.client_w as i32;
-                let lx = cx as i32;
-                let ly = cy as i32;
-                let csd_controls = [
-                    (w - 20, WindowHitArea::CloseButton),
-                    (w - 42, WindowHitArea::MaximizeButton),
-                    (w - 64, WindowHitArea::MinimizeButton),
-                ];
-                for (btn_x, action) in csd_controls {
-                    let dx = lx - btn_x;
-                    let dy = ly - 22;
-                    if dx * dx + dy * dy <= 100 {
-                        return action;
-                    }
-                }
-                if self.title_str() == "Purple Settings" || lx < 160 {
-                    return WindowHitArea::Titlebar;
-                }
-            }
+            // CSD windows draw their own chrome (render_decorations returns
+            // before the titlebar and controls), so nothing here may steal
+            // clicks from the client surface.
             return WindowHitArea::Client(cx, cy);
         }
         WindowHitArea::None
@@ -401,14 +419,18 @@ impl Window {
         (self.anim_dx * Self::ease_out_q8(self.anim_step)) / 256
     }
 
-    /// Smoothly interpolate Y offset (ease-out on open/move, ease-in on minimize).
+    /// Smoothly interpolate Y offset: liquid on both ends. Minimizing
+    /// anticipates (a few pixels the other way), then accelerates with a
+    /// soft landing; restoring overshoots slightly before settling.
     #[inline]
     pub fn anim_y_offset(&self) -> i32 {
+        let step = self.anim_step.min(8) as usize;
         if self.minimizing {
-            let p = 256 - Self::ease_out_q8(self.anim_step);
-            (self.anim_dy * p) / 256
+            const DROP_Q8: [i32; 9] = [0, -14, 8, 50, 114, 182, 242, 268, 256];
+            (self.anim_dy * DROP_Q8[step]) / 256
         } else {
-            (self.anim_dy * Self::ease_out_q8(self.anim_step)) / 256
+            const RISE_Q8: [i32; 9] = [256, 152, 92, 50, 22, 6, -6, -3, 0];
+            (self.anim_dy * RISE_Q8[step]) / 256
         }
     }
 
@@ -427,7 +449,10 @@ impl Window {
         // 1. Soft Alpha Drop Shadow (+ subtle Aero/Hyprland focus pulse halo)
         render_drop_shadow(dst, tot, SHADOW_MARGIN);
         if self.is_focused && self.focus_pulse > 0 {
-            let glow = scale_alpha(crate::kernel::preferences::desktop_accent(), self.focus_pulse * 22);
+            let glow = scale_alpha(
+                crate::kernel::preferences::desktop_accent(),
+                self.focus_pulse * 22,
+            );
             let ring = Rect::new(tot.x - 1, tot.y - 1, tot.w + 2, tot.h + 2);
             dst.fill_rect(Rect::new(ring.x, ring.y, ring.w, 1), glow);
             dst.fill_rect(Rect::new(ring.x, ring.bottom() - 1, ring.w, 1), glow);
@@ -480,9 +505,17 @@ impl Window {
         );
 
         let tint = if light {
-            if self.is_focused { 0xE6EFE8F8 } else { 0xDCE3DDEB }
+            if self.is_focused {
+                0xE6EFE8F8
+            } else {
+                0xDCE3DDEB
+            }
         } else if minimal {
-            if self.is_focused { 0xF215121A } else { 0xE6101014 }
+            if self.is_focused {
+                0xF215121A
+            } else {
+                0xE6101014
+            }
         } else if self.is_focused {
             0xCF261B38
         } else {
@@ -513,7 +546,11 @@ impl Window {
                             let edge = (ox.min(span - 1 - ox)).min(10);
                             let alpha = ((edge * 18) / 10) as u8;
                             if alpha > 0 {
-                                dst.blend_pixel(px as usize, py as usize, (alpha as u32) << 24 | 0x00FF_FFFF);
+                                dst.blend_pixel(
+                                    px as usize,
+                                    py as usize,
+                                    (alpha as u32) << 24 | 0x00FF_FFFF,
+                                );
                             }
                         }
                     }
@@ -522,7 +559,10 @@ impl Window {
         }
         // Subtle 1px specular sheen across top of titlebar
         if title_rect.w > 4 {
-            dst.fill_rect(Rect::new(title_rect.x + 1, title_rect.y, title_rect.w - 2, 1), 0x36FFFFFF);
+            dst.fill_rect(
+                Rect::new(title_rect.x + 1, title_rect.y, title_rect.w - 2, 1),
+                0x36FFFFFF,
+            );
         }
 
         // 4. Titlebar Text

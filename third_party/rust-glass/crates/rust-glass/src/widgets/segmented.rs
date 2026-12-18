@@ -199,14 +199,18 @@ impl Widget for Segmented<'_> {
         let outside = p.add_mask(thumb, Corner::Capsule, true, Feather::default());
         p.with_mask(outside, |p| {
             for (i, c) in cells.iter().enumerate() {
-                p.text_centered(*c, &texts[i].0, quiet_c, 1.0);
+                if let Some(t) = texts.get(i) {
+                    p.text_centered(*c, &t.0, quiet_c, 1.0);
+                }
             }
         });
         p.fill(thumb, Corner::Capsule, knob.fade(lerp(1.0, clear, lift)));
         let inside = p.add_mask(thumb, Corner::Capsule, false, Feather::default());
         p.with_mask(inside, |p| {
             for (i, c) in cells.iter().enumerate() {
-                p.text_centered(*c, &texts[i].1, text_c, grow);
+                if let Some(t) = texts.get(i) {
+                    p.text_centered(*c, &t.1, text_c, grow);
+                }
             }
         });
         p.glass(&glass);

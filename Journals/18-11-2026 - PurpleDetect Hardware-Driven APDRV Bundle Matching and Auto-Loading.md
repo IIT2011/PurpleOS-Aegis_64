@@ -33,7 +33,7 @@ The unified bundle matrix maps drivers to their respective hardware requirements
 | :--- | :--- | :--- | :--- | :--- |
 | `cpu.apdrv` | `Core` | x86-64 Architecture & SMP | **LOAD** | N/A (Core) |
 | `ram.apdrv` | `Core` | Physical & Virtual Memory Manager | **LOAD** | N/A (Core) |
-| `filesystems.apdrv` | `Core` | VFS & PurpleFS Storage Subsystem | **LOAD** | N/A (Core) |
+| `filesystems.apdrv` | `Core` | VFS & AegisFS Storage Subsystem | **LOAD** | N/A (Core) |
 | `storage.apdrv` | `Category(Storage)` | Primary/Secondary IDE or PCI AHCI/NVMe | **LOAD** | Skipped |
 | `input.apdrv` | `Category(Input)` | PS/2 Keyboard/Mouse or USB HID | **LOAD** | Skipped |
 | `gpu.apdrv` | `Category(Display)` | PCI VGA (`1234:1111`) / Intel IGD / AMD / Nvidia | **LOAD** | Skipped |

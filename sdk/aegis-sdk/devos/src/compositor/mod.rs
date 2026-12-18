@@ -1753,6 +1753,20 @@ impl CompositorEngine {
 
 pub static COMPOSITOR: Spinlock<CompositorEngine> = Spinlock::new(CompositorEngine::new());
 
+/// Owner task id of the currently focused window, if any. Used to gate
+/// the raw global input syscalls to the focused window's owner (or a
+/// same-uid task / SYS_ADMIN), so apps cannot snoop or steal keystrokes
+/// addressed to another user's window.
+pub fn focused_owner_tid() -> Option<u32> {
+    let comp = COMPOSITOR.lock();
+    let fid = comp.focused_window_id?;
+    comp.windows
+        .iter()
+        .flatten()
+        .find(|w| w.id == fid)
+        .and_then(|w| w.owner)
+}
+
 pub fn init() {
     COMPOSITOR.lock().init();
 }

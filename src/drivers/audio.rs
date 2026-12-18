@@ -5,9 +5,15 @@
 //!   - `sound/pci/hda/hda_codec.h`
 //!   - Intel High Definition Audio Specification Rev 1.0a
 
+use crate::drivers::audio_ac97;
+use crate::drivers::audio_backend::AudioBackend;
+use crate::drivers::audio_es1370;
+use crate::drivers::audio_sb16;
+use crate::drivers::audio_virtio_snd;
 use crate::drivers::dma::alloc_coherent;
 use crate::drivers::pci::find_device;
 use crate::sync::Spinlock;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const HDA_VENDOR_INTEL: u16 = 0x8086;
 pub const HDA_DEV_ICH6: u16 = 0x2668;
@@ -480,6 +486,27 @@ impl HdaController {
 
 pub static HDA: Spinlock<HdaController> = Spinlock::new(HdaController::new());
 
+/// Native audio backends probed in order when Intel HDA is unavailable.
+static BACKENDS: &[&AudioBackend] = &[
+    &audio_virtio_snd::BACKEND,
+    &audio_ac97::BACKEND,
+    &audio_es1370::BACKEND,
+    &audio_sb16::BACKEND,
+];
+
+/// Index of the active backend in `BACKENDS`, or `usize::MAX` when HDA (or
+/// nothing) serves the audio API.
+static ACTIVE_BACKEND: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn active_backend() -> Option<&'static AudioBackend> {
+    let index = ACTIVE_BACKEND.load(Ordering::Acquire);
+    if index == usize::MAX {
+        None
+    } else {
+        BACKENDS.get(index).copied()
+    }
+}
+
 pub fn init() {
     // Scan PCI for Intel HDA Controller (8086:2668 or Audio Multimedia Class 04:03)
     let dev = find_device(HDA_VENDOR_INTEL, HDA_DEV_ICH6).or_else(|| {
@@ -506,42 +533,77 @@ pub fn init() {
                 crate::drivers::serial::println(", CORB/RIRB DMA Rings Online, 44.1kHz 16-bit Stereo)");
             }
         }
-    } else {
-        crate::drivers::serial::println(
-            "Audio: Intel HDA Controller not detected on PCI bus (fallback AC97 ready)",
-        );
     }
+
+    if HDA.lock().is_ready {
+        return;
+    }
+
+    // No HDA codec online: probe the native audio backends in priority order.
+    for (index, backend) in BACKENDS.iter().enumerate() {
+        if (backend.probe)() {
+            ACTIVE_BACKEND.store(index, Ordering::Release);
+            crate::drivers::serial::print("Audio: native backend online: ");
+            crate::drivers::serial::println(backend.name);
+            return;
+        }
+    }
+    crate::drivers::serial::println("Audio: no supported audio controller initialized");
 }
 
 pub fn set_volume(vol: u8) {
-    HDA.lock().set_volume(vol);
+    match active_backend() {
+        Some(backend) => (backend.set_volume)(vol),
+        None => HDA.lock().set_volume(vol),
+    }
 }
 
 pub fn get_volume() -> u8 {
-    HDA.lock().volume
+    match active_backend() {
+        Some(backend) => (backend.get_volume)(),
+        None => HDA.lock().volume,
+    }
 }
 
 pub fn is_available() -> bool {
-    HDA.lock().is_ready
+    match active_backend() {
+        Some(backend) => (backend.is_available)(),
+        None => HDA.lock().is_ready,
+    }
 }
 
 pub fn is_streaming() -> bool {
-    HDA.lock().is_streaming
+    match active_backend() {
+        Some(backend) => (backend.is_streaming)(),
+        None => HDA.lock().is_streaming,
+    }
 }
 
 pub fn start_stream() {
-    HDA.lock().start_stream();
+    match active_backend() {
+        Some(backend) => (backend.start)(),
+        None => HDA.lock().start_stream(),
+    }
 }
 
 pub fn stop_stream() {
-    HDA.lock().stop_stream();
+    match active_backend() {
+        Some(backend) => (backend.stop)(),
+        None => HDA.lock().stop_stream(),
+    }
 }
 
 pub fn submit_pcm(data: &[u8]) -> usize {
-    HDA.lock().submit_pcm(data)
+    match active_backend() {
+        Some(backend) => (backend.submit_pcm)(data),
+        None => HDA.lock().submit_pcm(data),
+    }
 }
 
 pub fn get_stream_position() -> u32 {
+    if let Some(backend) = active_backend() {
+        return (backend.position)();
+    }
     let hda = HDA.lock();
     if !hda.is_ready || hda.stream_base == 0 {
         return 0;

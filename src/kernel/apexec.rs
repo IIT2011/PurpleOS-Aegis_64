@@ -267,7 +267,14 @@ pub(crate) fn map_private(
                 destination.write_bytes(0, PAGE_SIZE as usize);
                 core::ptr::copy_nonoverlapping(initialized.as_ptr(), destination, count);
             }
-            if vmm::map_page(pml4, address + offset, page as u64, flags | vmm::PAGE_USER).is_err() {
+            if vmm::map_page(
+                pml4,
+                address + offset,
+                page as u64,
+                flags | vmm::PAGE_USER | vmm::PAGE_SW_OWNED,
+            )
+            .is_err()
+            {
                 let _ = pmm::free_frame(page);
                 return None;
             }

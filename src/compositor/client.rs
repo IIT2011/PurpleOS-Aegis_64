@@ -224,6 +224,9 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
     if crate::kernel::desktop_lock::is_locked() {
         return handle_locked_key(byte);
     }
+    // Resolving a shortcut reads desktop preferences, so do it before taking
+    // the compositor lock.
+    let shortcut = crate::kernel::desktop_services::resolve_shortcut(byte, modifiers);
     let mut compositor = super::COMPOSITOR.lock();
     if !compositor.running {
         return false;
@@ -232,7 +235,6 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
         drop(compositor);
         return handle_locked_key(byte);
     }
-    let shortcut = crate::kernel::desktop_services::resolve_shortcut(byte, modifiers);
     match shortcut {
         Some(crate::kernel::desktop_services::DesktopAction::LockSession) => {
             if crate::kernel::desktop_lock::lock() {
@@ -304,6 +306,9 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
             return true;
         }
         Some(crate::kernel::desktop_services::DesktopAction::ToggleFocusMode) => {
+            // Toggling and queueing the notification touch their own state,
+            // not the compositor's: do them with COMPOSITOR released.
+            drop(compositor);
             let enabled = crate::kernel::desktop_services::toggle_focus_mode();
             let _ = crate::kernel::desktop_services::notify(
                 if enabled {
@@ -318,31 +323,12 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
                 },
                 crate::kernel::desktop_services::NotificationLevel::Info,
             );
-            compositor.mark_scene_dirty();
+            super::COMPOSITOR.lock().mark_scene_dirty();
             return true;
         }
         Some(crate::kernel::desktop_services::DesktopAction::Screenshot) => {
-            let mut path = [0; 96];
-            match crate::kernel::screenshot::capture(&compositor.back_buffer, &mut path) {
-                Ok(length) => {
-                    if let Ok(path) = core::str::from_utf8(&path[..length]) {
-                        let _ = crate::kernel::desktop_services::notify(
-                            "Screenshot saved",
-                            path,
-                            crate::kernel::desktop_services::NotificationLevel::Success,
-                        );
-                    }
-                }
-                Err(error) => {
-                    let _ = crate::kernel::desktop_services::notify(
-                        "Screenshot failed",
-                        error,
-                        crate::kernel::desktop_services::NotificationLevel::Error,
-                    );
-                }
-            }
-            compositor.mark_scene_dirty();
-            return true;
+            drop(compositor);
+            return take_screenshot();
         }
         _ => {}
     }
@@ -404,6 +390,77 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
         return false;
     }
     window.client_event([EVENT_KEY, u32::from(byte), 0, 0]);
+    true
+}
+
+/// Captures the desktop without holding the compositor lock across the bitmap
+/// encoding and filesystem write. Only the nearest-neighbour sampling of the
+/// back buffer runs under the lock; the sampled preview is handed to
+/// `screenshot::capture` outside it.
+fn take_screenshot() -> bool {
+    use crate::kernel::desktop_services::{notify, NotificationLevel};
+    // Keep in sync with MAX_EDGE in kernel/screenshot.rs.
+    const MAX_EDGE: usize = 200;
+    let mut preview: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    if preview.try_reserve_exact(MAX_EDGE * MAX_EDGE).is_err() {
+        let _ = notify(
+            "Screenshot failed",
+            "Not enough memory for screenshot",
+            NotificationLevel::Error,
+        );
+        return true;
+    }
+    preview.resize(MAX_EDGE * MAX_EDGE, 0);
+    let size = {
+        let compositor = super::COMPOSITOR.lock();
+        let surface = &compositor.back_buffer;
+        if !surface.is_valid() || surface.width == 0 || surface.height == 0 {
+            None
+        } else {
+            let (width, height) = if surface.width >= surface.height {
+                (MAX_EDGE, (surface.height * MAX_EDGE / surface.width).max(1))
+            } else {
+                ((surface.width * MAX_EDGE / surface.height).max(1), MAX_EDGE)
+            };
+            // capture() flips rows while encoding, so pre-flip here: the
+            // second pass over the preview (same dimensions) then reproduces
+            // the identical bitmap.
+            for row in 0..height {
+                let source_y =
+                    surface.height - 1 - (height - 1 - row) * surface.height / height;
+                for col in 0..width {
+                    let source_x = col * surface.width / width;
+                    preview[row * MAX_EDGE + col] = surface.get_pixel(source_x, source_y);
+                }
+            }
+            Some((width, height))
+        }
+    };
+    let mut path = [0; 96];
+    let result = match size {
+        Some((width, height)) => {
+            // The preview outlives this read-only surface; capture only reads.
+            let preview_surface = super::surface::Surface::from_raw(
+                width,
+                height,
+                MAX_EDGE,
+                preview.as_mut_ptr(),
+            );
+            crate::kernel::screenshot::capture(&preview_surface, &mut path)
+        }
+        None => Err("No desktop frame is available"),
+    };
+    match result {
+        Ok(length) => {
+            if let Ok(path) = core::str::from_utf8(&path[..length]) {
+                let _ = notify("Screenshot saved", path, NotificationLevel::Success);
+            }
+        }
+        Err(error) => {
+            let _ = notify("Screenshot failed", error, NotificationLevel::Error);
+        }
+    }
+    super::COMPOSITOR.lock().mark_scene_dirty();
     true
 }
 
@@ -483,25 +540,53 @@ pub fn present(owner: u32, handle: u64, source: u64, length: u64) -> Result<i64,
     if !task::native_alive(owner) {
         return Err(-posix::ESRCH);
     }
+    // Snapshot the surface geometry under the compositor lock, but copy the
+    // user frame outside it: a frame can be up to 16 MiB, and the copy must
+    // not run with interrupts disabled (or nest VMM_LOCK inside COMPOSITOR).
+    let count = {
+        let mut engine = super::COMPOSITOR.lock();
+        let window = owned_window(&mut engine, owner, handle)?;
+        let surface = &window.surface;
+        if !surface.is_valid() || surface.stride != surface.width {
+            return Err(-posix::EFAULT);
+        }
+        // Frames are tightly packed. Opaque windows use XRGB8888; glass windows use ARGB8888.
+        let count = surface
+            .width
+            .checked_mul(surface.height)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(-posix::EINVAL)?;
+        if length != count as u64 {
+            return Err(-posix::EINVAL);
+        }
+        count
+    };
+    uaccess::validate_user_range(source, count, false)?;
+    let mut frame: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    frame
+        .try_reserve_exact(count)
+        .map_err(|_| -posix::ENOMEM)?;
+    frame.resize(count, 0);
+    uaccess::copy_from_user(source, &mut frame)?;
+    // Re-resolve the window: it may have been closed or resized while the
+    // copy ran without the lock. Only touch it again if it is unchanged.
     let mut engine = super::COMPOSITOR.lock();
     let window = owned_window(&mut engine, owner, handle)?;
     let surface = &mut window.surface;
     if !surface.is_valid() || surface.stride != surface.width {
         return Err(-posix::EFAULT);
     }
-    // Frames are tightly packed. Opaque windows use XRGB8888; glass windows use ARGB8888.
-    let count = surface
+    let current = surface
         .width
         .checked_mul(surface.height)
         .and_then(|p| p.checked_mul(4))
         .ok_or(-posix::EINVAL)?;
-    if length != count as u64 {
+    if current != count {
         return Err(-posix::EINVAL);
     }
-    uaccess::validate_user_range(source, count, false)?;
     let destination =
         unsafe { core::slice::from_raw_parts_mut(surface.pixels.cast::<u8>(), count) };
-    uaccess::copy_from_user(source, destination)?;
+    destination.copy_from_slice(&frame);
     let win_id = window.id;
     engine.mark_client_dirty(win_id);
     Ok(0)

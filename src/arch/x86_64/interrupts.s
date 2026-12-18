@@ -1546,8 +1546,19 @@ isr_common:
     pushq %r14
     pushq %r15
 
+    // SysV ABI requires rsp % 16 == 0 immediately before a call. The pushes
+    // above total a multiple of 16 bytes (CPU frame 24/40 + error/vector
+    // 16 + 15 registers 120 = 160/176), so the interrupted rsp alignment is
+    // still in effect here and an interrupted rsp == 8 (mod 16) would enter
+    // interrupt_dispatch misaligned. Pad up to 15 bytes and keep the amount
+    // in rbp (callee-saved and already spilled above) to undo it afterwards.
+    // rdi still points at the saved-register frame the dispatcher expects.
     movq %rsp, %rdi
+    movq %rsp, %rbp
+    andq $15, %rbp
+    subq %rbp, %rsp
     call interrupt_dispatch
+    addq %rbp, %rsp
 
     popq %r15
     popq %r14

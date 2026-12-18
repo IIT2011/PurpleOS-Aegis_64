@@ -175,7 +175,8 @@ impl Thumb {
         // The chase is a speed in points per second and shows only through
         // its rate of change, as a stretch. It stops once what is left of it
         // changes the size by less than its precision in points.
-        let stretch = base.x.max(base.y) * flex.amount / (flex.at * 1000.0) * (0.2 + 0.8 * lift.min(1.0));
+        let at = flex.at.max(1e-6);
+        let stretch = base.x.max(base.y) * flex.amount / (at * 1000.0) * (0.2 + 0.8 * lift.min(1.0));
         let rate = core::f32::consts::TAU / flex.chase.response.max(0.01);
         let precision = POINTS / (stretch * rate).max(1e-6);
         moving |= self.chase.step_within(self.pos.velocity, flex.chase, dt, precision);
@@ -183,7 +184,7 @@ impl Thumb {
             ctx.request_repaint();
         }
         let u = self.chase.velocity / 1000.0;
-        let s = if ctx.theme.reduce_motion { 0.0 } else { flex.amount * (u / flex.at).tanh() };
+        let s = if ctx.theme.reduce_motion { 0.0 } else { flex.amount * (u / at).tanh() };
         let w = 1.0 + s * (0.2 + 0.8 * lift.min(1.0));
         ThumbFrame {
             size: vec2(base.x * w.powf(flex.width), base.y / w),

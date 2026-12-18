@@ -54,7 +54,7 @@ pub const MAX_CPUS: usize = 8;
 // 64 pages (256 KiB): filesystem call chains (e.g. compressed write:
 // test/shell -> splice -> store -> truncate-physical -> transactional
 // write -> journal commit) legitimately nest many multi-KiB frames in
-// debug builds; 16/32 pages overflowed in PurpleFS fault tests (measured
+// debug builds; 16/32 pages overflowed in AegisFS fault tests (measured
 // RSP crossing boot_stack_bottom). Matches the 256 KiB boot stack.
 pub(crate) const TASK_STACK_PAGES: usize = 64;
 const TASK_STACK_SIZE: usize = TASK_STACK_PAGES * PAGE_SIZE;
@@ -448,8 +448,23 @@ pub(crate) fn alloc_task_slot(s: &mut SchedState) -> Option<usize> {
             if s.current.iter().any(|current| *current == Some(i)) {
                 continue;
             }
+            // Keep wait4 zombies: a terminated task whose parent (reaper) is
+            // still alive must not be reclaimed here, or wait4 would lose the
+            // exit status and return ECHILD. Orphans (ppid gone) are fair game.
+            let ppid = s.tasks[i].ppid;
+            if ppid != 0
+                && s.tasks.iter().any(|parent| {
+                    parent.id == ppid
+                        && !matches!(parent.state, TaskState::Unused | TaskState::Terminated)
+                })
+            {
+                continue;
+            }
             reclaim_task_at(s, i);
-            s.tasks[i].state = TaskState::Unused;
+            // Fully reset the slot so stale fields (native context, heap,
+            // fds, ppid) cannot leak into the next task, including AP idle
+            // tasks that init_ap fills in directly.
+            s.tasks[i] = Task::empty();
             return Some(i);
         }
     }
@@ -643,7 +658,12 @@ fn spawn_user_program_impl(
         }
         let vaddr = USER_CODE_BASE + (i * 4096) as u64;
         if let Err(_) =
-            crate::mm::vmm::map_page(pml4, vaddr, code_frame as u64, crate::mm::vmm::PAGE_USER)
+            crate::mm::vmm::map_page(
+                pml4,
+                vaddr,
+                code_frame as u64,
+                crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_SW_OWNED,
+            )
         {
             let _ = free_frames(code_frame, 1);
             crate::mm::vmm::destroy_pml4(pml4);
@@ -672,7 +692,8 @@ fn spawn_user_program_impl(
             stack_frame as u64,
             crate::mm::vmm::PAGE_USER
                 | crate::mm::vmm::PAGE_WRITABLE
-                | crate::mm::vmm::PAGE_NO_EXECUTE,
+                | crate::mm::vmm::PAGE_NO_EXECUTE
+                | crate::mm::vmm::PAGE_SW_OWNED,
         ) {
             let _ = free_frames(stack_frame, 1);
             crate::mm::vmm::destroy_pml4(pml4);
@@ -1285,6 +1306,16 @@ pub fn spawn_fork_child(
     }
     validate_user_range(user_rsp - 8, 8, true)?;
 
+    // fork() must duplicate the parent's x87/SSE state: the child resumes in
+    // userspace with the same FPU registers. The kernel is built without
+    // SIMD, so at this point the hardware registers still hold the parent's
+    // user state; capture it live (the per-task `simd` field is only refreshed
+    // on context switches and may be stale).
+    let mut parent_simd = SimdState::initial();
+    unsafe {
+        core::arch::asm!("fxsave64 [{}]", in(reg) parent_simd.0.as_mut_ptr(), options(nostack));
+    }
+
     let cpu_id = get_current_cpu();
     let parent_cr3: u64 = {
         let s = SCHED.lock();
@@ -1420,6 +1451,7 @@ pub fn spawn_fork_child(
         t.native = parent_native;
         t.fd_table = parent_fds;
         t.vmas = parent_vmas;
+        t.simd = parent_simd;
         // Fork semantics: the child inherits handlers/mask but no pending
         // signals, and starts with a clean syscall/cpu accounting slate
         // (Task::empty above already zeroed the counters).
@@ -1748,6 +1780,13 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
 pub fn schedule() {
     let cpu_id = get_current_cpu();
     crate::sync::rcu_quiescent_state(cpu_id);
+    // switch_context abandons the SCHED guard and releases the raw lock word
+    // itself, so the guard's saved RFLAGS are never restored. The `popfq` in
+    // switch.s restores the flags pushed when *this* task was switched out,
+    // which are always IF=0 (the switch happens with SCHED held). Capture the
+    // caller's real interrupt state here and re-establish it once this task is
+    // resumed below, so yielding with IF=1 never returns with IRQs disabled.
+    let saved_flags = crate::arch::x86_64::cpu::read_rflags();
     let mut s = SCHED.lock();
 
     let cur_idx_opt = s.current[cpu_id];
@@ -1837,6 +1876,11 @@ pub fn schedule() {
             switch_context(&mut discard_prev_rsp, new_rsp, raw_lock);
         }
     }
+    // Resumed on this task's own stack: switch.s already released SCHED for
+    // the task that switched away. Re-establish the interrupt state this task
+    // had before it entered schedule() (popfq left us at the switch-out flags,
+    // i.e. IF=0).
+    crate::arch::x86_64::cpu::restore_interrupts(saved_flags);
 }
 
 static SCHED_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1846,11 +1890,19 @@ pub fn get_ticks() -> u64 {
 }
 
 pub fn timer_tick() {
-    let mut s = SCHED.lock();
-    s.ticks += 1;
-    SCHED_TICKS.store(s.ticks, core::sync::atomic::Ordering::Relaxed);
-
     let cpu_id = get_current_cpu();
+    let mut s = SCHED.lock();
+    // Each CPU can have its own timer IRQ (PIT on the BSP plus one LAPIC
+    // timer per CPU), so advancing the shared tick on every one of them makes
+    // time run N times too fast and sleep()/tick-based timeouts shrink with
+    // the CPU count. The BSP (CPU 0 by kernel convention) is the single
+    // timekeeper for the global clock; per-CPU preemption accounting below
+    // still runs on every CPU.
+    if cpu_id == 0 {
+        s.ticks += 1;
+        SCHED_TICKS.store(s.ticks, core::sync::atomic::Ordering::Relaxed);
+    }
+
     let mut needs_sched = false;
     if let Some(cur_idx) = s.current[cpu_id] {
         s.tasks[cur_idx].cpu_ticks = s.tasks[cur_idx].cpu_ticks.saturating_add(1);

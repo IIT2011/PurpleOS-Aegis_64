@@ -26,6 +26,22 @@ impl UdpHeader {
         Some((header, payload))
     }
 
+    /// Parse and verify a UDP datagram carried in IPv6 (the checksum is
+    /// mandatory there, RFC 8200 §8.1).
+    pub fn parse_ipv6(data: &[u8], source: [u8; 16], destination: [u8; 16]) -> Option<(Self, &[u8])> {
+        let (header, payload) = Self::parse(data)?;
+        if super::ipv6::pseudo_header_checksum(
+            &source,
+            &destination,
+            super::ipv6::NEXT_HEADER_UDP,
+            &data[..usize::from(header.length)],
+        ) != 0
+        {
+            return None;
+        }
+        Some((header, payload))
+    }
+
     pub fn write_ipv4(
         &self,
         payload: &[u8],

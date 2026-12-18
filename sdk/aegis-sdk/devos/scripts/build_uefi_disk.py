@@ -199,7 +199,7 @@ def read_system_partition(path, max_sectors):
             if not first <= start <= end <= last:
                 continue
             source.seek(start * 512)
-            if not source.read(16).startswith((b"PURPLEFS\x00PFS2\x00\x00\x00", b"PURPLEFS\x00PFS3\x00\x00\x00", b"PURPLEFS\x00PFS4\x00\x00\x00")):
+            if not source.read(16).startswith((b"AEGISFS\x00PFS2\x00\x00\x00\x00", b"AEGISFS\x00PFS3\x00\x00\x00\x00", b"AEGISFS\x00PFS4\x00\x00\x00\x00")):
                 continue
             sectors = end - start + 1
             if sectors > max_sectors:
@@ -207,16 +207,16 @@ def read_system_partition(path, max_sectors):
             source.seek(start * 512)
             payload = source.read(sectors * 512)
             if len(payload) != sectors * 512:
-                raise ValueError("truncated PurpleFS system partition")
+                raise ValueError("truncated AegisFS system partition")
             return payload
-    raise ValueError("system disk has no PurpleFS partition")
+    raise ValueError("system disk has no AegisFS partition")
 
 
 def build_gpt_disk(disk_path, esp_img_path, system_disk, total_disk_sectors=524288):
     """
     Builds a GPT partitioned disk with:
     Partition 1: ESP (FAT16/FAT32)
-    Partition 2: PurpleFS Partition
+    Partition 2: AegisFS Partition
     """
     esp_data = open(esp_img_path, "rb").read()
     esp_sectors = len(esp_data) // 512
@@ -265,13 +265,13 @@ def build_gpt_disk(disk_path, esp_img_path, system_disk, total_disk_sectors=5242
     name1 = "EFI System Partition".encode("utf-16le")
     entries[56:56 + len(name1)] = name1
 
-    # Entry 2: PurpleFS Partition GUID
+    # Entry 2: AegisFS Partition GUID
     pfs_guid = b"PURPLE-OS-FS-V20"
     unique_guid2 = os.urandom(16)
     entries[128:144] = pfs_guid
     entries[144:160] = unique_guid2
     struct.pack_into("<QQQ", entries, 160, p2_start, p2_end, 0)
-    name2 = "PurpleFS v2 System".encode("utf-16le")
+    name2 = "AegisFS v2 System".encode("utf-16le")
     entries[184:184 + len(name2)] = name2
 
     entries_crc = crc32_gpt(entries)
@@ -322,7 +322,7 @@ def main():
     parser.add_argument("--efi-signing-cert", type=Path, help="certificate that signed Aegisx64")
     parser.add_argument("--signature-verifier", default="osslsigncode", help="osslsigncode executable path")
     parser.add_argument("--system-disk", type=Path, default=Path("target/aegis-signed-system.img"),
-                        help="GPT disk containing the PurpleFS v2 system partition")
+                        help="GPT disk containing the AegisFS v2 system partition")
     args = parser.parse_args()
 
     if args.development and args.efi_signing_cert:

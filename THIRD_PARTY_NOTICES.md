@@ -95,7 +95,7 @@ PurpleOS-authored work.
 ## Project-authored material
 
 The visual design, desktop and kernel code, Purple Shell icon masks, generated
-Purple app tiles (except the official VLC logo above), and other project assets
+Purple app tiles, and other project assets
 are original PurpleOS work. Project-authored conversion scripts do not change
 the licenses of the source artwork they process.
 

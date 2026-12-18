@@ -3,8 +3,8 @@
 scripts/verify_gpt_300m_layout.py
 Separate test verification script for the planned GPT layout:
 - ~300 MiB FAT32 EFI System Partition
-- PurpleFS partition using the remaining intended space
-- Kernel discovers, validates, and mounts PurpleFS and reads seed files
+- AegisFS partition using the remaining intended space
+- Kernel discovers, validates, and mounts AegisFS and reads seed files
 - Preserves the existing bootable image without modification.
 """
 
@@ -62,12 +62,12 @@ def build_fat32_bpb(total_sectors: int) -> bytearray:
     bpb[510:512] = b"\x55\xAA"
     return bpb
 
-def format_purplefs_v2(total_blocks, label, files):
+def format_aegisfs_v2(total_blocks, label, files):
     data = bytearray(total_blocks * 4096)
 
     # 1. Superblock at block 0
     sb = bytearray(4096)
-    sig = b"PURPLEFS\x00PFS2\x00\x00\x00"
+    sig = b"AEGISFS\x00PFS2\x00\x00\x00\x00"
     sb[0:16] = sig
 
     journal_start = total_blocks - 8
@@ -185,7 +185,7 @@ def build_300m_gpt_image(image_path: str):
     """
     Creates a 600 MiB disk image:
     - Partition 1: 300 MiB FAT32 EFI System Partition (614400 sectors)
-    - Partition 2: ~299 MiB PurpleFS v2 Partition (612319 sectors)
+    - Partition 2: ~299 MiB AegisFS v2 Partition (612319 sectors)
     """
     total_disk_sectors = 1228800 # 600 MiB
     disk = bytearray(total_disk_sectors * 512)
@@ -211,11 +211,11 @@ def build_300m_gpt_image(image_path: str):
     fat32_bpb = build_fat32_bpb(p1_sectors)
     disk[p1_start * 512 : p1_start * 512 + 512] = fat32_bpb
 
-    # Format Partition 2 with PurpleFS v2
+    # Format Partition 2 with AegisFS v2
     files = {
         "motd": "Purple OS: Correctness, Memory Safety, and Recoverability.\n"
     }
-    pfs2_data = format_purplefs_v2(p2_blocks, "PurpleSystem", files)
+    pfs2_data = format_aegisfs_v2(p2_blocks, "PurpleSystem", files)
     disk[p2_start * 512 : p2_start * 512 + len(pfs2_data)] = pfs2_data
 
     # GPT Partition Entries
@@ -240,7 +240,7 @@ def build_300m_gpt_image(image_path: str):
     entries[128:144] = pfs_guid
     entries[144:160] = os.urandom(16)
     struct.pack_into("<QQQ", entries, 160, p2_start, p2_end, 0)
-    pfs_name = "PurpleFS v2 Data".encode("utf-16le")
+    pfs_name = "AegisFS v2 Data".encode("utf-16le")
     entries[184:184+len(pfs_name)] = pfs_name
 
     entries_crc = crc32_gpt(entries)
@@ -276,11 +276,11 @@ def build_300m_gpt_image(image_path: str):
         f.write(disk)
     print(f"[OK] Generated separate test disk image: {image_path} (600 MiB)")
     print(f"     Partition 1: LBA {p1_start}..{p1_end} ({p1_sectors * 512 / (1024*1024):.2f} MiB FAT32 ESP)")
-    print(f"     Partition 2: LBA {p2_start}..{p2_end} ({p2_sectors * 512 / (1024*1024):.2f} MiB PurpleFS Data)")
+    print(f"     Partition 2: LBA {p2_start}..{p2_end} ({p2_sectors * 512 / (1024*1024):.2f} MiB AegisFS Data)")
 
 def verify_with_qemu(image_path: str):
     """Boots Aegis64 kernel with the test disk attached and verifies detection."""
-    print("=== Launching QEMU to verify Aegis64 GPT & PurpleFS detection on 300 MiB layout ===")
+    print("=== Launching QEMU to verify Aegis64 GPT & AegisFS detection on 300 MiB layout ===")
     cmd = [
         "qemu-system-x86_64",
         "-kernel", "target/kernel.elf",
@@ -328,9 +328,9 @@ def verify_with_qemu(image_path: str):
 
     assertions = [
         ("Valid GPT with 2 Partitions", "Valid GPT detected with 2 partition(s)"),
-        ("EFI System Partition Found", "Part 0: 'EFI System Partition' [2048..616447, 614400 sectors] PurpleFS=0"),
-        ("PurpleFS v2 Partition Found", "Part 1: 'PurpleFS v2 Data' [616448..1228766, 612319 sectors] PurpleFS=1"),
-        ("PurpleFS Mounted", "PurpleFS: Mounted volume 'PurpleSystem'"),
+        ("EFI System Partition Found", "Part 0: 'EFI System Partition' [2048..616447, 614400 sectors] AegisFS=0"),
+        ("AegisFS v2 Partition Found", "Part 1: 'AegisFS v2 Data' [616448..1228766, 612319 sectors] AegisFS=1"),
+        ("AegisFS Mounted", "AegisFS: Mounted volume 'PurpleSystem'"),
         ("Seed motd Verified", "AegisDetect: Component 'motd' [TRUSTED] (SHA-256 verified, 59 bytes)")
     ]
 
@@ -350,7 +350,7 @@ def main():
         build_300m_gpt_image(test_img)
         failures = verify_with_qemu(test_img)
         if failures == 0:
-            print("\n>>> ALL 300 MiB ESP + PURPLEFS GPT LAYOUT TESTS PASSED! <<<\n")
+            print("\n>>> ALL 300 MiB ESP + AEGISFS GPT LAYOUT TESTS PASSED! <<<\n")
             return 0
         else:
             print(f"\n>>> 300 MiB GPT LAYOUT VERIFICATION FAILED ({failures} errors) <<<\n")

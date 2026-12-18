@@ -70,11 +70,11 @@ All 14 latent flaws across all 5 passes were remediated. The kernel compiles wit
 
 ---
 
-### Pass 3: Virtual File System (VFS), Storage Hierarchy & PurpleFS Engine
-*Scope: GPT Partitioning, Block Device Drivers (ATA, SATA, NVMe, USB, SDXC), VFS dispatch, and PurpleFS v2/v3 filesystem drivers.*
+### Pass 3: Virtual File System (VFS), Storage Hierarchy & AegisFS Engine
+*Scope: GPT Partitioning, Block Device Drivers (ATA, SATA, NVMe, USB, SDXC), VFS dispatch, and AegisFS v2/v3 filesystem drivers.*
 
-1. **PurpleFS v2 `copy_file` Multi-Block Truncation:**
-   - **File:** `src/fs/purplefs_v2.rs`
+1. **AegisFS v2 `copy_file` Multi-Block Truncation:**
+   - **File:** `src/fs/aegisfs_v2.rs`
    - **Flaw:** `copy_file` allocated only a single 4096-byte buffer and issued one read and write call, permanently truncating copied files larger than 4 KiB.
    - **Remediation:** Rewrote `copy_file` as an iterative chunk-by-chunk streaming loop using `read_file_at` and `write_file_at`, transferring arbitrary multi-block files without data loss.
 2. **Partition Device Integer Overflow Bounds Check Bypass:**

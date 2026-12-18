@@ -120,6 +120,18 @@ pub fn copy_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<(), i64> {
     }
     // Hold VMM_LOCK across validate+copy: prevents another core from
     // unmapping/remapping the validated pages mid-copy (SMP TOCTOU).
+    //
+    // Deadlock analysis: VMM_LOCK disables interrupts, so no IRQ handler
+    // can re-enter it on this CPU. The only way the copy itself faults is
+    // a kernel bug: every spanned page was just walked and is present
+    // with PAGE_USER (and PAGE_WRITABLE for stores), there is no demand
+    // paging or swapping, SMAP is handled by AcGuard's STAC/CLAC, and
+    // SMEP/NX do not apply to data accesses. This kernel has no exception
+    // fixup table, so a ring-0 #PF goes straight to the panic path
+    // (idt::interrupt_dispatch), which never takes VMM_LOCK. A fault
+    // therefore cannot deadlock against this lock; if fixup/demand paging
+    // is ever added, revisit this (the lock would have to be dropped
+    // around the copy, with the fault-safe copy returning EFAULT).
     let _vm_guard = vmm::vm_lock();
     validate_user_range_locked(user_src, kernel_dst.len(), false)?;
     let _ac = AcGuard::new();
@@ -138,6 +150,7 @@ pub fn copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
     if kernel_src.is_empty() {
         return Ok(());
     }
+    // Same lock/TOCTOU/fault analysis as copy_from_user.
     let _vm_guard = vmm::vm_lock();
     validate_user_range_locked(user_dst, kernel_src.len(), true)?;
     let _ac = AcGuard::new();

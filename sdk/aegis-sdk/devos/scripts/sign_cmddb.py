@@ -28,8 +28,13 @@ def get_openssl_bin() -> str:
 
 def find_creator_private_key(cli_key_file: str = None) -> str:
     configured_key = cli_key_file or os.environ.get("AEGIS_CREATOR_PRIVATE_KEY")
-    if configured_key and Path(configured_key).is_file():
-        return str(Path(configured_key).resolve())
+    if configured_key:
+        configured_path = Path(configured_key)
+        if not configured_path.is_file():
+            raise FileNotFoundError(
+                f"Creator RSA private key not found at explicitly supplied path: {configured_key}"
+            )
+        return str(configured_path.resolve())
 
     for kp in DEFAULT_KEY_PATHS:
         if kp.is_file():
@@ -66,7 +71,8 @@ def sign_cmddb(file_path: str, key_path: str):
         print(f"[ERROR] File not found: {file_path}")
         sys.exit(1)
 
-    raw_data = open(file_path, "rb").read()
+    with open(file_path, "rb") as raw_file:
+        raw_data = raw_file.read()
 
     lines = raw_data.split(b"\n")
     payload_lines = []

@@ -35,7 +35,7 @@
   `.apapplication`. For drivers: a signed `.apdrv`. ZYRIX (kernel-side,
   in progress) will manage *simple* package metadata/installation;
   formats themselves do not change.
-- **PurpleFS** — the OS filesystem (v2 on current images; small volume,
+- **AegisFS** — the OS filesystem (v2 on current images; small volume,
   short paths — hence the 21-byte app-id ceiling).
 - **Relocation** — loader-side patching of module/app addresses
   (APDRV reloc table; APEXEC segment placement). No dynamic linker.

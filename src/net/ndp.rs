@@ -138,8 +138,16 @@ pub fn accepts_dst(addr: &[u8; 16]) -> bool {
     my_addrs().iter().any(|a| ipv6::solicited_node(a) == *addr)
 }
 
+/// Monotonic use counter: both lookups and inserts advance it, so
+/// eviction really is least-recently-used instead of insertion order.
+fn next_tick() -> u64 {
+    let mut tick = CACHE_TICK.lock();
+    *tick = tick.wrapping_add(1);
+    *tick
+}
+
 pub fn lookup(addr: &[u8; 16]) -> Option<[u8; 6]> {
-    let tick = *CACHE_TICK.lock();
+    let now = next_tick();
     let mut cache = CACHE.lock();
     let mut best: Option<usize> = None;
     for (i, entry) in cache.iter().enumerate() {
@@ -151,17 +159,14 @@ pub fn lookup(addr: &[u8; 16]) -> Option<[u8; 6]> {
     }
     if let Some(i) = best {
         let n = cache[i].as_mut().unwrap();
-        n.last_used = tick;
+        n.last_used = now;
         return Some(n.mac);
     }
     None
 }
 
 pub fn insert(addr: [u8; 16], mac: [u8; 6]) {
-    let mut tick = CACHE_TICK.lock();
-    *tick += 1;
-    let now = *tick;
-    drop(tick);
+    let now = next_tick();
     let mut cache = CACHE.lock();
     let mut victim: Option<usize> = None;
     let mut oldest = u64::MAX;

@@ -37,11 +37,11 @@ cannot boot or provide its core services without it.
 
 | Component | Rationale |
 |---|---|
-| `src/` kernel, `boot/` loader, drivers, `src/fs/` (incl. unified PurpleFS v2/v3/v4 driver `src/fs/purplefs_v4.rs`), `src/kernel/` services, compositor/launcher infrastructure | The operating system itself |
+| `src/` kernel, `boot/` loader, drivers, `src/fs/` (incl. unified AegisFS v2/v3/v4 driver `src/fs/aegisfs_v4.rs`), `src/kernel/` services, compositor/launcher infrastructure | The operating system itself |
 | `sdk/gui/` (Purple GUI ABI headers, linker script, Inter rasterizer copy) | OS-owned application interface/abI; applications consume it |
 | `sdk/purple_crt/` | C runtime shim (libc/pthread ABI) shared infrastructure |
 | `sdk/rust_std_aegis64/` | Rust std PAL/toolchain integration for the target |
-| `build/mkpfs2_disk`, UEFI packager, `scripts/package_gui_app.py`, signing/staging scripts | OS build & packaging infrastructure |
+| `build/mkaegisfs_disk`, UEFI packager, `scripts/package_gui_app.py`, signing/staging scripts | OS build & packaging infrastructure |
 | `build/applications/*.apapplication`, `trust.policy*` | Packaged artifacts (not source) |
 
 ### B. Non-essential applications — canonical source in applications repo
