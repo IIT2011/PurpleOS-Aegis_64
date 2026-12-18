@@ -341,7 +341,7 @@ fn adjust_surface(
         }
         // Light tints are unreadable under white text; darken them instead of
         // trusting the backdrop.
-        if sample.tint.luminance() > 0.6 {
+        if sample.tint.relative_luminance() > 0.6 {
             sample.tint = sample.tint.lerp(Color::BLACK, 0.35);
         }
     }
@@ -475,7 +475,7 @@ fn contrast_of(sample: MaterialSample) -> f32 {
         ASSUMED_BACKDROP_LUMINANCE,
     );
     let background = backdrop.lerp(tint, sample.opacity);
-    contrast_ratio(background.luminance(), Color::WHITE.luminance())
+    contrast_ratio(background.relative_luminance(), Color::WHITE.relative_luminance())
 }
 
 /// WCAG contrast ratio between two relative luminances, clamped to the

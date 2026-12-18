@@ -133,6 +133,9 @@ pub struct Morph {
     to: MorphShape,
     elapsed_ms: f32,
     duration_ms: f32,
+    /// The duration was already fixed (by configuration or a retarget), so
+    /// the first update must not replace it.
+    duration_set: bool,
     state: MorphStatus,
     /// The surface's material transition has been pointed at `to.material`.
     material_requested: bool,
@@ -257,20 +260,29 @@ impl MorphingEngine {
             existing.to = to;
             existing.elapsed_ms = 0.0;
             existing.duration_ms = remaining.max(MIN_RETARGET_MS);
+            existing.duration_set = true;
             if material_changed {
                 existing.material_requested = false;
             }
-            existing.state = MorphStatus::Running;
+            // A pending morph stays pending: the first update still emits its
+            // start event exactly once. A running one keeps running.
             return Some(existing.id);
         }
         if self.active.len() >= self.max_active {
             return None;
         }
-        let id = MorphId(self.next_id.max(1));
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
+        // Probe for a free id: among active.len() + 1 consecutive candidates
+        // at least one is unused, even after the counter wraps.
+        let mut raw = self.next_id.max(1);
+        let mut attempts = 0usize;
+        while self.active.iter().any(|morph| morph.id.0 == raw)
+            && attempts <= self.active.len()
+        {
+            raw = raw.wrapping_add(1).max(1);
+            attempts += 1;
         }
+        self.next_id = raw.wrapping_add(1).max(1);
+        let id = MorphId(raw);
         self.active.push(Morph {
             id,
             identity,
@@ -279,6 +291,7 @@ impl MorphingEngine {
             to,
             elapsed_ms: 0.0,
             duration_ms: DEFAULT_MORPH_MS,
+            duration_set: false,
             state: MorphStatus::Pending,
             material_requested: false,
         });
@@ -299,10 +312,12 @@ impl MorphingEngine {
         morph.to = target;
         morph.elapsed_ms = 0.0;
         morph.duration_ms = remaining.max(MIN_RETARGET_MS);
+        morph.duration_set = true;
         if material_changed {
             morph.material_requested = false;
         }
-        morph.state = MorphStatus::Running;
+        // Like a retarget, a reversal of a pending morph keeps it pending so
+        // its start is still announced once.
         true
     }
 
@@ -388,8 +403,12 @@ impl Subengine for MorphingEngine {
             }
             if morph.state == MorphStatus::Pending {
                 // A freshly created morph adopts the configured duration on
-                // its first frame; the engine is the only place that sees it.
-                morph.duration_ms = clamp(settings.duration_ms, 0.0, 2000.0);
+                // its first frame; a retargeted one keeps the duration it
+                // computed from the remaining time.
+                if !morph.duration_set {
+                    morph.duration_ms = clamp(settings.duration_ms, 0.0, 2000.0);
+                    morph.duration_set = true;
+                }
                 morph.state = MorphStatus::Running;
                 ctx.events.push(EngineEvent::MorphStarted(id));
             }

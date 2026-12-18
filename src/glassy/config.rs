@@ -1033,14 +1033,19 @@ impl GlassyConfig {
         let mut errors = Vec::new();
         let mut overrides = 0usize;
         let mut line_count = 0usize;
+        // Quality categories set explicitly by the document. A later
+        // `profile` line resets quality to the profile defaults, so these are
+        // re-applied afterwards: an explicit key beats a profile default
+        // regardless of line order.
+        let mut explicit_quality = [None; QUALITY_CATEGORIES];
         for raw in text.lines() {
             line_count += 1;
             if line_count > MAX_LINES {
-                errors.push(ConfigError::TooManyLines);
+                push_error(&mut errors, ConfigError::TooManyLines);
                 break;
             }
             if raw.len() > MAX_LINE {
-                errors.push(ConfigError::LineTooLong);
+                push_error(&mut errors, ConfigError::LineTooLong);
                 continue;
             }
             let line = raw.trim();
@@ -1055,22 +1060,27 @@ impl GlassyConfig {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                errors.push(ConfigError::InvalidValue);
+                push_error(&mut errors, ConfigError::InvalidValue);
                 continue;
             };
             let key = key.trim();
             let value = value.trim();
-            match config.apply_key(&section, key, value) {
+            match config.apply_key(&section, key, value, &mut explicit_quality) {
                 Ok(()) => overrides += 1,
-                Err(error) => errors.push(error),
+                Err(error) => push_error(&mut errors, error),
             }
         }
         config.validate();
-        errors.dedup();
         ConfigLoad { config, errors, overrides_applied: overrides }
     }
 
-    fn apply_key(&mut self, section: &str, key: &str, value: &str) -> Result<(), ConfigError> {
+    fn apply_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        value: &str,
+        explicit_quality: &mut [Option<QualityLevel>; QUALITY_CATEGORIES],
+    ) -> Result<(), ConfigError> {
         let full = if section.is_empty() {
             String::from(key)
         } else {
@@ -1087,27 +1097,36 @@ impl GlassyConfig {
                 self.profile = Profile::parse(value).ok_or(ConfigError::InvalidValue)?;
                 let profile = self.profile;
                 self.quality = QualitySettings::for_profile(profile);
+                for (category, level) in explicit_quality.iter().copied().enumerate() {
+                    if let Some(level) = level {
+                        *quality_category(&mut self.quality, category) = level;
+                    }
+                }
                 self.apply_profile_limits();
             }
             "quality.material" | "material.quality" => {
-                self.quality.material = parse_quality(value)?
+                self.set_quality(0, parse_quality(value)?, explicit_quality)
             }
-            "quality.blur" | "blur.quality" => self.quality.blur = parse_quality(value)?,
+            "quality.blur" | "blur.quality" => {
+                self.set_quality(1, parse_quality(value)?, explicit_quality)
+            }
             "quality.refraction" | "refraction.quality" => {
-                self.quality.refraction = parse_quality(value)?
+                self.set_quality(2, parse_quality(value)?, explicit_quality)
             }
             "quality.reflection" | "reflection.quality" => {
-                self.quality.reflection = parse_quality(value)?
+                self.set_quality(3, parse_quality(value)?, explicit_quality)
             }
             "quality.lighting" | "lighting.quality" => {
-                self.quality.lighting = parse_quality(value)?
+                self.set_quality(4, parse_quality(value)?, explicit_quality)
             }
             "quality.animation" | "animation.quality" => {
-                self.quality.animation = parse_quality(value)?
+                self.set_quality(5, parse_quality(value)?, explicit_quality)
             }
-            "quality.idle" | "idle.quality" => self.quality.idle = parse_quality(value)?,
+            "quality.idle" | "idle.quality" => {
+                self.set_quality(6, parse_quality(value)?, explicit_quality)
+            }
             "quality.particles" | "particles.quality" => {
-                self.quality.particles = parse_quality(value)?
+                self.set_quality(7, parse_quality(value)?, explicit_quality)
             }
             "animation.intensity" | "motion.intensity" => {
                 self.motion.intensity = parse_f32(value)?
@@ -1192,9 +1211,24 @@ impl GlassyConfig {
             "performance.idle_throttle_ms" => {
                 self.performance.idle_throttle_ms = parse_usize(value)?.min(u32::MAX as usize) as u32
             }
+            "performance.allow_background_capture" => {
+                self.performance.allow_background_capture = parse_bool(value)?
+            }
             _ => return Err(ConfigError::UnknownKey),
         }
         Ok(())
+    }
+
+    /// Applies one explicit quality selection and remembers it, so a later
+    /// `profile` line cannot discard it.
+    fn set_quality(
+        &mut self,
+        category: usize,
+        level: QualityLevel,
+        explicit: &mut [Option<QualityLevel>; QUALITY_CATEGORIES],
+    ) {
+        *quality_category(&mut self.quality, category) = level;
+        explicit[category] = Some(level);
     }
 
     /// Renders a compact diagnostic summary in the configuration format.
@@ -1254,4 +1288,28 @@ fn parse_usize(value: &str) -> Result<usize, ConfigError> {
 
 fn parse_quality(value: &str) -> Result<QualityLevel, ConfigError> {
     QualityLevel::parse(value).ok_or(ConfigError::InvalidValue)
+}
+
+/// Number of per-category quality selections in [`QualitySettings`].
+const QUALITY_CATEGORIES: usize = 8;
+
+/// Field of [`QualitySettings`] selected by a category index.
+fn quality_category(quality: &mut QualitySettings, index: usize) -> &mut QualityLevel {
+    match index {
+        0 => &mut quality.material,
+        1 => &mut quality.blur,
+        2 => &mut quality.refraction,
+        3 => &mut quality.reflection,
+        4 => &mut quality.lighting,
+        5 => &mut quality.animation,
+        6 => &mut quality.idle,
+        _ => &mut quality.particles,
+    }
+}
+
+/// Records an error once: the same problem repeated on many lines is noise.
+fn push_error(errors: &mut Vec<ConfigError>, error: ConfigError) {
+    if !errors.contains(&error) {
+        errors.push(error);
+    }
 }

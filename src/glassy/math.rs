@@ -796,17 +796,36 @@ impl Color {
         self.with_alpha(self.a * factor)
     }
 
-    /// Relative luminance in the sRGB primaries, used for contrast decisions.
+    /// Channel-weighted luminance of the gamma-encoded sRGB components.
+    ///
+    /// Kept for visual color mixing; contrast decisions must use
+    /// [`Self::relative_luminance`] instead.
     #[inline]
     pub fn luminance(self) -> f32 {
         0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
+    }
+
+    /// WCAG relative luminance: every sRGB channel is linearized first, then
+    /// weighted. This is the value contrast ratios are defined on.
+    #[inline]
+    pub fn relative_luminance(self) -> f32 {
+        let linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                powf((c + 0.055) / 1.055, 2.4)
+            }
+        };
+        0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b)
     }
 
     /// Pushes saturation toward zero (`amount` -1) or away from it (`amount` 1).
     pub fn saturate(self, amount: f32) -> Self {
         let l = self.luminance();
         let factor = 1.0 + clamp(amount, -1.0, 1.0);
-        let mix = |c: f32| lerp(l, c, factor);
+        // Extrapolation is intentional: factor > 1 moves channels away from
+        // the luminance, which increases saturation.
+        let mix = |c: f32| lerp_unclamped(l, c, factor);
         Self::rgba(
             clamp01(mix(self.r)),
             clamp01(mix(self.g)),

@@ -113,7 +113,7 @@ impl Subengine for MaterialEngine {
         let reduced_motion = frame.reduced_motion;
         let high_contrast = frame.high_contrast;
         let reduced_transparency = frame.reduced_transparency;
-        let background = frame.background;
+        let background = frame.background || frame.settings.background;
 
         self.active = 0;
 

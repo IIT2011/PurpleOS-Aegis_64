@@ -659,8 +659,14 @@ impl SurfaceStore {
             self.counters.rejected += 1;
             return Err(SurfaceError::InvalidGeometry);
         }
+        // An exhausted id space must fail rather than reuse the last id and
+        // overwrite an existing surface.
+        let Some(next_id) = self.next_id.checked_add(1) else {
+            self.counters.rejected += 1;
+            return Err(SurfaceError::LimitReached);
+        };
         let id = SurfaceId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1).max(1);
+        self.next_id = next_id;
         let Some(surface) =
             GlassSurface::new(id, kind, geometry, material, material_value, frame)
         else {
@@ -742,6 +748,11 @@ impl SurfaceStore {
             }
             current = self.surfaces.get(&id).and_then(|surface| surface.parent);
         }
+        // The child may already carry a subtree; the deepest descendant ends
+        // up `subtree_depth` levels below the child's new layer.
+        if depth + self.subtree_depth(child) > MAX_SURFACE_DEPTH {
+            return Err(SurfaceError::DepthExceeded);
+        }
         if let Some(surface) = self.surfaces.get_mut(&child) {
             surface.parent = Some(parent);
             surface.layer = (depth.min(MAX_SURFACE_DEPTH)) as u8;
@@ -749,6 +760,31 @@ impl SurfaceStore {
             return Ok(());
         }
         Err(SurfaceError::NotFound)
+    }
+
+    /// Longest chain of descendants below `root`, in edges, capped at
+    /// `MAX_SURFACE_DEPTH` so the walk stays bounded even on corrupt data.
+    fn subtree_depth(&self, root: SurfaceId) -> usize {
+        let mut frontier: Vec<SurfaceId> = Vec::new();
+        let mut next: Vec<SurfaceId> = Vec::new();
+        frontier.push(root);
+        let mut depth = 0usize;
+        while depth < MAX_SURFACE_DEPTH {
+            next.clear();
+            for id in frontier.iter() {
+                for (candidate, surface) in self.surfaces.iter() {
+                    if surface.parent == Some(*id) {
+                        next.push(*candidate);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            core::mem::swap(&mut frontier, &mut next);
+            depth += 1;
+        }
+        depth
     }
 
     /// Detaches a surface from its parent.
