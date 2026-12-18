@@ -426,7 +426,7 @@ impl<'a> AegisFsV4<'a> {
             3 => b'3',
             _ => b'4',
         };
-        if sb_buf[12] != expect_suffix {
+        if sb_buf[11] != expect_suffix {
             return Err("AegisFS signature/version mismatch");
         }
         if version == 4 {
@@ -1809,13 +1809,15 @@ impl<'a> AegisFsV4<'a> {
         let mut slot_found = false;
         let b = clean.as_bytes();
         let name_len = b.len();
-        let rec_len = if name_len > 23 { 64u16 } else { 32u16 };
+        let rec_len = ((8 + name_len + 3) & !3) as u16;
 
         while off + (rec_len as usize) <= AFS2_BLOCK_SIZE {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let cur_rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            if cur_rec_len == 0 || (ino == 0 && cur_rec_len >= rec_len as usize) {
+            if (cur_rec_len == 0 && off + rec_len as usize <= AFS2_BLOCK_SIZE)
+                || (ino == 0 && cur_rec_len >= rec_len as usize)
+            {
                 let write_rec_len = if cur_rec_len >= rec_len as usize {
                     cur_rec_len as u16
                 } else {
@@ -1830,7 +1832,10 @@ impl<'a> AegisFsV4<'a> {
                 slot_found = true;
                 break;
             }
-            off += cur_rec_len.max(32);
+            if cur_rec_len < 8 || cur_rec_len % 4 != 0 || cur_rec_len > AFS2_BLOCK_SIZE - off {
+                break;
+            }
+            off += cur_rec_len;
         }
 
         if !slot_found {
@@ -1913,13 +1918,15 @@ impl<'a> AegisFsV4<'a> {
         let mut slot_found = false;
         let b = clean.as_bytes();
         let name_len = b.len();
-        let rec_len = if name_len > 23 { 64u16 } else { 32u16 };
+        let rec_len = ((8 + name_len + 3) & !3) as u16;
 
         while off + (rec_len as usize) <= AFS2_BLOCK_SIZE {
             let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
             let cur_rec_len =
                 u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            if cur_rec_len == 0 || (ino == 0 && cur_rec_len >= rec_len as usize) {
+            if (cur_rec_len == 0 && off + rec_len as usize <= AFS2_BLOCK_SIZE)
+                || (ino == 0 && cur_rec_len >= rec_len as usize)
+            {
                 let write_rec_len = if cur_rec_len >= rec_len as usize {
                     cur_rec_len as u16
                 } else {
@@ -1934,7 +1941,10 @@ impl<'a> AegisFsV4<'a> {
                 slot_found = true;
                 break;
             }
-            off += cur_rec_len.max(32);
+            if cur_rec_len < 8 || cur_rec_len % 4 != 0 || cur_rec_len > AFS2_BLOCK_SIZE - off {
+                break;
+            }
+            off += cur_rec_len;
         }
 
         if !slot_found {
@@ -6487,7 +6497,7 @@ impl<'a> AegisFsV4<'a> {
         let table_blk = self.allocate_file_block(&mut bitmap)?;
         self.write_fs_block(table_blk, &[0u8; AFS2_BLOCK_SIZE])?;
         let mut sb = self.build_updated_superblock(&bitmap)?;
-        sb[12] = b'3';
+        sb[11] = b'3';
         sb[16..20].copy_from_slice(&3u32.to_le_bytes());
         let crc = crc32(&sb[..AFS2_SUPERBLOCK_CRC_OFFSET]);
         sb[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
@@ -6790,7 +6800,7 @@ impl<'a> AegisFsV4<'a> {
         if &sb[0..8] != &AFS2_MAGIC {
             fail!("invalid superblock magic");
         }
-        if sb[12] != b'4' {
+        if sb[11] != b'4' {
             fail!("v4 signature mismatch");
         }
         let stored_crc = u32::from_le_bytes(sb[0x80..0x84].try_into().unwrap());

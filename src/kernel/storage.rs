@@ -132,14 +132,20 @@ pub fn init() {
                         Some(length) => length,
                         None => return None,
                     };
-                    if let Ok(fs) = AegisFsV4::mount(dev, part.start_lba, partition_sectors) {
-                        return Some((
-                            fs.volume_label,
-                            fs.total_blocks,
-                            fs.free_blocks,
-                            part.start_lba,
-                            partition_sectors,
-                        ));
+                    match AegisFsV4::mount(dev, part.start_lba, partition_sectors) {
+                        Ok(fs) => {
+                            return Some((
+                                fs.volume_label,
+                                fs.total_blocks,
+                                fs.free_blocks,
+                                part.start_lba,
+                                partition_sectors,
+                            ))
+                        }
+                        Err(reason) => {
+                            crate::drivers::serial::print("AegisFS: mount failed: ");
+                            crate::drivers::serial::println(reason);
+                        }
                     }
                 }
             }

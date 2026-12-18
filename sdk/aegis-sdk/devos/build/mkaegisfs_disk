@@ -588,7 +588,7 @@ Library = libcompositor.a
             # snapshots|compression, generation 1, no snapshot table yet).
             # Signature/version patched in place; SB CRC recomputed (it covers
             # [0..0x80], which includes the version field). Ext has its own CRC.
-            pfs_data[12] = ord("3")
+            pfs_data[11] = ord("3")
             struct.pack_into("<I", pfs_data, 16, 3)
             sb_crc = zlib.crc32(bytes(pfs_data[:0x80])) & 0xFFFFFFFF
             struct.pack_into("<I", pfs_data, 0x80, sb_crc)
