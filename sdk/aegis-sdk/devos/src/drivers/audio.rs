@@ -7,8 +7,13 @@
 
 use crate::drivers::audio_ac97;
 use crate::drivers::audio_backend::AudioBackend;
+use crate::drivers::audio_adlib;
+use crate::drivers::audio_cs4231a;
 use crate::drivers::audio_es1370;
+use crate::drivers::audio_gus;
+use crate::drivers::audio_pcspk;
 use crate::drivers::audio_sb16;
+use crate::drivers::audio_usb;
 use crate::drivers::audio_virtio_snd;
 use crate::drivers::dma::alloc_coherent;
 use crate::drivers::pci::find_device;
@@ -489,9 +494,14 @@ pub static HDA: Spinlock<HdaController> = Spinlock::new(HdaController::new());
 /// Native audio backends probed in order when Intel HDA is unavailable.
 static BACKENDS: &[&AudioBackend] = &[
     &audio_virtio_snd::BACKEND,
+    &audio_usb::BACKEND,
     &audio_ac97::BACKEND,
     &audio_es1370::BACKEND,
     &audio_sb16::BACKEND,
+    &audio_cs4231a::BACKEND,
+    &audio_gus::BACKEND,
+    &audio_adlib::BACKEND,
+    &audio_pcspk::BACKEND,
 ];
 
 /// Index of the active backend in `BACKENDS`, or `usize::MAX` when HDA (or

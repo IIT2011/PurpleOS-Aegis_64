@@ -203,6 +203,16 @@ pub fn for_each<F: FnMut(u32, DeviceRecord)>(mut f: F) {
     }
 }
 
+/// Iterate over a snapshot of PCI device handles and their locations
+/// (bus, slot, function).  Other device buses are skipped.
+pub fn for_each_pci<F: FnMut(u32, u8, u8, u8)>(mut f: F) {
+    for_each(|handle, rec| {
+        if rec.bus == BUS_PCI {
+            f(handle, rec.pci_bus, rec.pci_slot, rec.pci_func);
+        }
+    });
+}
+
 /// Resolve a handle to a packed PCI location (bus<<16 | slot<<8 | func).
 pub fn pci_loc(handle: u32) -> Option<(u8, u8, u8)> {
     with_device(handle, |d| {
@@ -252,13 +262,16 @@ pub extern "C" fn driver_dev_get_id(handle: u32, out: *mut u32) -> i32 {
     }
     let wrote = with_device(handle, |d| unsafe {
         out.write((d.vendor as u32) | ((d.device as u32) << 16));
-        out.add(1).write(
-            ((d.class as u32) << 16) | ((d.subclass as u32) << 8) | d.prog_if as u32,
-        );
+        out.add(1)
+            .write(((d.class as u32) << 16) | ((d.subclass as u32) << 8) | d.prog_if as u32);
         out.add(2).write(d.irq_line as u32);
         out.add(3).write(d.bus as u32);
     });
-    if wrote.is_some() { 0 } else { -22 }
+    if wrote.is_some() {
+        0
+    } else {
+        -22
+    }
 }
 
 /// `dev_get_bar(handle, idx, out: *mut u64) -> i32`: resolves a PCI BAR.

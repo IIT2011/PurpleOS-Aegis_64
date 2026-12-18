@@ -1,0 +1,16 @@
+Glassy Engine - Purple OS / Aegis64
+===================================
+
+Glassy Engine is the native liquid-glass material, interaction and animation
+engine of Purple OS. This directory holds its installed runtime data:
+
+  Configuration/glassy.conf   system-wide settings (validated, clamped)
+  Profiles/*.conf             named quality profiles
+  Materials/presets.conf      material catalog reference
+
+The engine itself is compiled into the kernel and initialized by the
+compositor. It is hardware independent: effects are resolved against the
+capabilities the active render backend reports, and unsupported effects fall
+back to documented lower tiers instead of being reported as active.
+
+Source: src/glassy/ in the PurpleOS-Aegis64 repository.

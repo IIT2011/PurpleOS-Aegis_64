@@ -17,6 +17,7 @@ pub mod blend;
 pub mod client;
 pub mod cursor;
 pub mod desktop;
+pub mod glassy_bridge;
 pub mod icons;
 pub mod lock_screen;
 pub mod motion;
@@ -171,6 +172,8 @@ pub struct CompositorEngine {
     dock: desktop::Dock,
     dock_lift: [u8; desktop::DOCK_CAPACITY],
     dock_bounce: [u8; desktop::DOCK_CAPACITY],
+    /// Glassy Engine bridge: shared interaction/animation foundation.
+    glassy: Option<glassy_bridge::GlassyDesktop>,
     /// User-configured dock pins, persisted as indexed preference keys.
     dock_pins: [Option<crate::kernel::app_runtime::AppId>; desktop::MAX_DOCK_PINS],
     dock_pin_count: usize,
@@ -236,6 +239,7 @@ impl CompositorEngine {
             dock: desktop::Dock::EMPTY,
             dock_lift: [0; desktop::DOCK_CAPACITY],
             dock_bounce: [0; desktop::DOCK_CAPACITY],
+            glassy: None,
             dock_pins: [None; desktop::MAX_DOCK_PINS],
             dock_pin_count: 0,
             pending_dock_save: false,
@@ -295,6 +299,10 @@ impl CompositorEngine {
         crate::drivers::serial::println(
             "Compositor: Aegis64 Window Server & Framebuffer Engine Initialized",
         );
+        // Glassy Engine is initialized against the honest software
+        // compositor capabilities: no shader, distortion or dynamic lighting
+        // support is claimed until a GPU backend reports it.
+        self.glassy = Some(glassy_bridge::GlassyDesktop::new());
     }
 
     pub(crate) fn mark_client_dirty(&mut self, win_id: usize) {
@@ -952,6 +960,9 @@ impl CompositorEngine {
 
         if left_released {
             if let Some(id) = self.dragging_window_id.take() {
+                if let Some(glassy) = self.glassy.as_mut() {
+                    glassy.window_drag_end(id);
+                }
                 self.snap_window_at(id, x, y);
                 self.resize_gesture = None;
                 return;
@@ -1117,9 +1128,22 @@ impl CompositorEngine {
         if let Some(drag_id) = self.dragging_window_id {
             if (buttons & 0x01) == 0 || !self.windows.iter().flatten().any(|w| w.id == drag_id) {
                 self.dragging_window_id = None;
+                if let Some(glassy) = self.glassy.as_mut() {
+                    glassy.window_drag_end(drag_id);
+                }
             } else {
-                let new_x = x - self.drag_offset_x;
-                let new_y = y - self.drag_offset_y;
+                let mut new_x = x - self.drag_offset_x;
+                let mut new_y = y - self.drag_offset_y;
+                if let Some(glassy) = self.glassy.as_mut() {
+                    let now_ms =
+                        crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
+                    if let Some((glassy_x, glassy_y)) =
+                        glassy.window_drag_update(drag_id, (x, y), now_ms)
+                    {
+                        new_x = glassy_x;
+                        new_y = glassy_y;
+                    }
+                }
                 let (ax, ay, aw, ah) = self.work_area();
                 let mut drag_damage: Option<Rect> = None;
                 for win in self.windows.iter_mut().flatten() {
@@ -1210,7 +1234,11 @@ impl CompositorEngine {
                             .iter()
                             .position(|&d| d == item)
                         {
-                            self.dock_bounce[pos] = 14;
+                            if let Some(glassy) = self.glassy.as_mut() {
+                                glassy.dock_launch(pos);
+                            } else {
+                                self.dock_bounce[pos] = 14;
+                            }
                         }
                         self.pending_launch = Some(id);
                         Some(Panel::Closed)
@@ -1359,6 +1387,22 @@ impl CompositorEngine {
                             self.dragging_window_id = Some(win_id);
                             self.drag_offset_x = x - win_x;
                             self.drag_offset_y = y - win_y;
+                            let size = self
+                                .windows
+                                .iter()
+                                .flatten()
+                                .find(|window| window.id == win_id)
+                                .map(|window| (window.total_w(), window.total_h()))
+                                .unwrap_or((1, 1));
+                            if let Some(glassy) = self.glassy.as_mut() {
+                                glassy.window_drag_begin(
+                                    win_id,
+                                    (x, y),
+                                    (win_x, win_y),
+                                    size,
+                                    crate::drivers::pit::ticks_to_millis(now),
+                                );
+                            }
                         }
                     }
                     WindowHitArea::ResizeBorder(edge) => {
@@ -1449,14 +1493,43 @@ impl CompositorEngine {
         let prev_lift = self.dock_lift;
         self.cursor.grabbing = self.dragging_window_id.is_some();
         self.cursor.monochrome = self.panel.is_power();
-        desktop::update_dock_lift(
-            self.width,
-            self.height,
-            &self.cursor,
-            &self.dock,
-            &mut self.dock_lift,
-            elapsed,
-        );
+        let now_pit = crate::drivers::pit::get_ticks();
+        let now_ms = crate::drivers::pit::ticks_to_millis(now_pit);
+        let (reduce_motion, high_contrast) = crate::kernel::preferences::accessibility_flags();
+        if let Some(glassy) = self.glassy.as_mut() {
+            if let Some(lift) = glassy.frame(
+                self.width,
+                self.height,
+                &self.cursor,
+                &self.dock,
+                &self.windows,
+                self.focused_window_id,
+                self.mouse_buttons,
+                now_ms,
+                reduce_motion,
+                high_contrast,
+            ) {
+                self.dock_lift.copy_from_slice(lift);
+            } else {
+                desktop::update_dock_lift(
+                    self.width,
+                    self.height,
+                    &self.cursor,
+                    &self.dock,
+                    &mut self.dock_lift,
+                    elapsed,
+                );
+            }
+        } else {
+            desktop::update_dock_lift(
+                self.width,
+                self.height,
+                &self.cursor,
+                &self.dock,
+                &mut self.dock_lift,
+                elapsed,
+            );
+        }
         self.rendered_tick = tick;
 
         let cursor_state = (
@@ -1507,20 +1580,25 @@ impl CompositorEngine {
         }
         let mut dock_bouncing = false;
         let mut effective_lift = self.dock_lift;
-        for i in 0..self.dock.len {
-            let b = self.dock_bounce[i];
-            if b > 0 {
-                self.dock_bounce[i] = b - 1;
-                let wave = match b % 8 {
-                    0 => 0,
-                    1 | 7 => 4,
-                    2 | 6 => 8,
-                    _ => 11,
-                };
-                effective_lift[i] = effective_lift[i]
-                    .saturating_add(wave)
-                    .min(desktop::DOCK_LIFT + 6);
-                dock_bouncing = true;
+        if let Some(glassy) = self.glassy.as_ref() {
+            // The launch bounce lives in the Glassy dock spring now.
+            dock_bouncing = glassy.dock_is_bouncing();
+        } else {
+            for i in 0..self.dock.len {
+                let b = self.dock_bounce[i];
+                if b > 0 {
+                    self.dock_bounce[i] = b - 1;
+                    let wave = match b % 8 {
+                        0 => 0,
+                        1 | 7 => 4,
+                        2 | 6 => 8,
+                        _ => 11,
+                    };
+                    effective_lift[i] = effective_lift[i]
+                        .saturating_add(wave)
+                        .min(desktop::DOCK_LIFT + 6);
+                    dock_bouncing = true;
+                }
             }
         }
         // Panel spring: opening slides up with a slight overshoot; closing
@@ -1566,7 +1644,6 @@ impl CompositorEngine {
             || self.panel.is_power()
             || self.painted_panel.is_power();
 
-        let now_pit = crate::drivers::pit::get_ticks();
         let _dt_ms = motion::begin_frame_dt_ms(now_pit);
         let alt_tab_active = self.alt_tab_until > now_pit;
         let toast_active = !crate::kernel::desktop_lock::is_locked()
@@ -2260,6 +2337,23 @@ pub fn set_video_mode(width: usize, height: usize) -> Result<(), &'static str> {
 
 pub fn render_frame() {
     COMPOSITOR.lock().render_frame();
+}
+
+/// Read-only Glassy Engine query for the GUI ABI.
+///
+/// Exposes material samples, capability tiers and profile information to
+/// native applications without handing them engine resources. Returns the
+/// number of bytes written to `output`.
+pub fn glassy_query(
+    op: u32,
+    arg: u32,
+    output: &mut [u32; glassy_bridge::GLASSY_RESPONSE_WORDS],
+) -> Result<usize, &'static str> {
+    let compositor = COMPOSITOR.lock();
+    match compositor.glassy.as_ref() {
+        Some(glassy) => glassy_bridge::query(glassy.engine(), op, arg, output),
+        None => Err("Glassy Engine is not initialized"),
+    }
 }
 
 pub fn setup_demo_windows() {

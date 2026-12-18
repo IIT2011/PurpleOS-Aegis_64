@@ -146,8 +146,8 @@ pub fn set_refresh_hz(hz: u64) {
     DISPLAY_REFRESH_HZ.store(hz.clamp(30, 240), core::sync::atomic::Ordering::Release);
 }
 pub const DOCK_LIFT: u8 = 8;
-const EDGE_MARGIN: usize = 20;
-const REFLECTION_HEIGHT: usize = 18;
+pub(crate) const EDGE_MARGIN: usize = 20;
+pub(crate) const REFLECTION_HEIGHT: usize = 18;
 fn bar_rect(width: usize) -> Rect {
     Rect::new(0, 0, width, BAR_HEIGHT)
 }
@@ -376,6 +376,15 @@ fn render_purple_dock(
         super::blend::render_drop_shadow(target, dock, 14);
         frost_backdrop(target, dock, 22);
     }
+    let (dock_fill, dock_border) = if light {
+        (0xEAF5F0FC, 0x806D51A2)
+    } else if minimal {
+        (0xF0111117, 0x685A36A8)
+    } else {
+        // Glassy owns the dock chrome material now; the literal remains only
+        // as the pre-engine fallback for the very first frames.
+        crate::compositor::glassy_bridge::dock_chrome().unwrap_or((0xD2150E22, 0x58B48CFF))
+    };
     render_rounded_glass_rect(
         target,
         dock.x,
@@ -383,20 +392,8 @@ fn render_purple_dock(
         dock.w,
         dock.h,
         22,
-        if light {
-            0xEAF5F0FC
-        } else if minimal {
-            0xF0111117
-        } else {
-            0xD2150E22
-        },
-        if light {
-            0x806D51A2
-        } else if minimal {
-            0x685A36A8
-        } else {
-            0x58B48CFF
-        },
+        dock_fill,
+        dock_border,
     );
     if !minimal && dock.w > 48 {
         target.fill_rect(
