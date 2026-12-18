@@ -229,11 +229,14 @@ def main():
                 app_env = build_env.copy()
                 app_env["PURPLE_OS_ROOT"] = str(ROOT)
                 app_env["PUBLISHER_KEY"] = str(ephemeral_key)
-                if app_id == "purple.settings":
-                    out_dir = ROOT / "target/generated-purple-settings"
-                    app_env["OUT_DIR"] = str(out_dir)
-                else:
-                    out_dir = app_source / "build"
+                # The app build scripts default OUT_DIR to <app>/out; pin it
+                # to where this pipeline looks for the packaged bundle.
+                out_dir = (
+                    ROOT / "target/generated-purple-settings"
+                    if app_id == "purple.settings"
+                    else app_source / "build"
+                )
+                app_env["OUT_DIR"] = str(out_dir)
                 run_step(f"Build application: {dir_name}", [
                     "bash", build_sh,
                 ], app_env, cwd=app_source)
