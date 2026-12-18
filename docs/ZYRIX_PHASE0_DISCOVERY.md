@@ -10,7 +10,7 @@ progress — `Apps Sources/firefox`, `gecko-src`, `sdk/gecko*` excluded and
 untouched), read-only inspection plus this document set. Every capability
 below is stated as found in the current tree, not as desired.
 
-> **Update 2026-12-14:** still accurate — no ZYRIX code has been implemented
+> **Update 2026-12-14:** still accurate at that date — no ZYRIX code had been implemented
 > since discovery. The companion plan (`docs/ZYRIX_IMPLEMENTATION_PLAN.md`)
 > carries the updated execution constraint (Gecko build stopped by user
 > decision 2026-12-13; ZYRIX Phase 1 awaits prioritization). `Apps Sources/`

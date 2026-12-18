@@ -67,16 +67,18 @@ additionally requires a Secure Boot handoff flag; development images
 |---|---|---|
 | Entry/init | `main.rs`, `boot.s` | boot sequencer, milestone logging |
 | Scheduler/tasks | `kernel/task.rs`, `kernel/smp.rs`, `arch/` | preemptive SMP scheduler (global spinlock, per-CPU current slots, 4 priority tiers), fork/execve, native app tasks |
-| Syscalls | `kernel/syscall.rs`, `kernel/posix.rs`, `kernel/purple_abi.rs` | Linux x86-64 syscall surface (203 defined / 202 dispatched / 201 functional) + Purple native ABI (`0x1100+`) + ZYRIX dispatch (`0x111f`) |
+| Syscalls | `kernel/syscall.rs`, `kernel/posix.rs`, `kernel/purple_abi.rs` | Linux x86-64 syscall surface (203 defined / 202 dispatched / 201 functional) + Purple native ABI (`0x1000..=0x10CF`, incl. Voidgate category 12) + GUI ABI (`0x1100..=0x1120`) + ZYRIX dispatch (`0x111f`) |
 | Memory | `mm/pmm.rs`, `mm/vmm.rs` | physical bitmap allocator (4 GiB window), 4-level paging, per-process PML4, MMIO identity maps, W^X enforced for modules |
 | Filesystem | `fs/aegisfs_v4.rs`, `fs/vfs.rs`, `fs/{ext2,fat,iso9660,ramfs,gpt}.rs` | AegisFS v2/v3/v4 driver (see §4), unified VFS over `/System`, `/Users`, `/dev`, `/proc`, `/tmp`, block devices |
-| Drivers | `drivers/` | PCI enumeration, serial, PS/2 keyboard/mouse, xHCI + USB HID keyboard, AHCI/ATA/NVMe storage, e1000/RTL8139 NICs (e1000 now external, see §6), Intel GPU bring-up, battery/EC, audio via one facade over Intel HDA, AC'97, Virtio-Sound, ES1370 and SB16 backends (`docs/AUDIO_DRIVERS.md`) |
+| Drivers | `drivers/` | PCI enumeration, serial, PS/2 keyboard/mouse; **USB** xHCI/UHCI/EHCI + HID keyboard/mouse/tablet, CDC-ACM serial, USB Audio Class 1; **storage** AHCI/ATA PIO/NVMe, ATAPI CD-ROM, 82077AA floppy, SDHCI SD/SDHC/SDXC, Virtio-SCSI; **NICs** e1000/RTL8139 (also genuine APDRV modules), e1000e 82574L, NE2000/DP8390, PCnet32; **Virtio** GPU, 9P, balloon, input, IOMMU, RNG, serial console, vsock, sound; **display** Bochs VBE, Cirrus GD5446, QXL, ramfb, VMware SVGA II; Intel GPU bring-up; **platform** ACPI HPET, PIIX4/ICH SMBus, TPM 1.2/2.0 (TIS/CRB), Intel 6300ESB watchdog; battery/EC; audio facade over Intel HDA, AC'97, Virtio-Sound, ES1370, SB16 (`docs/AUDIO_DRIVERS.md`). Per-driver verification tiers: `docs/PURPLE_OS_DRIVER_SUPPORT_MATRIX.md` |
+| IOMMU | `drivers/iommu.rs` | Intel VT-d (DMAR) driver: DRHD discovery, root/context tables, second-level DMA translation, register-based invalidation, shared identity domain for enumerated PCI functions. Translation stays **off by default**; opt-in `iommu-enforce` build feature until a QEMU run proves full device coverage |
+| Glassy Engine | `glassy/`, `compositor/glassy_bridge.rs` | native liquid-glass material/interaction/animation engine: shared fixed-step clock, 8-preset material registry, surface store, capability-aware render tiers, 16 subengines; drives dock lift/chrome/bounce and window dragging; read-only Ring-3 query `0x1120` (`docs/GLASSY_ENGINE.md`) |
 | Module loader | `kernel/apdrv.rs`, `kernel/ksym.rs` | APDRV v3 loader (see §6), kernel symbol import table |
 | Network | `net/` | Ethernet II, ARP, IPv4 + IPv6/NDP, ICMP/ICMPv6, UDP (dual-stack), TCP (streams API), DHCP, DNS (A/AAAA), SNTP, TLS client primitives + SHA-512, HTTPS roots verification; signed Voidgate dispatch hooks |
 | GUI | `compositor/`, `ui/`, `third_party/rust-glass` | software window server: windows, dock, panels, lock screen (first-run PIN enrollment), virtual text console menus; rust-glass-rendered top bar, desktop card, lock foreground and shared glass primitive; GUI client ABI in `compositor/client.rs` + `sdk/gui/` |
 | Graphics 3D | `drivers/aegis3d.rs`, `drivers-modules/aegis3d/` | Aegis3D resource/command/fence service, software rasterizer, shader IR, Virtio-GPU, Intel/Adreno bring-up primitives; native GPU syscall `0x1008` |
 | Shell | `kernel/shell.rs` | AegisShell 2.5 (MS-DOS + POSIX hybrid). **Every user-facing command comes from `/System/CLI/cmd.dtbase`** (generated from `scripts/generate_cmd_dtbase.py`, Creator-signed) — see `AGENTS.md`: never hardcode command lists |
-| Security | `security/aegis_detect.rs`, `crypto/` | RSA-2048/SHA-256 verification, boot policy, APDRV signature checks, app bundle verification, repository-index verification for ZYRIX |
+| Security | `security/aegis_detect.rs`, `crypto/` | RSA-2048/SHA-256 verification, boot policy, APDRV signature checks, app bundle verification, repository-index verification for ZYRIX; platform TPM (TIS/CRB) driver is present but not yet a trust root; VT-d DMA isolation is opt-in (`iommu-enforce`) |
 | ZYRIX | `zyrix/` | package-manager core (see §8) |
 | Apps runtime | `kernel/app_runtime.rs`, `apexec.rs`, `apapplication.rs` | bundle parsing/verification, launcher catalog, APEXEC image loader (native ABI v1 startup record; the ABI v2 Linux startup was retired with ALCE), user-app install into `/Users/<acct>/A/` |
 
@@ -143,7 +145,7 @@ canonical there too, frozen at the FreeType wall — not in this image.
 Two tiers coexist deliberately:
 
 1. **Compiled-in** (`src/drivers/`): serial console, PCI enumeration,
-   PS/2 keyboard/mouse, xHCI, AHCI/ATA/NVMe storage, RTL8139 NIC,
+   PS/2 keyboard/mouse, xHCI, AHCI/ATA/NVMe storage, NICs,
    framebuffer/GPU fallback, battery/EC. These are boot-critical or
    chicken-and-egg (APDRV logs go to serial, etc.).
 2. **Dynamic APDRV modules** (`/System/Drivers/*.apdrv`, plus
@@ -207,7 +209,7 @@ ChaCha20-Poly1305-SHA256 only, RSA-2048/4096 + ECDSA chains to the
 AegisDetect-authenticated `/System/Network/https-roots.pem` (staged
 only with `--https-roots`), SAN/SNI/validity checks, no plaintext
 fallback. NIC selection order: bound APDRV network module → compiled-in
-RTL8139 → none (loopback tests remain internal). MTU 1500. Full
+NIC (RTL8139, e1000e, NE2000, PCnet32) → none (loopback tests remain internal). MTU 1500. Full
 reference: `docs/NETWORKING_AND_TLS.md`.
 
 The stack also has **IPv6/NDP** (`ipv6.rs`, `icmpv6.rs`, `ndp.rs`,
@@ -344,7 +346,9 @@ with **no userspace ABI yet**; do not claim them as features.
 | AegisFS format (authoritative) | `docs/AEGISFS_V3_CONTRACT.md` (+ `AI_RESUME_AEGISFS_V4.md` handoff) |
 | Image root layout (actual builder output) | `docs/PURPLE_OS_DIRECTORY_STRUCTURE_SPECIFICATION.md` |
 | App bundle / executable formats | `docs/APAPPLICATION_SPECIFICATION.md`, `docs/APEXEC_FORMAT_SPECIFICATION.md` |
-| GUI ABI (calls `0x1100–0x111F`) | `docs/PURPLE_GUI_ABI.md`, `docs/AEGIS64_USERSPACE_ABI.md` |
+| GUI ABI (calls `0x1100–0x1120`) | `docs/PURPLE_GUI_ABI.md`, `docs/AEGIS64_USERSPACE_ABI.md` |
+| Glassy Engine (UI materials/animation) | `docs/GLASSY_ENGINE.md` |
+| Audio driver backends | `docs/AUDIO_DRIVERS.md` |
 | POSIX surface | `docs/POSIX_CONFORMANCE_MATRIX.md` |
 | Driver ABI / modules / binding | `docs/DRIVER_ABI.md`, `docs/APDRV_FORMAT_SPECIFICATION.md` |
 | APDRVB bundles / categories | `docs/APDRVB_FORMAT_SPECIFICATION.md`, `docs/DRIVER_CATEGORIES.md` |

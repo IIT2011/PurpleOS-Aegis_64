@@ -205,6 +205,16 @@ remaining gaps: `docs/VOIDGATE_FIREWALL_DESIGN.md`.
 
 ## 8. Explicit non-claims
 
+- **DMA isolation is off by default.** The Intel VT-d driver
+  (`src/drivers/iommu.rs`) builds an identity domain for enumerated PCI
+  functions but second-level translation is only enabled by the opt-in
+  `iommu-enforce` build feature, and it stays off until a QEMU run
+  proves the full device inventory is covered. Do not describe Purple OS
+  as IOMMU-protected against malicious devices today.
+- **TPM is a driver, not a trust root.** TPM 1.2/2.0 (TIS/CRB) command
+  support exists (`src/drivers/tpm.rs`), but AegisDetect makes no trust
+  decision from TPM state: no measured boot, no sealing, no attestation.
+  Boot trust remains UEFI Secure Boot + the embedded Creator modulus.
 - No disk encryption, no filesystem ACLs beyond per-user home/mode
   checks (`USER_SEPARATION.md` residuals), no hardware root of trust
   beyond UEFI Secure Boot + the embedded Creator modulus.
