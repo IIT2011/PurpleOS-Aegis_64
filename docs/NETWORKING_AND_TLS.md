@@ -43,7 +43,8 @@ Configuration is static IPv4 plus optional DHCP lease (`set_config` /
    `probe` returned 0 for a real PCI device. Intel e1000 (8086:100E/
    100F/10D3), RTL8139 and virtio-net are genuine modules today; they
    are preferred over compiled-in code when bound.
-2. The **compiled-in RTL8139** driver (`src/drivers/rtl8139.rs`) as fallback.
+2. The **compiled-in NIC** drivers (`src/drivers/{rtl8139,e1000e,ne2k,pcnet}.rs`) as
+   fallback.
 3. No NIC: loopback-only internal tests still run; off-host traffic fails.
 
 GUI apps reach the network only through the Purple raw-net ABI

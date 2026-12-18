@@ -238,3 +238,16 @@ the host, which owns recovery.
 - No runtime, QEMU or hardware validation was performed for this
   implementation, per the assignment's testing restriction. All behaviour
   documented here is static design, not measured on hardware.
+
+## 2026-12-19 integration refinements
+
+- `GlassyDesktop::new` now disables the engine render list
+  (`set_render_enabled(false)`): rust-glass still draws desktop chrome, and
+  Glassy consumes the dock lift, launch bounce and resolved dock colors
+  instead of submitting commands. A future Glassy backend re-enables it.
+- Dock layout hands the engine a rect 3 px higher so the Glassy band, the
+  40 px dock glyphs and the hit region align; dock items now carry real slot
+  ids and pinned state derived from the launcher pins.
+- Config, material, morphing, transition, surface and host paths refined
+  (16 files, +486/−126). Compile-verified with
+  `cargo check --target x86_64-unknown-none`; no runtime validation.

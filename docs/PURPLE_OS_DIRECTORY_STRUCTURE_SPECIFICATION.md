@@ -145,6 +145,10 @@ assembly. Root of the AegisFS system volume:
 │   │       ├── profiles/*.rules(+sig)       profiles (VOIDGATE-PROFILE)
 │   │       └── policy/ (runtime A/B slots)
 │   ├── Frameworks/Compositor.framework/compositor.conf
+│   ├── Core/GlassyEngine/{Configuration,Materials,Profiles,README}
+│   │                                        ← UI material/animation data,
+│   │                                          staged from assets/glassy/
+│   │                                          (docs/GLASSY_ENGINE.md)
 │   ├── Applications/{trust.policy(+sig),
 │   │   terminal,purple.files,purple.settings,purple.monitor,
 │   │   netd .apapplication}
