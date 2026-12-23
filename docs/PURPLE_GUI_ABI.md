@@ -93,3 +93,29 @@ locks the desktop, and the configured PIN followed by Enter unlocks it.
 `0x1118`–`0x111b` power **Purple Monitor** (`purple.monitor`), the native System Monitor & Task Manager (applications repo: `applications/purple-monitor/`). `0x1119` copies a `#[repr(C)]` `MonitorSnapshot` directly from the kernel (CPUID brand, P/E core topology, per-core non-idle busy ticks, PMM RAM, kernel heap, ZRAM compression savings, GPU 3D state, compositor refresh rate, and up to 32 `MonitorTaskEntry` records). `0x111a` is restricted to `purple.monitor` and dispatches `kill_native`, `suspend_task`, `resume_task`, and live `topology_sched::set_policy` updates (protecting the monitor itself and critical kernel tasks). `0x111b` lets GUI event loops sleep cleanly between frames instead of busy-yielding.
 
 Later additions (2026-12): `0x111c` (`SYS_SPAWN_APP`) launches another catalog app by ID under the caller's verified capabilities; `0x111d` (`SYS_DNS_RESOLVE`) resolves a hostname via the kernel DNS client; `0x111e` (`SYS_HTTPS_ROOTS`) copies the AegisDetect-authenticated HTTPS roots bundle for TLS clients; `0x111f` (`SYS_ZYRIX_DISPATCH`) is the ZYRIX Package Center dispatch (ABI v1, ops 1–24, app-id gated to the future `zyrix` GUI — request/response formats in `docs/ZYRIX_FORMATS.md`). `0x1120` (`SYS_GLASSY_QUERY`) is the read-only Glassy Engine query: the caller passes a `{op, arg}` request plus a writable word buffer and receives capability, material-preset or profile data. It mutates no engine state and exposes no resources. Privileged console operations (`ring0:` cmd.dtbase targets, incl. `zyrix` mutations) are never resolved through the GUI shell path (`0x110a`); they stay on the local serial console per `AGENTS.md`.
+
+## Command policy attributes (`/System/CLI/cmd.dtbase`)
+
+The GUI shell carries no command-name lists. A signed record may include
+`key=value` attribute lines after the standard `cat`/`target`/`desc`/`usage`
+fields. `src/kernel/cmddb.rs` parses them into a bounded per-record policy blob
+(`MAX_POLICY_LEN`) and the shell enforces them at runtime:
+
+| Attribute | Meaning |
+|---|---|
+| `gui=1` | Command is available in Purple Terminal. |
+| `gui_sudo=1` | Command is reachable through the development sudo bridge. |
+| `gui_subs=a,b` | Allowed subcommands (absent = all; empty value = none). The empty subcommand is always allowed. |
+| `gui_mode=minW-maxWxminH-maxHxalign` | Bounds for `video mode <w> <h>`. |
+| `gui_file=first\|nonflag\|head\|second\|find` | Which argument is a file path for device-node checks. |
+| `gui_op=mkdir\|rmdir\|touch\|write\|del\|copy\|move` | GUI filesystem operation bound to the record. |
+| `gui_exec=<name>` | Execution name when it differs from the target suffix. |
+| `gui_ro=verb[/alt\|alt]` | Subcommands allowed read-only (ZYRIX console). |
+
+`scripts/generate_cmd_dtbase.py` is the only source of these attributes and
+validates them against the kernel limits (policy length, total database size,
+no spaces inside an entry). Restrictive attributes are emitted before
+availability flags, so a truncated policy blob can only lose availability,
+never a restriction. The database is Creator-signed; a modified database
+without a valid signature is rejected at boot, so the kernel and
+`build/cmd.dtbase` must ship from the same signed build.

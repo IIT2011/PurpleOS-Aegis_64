@@ -1,0 +1,22 @@
+[package]
+name = "aegis64-driver-usb-audio"
+version = "0.1.0"
+edition = "2021"
+description = "USB Audio Class 1 playback driver (APDRV ABI v3) for Purple OS / Aegis64"
+license = "MPL-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[dependencies]
+aegis-driver-sdk = { path = "../sdk" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

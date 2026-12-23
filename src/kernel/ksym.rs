@@ -267,8 +267,8 @@ static SYMBOLS: Spinlock<[Symbol; 66]> = Spinlock::new([
     Symbol { name: "blk_unregister", addr: 0 },
     Symbol { name: "request_firmware", addr: 0 },
     Symbol { name: "release_firmware", addr: 0 },
-    Symbol { name: "", addr: 0 },
-    Symbol { name: "", addr: 0 },
+    Symbol { name: "audio_register", addr: 0 },
+    Symbol { name: "audio_unregister", addr: 0 },
     Symbol { name: "", addr: 0 },
     Symbol { name: "", addr: 0 },
     Symbol { name: "", addr: 0 },
@@ -338,6 +338,8 @@ pub fn init() {
         syms[58].addr = crate::drivers::block_dev::driver_blk_unregister as *const () as usize as u64;
         syms[59].addr = crate::kernel::firmware::driver_request_firmware as *const () as usize as u64;
         syms[60].addr = crate::kernel::firmware::driver_release_firmware as *const () as usize as u64;
+        syms[61].addr = crate::drivers::audio::driver_audio_register as *const () as usize as u64;
+        syms[62].addr = crate::drivers::audio::driver_audio_unregister as *const () as usize as u64;
     }
 
     crate::drivers::serial::print("KSYM: Kernel Symbol Table Initialized (");

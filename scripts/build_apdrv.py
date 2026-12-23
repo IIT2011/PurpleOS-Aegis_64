@@ -564,6 +564,85 @@ def main():
         ["kinfo", "vfs_register_fs"], signing_key
     )
 
+    # --- Storage transport modules (Storage.apdrvb members) ---
+    # Scaffolding modules: no PCI probe IDs are claimed until a genuine
+    # driver crate exists for each transport, so they never shadow a real
+    # device.  The working storage stack is the compiled-in boot driver.
+    storage_transports = [
+        ("sata", "SATA (AHCI) Host Controller Module"),
+        ("nvme", "M.2 NVMe Storage Controller Module"),
+        ("ide", "IDE / PATA Storage Controller Module"),
+        ("sata-m2", "M.2 SATA (AHCI) Storage Module"),
+        ("scsi", "SCSI Host Adapter Module"),
+        ("pcie-card", "PCIe Add-on Storage Card Module"),
+    ]
+    for module_name, module_desc in storage_transports:
+        build_module(
+            os.path.join(out_dir, f"{module_name}.apdrv"),
+            module_name,
+            module_desc,
+            "Purple OS Hardware Group",
+            0x0000, 0x0000,
+            ["kinfo", "block_dev_register"], signing_key
+        )
+
+    # --- Port/connector modules (Ports.apdrvb members) ---
+    port_modules = [
+        ("usb1", "USB 1.x (OHCI/UHCI) Host Module"),
+        ("usb2", "USB 2.x (EHCI) Host Module"),
+        ("usb3", "USB 3.x (xHCI) Host Module"),
+        ("usb-c", "USB Type-C Connector Module"),
+        ("usb4", "USB4 Host Router Module"),
+        ("thunderbolt-gen1", "Thunderbolt 1 Controller Module"),
+        ("thunderbolt-gen2", "Thunderbolt 2 Controller Module"),
+        ("thunderbolt-gen3", "Thunderbolt 3 Controller Module"),
+        ("thunderbolt-gen4", "Thunderbolt 4 Controller Module"),
+        ("thunderbolt-gen5", "Thunderbolt 5 Controller Module"),
+    ]
+    for module_name, module_desc in port_modules:
+        build_module(
+            os.path.join(out_dir, f"{module_name}.apdrv"),
+            module_name,
+            module_desc,
+            "Purple OS Hardware Group",
+            0x0000, 0x0000,
+            ["kinfo", "usb_dump_controllers"], signing_key
+        )
+
+    # --- Audio PCM modules (Audio.apdrvb members) ---
+    # Real module crates under drivers-modules/, built through the driver ABI
+    # packager.  The kernel audio facade consumes their AudioOpsV1 tables.
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.dirname(scripts_dir)
+    audio_modules = [
+        ("hda", ["--vendor", "0x8086", "--device", "0x2668", "--caps", "0x407"]),
+        ("virtio-snd", ["--vendor", "0x1AF4", "--device", "0x1059", "--caps", "0x407"]),
+        ("usb-audio", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x401"]),
+        ("es1370", ["--vendor", "0x1274", "--device", "0x5000", "--caps", "0x403"]),
+        ("ac97", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x403"]),
+        ("sb16", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x403"]),
+        ("cs4231a", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x403"]),
+        ("gus", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x403"]),
+        ("pcspk", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x402"]),
+        ("adlib", ["--vendor", "0x0000", "--device", "0x0000", "--caps", "0x402",
+                   "--entry-probe", "",
+                   "--exports", "adlib_probe,adlib_is_ready,adlib_note_on,adlib_note_off,"
+                                "adlib_program,adlib_set_master_volume,adlib_get_master_volume,"
+                                "adlib_is_streaming,adlib_stop_all,adlib_patch_count"]),
+    ]
+    for module_name, module_args in audio_modules:
+        drv_cmd = [
+            sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
+            "--crate-dir", os.path.join(repo_root, "drivers-modules", module_name),
+            "--name", module_name,
+            "--abi-major", "3", "--exports", "",
+            "--out", os.path.join(out_dir, f"{module_name}.apdrv"),
+            *module_args,
+        ]
+        if signing_key:
+            drv_cmd += ["--signing-key", signing_key]
+        subprocess.run(drv_cmd, check=True)
+
     # TitleCase aliases
     title_cases = {
         "storage.apdrv": "Storage.apdrv",
@@ -600,10 +679,18 @@ def main():
             ("GPU", "GPU.apdrvb", ["igd.apdrv", "gpu-amd.apdrv"]),
             ("CPU", "CPU.apdrvb", ["cpu.apdrv"]),
             ("RAM", "RAM.apdrvb", ["ram.apdrv"]),
-            ("STORAGE", "Storage.apdrvb", ["storage.apdrv"]),
+            ("STORAGE", "Storage.apdrvb", ["sata.apdrv", "nvme.apdrv", "ide.apdrv",
+                                           "sata-m2.apdrv", "scsi.apdrv", "pcie-card.apdrv"]),
             ("INPUT", "Input.apdrvb", ["input.apdrv"]),
-            ("AUDIO", "Audio.apdrvb", ["audio.apdrv"]),
-            ("USB", "USB.apdrvb", ["usb.apdrv"]),
+            ("AUDIO", "Audio.apdrvb", ["hda.apdrv", "virtio-snd.apdrv", "usb-audio.apdrv",
+                                        "es1370.apdrv", "ac97.apdrv", "sb16.apdrv",
+                                        "cs4231a.apdrv", "gus.apdrv", "adlib.apdrv",
+                                        "pcspk.apdrv"]),
+            ("PORTS", "Ports.apdrvb", ["usb1.apdrv", "usb2.apdrv", "usb3.apdrv",
+                                       "usb-c.apdrv", "usb4.apdrv",
+                                       "thunderbolt-gen1.apdrv", "thunderbolt-gen2.apdrv",
+                                       "thunderbolt-gen3.apdrv", "thunderbolt-gen4.apdrv",
+                                       "thunderbolt-gen5.apdrv"]),
             ("FS", "Filesystems.apdrvb", ["filesystems.apdrv", "aegisfs.apdrv",
                                            "fat32.apdrv", "ext4.apdrv",
                                            "iso9660.apdrv", "ramfs.apdrv"]),

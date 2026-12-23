@@ -1,5 +1,6 @@
 pub mod ahci;
 pub mod ata_pio;
+pub mod boot_reader;
 pub mod nvme;
 pub mod sd;
 pub mod usb;

@@ -98,9 +98,10 @@ def main():
     default_creator_key = default_key(
         ("CREATOR_KEY", "AEGIS_CREATOR_PRIVATE_KEY"),
         [
-            Path.home() / ".purpleos-keys/creator_private_key.pem",
-            ROOT / ".purpleos-keys/creator_private_key.pem",
+            # Current rotation location first; the others are legacy.
             ROOT / "keys/creator_private_key.pem",
+            ROOT / ".purpleos-keys/creator_private_key.pem",
+            Path.home() / ".purpleos-keys/creator_private_key.pem",
         ],
     )
     default_publisher_key = default_key(

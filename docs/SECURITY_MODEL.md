@@ -10,7 +10,7 @@ subsystem (ZYRIX included) verifies signatures or grants capabilities.
 
 | Anchor | Location | Protects |
 |---|---|---|
-| Creator RSA-2048 key (modulus embedded in kernel `src/crypto/creator.rs`) | `keys/creator_private_key.pem` (encrypted, never committed); after the 2026-12-17 rotation the current key is git-ignored at `.purpleos-keys/creator_private_key.pem` | kernel image, component manifest, `cmd.dtbase`, `account.conf`, trust policy, APDRV modules, Voidgate manifest/profiles, ZYRIX repo indexes, shell scripts, firmware payloads |
+| Creator RSA-2048 key (modulus embedded in kernel `src/crypto/creator.rs`) | `keys/creator_private_key.pem` (encrypted, never committed, git-ignored); rotated 2026-12-22 (modulus prefix `E331D336...`) | kernel image, component manifest, `cmd.dtbase`, `account.conf`, trust policy, APDRV modules, Voidgate manifest/profiles, ZYRIX repo indexes, shell scripts, firmware payloads |
 | Publisher Ed25519 keys (one per system app) | `build/applications/*_publisher.pem` private keys stay off-image; public key hex in signed `trust.policy` | each `.apapplication` bundle |
 
 Signature domains are ASCII tags + NUL + payload bytes, e.g.

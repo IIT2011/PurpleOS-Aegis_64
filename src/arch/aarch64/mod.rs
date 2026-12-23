@@ -59,3 +59,24 @@ pub fn read_cntfrq_el0() -> u64 {
     }
     val
 }
+pub mod dtb;
+pub mod gic;
+pub mod serial;
+pub mod timer;
+pub mod vectors;
+
+/// Mask IRQs (DAIF.I) and return the previous DAIF state.
+pub fn read_and_disable_interrupts() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) flags, options(nostack, nomem));
+    }
+    flags
+}
+
+/// Restore a DAIF state captured by [`read_and_disable_interrupts`].
+pub fn restore_interrupts(flags: u64) {
+    unsafe {
+        core::arch::asm!("msr daif, {}", in(reg) flags, options(nostack, nomem));
+    }
+}

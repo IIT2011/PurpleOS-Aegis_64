@@ -37,3 +37,28 @@ pub mod hal {
         }
     }
 }
+
+/// Architecture-neutral interrupt-masking helpers.
+pub mod hal_irq {
+    pub fn read_and_disable_interrupts() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::arch::x86_64::cpu::read_and_disable_interrupts()
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::arch::aarch64::read_and_disable_interrupts()
+        }
+    }
+
+    pub fn restore_interrupts(flags: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::arch::x86_64::cpu::restore_interrupts(flags);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::arch::aarch64::restore_interrupts(flags);
+        }
+    }
+}
