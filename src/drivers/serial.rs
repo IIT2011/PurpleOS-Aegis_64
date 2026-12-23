@@ -1,8 +1,37 @@
+#[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::io::{inb, outb};
 use crate::sync::Spinlock;
 use core::fmt;
 
+#[cfg(target_arch = "x86_64")]
 const COM1: u16 = 0x3F8;
+
+fn current_cpu() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        current_cpu()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        0
+    }
+}
+
+fn write_byte(byte: u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut timeout = 100_000u32;
+        while (inb(COM1 + 5) & 0x20) == 0 && timeout > 0 {
+            timeout -= 1;
+            core::hint::spin_loop();
+        }
+        if timeout > 0 {
+            outb(COM1, byte);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::serial::put_byte(byte);
+}
 
 pub const CAPTURE_LIMIT: usize = 4096;
 pub const KMSG_CAPACITY: usize = 8192;
@@ -29,13 +58,13 @@ pub(crate) fn capturing_here() -> bool {
     SERIAL_LOCK
         .lock()
         .cpu
-        .is_some_and(|cpu| cpu == crate::kernel::smp::get_current_cpu())
+        .is_some_and(|cpu| cpu == current_cpu())
 }
 
 pub(crate) fn capture(output: &mut [u8], action: impl FnOnce()) -> usize {
     {
         let mut serial = SERIAL_LOCK.lock();
-        serial.cpu = Some(crate::kernel::smp::get_current_cpu());
+        serial.cpu = Some(current_cpu());
         serial.length = 0;
     }
     action();
@@ -50,7 +79,7 @@ impl Capture {
     fn write(&mut self, bytes: &[u8]) {
         if self
             .cpu
-            .is_some_and(|cpu| cpu == crate::kernel::smp::get_current_cpu())
+            .is_some_and(|cpu| cpu == current_cpu())
         {
             let length = bytes.len().min(self.buffer.len() - self.length);
             self.buffer[self.length..self.length + length].copy_from_slice(&bytes[..length]);
@@ -63,16 +92,7 @@ impl Capture {
                 self.kmsg_head = (self.kmsg_head + 1) % KMSG_CAPACITY;
                 self.kmsg_total = self.kmsg_total.saturating_add(1);
             }
-            unsafe {
-                let mut timeout = 100_000u32;
-                while (inb(COM1 + 5) & 0x20) == 0 && timeout > 0 {
-                    timeout -= 1;
-                    core::hint::spin_loop();
-                }
-                if timeout > 0 {
-                    outb(COM1, byte);
-                }
-            }
+            write_byte(byte);
         }
     }
 
@@ -112,6 +132,11 @@ pub fn read_kmsg(offset: usize, out: &mut [u8]) -> usize {
 
 pub fn init() {
     let _guard = SERIAL_LOCK.lock();
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arch::aarch64::serial::init();
+    }
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         outb(COM1 + 1, 0x00); // Disable interrupts
         outb(COM1 + 3, 0x80); // Enable DLAB
@@ -124,14 +149,24 @@ pub fn init() {
 }
 
 pub fn has_char() -> bool {
-    unsafe { (inb(COM1 + 5) & 1) != 0 }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        (inb(COM1 + 5) & 1) != 0
+    }
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::serial::has_char()
 }
 
 pub fn getchar() -> u8 {
-    while !has_char() {
-        core::hint::spin_loop();
+    #[cfg(target_arch = "x86_64")]
+    {
+        while !has_char() {
+            core::hint::spin_loop();
+        }
+        unsafe { inb(COM1) }
     }
-    unsafe { inb(COM1) }
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::serial::get_byte()
 }
 
 pub fn putchar(c: u8) {

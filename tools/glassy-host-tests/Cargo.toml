@@ -1,0 +1,10 @@
+[package]
+name = "glassy-host-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Host harness for the kernel Glassy Engine clock/spring math"
+
+[workspace]
+
+[profile.test]
+opt-level = 2

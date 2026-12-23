@@ -5,6 +5,7 @@
 //! acceleration.
 
 use ::aegis3d::abi::Aegis3dStats;
+use ::aegis3d::adreno::{AdrenoPlatformDevice, AdrenoProbe};
 use ::aegis3d::amd::{self, AmdProbeEvidence};
 use ::aegis3d::capability::{Capabilities, DeviceIdentity};
 use ::aegis3d::diagnostics::{DiagnosticReport, LineBuffer};
@@ -17,6 +18,31 @@ use crate::drivers::{gpu, gpu_accel, serial};
 use crate::sync::Spinlock;
 
 static AEGIS3D_SERVICE: Spinlock<Option<GraphicsService>> = Spinlock::new(None);
+
+/// Platform evidence for a Qualcomm Adreno GPU.  No supported target
+/// enumerates one yet; board/firmware code fills this in through
+/// [`register_adreno_platform`] once it can provide a real register aperture.
+static ADRENO_PROBE: Spinlock<AdrenoProbe> = Spinlock::new(AdrenoProbe::ABSENT);
+
+/// Register the Adreno platform device discovered by board/firmware code.
+///
+/// This only records the aperture and interrupt; bring-up (power, clocks,
+/// SMMU, GMU firmware, GPU ID) is evaluated separately by the Aegis3D Adreno
+/// backend, which still advertises no 3D capability.  Returns `false` when a
+/// device was already registered.
+#[allow(dead_code)] // No supported target enumerates an Adreno device yet.
+pub fn register_adreno_platform(device: AdrenoPlatformDevice) -> bool {
+    let mut probe = ADRENO_PROBE.lock();
+    if probe.platform.is_some() {
+        return false;
+    }
+    probe.platform = Some(device);
+    true
+}
+
+fn adreno_probe() -> AdrenoProbe {
+    *ADRENO_PROBE.lock()
+}
 
 fn detect_backend() -> BackendStatus {
     // Never nest GPU and GPU_3D locks: other paths take GPU_3D then GPU.
@@ -90,6 +116,23 @@ pub fn init() {
     // leaves the existing VBE/software display untouched.
     let _ = crate::drivers::virtio_gpu::init();
     let backend = detect_backend();
+    // A registered Adreno platform is reported even though it cannot be the
+    // selected backend yet: a blocked hardware path must stay visible instead
+    // of silently disappearing into the software fallback.
+    let adreno = adreno_probe();
+    if adreno.is_candidate() {
+        let status = adreno.status();
+        serial::print("Aegis3D: adreno platform detected; level=");
+        serial::print(status.level_name());
+        serial::print(" hardware-acceleration=");
+        serial::println(if status.hardware_accelerated() {
+            "yes"
+        } else {
+            "no"
+        });
+        serial::print("Aegis3D: adreno reason=");
+        serial::println(status.reason);
+    }
     let config = MemoryConfig {
         va_base: 0x1_0000_0000,
         va_size: 4 * 1024 * 1024 * 1024,
@@ -158,10 +201,43 @@ pub fn stats() -> Aegis3dStats {
 }
 
 pub fn diagnostics<const N: usize>() -> LineBuffer<N> {
-    let guard = AEGIS3D_SERVICE.lock();
-    match guard.as_ref() {
-        Some(service) => DiagnosticReport::from_service(service).render_to_buffer::<N>(),
-        None => LineBuffer::new(),
+    let mut buffer = {
+        let guard = AEGIS3D_SERVICE.lock();
+        match guard.as_ref() {
+            Some(service) => DiagnosticReport::from_service(service).render_to_buffer::<N>(),
+            None => LineBuffer::new(),
+        }
+    };
+    append_adreno_diagnostics(&mut buffer);
+    buffer
+}
+
+/// The Adreno candidate is reported even when it is not the selected backend,
+/// so a Qualcomm platform is diagnosable instead of silently falling back.
+fn append_adreno_diagnostics<const N: usize>(buffer: &mut LineBuffer<N>) {
+    use core::fmt::Write;
+    let probe = adreno_probe();
+    let status = probe.status();
+    match probe.platform {
+        Some(dev) => {
+            let _ = writeln!(
+                buffer,
+                "adreno: platform mmio=0x{:x}+0x{:x} irq={} level={} ({})",
+                dev.reg_base,
+                dev.reg_size,
+                dev.irq,
+                status.level_name(),
+                status.reason
+            );
+        }
+        None => {
+            let _ = writeln!(
+                buffer,
+                "adreno: platform not discovered; level={} ({})",
+                status.level_name(),
+                status.reason
+            );
+        }
     }
 }
 

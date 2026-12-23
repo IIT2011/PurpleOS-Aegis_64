@@ -238,6 +238,16 @@ FS_PROC|Process filesystem
 FS_SYS|System filesystem
 FS_DEV|Device filesystem
 FS_TMP|Temporary filesystem
+PORTS|Ports, connectors and high-speed serial buses
+PORTS_USB|USB ports
+PORTS_USB_C|USB-C ports
+PORTS_USB4|USB4 ports
+PORTS_THUNDERBOLT|Thunderbolt ports
+PORTS_THUNDERBOLT_1|Thunderbolt 1
+PORTS_THUNDERBOLT_2|Thunderbolt 2
+PORTS_THUNDERBOLT_3|Thunderbolt 3
+PORTS_THUNDERBOLT_4|Thunderbolt 4
+PORTS_THUNDERBOLT_5|Thunderbolt 5
 """
 REGISTRY_TEXT += """
 NETWORK|General networking

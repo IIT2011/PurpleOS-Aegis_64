@@ -20,6 +20,7 @@ pub const CAP_IRQ: u32 = 1 << 4;
 pub const CAP_DMA_MAP: u32 = 1 << 5;
 pub const CAP_FIRMWARE: u32 = 1 << 6;
 pub const CAP_BLOCK: u32 = 1 << 7;
+pub const CAP_AUDIO: u32 = 1 << 10;
 
 // ---- Probe results ----
 pub const PROBE_OK: i32 = 0;
@@ -188,6 +189,8 @@ extern "C" {
     fn dma_unmap(addr: u64, len: u64, direction: u32) -> i32;
     fn blk_register(ops: *const BlockOpsV1, ctx: *mut c_void, out_slot: *mut u32) -> i32;
     fn blk_unregister(slot: u32) -> i32;
+    fn audio_register(ops: *const AudioOpsV1, out_slot: *mut u32) -> i32;
+    fn audio_unregister(slot: u32) -> i32;
     fn request_firmware(
         name_ptr: *const u8,
         name_len: usize,
@@ -415,6 +418,58 @@ pub fn block_register(ops: &'static BlockOpsV1, ctx: *mut c_void) -> Option<u32>
 #[inline(always)]
 pub fn block_unregister(slot: u32) -> i32 {
     unsafe { blk_unregister(slot) }
+}
+
+// ---- Audio PCM sink (ABI v3, CAP_AUDIO) ----
+
+/// PCM sink registered with the kernel audio facade.
+///
+/// The table is immutable shared driver memory; every callback runs in
+/// interrupt-disabled kernel context and must not sleep.  `submit_pcm`
+/// receives interleaved 16-bit stereo PCM and returns bytes accepted (or a
+/// negative error).
+#[repr(C)]
+pub struct AudioOpsV1 {
+    pub version: u32,
+    pub size: u32,
+    pub name: *const u8,
+    pub name_len: u32,
+    pub caps: u32,
+    /// Higher wins when several sinks are registered (0 = no preference).
+    pub priority: u32,
+    pub probe: Option<unsafe extern "C" fn() -> i32>,
+    pub submit_pcm: Option<unsafe extern "C" fn(data: *const u8, len: u32) -> i32>,
+    pub start: Option<unsafe extern "C" fn() -> i32>,
+    pub stop: Option<unsafe extern "C" fn() -> i32>,
+    pub set_volume: Option<unsafe extern "C" fn(volume: u8) -> i32>,
+    pub get_volume: Option<unsafe extern "C" fn() -> u8>,
+    pub is_streaming: Option<unsafe extern "C" fn() -> i32>,
+    pub position: Option<unsafe extern "C" fn() -> u32>,
+    pub quiesce: Option<unsafe extern "C" fn() -> i32>,
+    pub release: Option<unsafe extern "C" fn() -> i32>,
+    pub reserved: [u32; 4],
+}
+
+// The op table is immutable shared driver memory; callbacks are plain C
+// function pointers and the vtable is not mutated at runtime.
+unsafe impl Sync for AudioOpsV1 {}
+unsafe impl Send for AudioOpsV1 {}
+
+pub const AUDIO_OPS_SIZE: u32 = core::mem::size_of::<AudioOpsV1>() as u32;
+
+#[inline(always)]
+pub fn audio_pcm_register(ops: &'static AudioOpsV1) -> Option<u32> {
+    let mut slot = 0u32;
+    if unsafe { audio_register(ops as *const AudioOpsV1, &mut slot) } == 0 {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn audio_pcm_unregister(slot: u32) -> i32 {
+    unsafe { audio_unregister(slot) }
 }
 
 // ---- Bounds-checked MMIO register window ----

@@ -61,6 +61,7 @@ ALLOWED_IMPORTS = {
     "irq_alloc_msi", "irq_alloc_msix", "irq_register", "irq_unregister", "irq_ack",
     "dma_map", "dma_unmap",
     "blk_register", "blk_unregister",
+    "audio_register", "audio_unregister",
     "request_firmware", "release_firmware",
 }
 

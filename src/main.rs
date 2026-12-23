@@ -1,33 +1,49 @@
 #![no_std]
 #![no_main]
 
+#[cfg(target_arch = "x86_64")]
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 // Link early boot & low-level assembly stubs directly into the binary
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("boot.s"), options(att_syntax));
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     include_str!("arch/x86_64/interrupts.s"),
     options(att_syntax)
 );
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("kernel/switch.s"), options(att_syntax));
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("kernel/syscall_entry.s"), options(att_syntax));
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("kernel/smp_trampoline.s"), options(att_syntax));
-
 pub mod arch;
+#[cfg(target_arch = "x86_64")]
 pub mod compositor;
+#[cfg(target_arch = "x86_64")]
 pub mod crypto;
 pub mod drivers;
+#[cfg(target_arch = "x86_64")]
 pub mod fs;
+#[cfg(target_arch = "x86_64")]
 pub mod glassy;
+#[cfg(target_arch = "x86_64")]
 pub mod kernel;
+#[cfg(target_arch = "x86_64")]
 pub mod mm;
+#[cfg(target_arch = "x86_64")]
 pub mod net;
+#[cfg(target_arch = "x86_64")]
 pub mod security;
 pub mod sync;
+#[cfg(target_arch = "x86_64")]
 pub mod ui;
+#[cfg(target_arch = "x86_64")]
 pub mod zyrix;
 
 extern "C" {
@@ -48,12 +64,35 @@ fn panic(info: &PanicInfo) -> ! {
         drivers::serial::println("");
     }
     kprintln!("Message: {}", info.message());
+    #[cfg(target_arch = "x86_64")]
     loop {
         arch::x86_64::cpu::cli();
         arch::x86_64::cpu::hlt();
     }
+    #[cfg(target_arch = "aarch64")]
+    arch::aarch64::vectors::init();
+    let Some(gic) = arch::aarch64::dtb::gic_base() else {
+        crate::kprintln!("aarch64: no GICv2 found, halting");
+        loop {
+            arch::aarch64::halt_wait();
+        }
+    };
+    crate::kprintln!("aarch64: GICv2 at 0x{:x}, starting 100 Hz timer", gic);
+    arch::aarch64::gic::init(gic);
+    arch::aarch64::timer::init(100);
+    unsafe { core::arch::asm!("msr daifclr, #2", options(nostack)) };
+    let mut last_second = 0u64;
+    loop {
+        arch::aarch64::halt_wait();
+        let ticks = arch::aarch64::timer::ticks();
+        if ticks / 100 != last_second {
+            last_second = ticks / 100;
+            crate::kprintln!("aarch64: {} s ({} ticks)", last_second, ticks);
+        }
+    }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     // 1. Initialize COM1 UART serial logging
@@ -237,4 +276,63 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 18. Launch Interactive Command Shell
     kernel::shell::get_shell().run();
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global _start",
+    ".section .text._start",
+    "_start:",
+    // 1 MiB above the QEMU virt RAM base: stack before any Rust prologue.
+    "mov x1, #0x4010",
+    "lsl x1, x1, #16",
+    "mov sp, x1",
+    "bl aarch64_main",
+    "1:",
+    "wfi",
+    "b 1b",
+);
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
+    // QEMU/Firmware passes the flattened device tree in x0.
+    drivers::serial::init();
+    // x0 is the firmware contract; the fixed fallback address is the QEMU
+    // development convention (`-device loader,file=...,addr=0x44000000`).
+    let dtb_address = if dtb as usize != 0 { dtb as usize } else { 0x4400_0000 };
+    crate::kprintln!("DTB: x0=0x{:x} using=0x{:x}", dtb as usize, dtb_address);
+    let discovered = arch::aarch64::dtb::init(dtb_address);
+    drivers::serial::println("PurpleOS aarch64: PL011 console online");
+    if discovered {
+        if let Some((base, size)) = arch::aarch64::dtb::memory() {
+            crate::kprintln!("DTB: memory 0x{:x} ({} MiB)", base, size / (1024 * 1024));
+        }
+        if let Some(base) = arch::aarch64::dtb::uart_base() {
+            crate::kprintln!("DTB: PL011 uart 0x{:x}", base);
+        }
+        crate::kprintln!("DTB: parsed {} device tree", "aarch64");
+    } else {
+        crate::kprintln!("DTB: unavailable, using defaults");
+    }
+    arch::aarch64::vectors::init();
+    let Some(gic) = arch::aarch64::dtb::gic_base() else {
+        crate::kprintln!("aarch64: no GICv2 found, halting");
+        loop {
+            arch::aarch64::halt_wait();
+        }
+    };
+    crate::kprintln!("aarch64: GICv2 at 0x{:x}, starting 100 Hz timer", gic);
+    arch::aarch64::gic::init(gic);
+    arch::aarch64::timer::init(100);
+    unsafe { core::arch::asm!("msr daifclr, #2", options(nostack)) };
+    let mut last_second = 0u64;
+    loop {
+        arch::aarch64::halt_wait();
+        let ticks = arch::aarch64::timer::ticks();
+        if ticks / 100 != last_second {
+            last_second = ticks / 100;
+            crate::kprintln!("aarch64: {} s ({} ticks)", last_second, ticks);
+        }
+    }
 }

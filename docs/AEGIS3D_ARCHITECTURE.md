@@ -153,6 +153,18 @@ Capabilities remain empty even when ring prerequisites are satisfied. Shader
 ISA encoding, ring registers, GMU firmware protocol and SMMU programming are
 blocked by unavailable documentation/firmware in this environment.
 
+The kernel adapter owns an `AdrenoProbe` and exposes
+`register_adreno_platform(AdrenoPlatformDevice)` for board/firmware code that
+has a real, page-aligned MMIO aperture and IRQ. No supported target enumerates
+one yet, so the probe stays absent and Adreno never becomes the selected
+backend (a blocked Adreno backend would drop the compositor's verified
+software capabilities). `gpu3d diag` always prints the Adreno candidate state
+(`platform not discovered` or the aperture plus the first bring-up blocker),
+and a registered platform is also logged at boot. Registering a device grants
+nothing: the bring-up gate still requires power, clocks, SMMU, authenticated
+GMU firmware and a verified GPU ID before the ring is permitted, and even then
+the backend advertises zero features.
+
 ## 10. Virtio-GPU
 
 `virtio_gpu.rs` defines the control header and command structures for both the

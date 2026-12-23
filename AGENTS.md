@@ -20,6 +20,11 @@
   (`cmd.dtbase`, `sources.dtbase`, repository config, `trust.policy`) over
   embedded constants. Do not embed command, policy, or repository data in
   code unless the project owner explicitly says otherwise.
+- Command policy (GUI availability, subcommand allowlists, file-argument
+  roles, filesystem operations, read-only verbs) lives as `key=value`
+  attributes on `cmd.dtbase` records and is read through
+  `cmddb::CmdRecord::policy_value`; see `docs/PURPLE_GUI_ABI.md`. Do not
+  reintroduce command-name lists or help text in the shell.
 
 ### ZYRIX note
 

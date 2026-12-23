@@ -8,7 +8,7 @@ pub const APDRV_TYPE_AEGISMOD: &[u8; 8] = b"AEGISMOD";
 pub const APDRV_MAX_NAME: usize = 32;
 pub const APDRV_MAX_DESC: usize = 64;
 pub const APDRV_MAX_AUTHOR: usize = 32;
-pub const APDRV_MAX_MODULES: usize = 32;
+pub const APDRV_MAX_MODULES: usize = 64;
 
 fn image_region_is_valid(offset: u32, size: usize, payload_len: usize) -> bool {
     if size == 0 {
@@ -71,7 +71,8 @@ pub const APDRV_CAPS_SUPPORTED: u32 = APDRV_CAP_DMA_COHERENT
     | APDRV_CAP_IRQ
     | APDRV_CAP_DMA_MAP
     | APDRV_CAP_FIRMWARE
-    | APDRV_CAP_BLOCK;
+    | APDRV_CAP_BLOCK
+    | APDRV_CAP_AUDIO;
 
 /// ABI v3 metadata descriptor, placed at `.rodata` offset 0 by the driver
 /// SDK and the module packager (`drivers-modules/sdk`).
@@ -321,40 +322,10 @@ fn module_unpin(idx: usize) {
     }
 }
 
-static MODULE_REGISTRY: Spinlock<[LoadedModule; APDRV_MAX_MODULES]> = Spinlock::new([
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-    LoadedModule::empty(),
-]);
+const EMPTY_MODULE: LoadedModule = LoadedModule::empty();
+static MODULE_REGISTRY: Spinlock<[LoadedModule; APDRV_MAX_MODULES]> =
+    Spinlock::new([EMPTY_MODULE; APDRV_MAX_MODULES]);
+
 
 
 pub fn load_matching_drivers() -> (usize, usize) {
@@ -976,6 +947,8 @@ fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
                             APDRV_CAP_IRQ
                         } else if name.starts_with("blk_") {
                             APDRV_CAP_BLOCK
+                        } else if name.starts_with("audio_") {
+                            APDRV_CAP_AUDIO
                         } else if name.starts_with("pci_")
                             || name.starts_with("dev_")
                             || name.starts_with("port_")

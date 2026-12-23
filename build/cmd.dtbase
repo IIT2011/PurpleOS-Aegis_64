@@ -2,7 +2,7 @@
 # SIGNER: Creator (Aegis Root Developer)
 # KEY_ID: AEGIS-CREATOR-V1
 # ALGORITHM: RSA-2048 PKCS#1 v1.5 / SHA-256
-# SIGNATURE: 086fef5c0215c4d6ac2ea1ebf49737fb8790500ff76bf886a97e15b971d2633d287393fc508fa4115021c65cb2668d532467e47b3d5da52de3559fe9192a050b58bce6cbf9f64b065ed43c2555d2027f8ff1a03cf232499af29854555f1c2237f425ac064ed2679152df203db643a61252d7504153a096b3925d0d65a0b2ff3789c44f4aec1f78d8cc0a4b0e56be614b630f8602f68d6a35a64a807262e88cad320b24613ab39f88e5316a95604025e33c4fecd1c1cb325658b00c9d522ae87a583b38d1e5a5ff18f95075d71bc17711bd5a8fa733661837d09c295c9df82aa599524cceba147c2b786f45a6ab6d53a0420ee50fc99b5575ef28ad72f1655d2e
+# SIGNATURE: 7c454be8186e654734802a33a8d90b7f2798e136cc99f3a61c5baa7e2cda6b639c8fe4ca1c9e7c22925d4d3640943bad4465d0dbab487fca82fec8ae8d6784fd686b0e8287bd66039aa8b5dc5b982666af951183afbc7c57b6726951d926979c0b427368aee060d217c0290a82c8b239d89ca191f4ae77c32c57f51e85f91320228a14ad3098dbf9527d4480393721706fd80bb8f5d599f1d37ff81c4cd23fbba4f082a5e615f0ed9d258871fa4794bb9b96e064056f977fe1c6c077099cb2f820d91d3c19dc7e3447a5a193d23504f9d9b01fa8d3ae80caefce2cd393776d1db119402161015f1e178bca94ef3e51e251a332a6597657835b1c71c9dca68982
 # CANONICAL PATH: /System/CLI/cmd.dtbase
 # COMMAND COUNT: 184
 
@@ -11,348 +11,459 @@ cat=Navigation
 target=ring0:cd
 desc=Change current working directory
 usage=cd <path>
+gui=1
 
 [cmd:chdir]
 cat=Navigation
 target=ring0:cd
 desc=Change current working directory
 usage=chdir <path>
+gui=1
 
 [cmd:pwd]
 cat=Navigation
 target=ring0:pwd
 desc=Print current working directory
 usage=pwd
+gui=1
 
 [cmd:dir]
 cat=Navigation
 target=ring0:dir
 desc=MS-DOS formatted directory listing
 usage=dir [path]
+gui=1
 
 [cmd:ls]
 cat=Navigation
 target=ring0:ls
 desc=Linux formatted directory listing
 usage=ls [-l] [path]
+gui=1
 
 [cmd:tree]
 cat=Navigation
 target=ring0:tree
 desc=Display visual directory hierarchy
 usage=tree
+gui=1
 
 [cmd:stat]
 cat=Navigation
 target=ring0:stat
 desc=Display file status and metadata
 usage=stat <file>
+gui_file=first
+gui=1
 
 [cmd:cat]
 cat=FileOps
 target=ring0:cat
 desc=Display file contents
 usage=cat <file>
+gui_file=first
+gui=1
 
 [cmd:type]
 cat=FileOps
 target=ring0:cat
 desc=Display file contents (MS-DOS)
 usage=type <file>
+gui_file=first
+gui=1
 
 [cmd:read]
 cat=FileOps
 target=ring0:cat
 desc=Read and display file contents
 usage=read <file>
+gui_file=first
+gui=1
 
 [cmd:peek]
 cat=FileOps
 target=ring0:peek
 desc=Peek at beginning of file
 usage=peek <file>
+gui_file=first
+gui=1
 
 [cmd:head]
 cat=FileOps
 target=ring0:head
 desc=Display first lines of file
 usage=head [n] <file>
+gui_file=head
+gui=1
 
 [cmd:tail]
 cat=FileOps
 target=ring0:tail
 desc=Display last lines of file
 usage=tail [n] <file>
+gui_file=head
+gui=1
 
 [cmd:grep]
 cat=FileOps
 target=ring0:grep
 desc=Search for pattern in file or stream
 usage=grep <pattern> [file]
+gui_file=second
+gui=1
 
 [cmd:find]
 cat=FileOps
 target=ring0:grep
 desc=Find pattern in file or stream
 usage=find <pattern> [file]
+gui_file=find
+gui_exec=find
+gui=1
 
 [cmd:wc]
 cat=FileOps
 target=ring0:wc
 desc=Count lines words and bytes in file
 usage=wc <file>
+gui_file=first
+gui=1
 
 [cmd:dump]
 cat=FileOps
 target=ring0:dump
 desc=16-byte hexadecimal memory or file dump
 usage=dump <file|device>
+gui_file=first
+gui=1
 
 [cmd:hex]
 cat=FileOps
 target=ring0:dump
 desc=Hexadecimal file dump
 usage=hex <file>
+gui_file=first
+gui=1
 
 [cmd:xxd]
 cat=FileOps
 target=ring0:dump
 desc=XXD compatible hex dump
 usage=xxd <file>
+gui_file=first
+gui=1
 
 [cmd:touch]
 cat=FileOps
 target=ring0:touch
 desc=Create empty file or update timestamp
 usage=touch <file>
+gui_op=touch
+gui_sudo=1
+gui=1
 
 [cmd:create]
 cat=FileOps
 target=ring0:touch
 desc=Create new empty file
 usage=create <file>
+gui_op=touch
+gui_sudo=1
+gui=1
 
 [cmd:write]
 cat=FileOps
 target=ring0:write
 desc=Write text to file (overwrite)
 usage=write <file> <text>
+gui_op=write
+gui_sudo=1
+gui=1
 
 [cmd:append]
 cat=FileOps
 target=ring0:append
 desc=Append text to file
 usage=append <file> <text>
+gui_sudo=1
 
 [cmd:echo]
 cat=FileOps
 target=ring0:echo
 desc=Display line of text or variable
 usage=echo [text]
+gui=1
 
 [cmd:copy]
 cat=FileOps
 target=ring0:copy
 desc=Copy file to destination
 usage=copy <src> <dst>
+gui_op=copy
+gui_sudo=1
+gui=1
 
 [cmd:cp]
 cat=FileOps
 target=ring0:copy
 desc=Copy file (POSIX cp)
 usage=cp <src> <dst>
+gui_op=copy
+gui_sudo=1
+gui=1
 
 [cmd:move]
 cat=FileOps
 target=ring0:move
 desc=Move or rename file
 usage=move <src> <dst>
+gui_op=move
+gui_sudo=1
+gui=1
 
 [cmd:mv]
 cat=FileOps
 target=ring0:move
 desc=Move or rename file (POSIX mv)
 usage=mv <src> <dst>
+gui_op=move
+gui_sudo=1
+gui=1
 
 [cmd:del]
 cat=FileOps
 target=ring0:del
 desc=Delete file from filesystem
 usage=del <file>
+gui_op=del
+gui_sudo=1
+gui=1
 
 [cmd:rm]
 cat=FileOps
 target=ring0:del
 desc=Remove file (POSIX rm)
 usage=rm <file>
+gui_op=del
+gui_sudo=1
+gui=1
 
 [cmd:delete]
 cat=FileOps
 target=ring0:del
 desc=Delete file
 usage=delete <file>
+gui_op=del
+gui_sudo=1
+gui=1
 
 [cmd:mkdir]
 cat=FileOps
 target=ring0:mkdir
 desc=Create new directory
 usage=mkdir <dir>
+gui_op=mkdir
+gui_sudo=1
+gui=1
 
 [cmd:md]
 cat=FileOps
 target=ring0:mkdir
 desc=Make directory (MS-DOS md)
 usage=md <dir>
+gui_op=mkdir
+gui_sudo=1
+gui=1
 
 [cmd:rmdir]
 cat=FileOps
 target=ring0:rmdir
 desc=Remove empty directory
 usage=rmdir <dir>
+gui_op=rmdir
+gui_sudo=1
+gui=1
 
 [cmd:rd]
 cat=FileOps
 target=ring0:rmdir
 desc=Remove directory (MS-DOS rd)
 usage=rd <dir>
+gui_op=rmdir
+gui_sudo=1
+gui=1
 
 [cmd:disk]
 cat=Storage
 target=ring0:disk
 desc=List physical storage devices and GPT partitions
 usage=disk [status|list]
+gui=1
 
 [cmd:disks]
 cat=Storage
 target=ring0:disks
 desc=List physical storage block devices
 usage=disks
+gui=1
 
 [cmd:diskutil]
 cat=Storage
 target=ring0:disks
 desc=List physical disks and GPT partition layout
 usage=diskutil
+gui=1
 
 [cmd:diskpart]
 cat=Storage
 target=ring0:disks
 desc=Display GPT partitions and disk layout
 usage=diskpart
+gui=1
 
 [cmd:df]
 cat=Storage
 target=ring0:df
 desc=Display filesystem disk space usage
 usage=df
+gui=1
 
 [cmd:filesystem]
 cat=Storage
 target=ring0:df
 desc=Filesystem status and superblock
 usage=filesystem
+gui=1
 
 [cmd:filesystems]
 cat=Storage
 target=ring0:filesystems
 desc=List registered filesystem drivers
 usage=filesystems
+gui=1
 
 [cmd:mount]
 cat=Storage
 target=ring0:mount
 desc=Display active VFS mountpoints
 usage=mount
+gui=1
 
 [cmd:list]
 cat=Navigation
 target=ring0:list
 desc=List directory files or storage disks
 usage=list <files|disks>
+gui=1
 
 [cmd:sync]
 cat=Storage
 target=ring0:sync
 desc=Synchronize cached disk writes to storage
 usage=sync
+gui_sudo=1
 
 [cmd:remount]
 cat=Storage
 target=ring0:remount
 desc=Remount filesystem read-only or read-write
 usage=remount <ro|rw>
+gui_sudo=1
 
 [cmd:devices]
 cat=Storage
 target=ring0:devices
 desc=List enumerated hardware peripherals
 usage=devices
+gui_subs=info,status
+gui=1
 
 [cmd:hwinfo]
 cat=Storage
 target=ring0:devices
 desc=Hardware peripheral inventory
 usage=hwinfo
+gui_subs=info,status
+gui=1
 
 [cmd:pci]
 cat=Storage
 target=ring0:pci
 desc=Scan and list PCI bus devices
 usage=pci
+gui=1
 
 [cmd:lspci]
 cat=Storage
 target=ring0:pci
 desc=List PCI devices (POSIX lspci)
 usage=lspci
+gui=1
 
 [cmd:mouse]
 cat=Storage
 target=ring0:mouse
 desc=PS/2 mouse controller status
 usage=mouse
+gui=1
 
 [cmd:video]
 cat=Storage
 target=ring0:video
 desc=GPU framebuffer video mode status
 usage=video
+gui_subs=info,status,mode
+gui_mode=800-1600x600-1080x8
+gui=1
 
 [cmd:gpu3d]
 cat=Storage
 target=ring0:gpu3d
 desc=Hardware 3D command processor status
 usage=gpu3d
+gui_subs=info,status,bench,stats
+gui=1
 
 [cmd:3d]
 cat=Storage
 target=ring0:gpu3d
 desc=3D command processor info
 usage=3d
+gui_subs=info,status,bench,stats
+gui=1
 
 [cmd:compositor]
 cat=GUI
 target=ring0:compositor
 desc=Native window server and framebuffer compositor
 usage=compositor [status|start|stop|demo|render]
+gui_subs=info,status
+gui=1
 
 [cmd:gui]
 cat=GUI
 target=ring0:compositor
 desc=Graphical user interface environment manager
 usage=gui [start|stop|demo|status]
+gui_subs=info,status
+gui=1
 
 [cmd:window]
 cat=GUI
 target=ring0:window
 desc=Manage desktop windows and Z-order stack
 usage=window [list|close|focus|move|demo]
+gui_subs=list
+gui=1
 
 [cmd:ifconfig]
 cat=Network
 target=ring0:ifconfig
 desc=Network interface configuration and stats
 usage=ifconfig
+gui_subs=
+gui_sudo=1
+gui=1
 
 [cmd:ping]
 cat=Network
@@ -401,12 +512,14 @@ cat=Network
 target=ring0:netstat
 desc=Display network telemetry, TCP stats, and ARP cache
 usage=netstat
+gui=1
 
 [cmd:route]
 cat=Network
 target=ring0:route
 desc=Display kernel IPv4 routing table
 usage=route
+gui=1
 
 [cmd:nslookup]
 cat=Network
@@ -443,6 +556,7 @@ cat=System
 target=ring0:dmesg
 desc=Print kernel ring buffer diagnostic messages
 usage=dmesg
+gui=1
 
 [cmd:memdiag]
 cat=System
@@ -479,36 +593,42 @@ cat=System
 target=ring0:lscpu
 desc=Display CPU architecture and ISA features
 usage=lscpu
+gui=1
 
 [cmd:lsblk]
 cat=Storage
 target=ring0:lsblk
 desc=List block devices and detected filesystems
 usage=lsblk
+gui=1
 
 [cmd:blkid]
 cat=Storage
 target=ring0:lsblk
 desc=Probe block device filesystem signatures
 usage=blkid
+gui=1
 
 [cmd:battery]
 cat=System
 target=ring0:battery
 desc=Display ACPI battery and AC power telemetry
 usage=battery
+gui=1
 
 [cmd:power]
 cat=System
 target=ring0:battery
 desc=Display ACPI power status
 usage=power
+gui=1
 
 [cmd:cal]
 cat=CLI
 target=ring0:cal
 desc=Display calendar for the current month
 usage=cal
+gui=1
 
 [cmd:notify]
 cat=GUI
@@ -521,36 +641,48 @@ cat=FileOps
 target=ring0:sort
 desc=Sort lines of text file alphabetically
 usage=sort <file>
+gui_file=first
+gui=1
 
 [cmd:uniq]
 cat=FileOps
 target=ring0:uniq
 desc=Filter adjacent duplicate lines from file
 usage=uniq <file>
+gui_file=first
+gui=1
 
 [cmd:rev]
 cat=FileOps
 target=ring0:rev
 desc=Reverse characters of each line
 usage=rev <file>
+gui_file=first
+gui=1
 
 [cmd:tac]
 cat=FileOps
 target=ring0:tac
 desc=Concatenate and print files in reverse line order
 usage=tac <file>
+gui_file=first
+gui=1
 
 [cmd:nl]
 cat=FileOps
 target=ring0:nl
 desc=Number lines of a text file
 usage=nl <file>
+gui_file=first
+gui=1
 
 [cmd:cut]
 cat=FileOps
 target=ring0:cut
 desc=Extract fields from delimited text lines
 usage=cut -d<delim> -f<n> <file>
+gui_file=nonflag
+gui=1
 
 [cmd:tr]
 cat=FileOps
@@ -563,66 +695,83 @@ cat=FileOps
 target=ring0:strings
 desc=Extract printable ASCII strings from file
 usage=strings <file>
+gui_file=first
+gui=1
 
 [cmd:sha256sum]
 cat=Security
 target=ring0:sha256sum
 desc=Compute SHA-256 cryptographic digest of file
 usage=sha256sum <file>
+gui_file=first
+gui=1
 
 [cmd:crc32]
 cat=Security
 target=ring0:crc32
 desc=Compute IEEE 802.3 CRC-32 checksum of file
 usage=crc32 <file>
+gui_file=first
+gui=1
 
 [cmd:base64]
 cat=FileOps
 target=ring0:base64
 desc=Encode file bytes in Base64
 usage=base64 <file>
+gui_file=nonflag
+gui=1
 
 [cmd:diff]
 cat=FileOps
 target=ring0:diff
 desc=Compare two text files line by line
 usage=diff <file1> <file2>
+gui_file=first
+gui=1
 
 [cmd:cmp]
 cat=FileOps
 target=ring0:cmp
 desc=Compare two files byte by byte
 usage=cmp <file1> <file2>
+gui_file=first
+gui=1
 
 [cmd:modules]
 cat=System
 target=ring0:modules
 desc=List loaded APDRV kernel driver modules
 usage=modules
+gui=1
 
 [cmd:lsmod]
 cat=System
 target=ring0:modules
 desc=List kernel modules (POSIX lsmod)
 usage=lsmod
+gui=1
 
 [cmd:insmod]
 cat=System
 target=ring0:insmod
 desc=Load APDRV kernel driver module
 usage=insmod <module>
+gui_sudo=1
 
 [cmd:ksym]
 cat=System
 target=ring0:ksym
 desc=Display kernel symbol table exports
 usage=ksym
+gui_sudo=1
 
 [cmd:smp]
 cat=System
 target=ring0:smp
 desc=Symmetric multiprocessing core status
 usage=smp
+gui=1
 
 [cmd:smptest]
 cat=System
@@ -635,36 +784,47 @@ cat=System
 target=ring0:tasks
 desc=Process and thread task manager
 usage=tasks
+gui_subs=info,status
+gui=1
 
 [cmd:ps]
 cat=System
 target=ring0:tasks
 desc=List active tasks and CPU affinity
 usage=ps
+gui_subs=info,status
+gui=1
 
 [cmd:posix]
 cat=System
 target=ring0:posix
 desc=POSIX subsystem status and test suite
 usage=posix [status|test]
+gui_subs=info
+gui=1
 
 [cmd:native]
 cat=System
 target=ring0:native
 desc=Native PurpleOS 68-syscall catalog and test
 usage=native [status|test|list]
+gui_subs=info,list
+gui=1
 
 [cmd:?]
 cat=System
 target=ring0:help
 desc=Alias for help
 usage=? [command]
+gui=1
 
 [cmd:hexdump]
 cat=FileOps
 target=ring0:dump
 desc=Hex dump alias
 usage=hexdump <file>
+gui_file=first
+gui=1
 
 [cmd:show]
 cat=System
@@ -683,24 +843,36 @@ cat=FileOps
 target=ring0:move
 desc=Rename/move alias
 usage=ren <src> <dst>
+gui_op=move
+gui_sudo=1
+gui=1
 
 [cmd:rename]
 cat=FileOps
 target=ring0:move
 desc=Rename/move alias
 usage=rename <src> <dst>
+gui_op=move
+gui_sudo=1
+gui=1
 
 [cmd:remove]
 cat=FileOps
 target=ring0:del
 desc=Delete alias
 usage=remove <path>
+gui_op=del
+gui_sudo=1
+gui=1
 
 [cmd:erase]
 cat=FileOps
 target=ring0:del
 desc=Delete alias
 usage=erase <path>
+gui_op=del
+gui_sudo=1
+gui=1
 
 [cmd:load]
 cat=System
@@ -713,6 +885,8 @@ cat=System
 target=ring0:tasks
 desc=List tasks alias
 usage=task
+gui_subs=info,status
+gui=1
 
 [cmd:usersep]
 cat=Security
@@ -725,102 +899,125 @@ cat=System
 target=ring0:posix
 desc=POSIX test suite alias
 usage=posixtest
+gui_subs=info
+gui=1
 
 [cmd:nativetest]
 cat=System
 target=ring0:native
 desc=Native subsystem test alias
 usage=nativetest
+gui_subs=info,list
+gui=1
 
 [cmd:purple]
 cat=System
 target=ring0:native
 desc=Native subsystem status alias
 usage=purple
+gui_subs=info,list
+gui=1
 
 [cmd:purpletest]
 cat=System
 target=ring0:native
 desc=Native subsystem test alias
 usage=purpletest
+gui_subs=info,list
+gui=1
 
 [cmd:mem]
 cat=System
 target=ring0:mem
 desc=Physical memory frame allocator and heap status
 usage=mem
+gui=1
 
 [cmd:memory]
 cat=System
 target=ring0:mem
 desc=System memory statistics
 usage=memory
+gui=1
 
 [cmd:free]
 cat=System
 target=ring0:mem
 desc=Free physical and heap memory
 usage=free
+gui=1
 
 [cmd:cpuinfo]
 cat=System
 target=ring0:cpuinfo
 desc=CPU features and topology
 usage=cpuinfo
+gui=1
 
 [cmd:sysinfo]
 cat=System
 target=ring0:sysinfo
 desc=System hardware and kernel architecture summary
 usage=sysinfo
+gui=1
 
 [cmd:uptime]
 cat=System
 target=ring0:uptime
 desc=System running time and PIT counter
 usage=uptime
+gui=1
 
 [cmd:date]
 cat=System
 target=ring0:date
 desc=Current date from CMOS RTC
 usage=date
+gui=1
 
 [cmd:time]
 cat=System
 target=ring0:time
 desc=Current time from CMOS RTC
 usage=time
+gui=1
 
 [cmd:ver]
 cat=System
 target=ring0:ver
 desc=Operating system kernel version
 usage=ver
+gui=1
 
 [cmd:version]
 cat=System
 target=ring0:ver
 desc=Kernel version details
 usage=version
+gui=1
 
 [cmd:uname]
 cat=System
 target=ring0:uname
 desc=Print operating system name and architecture
 usage=uname [-a]
+gui=1
 
 [cmd:whoami]
 cat=System
 target=ring0:whoami
 desc=Print active user identity
 usage=whoami
+gui_sudo=1
+gui=1
 
 [cmd:id]
 cat=System
 target=ring0:whoami
 desc=Print user and group identity
 usage=id
+gui_sudo=1
+gui=1
 
 [cmd:clear]
 cat=System
@@ -863,6 +1060,7 @@ cat=Security
 target=ring0:aegisdetect
 desc=Verify system components against SHA-256 baseline
 usage=aegisdetect
+gui=1
 
 [cmd:voidgate]
 cat=Security
@@ -881,12 +1079,14 @@ cat=Security
 target=ring0:aegisdetect
 desc=Cryptographic integrity verification
 usage=verify security
+gui=1
 
 [cmd:verify security]
 cat=Security
 target=ring0:aegisdetect
 desc=Full SHA-256 baseline integrity verification
 usage=verify security
+gui=1
 
 [cmd:ring3]
 cat=Userland
@@ -905,72 +1105,88 @@ cat=CLI
 target=ring0:help
 desc=Display categorized commands and command usage manual
 usage=help [command]
+gui=1
 
 [cmd:cmd]
 cat=CLI
 target=ring0:cmd
 desc=Command database manager from /System/CLI/cmd.dtbase
 usage=cmd [reload|verify|info]
+gui_subs=info,verify
+gui_sudo=1
+gui=1
 
 [cmd:path]
 cat=CLI
 target=ring0:path
 desc=Search path manager from /System/CLI/path.dtbase
 usage=path [add|remove|reload]
+gui_subs=list,show
+gui_sudo=1
+gui=1
 
 [cmd:history]
 cat=CLI
 target=ring0:history
 desc=Display command execution history
 usage=history
+gui_sudo=1
 
 [cmd:alias]
 cat=CLI
 target=ring0:alias
 desc=Define or display command aliases
 usage=alias [name=command]
+gui_sudo=1
 
 [cmd:unalias]
 cat=CLI
 target=ring0:unalias
 desc=Remove defined command alias
 usage=unalias <name>
+gui_sudo=1
 
 [cmd:export]
 cat=CLI
 target=ring0:export
 desc=Set or display shell environment variables
 usage=export [VAR=val]
+gui_sudo=1
 
 [cmd:set]
 cat=CLI
 target=ring0:export
 desc=Set environment variable
 usage=set [VAR=val]
+gui_sudo=1
 
 [cmd:env]
 cat=CLI
 target=ring0:env
 desc=Print all exported environment variables
 usage=env
+gui_sudo=1
 
 [cmd:calc]
 cat=CLI
 target=ring0:calc
 desc=Mathematical and bitwise hexadecimal calculator
 usage=calc <expression>
+gui=1
 
 [cmd:expr]
 cat=CLI
 target=ring0:calc
 desc=Evaluate arithmetic expression
 usage=expr <expression>
+gui=1
 
 [cmd:which]
 cat=CLI
 target=ring0:which
 desc=Locate command in /System/CLI/cmd.dtbase
 usage=which <command>
+gui=1
 
 [cmd:edit]
 cat=CLI
@@ -1013,18 +1229,21 @@ cat=CLI
 target=ring0:seq
 desc=Print sequence of numbers
 usage=seq <first> [incr] <last>
+gui=1
 
 [cmd:fortune]
 cat=CLI
 target=ring0:fortune
 desc=Display random operating system wisdom or tip
 usage=fortune
+gui=1
 
 [cmd:tip]
 cat=CLI
 target=ring0:fortune
 desc=Display productivity tip
 usage=tip
+gui=1
 
 [cmd:theme]
 cat=CLI
@@ -1049,6 +1268,7 @@ cat=CLI
 target=ring0:jobs
 desc=List active background jobs and tasks
 usage=jobs
+gui_sudo=1
 
 [cmd:start]
 cat=CLI
@@ -1067,45 +1287,55 @@ cat=CLI
 target=ring0:top
 desc=Display real-time task manager and CPU load
 usage=top
+gui=1
 
 [cmd:monitor]
 cat=CLI
 target=ring0:top
 desc=System performance monitor
 usage=monitor
+gui=1
 
 [cmd:bench]
 cat=CLI
 target=ring0:bench
 desc=Run CPU and memory performance benchmark
 usage=bench
+gui=1
 
 [cmd:sysbench]
 cat=CLI
 target=ring0:bench
 desc=Run full system benchmark suite
 usage=sysbench
+gui=1
 
 [cmd:view]
 cat=CLI
 target=ring0:view
 desc=View file with scroll pager
 usage=view <file>
+gui_file=first
+gui=1
 
 [cmd:pager]
 cat=CLI
 target=ring0:view
 desc=Terminal pager for text viewing
 usage=pager <file>
+gui_file=first
+gui=1
 
 [cmd:prompt]
 cat=CLI
 target=ring0:prompt
 desc=Customize interactive shell prompt format
 usage=prompt [format]
+gui_sudo=1
 
 [cmd:zyrix]
 cat=Packages
 target=ring0:zyrix
 desc=ZYRIX package manager console
 usage=zyrix <verb> [args]
+gui_ro=status,list,info,search,policy,history,verify,plan,source/|list|test|apps,repo/list,doctor/|info|status

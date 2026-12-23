@@ -22,6 +22,11 @@ pub const MAX_CAT_LEN: usize = 16;
 pub const MAX_TARGET_LEN: usize = 24;
 pub const MAX_DESC_LEN: usize = 64;
 pub const MAX_USAGE_LEN: usize = 48;
+/// Attribute blob per record (`key=value` entries separated by spaces).
+/// The generator emits restrictive attributes before availability flags, and
+/// the parser stops appending when the blob is full, so truncation can only
+/// drop availability, never a restriction.
+pub const MAX_POLICY_LEN: usize = 224;
 
 #[derive(Copy, Clone)]
 pub struct CmdRecord {
@@ -35,6 +40,8 @@ pub struct CmdRecord {
     pub desc_len: u8,
     pub usage: [u8; MAX_USAGE_LEN],
     pub usage_len: u8,
+    pub policy: [u8; MAX_POLICY_LEN],
+    pub policy_len: u8,
 }
 
 impl CmdRecord {
@@ -50,6 +57,8 @@ impl CmdRecord {
             desc_len: 0,
             usage: [0; MAX_USAGE_LEN],
             usage_len: 0,
+            policy: [0; MAX_POLICY_LEN],
+            policy_len: 0,
         }
     }
 
@@ -71,6 +80,28 @@ impl CmdRecord {
 
     pub fn usage(&self) -> &str {
         core::str::from_utf8(&self.usage[..self.usage_len as usize]).unwrap_or("")
+    }
+
+    /// Raw attribute blob: `key=value` entries separated by single spaces.
+    pub fn policy(&self) -> &str {
+        core::str::from_utf8(&self.policy[..self.policy_len as usize]).unwrap_or("")
+    }
+
+    /// Value of an attribute, or `None` when the record does not carry it.
+    pub fn policy_value(&self, key: &str) -> Option<&str> {
+        for entry in self.policy().split(' ') {
+            if let Some((entry_key, value)) = entry.split_once('=') {
+                if entry_key == key {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    /// True when the attribute is present with the value `1`.
+    pub fn policy_flag(&self, key: &str) -> bool {
+        matches!(self.policy_value(key), Some("1"))
     }
 
     pub fn is_ring3(&self) -> bool {
@@ -113,7 +144,7 @@ impl CmdTable {
 }
 
 static CMD_TABLE: Spinlock<CmdTable> = Spinlock::new(CmdTable::new());
-const MAX_DATABASE_SIZE: usize = 24_576;
+const MAX_DATABASE_SIZE: usize = 32_768;
 static RAW_BUFFER: Spinlock<[u8; MAX_DATABASE_SIZE + 1]> =
     Spinlock::new([0u8; MAX_DATABASE_SIZE + 1]);
 
@@ -222,6 +253,8 @@ fn parse_and_verify(data: &[u8]) -> bool {
                 let len = val.len().min(MAX_USAGE_LEN);
                 table.entries[idx].usage[..len].copy_from_slice(&val[..len]);
                 table.entries[idx].usage_len = len as u8;
+            } else if let Some((key, value)) = split_attribute(trimmed) {
+                append_policy(&mut table.entries[idx], key, value);
             }
         }
 
@@ -238,6 +271,41 @@ fn parse_and_verify(data: &[u8]) -> bool {
     serial::println(" commands into kernel execution dispatcher.");
 
     true
+}
+
+/// Split a generic attribute line (`key=value`) from the signed payload.
+/// Only identifier-shaped keys are accepted; unknown keys are kept so the
+/// parser stays forward-compatible with newer databases.
+fn split_attribute(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let eq = line.iter().position(|&byte| byte == b'=')?;
+    let (key, value) = (&line[..eq], &line[eq + 1..]);
+    if key.is_empty() || key.len() > 24 {
+        return None;
+    }
+    if !key
+        .iter()
+        .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    Some((key, value))
+}
+
+/// Append `key=value ` to the record's bounded policy blob.  A full blob stops
+/// accepting entries: restrictive attributes are emitted first by the
+/// generator, so only availability flags can be lost.
+fn append_policy(entry: &mut CmdRecord, key: &[u8], value: &[u8]) {
+    let needed = key.len() + 1 + value.len() + 1;
+    let used = entry.policy_len as usize;
+    if used + needed > MAX_POLICY_LEN {
+        return;
+    }
+    entry.policy[used..used + key.len()].copy_from_slice(key);
+    entry.policy[used + key.len()] = b'=';
+    let value_start = used + key.len() + 1;
+    entry.policy[value_start..value_start + value.len()].copy_from_slice(value);
+    entry.policy[value_start + value.len()] = b' ';
+    entry.policy_len = (used + needed) as u8;
 }
 
 fn trim_slice(s: &[u8]) -> &[u8] {
@@ -273,6 +341,20 @@ pub fn lookup(name: &str) -> Option<CmdRecord> {
 /// Check if a command is defined in the database.
 pub fn contains(name: &str) -> bool {
     lookup(name).is_some()
+}
+
+/// Look up the first record bound to a handler target (`ring0:...`).
+pub fn lookup_target(target: &str) -> Option<CmdRecord> {
+    let table = CMD_TABLE.lock();
+    if !table.signature_verified {
+        return None;
+    }
+    for i in 0..table.count {
+        if table.entries[i].target() == target {
+            return Some(table.entries[i]);
+        }
+    }
+    None
 }
 
 /// Return total count of loaded commands.
@@ -387,11 +469,11 @@ pub fn print_categorized_help() {
     );
 }
 
-pub(crate) fn print_gui_help(available: impl Fn(&str) -> bool) {
+pub(crate) fn print_gui_help(available: impl Fn(&CmdRecord) -> bool) {
     let table = CMD_TABLE.lock();
     serial::println("Purple Terminal commands:");
     for entry in &table.entries[..table.count] {
-        if available(entry.target()) {
+        if available(entry) {
             serial::println(entry.usage());
         }
     }

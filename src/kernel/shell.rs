@@ -405,6 +405,19 @@ pub(crate) fn gui_prompt(owner: u32, output: &mut [u8; GUI_PROMPT_CAPACITY]) -> 
     used
 }
 
+/// Print the signed database usage record for `target` and return a generic
+/// error message.  Help text stays single-sourced in cmd.dtbase.
+fn print_usage(target: &str) -> &'static str {
+    match crate::kernel::cmddb::lookup_target(target) {
+        Some(record) if !record.usage().is_empty() => {
+            serial::print("Usage: ");
+            serial::println(record.usage());
+        }
+        _ => serial::println("Usage: <command> [arguments]"),
+    }
+    "Invalid arguments."
+}
+
 struct SudoPending {
     owner: u32,
     command: alloc::string::String,
@@ -414,15 +427,31 @@ struct SudoPending {
 static SUDO_PENDING: crate::sync::Spinlock<[Option<SudoPending>; 8]> =
     crate::sync::Spinlock::new([None, None, None, None, None, None, None, None]);
 
-fn zyrix_gui_readonly(args: &str) -> bool {
+/// Enforce the `gui_ro` rule list carried by the command record.
+///
+/// Grammar: comma-separated rules, each `verb` (any arguments) or
+/// `verb/alt|alt|...` (second word must be one of the alternatives; an empty
+/// alternative allows the bare verb).
+fn zyrix_gui_readonly(record: &crate::kernel::cmddb::CmdRecord, args: &str) -> bool {
+    let Some(rules) = record.policy_value("gui_ro") else {
+        return false;
+    };
     let mut words = args.split_ascii_whitespace();
-    match words.next().unwrap_or("") {
-        "status" | "list" | "info" | "search" | "policy" | "history" | "verify" | "plan" => true,
-        "source" => matches!(words.next().unwrap_or(""), "" | "list" | "test" | "apps"),
-        "repo" => words.next() == Some("list"),
-        "doctor" => matches!(words.next().unwrap_or(""), "" | "info" | "status"),
-        _ => false,
+    let verb = words.next().unwrap_or("");
+    let second = words.next().unwrap_or("");
+    for rule in rules.split(',') {
+        let (name, alternatives) = rule
+            .split_once('/')
+            .map_or((rule, None), |(name, alts)| (name, Some(alts)));
+        if name != verb {
+            continue;
+        }
+        return match alternatives {
+            None => true,
+            Some(alts) => alts.split('|').any(|alt| alt == second),
+        };
     }
+    false
 }
 
 fn write_gui_text(output: &mut [u8], text: &str) -> usize {
@@ -459,10 +488,13 @@ fn gui_zyrix_command(owner: u32, command: &str, output: &mut [u8]) -> Option<usi
                     0,
                     "sudo zyrix",
                 );
+                // The stored line is `<command> <args>`; only the args are
+                // replayed, and the command was checked against ring0:zyrix
+                // before the prompt was issued.
                 let args = entry
                     .command
-                    .strip_prefix("zyrix")
-                    .unwrap_or("")
+                    .split_once(' ')
+                    .map_or("", |(_, args)| args)
                     .trim()
                     .to_owned();
                 drop(pending);
@@ -477,7 +509,10 @@ fn gui_zyrix_command(owner: u32, command: &str, output: &mut [u8]) -> Option<usi
     }
     if trimmed == "sudo" || trimmed.starts_with("sudo ") {
         let rest = trimmed[4..].trim();
-        if rest == "zyrix" || rest.starts_with("zyrix ") {
+        let (name, _) = rest.split_once(' ').unwrap_or((rest, ""));
+        let is_zyrix = crate::kernel::cmddb::lookup(name)
+            .is_some_and(|record| record.target() == "ring0:zyrix");
+        if is_zyrix {
             let mut pending = SUDO_PENDING.lock();
             let slot_pos = pending
                 .iter()
@@ -501,18 +536,20 @@ fn gui_zyrix_command(owner: u32, command: &str, output: &mut [u8]) -> Option<usi
         }
         return None;
     }
-    if trimmed == "zyrix" || trimmed.starts_with("zyrix ") {
-        let args = trimmed[5..].trim();
-        if zyrix_gui_readonly(args) {
-            let caller = crate::zyrix::kernel::Caller::gui_from_current();
-            let out = crate::zyrix::kernel::shell_command_as(args, &caller);
-            return Some(write_gui_text(output, &out));
-        }
-        let verb = args.split_ascii_whitespace().next().unwrap_or("");
-        let text = alloc::format!("zyrix: '{verb}' requires sudo — run: sudo zyrix {args}\n");
-        return Some(write_gui_text(output, &text));
+    let (name, args) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let record = crate::kernel::cmddb::lookup(name)?;
+    if record.target() != "ring0:zyrix" {
+        return None;
     }
-    None
+    let args = args.trim();
+    if zyrix_gui_readonly(&record, args) {
+        let caller = crate::zyrix::kernel::Caller::gui_from_current();
+        let out = crate::zyrix::kernel::shell_command_as(args, &caller);
+        return Some(write_gui_text(output, &out));
+    }
+    let verb = args.split_ascii_whitespace().next().unwrap_or("");
+    let text = alloc::format!("{name}: '{verb}' requires sudo — run: sudo {name} {args}\n");
+    Some(write_gui_text(output, &text))
 }
 
 pub(crate) fn gui_command(owner: u32, command: &str, output: &mut [u8]) -> usize {
@@ -560,52 +597,37 @@ pub(crate) fn gui_sudo_command(owner: u32, command: &str, output: &mut [u8]) -> 
     }
     session.1.history_push(command);
     if target == "ring0:source" {
-        return gui_source(&mut session.1, arguments, output);
+        return gui_source(&mut session.1, &record, arguments, output);
     }
-    let name = match target {
-        "ring0:whoami" => "whoami",
-        "ring0:sync" => "sync",
-        "ring0:remount" => "remount",
-        "ring0:mkdir" => "mkdir",
-        "ring0:rmdir" => "rmdir",
-        "ring0:touch" => "touch",
-        "ring0:write" => "write",
-        "ring0:append" => "append",
-        "ring0:copy" => "copy",
-        "ring0:move" => "move",
-        "ring0:del" => "del",
-        "ring0:ifconfig" => "ifconfig",
-        "ring0:cmd" => "cmd",
-        "ring0:path" => "path",
-        "ring0:insmod" => "insmod",
-        "ring0:history" => "history",
-        "ring0:alias" => "alias",
-        "ring0:unalias" => "unalias",
-        "ring0:export" => "export",
-        "ring0:env" => "env",
-        "ring0:jobs" => "jobs",
-        "ring0:prompt" => "prompt",
-        "ring0:ksym" => "ksym",
-        _ if gui_builtin(target).is_some() => {
-            return run_gui_command(&mut session.1, command, output)
-        }
-        _ => {
+    if record.policy_flag("gui_sudo") {
+        let Some(name) = target.strip_prefix("ring0:") else {
             return capture_gui_output(output, || {
                 serial::println("This command has no development sudo handler.");
-            })
-        }
-    };
-    let command = alloc::format!("{name} {arguments}");
-    capture_gui_output(output, || session.1.execute_single(command.trim_end()))
+            });
+        };
+        let command = alloc::format!("{name} {arguments}");
+        return capture_gui_output(output, || session.1.execute_single(command.trim_end()));
+    }
+    if record.policy_flag("gui") {
+        return run_gui_command(&mut session.1, command, output);
+    }
+    capture_gui_output(output, || {
+        serial::println("This command has no development sudo handler.");
+    })
 }
 
 #[cfg(feature = "development-sudo")]
-fn gui_source(shell: &mut Shell, arguments: &str, output: &mut [u8]) -> usize {
+fn gui_source(
+    shell: &mut Shell,
+    record: &crate::kernel::cmddb::CmdRecord,
+    arguments: &str,
+    output: &mut [u8],
+) -> usize {
     use crate::{fs::vfs, security::aegis_detect};
 
     let script = (|| {
         let mut words = arguments.split_ascii_whitespace();
-        let argument = words.next().ok_or("Usage: source <signed script>")?;
+        let argument = words.next().ok_or_else(|| print_usage(record.target()))?;
         if words.next().is_some() {
             return Err("Expected one script path.");
         }
@@ -668,91 +690,11 @@ fn gui_source(shell: &mut Shell, arguments: &str, output: &mut [u8]) -> usize {
 
 // The Shell capability grants a bounded command interface to Ring 3 clients.
 // Command database authentication alone does not grant access to admin builtins.
-fn gui_builtin(target: &str) -> Option<&'static str> {
-    const BUILTINS: &[&str] = &[
-        "help",
-        "cd",
-        "pwd",
-        "dir",
-        "ls",
-        "tree",
-        "stat",
-        "cat",
-        "head",
-        "tail",
-        "grep",
-        "wc",
-        "dump",
-        "echo",
-        "ver",
-        "uname",
-        "date",
-        "time",
-        "uptime",
-        "mem",
-        "whoami",
-        "sysinfo",
-        "cpuinfo",
-        "smp",
-        "tasks",
-        "disk",
-        "disks",
-        "df",
-        "filesystem",
-        "filesystems",
-        "mount",
-        "list",
-        "devices",
-        "pci",
-        "mouse",
-        "gpu3d",
-        "modules",
-        "dmesg",
-        "netstat",
-        "route",
-        "lscpu",
-        "lsblk",
-        "battery",
-        "cal",
-        "sort",
-        "uniq",
-        "cut",
-        "rev",
-        "tac",
-        "nl",
-        "sha256sum",
-        "crc32",
-        "base64",
-        "strings",
-        "diff",
-        "cmp",
-        "calc",
-        "seq",
-        "fortune",
-        "which",
-        "peek",
-        "view",
-        "top",
-        "bench",
-        "aegisdetect",
-        "video",
-        "compositor",
-        "window",
-        "ifconfig",
-        "posix",
-        "native",
-        "cmd",
-        "path",
-        "mkdir",
-        "rmdir",
-        "touch",
-        "write",
-        "copy",
-        "move",
-        "del",
-    ];
-    let name = target.strip_prefix("ring0:")?;
-    BUILTINS.iter().copied().find(|builtin| *builtin == name)
+fn gui_terminal(record: &crate::kernel::cmddb::CmdRecord) -> Option<&str> {
+    if !record.policy_flag("gui") {
+        return None;
+    }
+    record.target().strip_prefix("ring0:")
 }
 
 fn is_gui_writable_path(path: &str) -> bool {
@@ -806,10 +748,14 @@ fn ensure_gui_parent(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, &'static str> {
-    match builtin {
+fn gui_fs_op(
+    shell: &mut Shell,
+    record: &crate::kernel::cmddb::CmdRecord,
+    arguments: &str,
+) -> Result<bool, &'static str> {
+    match record.policy_value("gui_op").unwrap_or("") {
         "mkdir" => {
-            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: mkdir <directory>")?;
+            let (path, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
             if !rem.trim().is_empty() || path.len() > 63 {
                 return Err("Expected one directory path of at most 63 bytes.");
             }
@@ -827,7 +773,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             Ok(true)
         }
         "rmdir" => {
-            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: rmdir <directory>")?;
+            let (path, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
             if !rem.trim().is_empty() {
                 return Err("Expected one directory path.");
             }
@@ -840,7 +786,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             Ok(true)
         }
         "touch" => {
-            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: touch <file>")?;
+            let (path, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
             if !rem.trim().is_empty() {
                 return Err("Expected one file path.");
             }
@@ -861,7 +807,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             Ok(true)
         }
         "write" => {
-            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: write <file> <text>")?;
+            let (path, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
             let content = rem.strip_prefix(' ').unwrap_or(rem.trim_start());
             let mut buffer = [0; 128];
             let resolved = shell.resolve_path(path, &mut buffer);
@@ -880,7 +826,7 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             Ok(true)
         }
         "del" => {
-            let (path, rem) = next_gui_arg(arguments).ok_or("Usage: rm <path>")?;
+            let (path, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
             if !rem.trim().is_empty() {
                 return Err("Expected one path.");
             }
@@ -904,8 +850,8 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             Ok(true)
         }
         "copy" => {
-            let (src, rem) = next_gui_arg(arguments).ok_or("Usage: cp <src> <dst>")?;
-            let (dst, rem2) = next_gui_arg(rem).ok_or("Usage: cp <src> <dst>")?;
+            let (src, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
+            let (dst, rem2) = next_gui_arg(rem).ok_or_else(|| print_usage(record.target()))?;
             if !rem2.trim().is_empty() {
                 return Err("Expected source and destination paths.");
             }
@@ -946,8 +892,8 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
             Ok(true)
         }
         "move" => {
-            let (src, rem) = next_gui_arg(arguments).ok_or("Usage: mv <src> <dst>")?;
-            let (dst, rem2) = next_gui_arg(rem).ok_or("Usage: mv <src> <dst>")?;
+            let (src, rem) = next_gui_arg(arguments).ok_or_else(|| print_usage(record.target()))?;
+            let (dst, rem2) = next_gui_arg(rem).ok_or_else(|| print_usage(record.target()))?;
             if !rem2.trim().is_empty() {
                 return Err("Expected source and destination paths.");
             }
@@ -994,40 +940,75 @@ fn gui_fs_op(shell: &mut Shell, builtin: &str, arguments: &str) -> Result<bool, 
     }
 }
 
-fn gui_subcommand_allowed(builtin: &str, arguments: &str) -> bool {
+fn gui_subcommand_allowed(record: &crate::kernel::cmddb::CmdRecord, arguments: &str) -> bool {
+    let Some(allowed) = record.policy_value("gui_subs") else {
+        return true;
+    };
     let mut words = arguments.split_ascii_whitespace();
     let sub = words.next().unwrap_or("");
-    match builtin {
-        "tasks" | "devices" | "compositor" => matches!(sub, "" | "info" | "status"),
-        "video" => {
-            if matches!(sub, "" | "info" | "status") {
-                true
-            } else if sub == "mode" {
-                let w = words.next().and_then(|s| s.parse::<usize>().ok());
-                let h = words.next().and_then(|s| s.parse::<usize>().ok());
-                matches!((w, h, words.next()), (Some(800..=1600), Some(600..=1080), None) if w.unwrap() % 8 == 0)
-            } else {
-                false
-            }
-        }
-        "gpu3d" => matches!(sub, "" | "info" | "status" | "bench" | "stats"),
-        "window" => matches!(sub, "" | "list"),
-        "ifconfig" => sub.is_empty(),
-        "posix" => matches!(sub, "" | "info"),
-        "native" => matches!(sub, "" | "info" | "list"),
-        "cmd" => matches!(sub, "" | "info" | "verify"),
-        "path" => matches!(sub, "" | "list" | "show"),
-        _ => true,
+    if sub.is_empty() {
+        return true;
     }
+    if !allowed.split(',').any(|entry| entry == sub) {
+        return false;
+    }
+    if sub == "mode" {
+        if let Some(spec) = record.policy_value("gui_mode") {
+            return gui_mode_allowed(spec, &mut words);
+        }
+    }
+    true
 }
 
-fn gui_file_argument<'a>(builtin: &str, arguments: &'a str) -> Option<&'a str> {
+/// Validate `mode <w> <h>` against `minW-maxW x minH-maxH x align`.
+fn gui_mode_allowed(
+    spec: &str,
+    words: &mut core::str::SplitAsciiWhitespace<'_>,
+) -> bool {
+    let width = words.next().and_then(|word| word.parse::<usize>().ok());
+    let height = words.next().and_then(|word| word.parse::<usize>().ok());
+    if words.next().is_some() {
+        return false;
+    }
+    let (Some(width), Some(height)) = (width, height) else {
+        return false;
+    };
+    let mut parts = spec.split('x');
+    let (Some(width_range), Some(height_range), Some(align), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Some((width_min, width_max)), Some((height_min, height_max)), Ok(align)) = (
+        parse_range(width_range),
+        parse_range(height_range),
+        align.parse::<usize>(),
+    ) else {
+        return false;
+    };
+    align != 0
+        && width >= width_min
+        && width <= width_max
+        && height >= height_min
+        && height <= height_max
+        && width % align == 0
+}
+
+fn parse_range(spec: &str) -> Option<(usize, usize)> {
+    let (min, max) = spec.split_once('-')?;
+    Some((min.parse().ok()?, max.parse().ok()?))
+}
+
+fn gui_file_argument<'a>(
+    record: &crate::kernel::cmddb::CmdRecord,
+    arguments: &'a str,
+) -> Option<&'a str> {
+    let selector = record.policy_value("gui_file")?;
     let mut words = arguments.split_ascii_whitespace();
-    match builtin {
-        "cat" | "wc" | "dump" | "stat" | "peek" | "view" | "sort" | "uniq" | "rev" | "tac"
-        | "nl" | "sha256sum" | "crc32" | "strings" | "diff" | "cmp" => words.next(),
-        "base64" | "cut" => words.find(|w| !w.starts_with('-')),
-        "head" | "tail" => {
+    match selector {
+        "first" => words.next(),
+        "nonflag" => words.find(|word| !word.starts_with('-')),
+        "head" => {
             let first = words.next()?;
             if first.starts_with("-n") {
                 words.next()
@@ -1035,7 +1016,7 @@ fn gui_file_argument<'a>(builtin: &str, arguments: &'a str) -> Option<&'a str> {
                 Some(first)
             }
         }
-        "grep" => words.nth(1),
+        "second" => words.nth(1),
         "find" => match words.nth(1)? {
             "in" => words.next(),
             path => Some(path),
@@ -1121,7 +1102,7 @@ fn gui_pipeline(
         return Ok(0);
     }
 
-    let mut stages = [("", ""); MAX_STAGES];
+    let mut stages = [(crate::kernel::cmddb::CmdRecord::empty(), ""); MAX_STAGES];
     let mut count = 0;
     for stage in commands.split('|') {
         let slot = stages
@@ -1131,35 +1112,36 @@ fn gui_pipeline(
         let (name, arguments) = stage.split_once(' ').unwrap_or((stage, ""));
         let record =
             crate::kernel::cmddb::lookup(name).ok_or("Command absent from signed cmd.dtbase.")?;
-        let builtin = gui_builtin(record.target())
-            .ok_or("This command is unavailable in Purple Terminal.")?;
-        if !gui_subcommand_allowed(builtin, arguments) {
+        let builtin =
+            gui_terminal(&record).ok_or("This command is unavailable in Purple Terminal.")?;
+        if !gui_subcommand_allowed(&record, arguments) {
             return Err("This subcommand is unavailable in Purple Terminal.");
         }
-        let builtin = match (count, builtin) {
+        match (count, builtin) {
             (0, "cd" | "mkdir" | "rmdir" | "touch" | "write" | "copy" | "move" | "del")
                 if commands.contains('|') || redirection.is_some() =>
             {
                 return Err("Use this command on its own.");
             }
-            (0, "grep") if name == "find" => "find",
-            (0, builtin) => builtin,
-            (_, "grep") if !arguments.trim().is_empty() => "grep",
-            (_, "head") => "head",
-            (_, "tail") => "tail",
-            (_, "wc") if arguments.trim().is_empty() => "wc",
-            (_, "cat") if arguments.trim().is_empty() => "cat",
+            (0, _) => {}
+            (_, "grep") if !arguments.trim().is_empty() => {}
+            (_, "head") | (_, "tail") => {}
+            (_, "wc") | (_, "cat") if arguments.trim().is_empty() => {}
             _ => return Err("This command is unavailable at this stage of the GUI shell."),
-        };
-        *slot = (builtin, arguments);
+        }
+        *slot = (record, arguments);
         count += 1;
     }
 
-    let (builtin, arguments) = stages[0];
-    if gui_fs_op(shell, builtin, arguments)? {
+    let (record, arguments) = stages[0];
+    let builtin = record
+        .target()
+        .strip_prefix("ring0:")
+        .unwrap_or(record.target());
+    if gui_fs_op(shell, &record, arguments)? {
         return Ok(0);
     }
-    if let Some(argument) = gui_file_argument(builtin, arguments) {
+    if let Some(argument) = gui_file_argument(&record, arguments) {
         let mut path = [0; 128];
         let file = shell.resolve_path(argument, &mut path);
         if crate::fs::vfs::is_storage_path(file) || file == "/dev" || file.starts_with("/dev/") {
@@ -1167,13 +1149,14 @@ fn gui_pipeline(
         }
     }
 
-    let first = alloc::format!("{builtin} {arguments}");
+    let exec_name = record.policy_value("gui_exec").unwrap_or(builtin);
+    let first = alloc::format!("{exec_name} {arguments}");
     let mut length = capture_gui_output(output, || {
         if builtin == "help" && arguments.trim().is_empty() {
-            crate::kernel::cmddb::print_gui_help(|target| gui_builtin(target).is_some());
+            crate::kernel::cmddb::print_gui_help(|record| gui_terminal(record).is_some());
         } else if builtin == "help"
             && crate::kernel::cmddb::lookup(arguments.split_ascii_whitespace().next().unwrap_or(""))
-                .is_some_and(|record| gui_builtin(record.target()).is_none())
+                .is_some_and(|record| gui_terminal(&record).is_none())
         {
             serial::println("This command is unavailable in Purple Terminal.");
         } else if builtin == "whoami" {
@@ -1190,10 +1173,14 @@ fn gui_pipeline(
             .try_reserve_exact(output.len())
             .map_err(|_| "Not enough memory for pipeline.")?;
         scratch.resize(output.len(), 0);
-        for (builtin, arguments) in &stages[1..count] {
+        for (record, arguments) in &stages[1..count] {
             if length >= output.len() {
                 return Err("Pipeline output exceeded the capture limit.");
             }
+            let builtin = record
+                .target()
+                .strip_prefix("ring0:")
+                .unwrap_or(record.target());
             let command = alloc::format!("{builtin} {arguments}");
             scratch[..length].copy_from_slice(&output[..length]);
             length = capture_gui_output(output, || {
@@ -2370,7 +2357,7 @@ impl Shell {
                 if let Some(file) = parts.next() {
                     self.show_stat(file);
                 } else {
-                    serial::println("Usage: stat <filename>");
+                    print_usage("ring0:stat");
                 }
             }
 
@@ -2379,7 +2366,7 @@ impl Shell {
                 if let Some(file) = parts.next() {
                     self.do_cat(file);
                 } else {
-                    serial::println("Usage: cat <filename> (or type <filename>)");
+                    print_usage("ring0:cat");
                 }
             }
 
@@ -2400,9 +2387,7 @@ impl Shell {
                 if let Some(target) = parts.next() {
                     self.do_hexdump(target);
                 } else {
-                    serial::println(
-                        "Usage: dump <file_or_device> (e.g. dump /ssd/ssd1, dump motd)",
-                    );
+                    print_usage("ring0:dump");
                 }
             }
 
@@ -2429,7 +2414,7 @@ impl Shell {
                 if let Some(file) = parts.next() {
                     self.do_wc(file);
                 } else {
-                    serial::println("Usage: wc <filename>");
+                    print_usage("ring0:wc");
                 }
             }
 
@@ -2437,7 +2422,7 @@ impl Shell {
             "ring0:mkdir" => {
                 let dir_name = parts.next().unwrap_or("");
                 if dir_name.is_empty() {
-                    serial::println("Usage: mkdir <directory_name>");
+                    print_usage("ring0:mkdir");
                 } else {
                     let mut path_buf = [0u8; 128];
                     let resolved = self.resolve_path(dir_name, &mut path_buf);
@@ -2459,7 +2444,7 @@ impl Shell {
             "ring0:rmdir" => {
                 let dir_name = parts.next().unwrap_or("");
                 if dir_name.is_empty() {
-                    serial::println("Usage: rmdir <directory_name>");
+                    print_usage("ring0:rmdir");
                 } else {
                     let mut path_buf = [0u8; 128];
                     let resolved = self.resolve_path(dir_name, &mut path_buf);
@@ -2509,7 +2494,7 @@ impl Shell {
                     "mouse" => self.show_mouse(),
                     "files" | "directory" => self.show_list("", false, false),
                     _ => {
-                        serial::println("Usage: show <disks|filesystem|memory|cpu|system|uptime|time|tasks|devices|pci|network|modules|files>");
+                        print_usage("ring0:show");
                     }
                 }
             }
@@ -2580,14 +2565,14 @@ impl Shell {
                 if let Some(file) = parts.next() {
                     self.do_peek(file);
                 } else {
-                    serial::println("Usage: peek <filename>");
+                    print_usage("ring0:peek");
                 }
             }
             "ring0:cat" => {
                 if let Some(file) = parts.next() {
                     self.do_cat(file);
                 } else {
-                    serial::println("Usage: read <filename>");
+                    print_usage("ring0:cat");
                 }
             }
 
@@ -2596,7 +2581,7 @@ impl Shell {
                 if let Some(file) = parts.next() {
                     self.do_create(file);
                 } else {
-                    serial::println("Usage: touch <filename> (or create <filename>)");
+                    print_usage("ring0:touch");
                 }
             }
 
@@ -2609,9 +2594,7 @@ impl Shell {
                 }
 
                 if filename.is_empty() {
-                    serial::println(
-                        "Usage: write <filename> <content> (or write to <filename> <content>)",
-                    );
+                    print_usage("ring0:write");
                     return;
                 }
 
@@ -2668,7 +2651,7 @@ impl Shell {
             "ring0:ping6" => {
                 let target = parts.next().unwrap_or("");
                 if target.is_empty() {
-                    serial::println("Usage: ping6 <IPv6 address or hostname>");
+                    print_usage("ring0:ping6");
                 } else {
                     serial::print("PING6 ");
                     serial::println(target);
@@ -2711,7 +2694,7 @@ impl Shell {
             "ring0:netget" => {
                 let url = parts.next().unwrap_or("");
                 if url.is_empty() {
-                    serial::println("Usage: netget <https-url>");
+                    print_usage("ring0:netget");
                 } else {
                     self.do_netget(url);
                 }
@@ -2738,7 +2721,7 @@ impl Shell {
                     target = parts.next().unwrap_or("");
                 }
                 if target.is_empty() {
-                    serial::println("Usage: ping <IPv4 address, hostname, or HTTP(S) URL>");
+                    print_usage("ring0:ping");
                 } else {
                     self.do_ping(target);
                 }
@@ -2901,7 +2884,7 @@ impl Shell {
                 if sub.is_empty() || sub == "status" || sub == "list" {
                     self.show_disks();
                 } else {
-                    serial::println("Usage: disk [status|list]");
+                    print_usage("ring0:disk");
                 }
             }
             "ring0:df" => {
@@ -2911,7 +2894,7 @@ impl Shell {
                 } else if sub == "drivers" || sub == "driver" || sub == "list" {
                     crate::fs::fs_registry::print_driver_table();
                 } else {
-                    serial::println("Usage: filesystem <status|drivers>");
+                    print_usage("ring0:filesystems");
                 }
             }
             "filesystems" => crate::fs::fs_registry::print_driver_table(),
@@ -2923,7 +2906,7 @@ impl Shell {
                 } else if sub.is_empty() || sub == "files" || sub == "all" {
                     self.show_list("", false, false);
                 } else {
-                    serial::println("Usage: list <files|disks>");
+                    print_usage("ring0:list");
                 }
             }
             "ring0:remount" => {
@@ -3001,7 +2984,9 @@ impl Shell {
                                 Err(reason) => serial::println(reason),
                             }
                         }
-                        _ => serial::println("Usage: ifconfig <IPv4 address> <gateway or 0.0.0.0> <netmask> [DNS IPv4 address]"),
+                        _ => {
+                        print_usage("ring0:ifconfig");
+                    }
                     }
                 } else {
                     self.show_network();
@@ -3193,7 +3178,7 @@ impl Shell {
                         }
                     }
                     _ => {
-                        serial::println("Usage: cmd [reload|verify|info [command]]");
+                        print_usage("ring0:cmd");
                     }
                 }
             }
@@ -3228,7 +3213,7 @@ impl Shell {
                                 }
                             }
                         } else {
-                            serial::println("Usage: path add <directory>");
+                            print_usage("ring0:path");
                         }
                     }
                     "remove" | "del" | "rm" => {
@@ -3245,11 +3230,11 @@ impl Shell {
                                 }
                             }
                         } else {
-                            serial::println("Usage: path remove <directory>");
+                            print_usage("ring0:path");
                         }
                     }
                     _ => {
-                        serial::println("Usage: path [list|reload|add <dir>|remove <dir>]");
+                        print_usage("ring0:path");
                     }
                 }
             }
@@ -3373,13 +3358,13 @@ impl Shell {
                 serial::println("'");
             }
         } else {
-            serial::println("Usage: alias OR alias name=\"command\"");
+            print_usage("ring0:alias");
         }
     }
 
     fn do_unalias(&mut self, name: &str) {
         if name.is_empty() {
-            serial::println("Usage: unalias <name>");
+            print_usage("ring0:unalias");
             return;
         }
         if self.remove_alias(name) {
@@ -3424,7 +3409,7 @@ impl Shell {
                 serial::println(val);
             }
         } else {
-            serial::println("Usage: export KEY=VALUE");
+            print_usage("ring0:export");
         }
     }
 
@@ -3458,7 +3443,7 @@ impl Shell {
         };
 
         if expr.is_empty() {
-            serial::println("Usage: calc <expression> (supports +, -, *, /, %, &, |, ^, <<, >>, hex, and parens)");
+            print_usage("ring0:calc");
             return;
         }
 
@@ -3497,7 +3482,7 @@ impl Shell {
 
     fn do_which(&self, cmd: &str) {
         if cmd.is_empty() {
-            serial::println("Usage: which <command>");
+            print_usage("ring0:which");
             return;
         }
         if let Some(entry) = crate::kernel::cmddb::lookup(cmd) {
@@ -3533,7 +3518,7 @@ impl Shell {
     fn do_edit(&mut self, filename: &str) {
         let clean = filename.trim();
         if clean.is_empty() {
-            con::println("Usage: edit <filename>");
+            print_usage("ring0:edit");
             con::println("Syntax: edit <file> (e.g., edit /tmp/notes.txt, edit boot.cfg)");
             return;
         }
@@ -3775,7 +3760,7 @@ impl Shell {
             con::println("  classic   - PC DOS Classic (Navy Blue/White)");
             con::println("  cyan      - Cyberpunk Cyan (Cyan on Midnight)");
             con::println("  dark      - Modern Minimalist Slate");
-            con::println("\nUsage: theme <name> (e.g., theme matrix)");
+            print_usage("ring0:theme");
             return;
         }
 
@@ -3837,7 +3822,7 @@ impl Shell {
         let fg_str = match parts.next() {
             Some(s) => s,
             None => {
-                con::println("Usage: color <fg> [bg] (e.g., color green black, color 0x00FF00)");
+                print_usage("ring0:color");
                 return;
             }
         };
@@ -3867,7 +3852,7 @@ impl Shell {
     fn do_title(&mut self, title: &str) {
         let clean = title.trim();
         if clean.is_empty() {
-            con::println("Usage: title <custom title text>");
+            print_usage("ring0:title");
             return;
         }
         if video::is_available() {
@@ -3905,7 +3890,7 @@ impl Shell {
     fn do_start(&mut self, cmd: &str) {
         let clean = cmd.trim();
         if clean.is_empty() {
-            con::println("Usage: start <command> (or <command> &)");
+            print_usage("ring0:start");
             return;
         }
         let mut slot = None;
@@ -3959,7 +3944,7 @@ impl Shell {
     fn do_kill_job(&mut self, target: &str) {
         let clean = target.trim();
         if clean.is_empty() {
-            con::println("Usage: kill <job_id | task_id>");
+            print_usage("ring0:kill");
             return;
         }
         if let Ok(id) = clean.parse::<u32>() {
@@ -4092,7 +4077,7 @@ impl Shell {
     fn do_view(&self, filename: &str) {
         let clean = filename.trim();
         if clean.is_empty() {
-            con::println("Usage: view <filename> (or more <filename>)");
+            print_usage("ring0:view");
             return;
         }
         let mut path_buf = [0u8; 128];
@@ -4133,7 +4118,7 @@ impl Shell {
     fn do_prompt(&mut self, fmt: &str) {
         let trimmed = fmt.trim();
         if trimmed.is_empty() {
-            con::println("Usage: prompt <format_string> (or prompt default)");
+            print_usage("ring0:prompt");
             return;
         }
         if trimmed == "default" || trimmed == "reset" {
@@ -4158,7 +4143,7 @@ impl Shell {
 
     fn do_source(&mut self, file: &str) {
         if file.is_empty() {
-            serial::println("Usage: source <filename> (or run <filename>)");
+            print_usage("ring0:source");
             return;
         }
         let mut path_buf = [0u8; 128];
@@ -4222,9 +4207,7 @@ impl Shell {
             (Some(s), Some(e), None) => (s, 1, e),
             (Some(s), Some(st), Some(e)) => (s, st, e),
             _ => {
-                serial::println(
-                    "Usage: seq <end> OR seq <start> <end> OR seq <start> <step> <end>",
-                );
+                print_usage("ring0:seq");
                 return;
             }
         };
@@ -4618,7 +4601,7 @@ impl Shell {
         };
 
         if file.is_empty() {
-            serial::println("Usage: head [-n <lines>] <filename>");
+            print_usage("ring0:head");
             return;
         }
 
@@ -4652,7 +4635,7 @@ impl Shell {
         };
 
         if file.is_empty() {
-            serial::println("Usage: tail [-n <lines>] <filename>");
+            print_usage("ring0:tail");
             return;
         }
 
@@ -4736,7 +4719,7 @@ impl Shell {
 
     fn do_grep(&self, pattern: &str, file: &str) {
         if pattern.is_empty() || file.is_empty() {
-            serial::println("Usage: grep <pattern> <file> (or find <pattern> in <file>)");
+            print_usage("ring0:grep");
             return;
         }
 
@@ -5324,7 +5307,7 @@ impl Shell {
                         serial::println(" not found.");
                     }
                 } else {
-                    serial::println("Usage: window close <id>");
+                    print_usage("ring0:window");
                 }
             }
             "focus" => {
@@ -5345,7 +5328,7 @@ impl Shell {
                         serial::println(" not found.");
                     }
                 } else {
-                    serial::println("Usage: window focus <id>");
+                    print_usage("ring0:window");
                 }
             }
             "demo" => {
@@ -5926,7 +5909,7 @@ impl Shell {
         let clean_src = resolved_src.trim_start_matches('/');
         let clean_dst = resolved_dst.trim_start_matches('/');
         if clean_src.is_empty() || clean_dst.is_empty() {
-            serial::println("Usage: copy <source> to <destination>");
+            print_usage("ring0:copy");
             return;
         }
 
@@ -6003,7 +5986,7 @@ impl Shell {
         let clean_src = resolved_src.trim_start_matches('/');
         let clean_dst = resolved_dst.trim_start_matches('/');
         if clean_src.is_empty() || clean_dst.is_empty() {
-            serial::println("Usage: move <source> to <destination>");
+            print_usage("ring0:move");
             return;
         }
         if !crate::kernel::storage::is_read_write() {
@@ -6031,7 +6014,7 @@ impl Shell {
 
     fn do_delete(&self, file: &str) {
         if file.is_empty() {
-            serial::println("Usage: delete <filename> (or remove <filename>)");
+            print_usage("ring0:del");
             return;
         }
 
@@ -6505,7 +6488,7 @@ impl Shell {
 
     fn do_nslookup(&self, host: &str, server_opt: Option<&str>) {
         if host.is_empty() {
-            serial::println("Usage: nslookup <hostname> [dns-server]");
+            print_usage("ring0:nslookup");
             return;
         }
         let res = if let Some(s_str) = server_opt {
@@ -6539,7 +6522,7 @@ impl Shell {
         // bundle, hostname/SAN verified, validity vs SNTP clock.
         // Fail-closed: any TLS error aborts, no plaintext fallback.
         let Some(rest) = url.strip_prefix("https://") else {
-            serial::println("Usage: httpsget https://<host>[:port]/path");
+            print_usage("ring0:httpsget");
             return;
         };
         let (hostport, path) = match rest.find('/') {
@@ -6591,7 +6574,7 @@ impl Shell {
 
     fn do_httpget(&self, url: &str) {
         if url.is_empty() {
-            serial::println("Usage: httpget http://<host>[:port]/path");
+            print_usage("ring0:httpget");
             return;
         }
         let mut buf = [0u8; 4096];
@@ -6735,7 +6718,7 @@ impl Shell {
             None => ("Aegis64", args.trim()),
         };
         if body.is_empty() {
-            serial::println("Usage: notify [title |] <message>");
+            print_usage("ring0:notify");
             return;
         }
         let _ = crate::kernel::desktop_services::notify(
@@ -6867,7 +6850,7 @@ impl Shell {
         let set2 = it.next().unwrap_or("");
         let file = it.next().unwrap_or("");
         if set1.is_empty() || set2.is_empty() || file.is_empty() {
-            serial::println("Usage: tr <from> <to> <file>");
+            print_usage("ring0:tr");
             return;
         }
         let mut data = alloc::vec::Vec::new();
@@ -6971,7 +6954,7 @@ impl Shell {
 
     fn do_diff(&self, file_a: &str, file_b: &str) {
         if file_a.is_empty() || file_b.is_empty() {
-            serial::println("Usage: diff <file1> <file2>");
+            print_usage("ring0:diff");
             return;
         }
         let mut a = alloc::vec::Vec::new();
@@ -7005,7 +6988,7 @@ impl Shell {
 
     fn do_cmp(&self, file_a: &str, file_b: &str) {
         if file_a.is_empty() || file_b.is_empty() {
-            serial::println("Usage: cmp <file1> <file2>");
+            print_usage("ring0:cmp");
             return;
         }
         let mut a = alloc::vec::Vec::new();

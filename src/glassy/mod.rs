@@ -909,6 +909,21 @@ impl GlassyEngine {
             .min(u32::MAX as u64) as u32;
         self.diagnostics.record_frame_time_us(elapsed_us);
         self.finish_frame_books();
+        // Bounded profiling: delta_ms is the wall clock between frames (high
+        // means the guest is dropping frames), engine_us is the Glassy cost.
+        if self.frame_index % 10 == 0 {
+            crate::drivers::serial::print("[GLASSY] frame=");
+            crate::drivers::serial::print_u64(self.frame_index);
+            crate::drivers::serial::print(" delta_ms=");
+            crate::drivers::serial::print_u64(frame.delta_ms as u64);
+            crate::drivers::serial::print(" engine_us=");
+            crate::drivers::serial::print_u64(elapsed_us as u64);
+            crate::drivers::serial::print(" steps=");
+            crate::drivers::serial::print_u64(frame.fixed_steps as u64);
+            crate::drivers::serial::print(" render_cmds=");
+            crate::drivers::serial::print_u64(self.render.len() as u64);
+            crate::drivers::serial::println("");
+        }
 
         let summary = FrameSummary {
             frame_index: frame.frame_index,

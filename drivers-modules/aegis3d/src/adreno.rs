@@ -157,6 +157,87 @@ pub fn backend_status(device: AdrenoDevice, evidence: AdrenoBringupEvidence) -> 
     }
 }
 
+/// A discovered Adreno platform device.
+///
+/// The register aperture and interrupt are provided by platform firmware
+/// (device tree or equivalent); this type only validates them.  Register
+/// offsets *inside* the aperture are not invented here.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AdrenoPlatformDevice {
+    pub reg_base: usize,
+    pub reg_size: usize,
+    pub irq: u32,
+}
+
+impl AdrenoPlatformDevice {
+    /// Reject an aperture that cannot be a real MMIO mapping.
+    pub const fn new(reg_base: usize, reg_size: usize, irq: u32) -> Option<Self> {
+        if reg_base == 0 || reg_base % 4096 != 0 || reg_size < 4096 {
+            return None;
+        }
+        Some(Self {
+            reg_base,
+            reg_size,
+            irq,
+        })
+    }
+}
+
+/// Probe evidence collected by the platform owner.
+///
+/// Every field defaults to "not established": a discovered platform device is
+/// necessary but never sufficient for acceleration.  The kernel adapter owns
+/// an instance of this and only board/firmware code may populate it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdrenoProbe {
+    pub platform: Option<AdrenoPlatformDevice>,
+    pub registers_mapped: bool,
+    pub clocks_enabled: bool,
+    pub power_enabled: bool,
+    pub smmu_configured: bool,
+    pub gmu_firmware_loaded: bool,
+    pub gmu_firmware_authenticated: bool,
+    pub gpu_id_verified: bool,
+}
+
+impl AdrenoProbe {
+    /// No Adreno platform device has been discovered.
+    pub const ABSENT: Self = Self {
+        platform: None,
+        registers_mapped: false,
+        clocks_enabled: false,
+        power_enabled: false,
+        smmu_configured: false,
+        gmu_firmware_loaded: false,
+        gmu_firmware_authenticated: false,
+        gpu_id_verified: false,
+    };
+
+    /// A device must have been discovered before Adreno is a candidate at all.
+    pub const fn is_candidate(&self) -> bool {
+        self.platform.is_some()
+    }
+
+    pub const fn evidence(&self) -> AdrenoBringupEvidence {
+        AdrenoBringupEvidence {
+            platform_device: self.platform.is_some(),
+            registers_mapped: self.registers_mapped,
+            clocks_enabled: self.clocks_enabled,
+            power_enabled: self.power_enabled,
+            smmu_configured: self.smmu_configured,
+            gmu_firmware_loaded: self.gmu_firmware_loaded,
+            gmu_firmware_authenticated: self.gmu_firmware_authenticated,
+            gpu_id_verified: self.gpu_id_verified,
+        }
+    }
+
+    /// Honest backend status.  This never reports hardware acceleration: the
+    /// best outcome is a permitted ring with zero advertised features.
+    pub fn status(&self) -> BackendStatus {
+        backend_status(ADRENO_620, self.evidence())
+    }
+}
+
 pub const PM4_TYPE4: u32 = 4;
 pub const PM4_TYPE7: u32 = 7;
 pub const PM4_HEADER_SHIFT: u32 = 28;
@@ -489,6 +570,82 @@ mod tests {
         );
         assert_eq!(ADRENO_620.generation, AdrenoGeneration::A6xx);
         assert_eq!(ADRENO_620.gpu_id, 0); // never guessed
+    }
+
+    #[test]
+    fn platform_aperture_is_validated() {
+        assert!(AdrenoPlatformDevice::new(0, 0x10000, 0).is_none());
+        assert!(AdrenoPlatformDevice::new(0x1000, 0x800, 0).is_none());
+        assert!(AdrenoPlatformDevice::new(0x1234, 0x10000, 0).is_none());
+        let dev = AdrenoPlatformDevice::new(0x0a00_0000, 0x10000, 43).unwrap();
+        assert_eq!(dev.reg_base, 0x0a00_0000);
+        assert_eq!(dev.irq, 43);
+    }
+
+    #[test]
+    fn absent_platform_is_not_a_candidate() {
+        let probe = AdrenoProbe::ABSENT;
+        assert!(!probe.is_candidate());
+        let status = probe.status();
+        assert_eq!(status.kind, BackendKind::Adreno);
+        assert_eq!(status.level, AccelerationLevel::None);
+        assert!(!status.initialized);
+        assert!(!status.hardware_accelerated());
+        assert_eq!(status.reason, AdrenoBlockReason::NoPlatformDevice.text());
+    }
+
+    #[test]
+    fn discovered_platform_reports_the_next_blocker_in_order() {
+        let dev = AdrenoPlatformDevice::new(0x0a00_0000, 0x10000, 43).unwrap();
+        let probe = AdrenoProbe {
+            platform: Some(dev),
+            ..AdrenoProbe::ABSENT
+        };
+        assert!(probe.is_candidate());
+        assert_eq!(
+            evaluate_bringup(probe.evidence()),
+            AdrenoBringup::Blocked(AdrenoBlockReason::NoRegisters)
+        );
+        let mapped = AdrenoProbe {
+            registers_mapped: true,
+            ..probe
+        };
+        assert_eq!(
+            evaluate_bringup(mapped.evidence()),
+            AdrenoBringup::Blocked(AdrenoBlockReason::NoPowerControl)
+        );
+        let powered = AdrenoProbe {
+            power_enabled: true,
+            ..mapped
+        };
+        assert_eq!(
+            evaluate_bringup(powered.evidence()),
+            AdrenoBringup::Blocked(AdrenoBlockReason::NoClockControl)
+        );
+    }
+
+    #[test]
+    fn full_probe_evidence_still_advertises_no_acceleration() {
+        let probe = AdrenoProbe {
+            platform: AdrenoPlatformDevice::new(0x0a00_0000, 0x10000, 43),
+            registers_mapped: true,
+            clocks_enabled: true,
+            power_enabled: true,
+            smmu_configured: true,
+            gmu_firmware_loaded: true,
+            gmu_firmware_authenticated: true,
+            gpu_id_verified: true,
+        };
+        assert_eq!(
+            evaluate_bringup(probe.evidence()),
+            AdrenoBringup::RingBringupPermitted
+        );
+        let status = probe.status();
+        assert_eq!(status.kind, BackendKind::Adreno);
+        assert_eq!(status.level, AccelerationLevel::None);
+        assert!(!status.hardware_accelerated());
+        assert_eq!(status.capabilities.features, 0);
+        assert_eq!(status.capabilities.identity.vendor, Vendor::Qualcomm);
     }
 
     #[test]

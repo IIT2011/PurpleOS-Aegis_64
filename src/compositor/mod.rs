@@ -1460,10 +1460,20 @@ impl CompositorEngine {
     fn draw(&mut self, desktop_only: bool) {
         // A draw pass never re-enters itself: anything it triggers (window
         // reaping, focus restoration) only marks the scene dirty.
+        let started_ns = crate::drivers::pit::monotonic_nanos();
         let previous = self.defer_render;
         self.defer_render = true;
         self.draw_inner(desktop_only);
         self.defer_render = previous;
+        // Bounded profiling: one line every 10 draw passes.
+        let elapsed_us = crate::drivers::pit::monotonic_nanos().saturating_sub(started_ns) / 1_000;
+        if self.frame_count % 10 == 0 {
+            crate::drivers::serial::print("[COMPOSITOR] frame=");
+            crate::drivers::serial::print_u64(self.frame_count);
+            crate::drivers::serial::print(" total_us=");
+            crate::drivers::serial::print_u64(elapsed_us);
+            crate::drivers::serial::println("");
+        }
     }
 
     fn draw_inner(&mut self, desktop_only: bool) {

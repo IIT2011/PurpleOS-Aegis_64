@@ -517,6 +517,113 @@ fn active_backend() -> Option<&'static AudioBackend> {
     }
 }
 
+/* =========================================================================
+ * Module PCM sinks (ABI v3, CAP_AUDIO)
+ * ========================================================================= */
+
+/// PCM sink table registered by an APDRV audio driver.  The layout is the
+/// `AudioOpsV1` contract in `drivers-modules/sdk`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AudioOpsV1 {
+    pub version: u32,
+    pub size: u32,
+    pub name: *const u8,
+    pub name_len: u32,
+    pub caps: u32,
+    /// Higher wins when several sinks are registered (0 = no preference).
+    pub priority: u32,
+    pub probe: Option<unsafe extern "C" fn() -> i32>,
+    pub submit_pcm: Option<unsafe extern "C" fn(data: *const u8, len: u32) -> i32>,
+    pub start: Option<unsafe extern "C" fn() -> i32>,
+    pub stop: Option<unsafe extern "C" fn() -> i32>,
+    pub set_volume: Option<unsafe extern "C" fn(volume: u8) -> i32>,
+    pub get_volume: Option<unsafe extern "C" fn() -> u8>,
+    pub is_streaming: Option<unsafe extern "C" fn() -> i32>,
+    pub position: Option<unsafe extern "C" fn() -> u32>,
+    pub quiesce: Option<unsafe extern "C" fn() -> i32>,
+    pub release: Option<unsafe extern "C" fn() -> i32>,
+    pub reserved: [u32; 4],
+}
+
+// Immutable driver-owned table: plain C function pointers and a static name,
+// never mutated after registration.
+unsafe impl Send for AudioOpsV1 {}
+unsafe impl Sync for AudioOpsV1 {}
+
+const MAX_MODULE_AUDIO: usize = 4;
+const AUDIO_ABI_VERSION: u32 = 1;
+const AUDIO_OK: i32 = 0;
+const AUDIO_ERR_BOUNDS: i32 = -22; // EINVAL
+const AUDIO_ERR_BUSY: i32 = -16; // EBUSY
+
+/// Module-provided PCM sinks.  A registered, signed driver takes priority
+/// over the compiled-in backends; the table is copied out before any callback
+/// runs so a driver can never deadlock on the registry lock.
+static MODULE_AUDIO: Spinlock<[Option<AudioOpsV1>; MAX_MODULE_AUDIO]> =
+    Spinlock::new([None; MAX_MODULE_AUDIO]);
+
+fn module_audio() -> Option<AudioOpsV1> {
+    MODULE_AUDIO
+        .lock()
+        .iter()
+        .flatten()
+        .max_by_key(|ops| ops.priority)
+        .copied()
+}
+
+fn with_module<R>(f: impl FnOnce(&AudioOpsV1) -> Option<R>) -> Option<R> {
+    let ops = module_audio()?;
+    f(&ops)
+}
+
+/// `audio_register(ops, out_slot: *mut u32) -> i32` (ABI v3, CAP_AUDIO).
+pub extern "C" fn driver_audio_register(ops: *const AudioOpsV1, out_slot: *mut u32) -> i32 {
+    if ops.is_null() || out_slot.is_null() {
+        return AUDIO_ERR_BOUNDS;
+    }
+    let table = unsafe { &*ops };
+    if table.version != AUDIO_ABI_VERSION
+        || table.size as usize != core::mem::size_of::<AudioOpsV1>()
+        || table.name.is_null()
+        || table.name_len == 0
+        || table.name_len > 31
+        || table.submit_pcm.is_none()
+    {
+        return AUDIO_ERR_BOUNDS;
+    }
+    if let Some(probe) = table.probe {
+        if unsafe { probe() } != 0 {
+            return AUDIO_ERR_BOUNDS;
+        }
+    }
+    let mut registry = MODULE_AUDIO.lock();
+    let Some(slot) = registry.iter().position(|entry| entry.is_none()) else {
+        return AUDIO_ERR_BUSY;
+    };
+    registry[slot] = Some(*table);
+    unsafe { out_slot.write(slot as u32) };
+    AUDIO_OK
+}
+
+/// `audio_unregister(slot) -> i32`: quiesce and release, then detach.
+pub extern "C" fn driver_audio_unregister(slot: u32) -> i32 {
+    let entry = {
+        let mut registry = MODULE_AUDIO.lock();
+        match registry.get_mut(slot as usize).and_then(Option::take) {
+            Some(entry) => entry,
+            None => return AUDIO_ERR_BOUNDS,
+        }
+    };
+    if let Some(quiesce) = entry.quiesce {
+        let _ = unsafe { quiesce() };
+    }
+    if let Some(release) = entry.release {
+        let _ = unsafe { release() };
+    }
+    AUDIO_OK
+}
+
 pub fn init() {
     // Scan PCI for Intel HDA Controller (8086:2668 or Audio Multimedia Class 04:03)
     let dev = find_device(HDA_VENDOR_INTEL, HDA_DEV_ICH6).or_else(|| {
@@ -562,6 +669,11 @@ pub fn init() {
 }
 
 pub fn set_volume(vol: u8) {
+    if let Some(rc) = with_module(|ops| ops.set_volume.map(|f| unsafe { f(vol) })) {
+        if rc >= 0 {
+            return;
+        }
+    }
     match active_backend() {
         Some(backend) => (backend.set_volume)(vol),
         None => HDA.lock().set_volume(vol),
@@ -569,6 +681,9 @@ pub fn set_volume(vol: u8) {
 }
 
 pub fn get_volume() -> u8 {
+    if let Some(volume) = with_module(|ops| ops.get_volume.map(|f| unsafe { f() })) {
+        return volume;
+    }
     match active_backend() {
         Some(backend) => (backend.get_volume)(),
         None => HDA.lock().volume,
@@ -576,6 +691,9 @@ pub fn get_volume() -> u8 {
 }
 
 pub fn is_available() -> bool {
+    if module_audio().is_some() {
+        return true;
+    }
     match active_backend() {
         Some(backend) => (backend.is_available)(),
         None => HDA.lock().is_ready,
@@ -583,6 +701,9 @@ pub fn is_available() -> bool {
 }
 
 pub fn is_streaming() -> bool {
+    if let Some(streaming) = with_module(|ops| ops.is_streaming.map(|f| unsafe { f() != 0 })) {
+        return streaming;
+    }
     match active_backend() {
         Some(backend) => (backend.is_streaming)(),
         None => HDA.lock().is_streaming,
@@ -590,6 +711,9 @@ pub fn is_streaming() -> bool {
 }
 
 pub fn start_stream() {
+    if with_module(|ops| ops.start.map(|f| unsafe { f() })).is_some() {
+        return;
+    }
     match active_backend() {
         Some(backend) => (backend.start)(),
         None => HDA.lock().start_stream(),
@@ -597,6 +721,9 @@ pub fn start_stream() {
 }
 
 pub fn stop_stream() {
+    if with_module(|ops| ops.stop.map(|f| unsafe { f() })).is_some() {
+        return;
+    }
     match active_backend() {
         Some(backend) => (backend.stop)(),
         None => HDA.lock().stop_stream(),
@@ -604,6 +731,14 @@ pub fn stop_stream() {
 }
 
 pub fn submit_pcm(data: &[u8]) -> usize {
+    let len = data.len().min(u32::MAX as usize) as u32;
+    if let Some(accepted) =
+        with_module(|ops| ops.submit_pcm.map(|f| unsafe { f(data.as_ptr(), len) }))
+    {
+        if accepted >= 0 {
+            return accepted as usize;
+        }
+    }
     match active_backend() {
         Some(backend) => (backend.submit_pcm)(data),
         None => HDA.lock().submit_pcm(data),
@@ -611,6 +746,9 @@ pub fn submit_pcm(data: &[u8]) -> usize {
 }
 
 pub fn get_stream_position() -> u32 {
+    if let Some(position) = with_module(|ops| ops.position.map(|f| unsafe { f() })) {
+        return position;
+    }
     if let Some(backend) = active_backend() {
         return (backend.position)();
     }

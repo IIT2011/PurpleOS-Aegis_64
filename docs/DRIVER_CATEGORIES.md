@@ -1,11 +1,6 @@
 # APDRVB Driver Category Registry
 
-Registry version 1. 1113 standard categories.
-
-> **2026-12-16:** registry is live — `mkaegisfs_disk` stages the bundles
-> for CPU/RAM/GPU/Storage/Network/Input/Audio/USB/Filesystems/ME;
-> unknown category IDs warn and load on member metadata (no kernel
-> rebuild). Format: `docs/APDRVB_FORMAT_SPECIFICATION.md`.
+Registry version 1. 1123 standard categories.
 IDs are stable: assigned sequentially in registry order, never reused.
 Range 0xF000..=0xFFFF is reserved for vendor-private categories.
 Unknown numeric IDs at load time: loader warns and proceeds on member
@@ -237,892 +232,902 @@ metadata (no kernel rebuild needed to recognize new categories).
 | 222 | `FS_SYS` | System filesystem | `FS` |
 | 223 | `FS_DEV` | Device filesystem | `FS` |
 | 224 | `FS_TMP` | Temporary filesystem | `FS` |
-| 225 | `NETWORK` | General networking | `—` |
-| 226 | `NETWORK_CONTROLLER` | Network controllers | `NETWORK` |
-| 227 | `NETWORK_ETHERNET` | Ethernet | `NETWORK` |
-| 228 | `NETWORK_WIFI` | Wi-Fi | `NETWORK` |
-| 229 | `NETWORK_WLAN` | Wireless LAN | `NETWORK` |
-| 230 | `NETWORK_BLUETOOTH` | Bluetooth networking | `NETWORK` |
-| 231 | `NETWORK_CELLULAR` | Cellular networking | `NETWORK` |
-| 232 | `NETWORK_MODEM` | Modems | `NETWORK` |
-| 233 | `NETWORK_5G` | 5G | `NETWORK` |
-| 234 | `NETWORK_4G` | 4G/LTE | `NETWORK` |
-| 235 | `NETWORK_3G` | 3G | `NETWORK` |
-| 236 | `NETWORK_2G` | 2G | `NETWORK` |
-| 237 | `NETWORK_NR` | 5G NR | `NETWORK` |
-| 238 | `NETWORK_LTE` | LTE | `NETWORK` |
-| 239 | `NETWORK_GSM` | GSM | `NETWORK` |
-| 240 | `NETWORK_CDMA` | CDMA | `NETWORK` |
-| 241 | `NETWORK_WIMAX` | WiMAX | `NETWORK` |
-| 242 | `NETWORK_ZIGBEE` | Zigbee networking | `NETWORK` |
-| 243 | `NETWORK_THREAD` | Thread | `NETWORK` |
-| 244 | `NETWORK_MATTER` | Matter networking | `NETWORK` |
-| 245 | `NETWORK_ZWAVE` | Z-Wave | `NETWORK` |
-| 246 | `NETWORK_LORA` | LoRa | `NETWORK` |
-| 247 | `NETWORK_LORAWAN` | LoRaWAN | `NETWORK` |
-| 248 | `NETWORK_NFC` | NFC networking | `NETWORK` |
-| 249 | `NETWORK_UWB` | UWB networking | `NETWORK` |
-| 250 | `NETWORK_IR` | Infrared networking | `NETWORK` |
-| 251 | `NETWORK_FIBER` | Fiber network interfaces | `NETWORK` |
-| 252 | `NETWORK_OPTICAL` | Optical networking | `NETWORK` |
-| 253 | `NETWORK_FC` | Fibre Channel networking | `NETWORK` |
-| 254 | `NETWORK_INFINIBAND` | InfiniBand | `NETWORK` |
-| 255 | `NETWORK_RDMA` | RDMA | `NETWORK` |
-| 256 | `NETWORK_ROCE` | RoCE | `NETWORK` |
-| 257 | `NETWORK_IWARP` | iWARP | `NETWORK` |
-| 258 | `NETWORK_DPU` | DPU networking | `NETWORK` |
-| 259 | `NETWORK_SMARTNIC` | SmartNIC | `NETWORK` |
-| 260 | `NETWORK_VIRTUAL` | Virtual network devices | `NETWORK` |
-| 261 | `NETWORK_VIRTIO` | VirtIO networking | `NETWORK` |
-| 262 | `NETWORK_LOOPBACK` | Loopback | `NETWORK` |
-| 263 | `NETWORK_TUN` | TUN | `NETWORK` |
-| 264 | `NETWORK_TAP` | TAP | `NETWORK` |
-| 265 | `NETWORK_BRIDGE` | Network bridge devices | `NETWORK` |
-| 266 | `NETWORK_SWITCH` | Network switch devices | `NETWORK` |
-| 267 | `NETWORK_ROUTER` | Router hardware | `NETWORK` |
-| 268 | `NETWORK_PHY` | PHY devices | `NETWORK` |
-| 269 | `NETWORK_MAC` | MAC devices | `NETWORK` |
-| 270 | `NETWORK_SFP` | SFP interfaces | `NETWORK` |
-| 271 | `NETWORK_QSFP` | QSFP interfaces | `NETWORK` |
-| 272 | `NETWORK_PON` | Passive optical networking | `NETWORK` |
-| 273 | `NETWORK_GPON` | GPON | `NETWORK` |
-| 274 | `NETWORK_EPON` | EPON | `NETWORK` |
-| 275 | `NETWORK_DOCSIS` | DOCSIS | `NETWORK` |
-| 276 | `NETWORK_POWERLINE` | Powerline networking | `NETWORK` |
-| 277 | `NETWORK_AVB` | Audio Video Bridging | `NETWORK` |
-| 278 | `NETWORK_TSN` | Time-Sensitive Networking | `NETWORK` |
-| 279 | `NETWORK_CAN` | CAN networking | `NETWORK` |
-| 280 | `NETWORK_CANFD` | CAN FD | `NETWORK` |
-| 281 | `NETWORK_LIN` | LIN bus networking | `NETWORK` |
-| 282 | `NETWORK_FLEXRAY` | FlexRay | `NETWORK` |
-| 283 | `NETWORK_AUTOMOTIVE_ETH` | Automotive Ethernet | `NETWORK` |
-| 284 | `NETWORK_MESH` | Mesh networking | `NETWORK` |
-| 285 | `NETWORK_OFFLOAD` | Network offload engines | `NETWORK` |
-| 286 | `NETWORK_PACKET_ACCEL` | Packet acceleration | `NETWORK` |
-| 287 | `NETWORK_SECURITY` | Network security hardware | `NETWORK` |
-| 288 | `NETWORK_FIREWALL` | Firewall hardware | `NETWORK` |
-| 289 | `NETWORK_FILTER` | Network filtering devices | `NETWORK` |
-| 290 | `USB` | General USB | `—` |
-| 291 | `USB_HOST` | USB host controllers | `USB` |
-| 292 | `USB_DEVICE` | USB device controllers | `USB` |
-| 293 | `USB_XHCI` | xHCI | `USB` |
-| 294 | `USB_EHCI` | EHCI | `USB` |
-| 295 | `USB_OHCI` | OHCI | `USB` |
-| 296 | `USB_UHCI` | UHCI | `USB` |
-| 297 | `USB_USB1` | USB 1.x | `USB` |
-| 298 | `USB_USB2` | USB 2.0 | `USB` |
-| 299 | `USB_USB3` | USB 3.x | `USB` |
-| 300 | `USB_USB4` | USB4 | `USB` |
-| 301 | `USB_TYPEC` | USB Type-C | `USB` |
-| 302 | `USB_PD` | USB Power Delivery | `USB` |
-| 303 | `USB_ALT_MODE` | USB alternate modes | `USB` |
-| 304 | `USB_HUB` | USB hubs | `USB` |
-| 305 | `USB_DOCK` | USB docks | `USB` |
-| 306 | `USB_STORAGE` | USB mass storage | `USB` |
-| 307 | `USB_AUDIO` | USB audio | `USB` |
-| 308 | `USB_VIDEO` | USB video | `USB` |
-| 309 | `USB_HID` | USB HID | `USB` |
-| 310 | `USB_SERIAL` | USB serial | `USB` |
-| 311 | `USB_PRINTER` | USB printers | `USB` |
-| 312 | `USB_NETWORK` | USB networking | `USB` |
-| 313 | `USB_DEBUG` | USB debug interfaces | `USB` |
-| 314 | `USB_SECURITY` | USB security devices | `USB` |
-| 315 | `USB_CHARGER` | USB charging devices | `USB` |
-| 316 | `USB_ACCESSORY` | USB accessories | `USB` |
-| 317 | `USB_RETIMER` | USB retimers | `USB` |
-| 318 | `USB_MUX` | USB multiplexers | `USB` |
-| 319 | `USB_BRIDGE` | USB bridges | `USB` |
-| 320 | `USB4_ROUTER` | USB4 routers | `—` |
-| 321 | `USB_THUNDERBOLT` | Thunderbolt | `USB` |
-| 322 | `USB_THUNDERBOLT3` | Thunderbolt 3 | `USB` |
-| 323 | `USB_THUNDERBOLT4` | Thunderbolt 4 | `USB` |
-| 324 | `USB_THUNDERBOLT5` | Thunderbolt 5 | `USB` |
-| 325 | `BUS` | General bus infrastructure | `—` |
-| 326 | `BUS_PCI` | PCI | `BUS` |
-| 327 | `BUS_PCIE` | PCI Express | `BUS` |
-| 328 | `BUS_PCI_X` | PCI-X | `BUS_PCI` |
-| 329 | `BUS_AGP` | AGP | `BUS` |
-| 330 | `BUS_CXL` | Compute Express Link | `BUS` |
-| 331 | `BUS_THUNDERBOLT` | Thunderbolt | `BUS` |
-| 332 | `BUS_HYPERTRANSPORT` | HyperTransport | `BUS` |
-| 333 | `BUS_QPI` | Intel QPI | `BUS` |
-| 334 | `BUS_UPI` | Intel UPI | `BUS` |
-| 335 | `BUS_INFINITY_FABRIC` | AMD Infinity Fabric | `BUS` |
-| 336 | `BUS_AMBA` | AMBA | `BUS` |
-| 337 | `BUS_AXI` | AXI | `BUS` |
-| 338 | `BUS_AHB` | AHB | `BUS` |
-| 339 | `BUS_APB` | APB | `BUS` |
-| 340 | `BUS_WISHBONE` | Wishbone | `BUS` |
-| 341 | `BUS_OPENCORES` | OpenCores interconnect | `BUS` |
-| 342 | `BUS_VME` | VME | `BUS` |
-| 343 | `BUS_CAMAC` | CAMAC | `BUS` |
-| 344 | `BUS_PCCARD` | PC Card | `BUS` |
-| 345 | `BUS_CARDBUS` | CardBus | `BUS` |
-| 346 | `BUS_EXPRESSCARD` | ExpressCard | `BUS` |
-| 347 | `BUS_MXM` | MXM | `BUS` |
-| 348 | `BUS_MINIPCIE` | Mini PCIe | `BUS` |
-| 349 | `BUS_M2` | M.2 | `BUS` |
-| 350 | `BUS_OCULINK` | OCuLink | `BUS` |
-| 351 | `BUS_SATA` | SATA interconnect | `BUS` |
-| 352 | `BUS_SAS` | SAS interconnect | `BUS` |
-| 353 | `BUS_FABRIC` | General fabric | `BUS` |
-| 354 | `BUS_BRIDGE` | Bus bridges | `BUS` |
-| 355 | `BUS_SWITCH` | Bus switches | `BUS` |
-| 356 | `BUS_MUX` | Bus multiplexers | `BUS` |
-| 357 | `BUS_RETIMER` | Bus retimers | `BUS` |
-| 358 | `BUS_ENUMERATION` | Bus enumeration | `BUS` |
-| 359 | `BUS_HOTPLUG` | Bus hotplug | `BUS` |
-| 360 | `BUS_RESOURCE` | Bus resource allocation | `BUS` |
-| 361 | `BUS_POWER` | Bus power coordination | `BUS` |
-| 362 | `BUS_SECURITY` | Bus security | `BUS` |
-| 363 | `BUS_VIRTUAL` | Virtual buses | `BUS` |
-| 364 | `BUS_VIRTIO` | VirtIO bus | `BUS` |
-| 365 | `BUS_PLATFORM` | Platform bus | `BUS` |
-| 366 | `BUS_DEVICE_TREE` | Device Tree bus integration | `BUS` |
-| 367 | `ME` | Intel Management Engine | `—` |
-| 368 | `ME_INTEL` | Intel ME | `ME` |
-| 369 | `ME_AMT` | Intel AMT | `ME` |
-| 370 | `ME_HECI` | Host Embedded Controller Interface | `ME` |
-| 371 | `ME_SOL` | Serial-over-LAN | `ME` |
-| 372 | `ME_POWER` | ME power integration | `ME` |
-| 373 | `ME_SECURITY` | ME security integration | `ME` |
-| 374 | `ME_FIRMWARE` | ME firmware interfaces | `ME` |
-| 375 | `ME_STATUS` | ME status and diagnostics | `ME` |
-| 376 | `AMD_PSP` | AMD Platform Security Processor | `—` |
-| 377 | `AMD_SMU` | AMD System Management Unit | `—` |
-| 378 | `AMD_MP2` | AMD Sensor Fusion Hub | `—` |
-| 379 | `PLATFORM_MANAGEMENT` | General platform management | `PLATFORM` |
-| 380 | `PLATFORM_BMC` | Baseboard management controllers | `PLATFORM` |
-| 381 | `PLATFORM_IPMI` | IPMI | `PLATFORM` |
-| 382 | `PLATFORM_REDFISH` | Redfish interfaces | `PLATFORM` |
-| 383 | `PLATFORM_DASH` | DASH management | `PLATFORM` |
-| 384 | `PLATFORM_MANAGEMENT_BUS` | Management bus | `PLATFORM_MANAGEMENT` |
-| 385 | `PLATFORM_MANAGEMENT_NETWORK` | Management networking | `PLATFORM_MANAGEMENT` |
-| 386 | `PLATFORM_MANAGEMENT_STORAGE` | Management storage | `PLATFORM_MANAGEMENT` |
-| 387 | `PLATFORM_MANAGEMENT_POWER` | Management power | `PLATFORM_MANAGEMENT` |
-| 388 | `PLATFORM_MANAGEMENT_THERMAL` | Management thermal | `PLATFORM_MANAGEMENT` |
-| 389 | `INPUT` | General input | `—` |
-| 390 | `INPUT_KEYBOARD` | Keyboards | `INPUT` |
-| 391 | `INPUT_MOUSE` | Mice | `INPUT` |
-| 392 | `INPUT_TOUCHPAD` | Touchpads | `INPUT` |
-| 393 | `INPUT_TOUCHSCREEN` | Touchscreens | `INPUT` |
-| 394 | `INPUT_TRACKBALL` | Trackballs | `INPUT` |
-| 395 | `INPUT_TRACKPOINT` | Trackpoints | `INPUT` |
-| 396 | `INPUT_STYLUS` | Stylus | `INPUT` |
-| 397 | `INPUT_PEN` | Digital pens | `INPUT` |
-| 398 | `INPUT_DIGITIZER` | Digitizers | `INPUT` |
-| 399 | `INPUT_TABLET` | Graphics tablets | `INPUT` |
-| 400 | `INPUT_GAMEPAD` | Gamepads | `INPUT` |
-| 401 | `INPUT_JOYSTICK` | Joysticks | `INPUT` |
-| 402 | `INPUT_FLIGHT_STICK` | Flight sticks | `INPUT` |
-| 403 | `INPUT_WHEEL` | Steering wheels | `INPUT` |
-| 404 | `INPUT_PEDALS` | Pedals | `INPUT` |
-| 405 | `INPUT_CONTROLLER` | Controllers | `INPUT` |
-| 406 | `INPUT_HID` | HID | `INPUT` |
-| 407 | `INPUT_HID_I2C` | HID over I2C | `INPUT_HID` |
-| 408 | `INPUT_HID_SPI` | HID over SPI | `INPUT_HID` |
-| 409 | `INPUT_HID_USB` | HID over USB | `INPUT_HID` |
-| 410 | `INPUT_HID_BLUETOOTH` | HID over Bluetooth | `INPUT_HID` |
-| 411 | `INPUT_BUTTON` | Buttons | `INPUT` |
-| 412 | `INPUT_SWITCH` | Switches | `INPUT` |
-| 413 | `INPUT_ENCODER` | Encoders | `INPUT` |
-| 414 | `INPUT_ROTARY` | Rotary controls | `INPUT` |
-| 415 | `INPUT_REMOTE` | Remote controls | `INPUT` |
-| 416 | `INPUT_IR` | Infrared input | `INPUT` |
-| 417 | `INPUT_NFC` | NFC input | `INPUT` |
-| 418 | `INPUT_FINGERPRINT` | Fingerprint input | `INPUT` |
-| 419 | `INPUT_BIOMETRIC` | Biometric input interfaces | `INPUT` |
-| 420 | `INPUT_GESTURE` | Gesture input | `INPUT` |
-| 421 | `INPUT_PROXIMITY` | Proximity input | `INPUT` |
-| 422 | `INPUT_MOTION` | Motion input | `INPUT` |
-| 423 | `INPUT_VR` | VR controllers | `INPUT` |
-| 424 | `INPUT_AR` | AR controllers | `INPUT` |
-| 425 | `INPUT_ACCESSIBILITY` | Accessibility input | `INPUT` |
-| 426 | `INPUT_BRAILLE` | Braille input | `INPUT` |
-| 427 | `INPUT_EYE_TRACKING` | Eye tracking | `INPUT` |
-| 428 | `INPUT_HEAD_TRACKING` | Head tracking | `INPUT` |
-| 429 | `INPUT_VOICE` | Voice input devices | `INPUT` |
-| 430 | `OUTPUT` | General output | `—` |
-| 431 | `OUTPUT_PRINTER` | Printers | `OUTPUT` |
-| 432 | `OUTPUT_SCANNER` | Scanners | `OUTPUT` |
-| 433 | `OUTPUT_PLOTTER` | Plotters | `OUTPUT` |
-| 434 | `OUTPUT_PROJECTOR` | Projectors | `OUTPUT` |
-| 435 | `OUTPUT_HAPTIC` | Haptic output | `OUTPUT` |
-| 436 | `OUTPUT_VIBRATION` | Vibration devices | `OUTPUT` |
-| 437 | `OUTPUT_LED` | LED indicators | `OUTPUT` |
-| 438 | `OUTPUT_RGB` | RGB lighting | `OUTPUT` |
-| 439 | `OUTPUT_STATUS` | Status indicators | `OUTPUT` |
-| 440 | `OUTPUT_SIGNAGE` | Digital signage | `OUTPUT` |
-| 441 | `OUTPUT_BRAILLE` | Braille output | `OUTPUT` |
-| 442 | `OUTPUT_ACCESSIBILITY` | Accessibility output | `OUTPUT` |
-| 443 | `OUTPUT_SMARTCARD` | Smartcard interfaces | `OUTPUT` |
-| 444 | `OUTPUT_ACTUATOR` | Actuators | `OUTPUT` |
-| 445 | `OUTPUT_RELAY` | Relay devices | `OUTPUT` |
-| 446 | `OUTPUT_MOTOR` | Motor controllers | `OUTPUT` |
-| 447 | `OUTPUT_SERVO` | Servo controllers | `OUTPUT` |
-| 448 | `OUTPUT_LIGHTING` | Lighting controllers | `OUTPUT` |
-| 449 | `OUTPUT_FAN` | Fan controllers | `OUTPUT` |
-| 450 | `OUTPUT_PANEL` | Output panels | `OUTPUT` |
-| 451 | `OUTPUT_KVM` | KVM output | `OUTPUT` |
-| 452 | `OUTPUT_VIRTUAL` | Virtual output | `OUTPUT` |
-| 453 | `AUDIO` | General audio | `—` |
-| 454 | `AUDIO_CONTROLLER` | Audio controllers | `AUDIO` |
-| 455 | `AUDIO_CODEC` | Audio codecs | `AUDIO` |
-| 456 | `AUDIO_DSP` | Audio DSP | `AUDIO` |
-| 457 | `AUDIO_HDA` | Intel High Definition Audio | `AUDIO` |
-| 458 | `AUDIO_AC97` | AC97 | `AUDIO` |
-| 459 | `AUDIO_I2S` | I2S | `AUDIO` |
-| 460 | `AUDIO_TDM` | TDM audio | `AUDIO` |
-| 461 | `AUDIO_PDM` | PDM audio | `AUDIO` |
-| 462 | `AUDIO_SPDIF` | S/PDIF | `AUDIO` |
-| 463 | `AUDIO_AES` | AES audio | `AUDIO` |
-| 464 | `AUDIO_ADAT` | ADAT | `AUDIO` |
-| 465 | `AUDIO_MIDI` | MIDI | `AUDIO` |
-| 466 | `AUDIO_USB` | USB audio | `AUDIO` |
-| 467 | `AUDIO_BLUETOOTH` | Bluetooth audio | `AUDIO` |
-| 468 | `AUDIO_ANALOG` | Analog audio | `AUDIO` |
-| 469 | `AUDIO_DIGITAL` | Digital audio | `AUDIO` |
-| 470 | `AUDIO_INPUT` | Audio input | `AUDIO` |
-| 471 | `AUDIO_OUTPUT` | Audio output | `AUDIO` |
-| 472 | `AUDIO_MICROPHONE` | Microphones | `AUDIO` |
-| 473 | `AUDIO_SPEAKER` | Speakers | `AUDIO` |
-| 474 | `AUDIO_HEADPHONE` | Headphones | `AUDIO` |
-| 475 | `AUDIO_AMPLIFIER` | Amplifiers | `AUDIO` |
-| 476 | `AUDIO_DAC` | DAC | `AUDIO` |
-| 477 | `AUDIO_ADC` | ADC | `AUDIO` |
-| 478 | `AUDIO_MIXER` | Mixers | `AUDIO` |
-| 479 | `AUDIO_INTERFACE` | Audio interfaces | `AUDIO` |
-| 480 | `AUDIO_PRO` | Professional audio | `AUDIO` |
-| 481 | `AUDIO_SURROUND` | Surround audio | `AUDIO` |
-| 482 | `AUDIO_SPATIAL` | Spatial audio hardware | `AUDIO` |
-| 483 | `AUDIO_VOICE` | Voice processing | `AUDIO` |
-| 484 | `AUDIO_ECHO` | Echo cancellation hardware | `AUDIO` |
-| 485 | `AUDIO_NOISE` | Noise processing hardware | `AUDIO` |
-| 486 | `AUDIO_HAPTIC` | Audio-haptic interfaces | `AUDIO` |
-| 487 | `AUDIO_VIRTUAL` | Virtual audio | `AUDIO` |
-| 488 | `AUDIO_HDMI` | HDMI audio | `AUDIO` |
-| 489 | `AUDIO_DISPLAYPORT` | DisplayPort audio | `AUDIO` |
-| 490 | `AUDIO_FIRMWARE` | Audio firmware interfaces | `AUDIO` |
-| 491 | `AUDIO_POWER` | Audio power management | `AUDIO` |
-| 492 | `CAMERA` | Cameras | `—` |
-| 493 | `CAMERA_USB` | USB cameras | `CAMERA` |
-| 494 | `CAMERA_MIPI` | MIPI cameras | `CAMERA` |
-| 495 | `CAMERA_CSI` | CSI cameras | `CAMERA` |
-| 496 | `CAMERA_ISP` | Image signal processors | `CAMERA` |
-| 497 | `CAMERA_DEPTH` | Depth cameras | `CAMERA` |
-| 498 | `CAMERA_STEREO` | Stereo cameras | `CAMERA` |
-| 499 | `CAMERA_TOF` | Time-of-flight cameras | `CAMERA` |
-| 500 | `CAMERA_INFRARED` | Infrared cameras | `CAMERA` |
-| 501 | `CAMERA_THERMAL` | Thermal cameras | `CAMERA` |
-| 502 | `CAMERA_WEBCAM` | Webcams | `CAMERA` |
-| 503 | `CAMERA_DOCUMENT` | Document cameras | `CAMERA` |
-| 504 | `CAMERA_SCANNER` | Imaging scanners | `CAMERA` |
-| 505 | `CAMERA_CAPTURE` | Capture devices | `CAMERA` |
-| 506 | `CAMERA_FRAME_GRABBER` | Frame grabbers | `CAMERA` |
-| 507 | `CAMERA_CODEC` | Camera codecs | `CAMERA` |
-| 508 | `CAMERA_FLASH` | Camera flash | `CAMERA` |
-| 509 | `CAMERA_LENS` | Lens controllers | `CAMERA` |
-| 510 | `CAMERA_FOCUS` | Focus controllers | `CAMERA` |
-| 511 | `CAMERA_STABILIZATION` | Stabilization hardware | `CAMERA` |
-| 512 | `CAMERA_PRIVACY` | Camera privacy controllers | `CAMERA` |
-| 513 | `CAMERA_VIRTUAL` | Virtual cameras | `CAMERA` |
-| 514 | `IMAGE_ACCELERATOR` | Image accelerators | `—` |
-| 515 | `IMAGE_PROCESSING` | Image processing hardware | `—` |
-| 516 | `IMAGE_ENCODING` | Image encoding hardware | `—` |
-| 517 | `IMAGE_DECODING` | Image decoding hardware | `—` |
-| 518 | `SENSOR` | General sensors | `—` |
-| 519 | `SENSOR_ACCELEROMETER` | Accelerometers | `SENSOR` |
-| 520 | `SENSOR_GYROSCOPE` | Gyroscopes | `SENSOR` |
-| 521 | `SENSOR_MAGNETOMETER` | Magnetometers | `SENSOR` |
-| 522 | `SENSOR_COMPASS` | Compass | `SENSOR` |
-| 523 | `SENSOR_BAROMETER` | Barometers | `SENSOR` |
-| 524 | `SENSOR_PRESSURE` | Pressure sensors | `SENSOR` |
-| 525 | `SENSOR_TEMPERATURE` | Temperature sensors | `SENSOR` |
-| 526 | `SENSOR_HUMIDITY` | Humidity sensors | `SENSOR` |
-| 527 | `SENSOR_LIGHT` | Ambient light | `SENSOR` |
-| 528 | `SENSOR_PROXIMITY` | Proximity sensors | `SENSOR` |
-| 529 | `SENSOR_COLOR` | Color sensors | `SENSOR` |
-| 530 | `SENSOR_GESTURE` | Gesture sensors | `SENSOR` |
-| 531 | `SENSOR_MOTION` | Motion sensors | `SENSOR` |
-| 532 | `SENSOR_PRESENCE` | Presence sensors | `SENSOR` |
-| 533 | `SENSOR_OCCUPANCY` | Occupancy sensors | `SENSOR` |
-| 534 | `SENSOR_HALL` | Hall sensors | `SENSOR` |
-| 535 | `SENSOR_HALL_EFFECT` | Hall-effect sensors | `SENSOR_HALL` |
-| 536 | `SENSOR_GPS` | GPS receivers | `SENSOR` |
-| 537 | `SENSOR_GNSS` | GNSS receivers | `SENSOR` |
-| 538 | `SENSOR_ULTRASONIC` | Ultrasonic sensors | `SENSOR` |
-| 539 | `SENSOR_RADAR` | Radar sensors | `SENSOR` |
-| 540 | `SENSOR_LIDAR` | LiDAR | `SENSOR` |
-| 541 | `SENSOR_TOF` | Time-of-flight | `SENSOR` |
-| 542 | `SENSOR_GAS` | Gas sensors | `SENSOR` |
-| 543 | `SENSOR_AIR_QUALITY` | Air quality | `SENSOR` |
-| 544 | `SENSOR_CO2` | CO2 sensors | `SENSOR` |
-| 545 | `SENSOR_PARTICULATE` | Particulate sensors | `SENSOR` |
-| 546 | `SENSOR_FLAME` | Flame sensors | `SENSOR` |
-| 547 | `SENSOR_SMOKE` | Smoke sensors | `SENSOR` |
-| 548 | `SENSOR_WATER` | Water sensors | `SENSOR` |
-| 549 | `SENSOR_LEAK` | Leak sensors | `SENSOR` |
-| 550 | `SENSOR_VIBRATION` | Vibration sensors | `SENSOR` |
-| 551 | `SENSOR_STRAIN` | Strain sensors | `SENSOR` |
-| 552 | `SENSOR_LOAD` | Load sensors | `SENSOR` |
-| 553 | `SENSOR_FORCE` | Force sensors | `SENSOR` |
-| 554 | `SENSOR_TORQUE` | Torque sensors | `SENSOR` |
-| 555 | `SENSOR_FLOW` | Flow sensors | `SENSOR` |
-| 556 | `SENSOR_LEVEL` | Level sensors | `SENSOR` |
-| 557 | `SENSOR_ROTATION` | Rotation sensors | `SENSOR` |
-| 558 | `SENSOR_POSITION` | Position sensors | `SENSOR` |
-| 559 | `SENSOR_DISTANCE` | Distance sensors | `SENSOR` |
-| 560 | `SENSOR_SPEED` | Speed sensors | `SENSOR` |
-| 561 | `SENSOR_CURRENT` | Current sensors | `SENSOR` |
-| 562 | `SENSOR_VOLTAGE` | Voltage sensors | `SENSOR` |
-| 563 | `SENSOR_POWER` | Power sensors | `SENSOR` |
-| 564 | `SENSOR_ENERGY` | Energy sensors | `SENSOR` |
-| 565 | `SENSOR_BATTERY` | Battery sensors | `SENSOR` |
-| 566 | `SENSOR_BIOMETRIC` | Biometric sensors | `SENSOR` |
-| 567 | `SENSOR_HEART_RATE` | Heart-rate interfaces | `SENSOR` |
-| 568 | `SENSOR_BLOOD_OXYGEN` | Oxygen sensors | `SENSOR` |
-| 569 | `SENSOR_MEDICAL` | Medical sensors | `SENSOR` |
-| 570 | `SENSOR_INDUSTRIAL` | Industrial sensors | `SENSOR` |
-| 571 | `SENSOR_AUTOMOTIVE` | Automotive sensors | `SENSOR` |
-| 572 | `SENSOR_VIRTUAL` | Virtual sensors | `SENSOR` |
-| 573 | `POWER` | General power management | `—` |
-| 574 | `POWER_CONTROLLER` | Power controllers | `POWER` |
-| 575 | `POWER_SUPPLY` | Power supplies | `POWER` |
-| 576 | `POWER_PSU` | PSU interfaces | `POWER` |
-| 577 | `POWER_BATTERY` | Batteries | `POWER` |
-| 578 | `POWER_BMS` | Battery management systems | `POWER` |
-| 579 | `POWER_CHARGER` | Chargers | `POWER` |
-| 580 | `POWER_USB_PD` | USB Power Delivery | `POWER` |
-| 581 | `POWER_WIRELESS` | Wireless charging | `POWER` |
-| 582 | `POWER_ACPI` | ACPI power interfaces | `POWER` |
-| 583 | `POWER_PM` | Power management | `POWER` |
-| 584 | `POWER_SLEEP` | Sleep states | `POWER` |
-| 585 | `POWER_HIBERNATION` | Hibernation interfaces | `POWER` |
-| 586 | `POWER_WAKE` | Wake controllers | `POWER` |
-| 587 | `POWER_REGULATOR` | Voltage regulators | `POWER` |
-| 588 | `POWER_VRM` | Voltage regulator modules | `POWER` |
-| 589 | `POWER_VOLTAGE` | Voltage control | `POWER` |
-| 590 | `POWER_CURRENT` | Current control | `POWER` |
-| 591 | `POWER_ENERGY` | Energy monitoring | `POWER` |
-| 592 | `POWER_METER` | Power meters | `POWER` |
-| 593 | `POWER_UPS` | UPS interfaces | `POWER` |
-| 594 | `POWER_SOLAR` | Solar controllers | `POWER` |
-| 595 | `POWER_INVERTER` | Inverters | `POWER` |
-| 596 | `POWER_PMIC` | Power management ICs | `POWER` |
-| 597 | `POWER_DVFS` | Dynamic voltage/frequency scaling | `POWER` |
-| 598 | `POWER_DOMAIN` | Power domains | `POWER` |
-| 599 | `POWER_SEQUENCE` | Power sequencing | `POWER` |
-| 600 | `POWER_THROTTLING` | Power throttling | `POWER` |
-| 601 | `POWER_LIMIT` | Power limits | `POWER` |
-| 602 | `POWER_EFFICIENCY` | Efficiency controls | `POWER` |
-| 603 | `THERMAL` | General thermal management | `—` |
-| 604 | `THERMAL_CONTROLLER` | Thermal controllers | `THERMAL` |
-| 605 | `THERMAL_ZONE` | Thermal zones | `THERMAL` |
-| 606 | `THERMAL_SENSOR` | Thermal sensors | `THERMAL` |
-| 607 | `THERMAL_FAN` | Fan thermal control | `THERMAL` |
-| 608 | `THERMAL_COOLING` | Cooling devices | `THERMAL` |
-| 609 | `THERMAL_PUMP` | Cooling pumps | `THERMAL` |
-| 610 | `THERMAL_LIQUID` | Liquid cooling | `THERMAL` |
-| 611 | `THERMAL_HEATPIPE` | Heat pipe monitoring | `THERMAL` |
-| 612 | `THERMAL_THROTTLING` | Thermal throttling | `THERMAL` |
-| 613 | `THERMAL_EMERGENCY` | Thermal emergency controls | `THERMAL` |
-| 614 | `THERMAL_CHASSIS` | Chassis thermal management | `THERMAL` |
-| 615 | `THERMAL_CPU` | CPU thermal management | `THERMAL` |
-| 616 | `THERMAL_GPU` | GPU thermal management | `THERMAL` |
-| 617 | `THERMAL_STORAGE` | Storage thermal management | `THERMAL` |
-| 618 | `THERMAL_MEMORY` | Memory thermal management | `THERMAL` |
-| 619 | `FIRMWARE` | General firmware interfaces | `—` |
-| 620 | `FIRMWARE_BIOS` | BIOS | `FIRMWARE` |
-| 621 | `FIRMWARE_UEFI` | UEFI | `FIRMWARE` |
-| 622 | `FIRMWARE_ACPI` | ACPI | `FIRMWARE` |
-| 623 | `FIRMWARE_SMBIOS` | SMBIOS | `FIRMWARE` |
-| 624 | `FIRMWARE_DMI` | DMI | `FIRMWARE` |
-| 625 | `FIRMWARE_DEVICE_TREE` | Device Tree | `FIRMWARE` |
-| 626 | `FIRMWARE_EFI_RUNTIME` | EFI runtime services | `FIRMWARE` |
-| 627 | `FIRMWARE_VARIABLES` | Firmware variables | `FIRMWARE` |
-| 628 | `FIRMWARE_UPDATE` | Firmware updates | `FIRMWARE` |
-| 629 | `FIRMWARE_CAPSULE` | Firmware capsules | `FIRMWARE` |
-| 630 | `FIRMWARE_BOOT` | Boot firmware interfaces | `FIRMWARE` |
-| 631 | `FIRMWARE_PLATFORM` | Platform firmware | `FIRMWARE` |
-| 632 | `FIRMWARE_CHIPSET` | Chipset firmware | `FIRMWARE` |
-| 633 | `FIRMWARE_EMBEDDED` | Embedded firmware | `FIRMWARE` |
-| 634 | `FIRMWARE_RECOVERY` | Firmware recovery | `FIRMWARE` |
-| 635 | `FIRMWARE_CONFIGURATION` | Firmware configuration | `FIRMWARE` |
-| 636 | `FIRMWARE_POWER` | Firmware power interfaces | `FIRMWARE` |
-| 637 | `FIRMWARE_SECURITY` | Firmware security | `FIRMWARE` |
-| 638 | `FIRMWARE_MEASURED` | Measured boot interfaces | `FIRMWARE` |
-| 639 | `FIRMWARE_HANDOFF` | Firmware handoff | `FIRMWARE` |
-| 640 | `PLATFORM` | General platform devices | `—` |
-| 641 | `PLATFORM_BOARD` | Board-specific devices | `PLATFORM` |
-| 642 | `PLATFORM_CHIPSET` | Chipsets | `PLATFORM` |
-| 643 | `PLATFORM_SOC` | SoC platform | `PLATFORM` |
-| 644 | `PLATFORM_EMBEDDED` | Embedded platforms | `PLATFORM` |
-| 645 | `PLATFORM_DESKTOP` | Desktop platforms | `PLATFORM` |
-| 646 | `PLATFORM_LAPTOP` | Laptop platforms | `PLATFORM` |
-| 647 | `PLATFORM_SERVER` | Server platforms | `PLATFORM` |
-| 648 | `PLATFORM_WORKSTATION` | Workstations | `PLATFORM` |
-| 649 | `PLATFORM_TABLET` | Tablets | `PLATFORM` |
-| 650 | `PLATFORM_MOBILE` | Mobile platforms | `PLATFORM` |
-| 651 | `PLATFORM_MINIPC` | Mini PCs | `PLATFORM` |
-| 652 | `PLATFORM_SINGLE_BOARD` | Single-board computers | `PLATFORM` |
-| 653 | `PLATFORM_DEVBOARD` | Development boards | `PLATFORM` |
-| 654 | `PLATFORM_RACK` | Rack systems | `PLATFORM` |
-| 655 | `PLATFORM_BACKPLANE` | Platform backplanes | `PLATFORM` |
-| 656 | `PLATFORM_DOCKING` | Docking stations | `PLATFORM` |
-| 657 | `PLATFORM_EXPANSION` | Expansion systems | `PLATFORM` |
-| 658 | `PLATFORM_HOTPLUG` | Platform hotplug | `PLATFORM` |
-| 659 | `PLATFORM_IDENTIFICATION` | Platform identification | `PLATFORM` |
-| 660 | `PLATFORM_CONFIGURATION` | Platform configuration | `PLATFORM` |
-| 661 | `PLATFORM_QUIRKS` | Platform quirks | `PLATFORM` |
-| 662 | `PLATFORM_RESOURCE` | Platform resources | `PLATFORM` |
-| 663 | `SECURITY` | General security hardware | `—` |
-| 664 | `SECURITY_TPM` | TPM | `SECURITY` |
-| 665 | `SECURITY_TPM12` | TPM 1.2 | `SECURITY` |
-| 666 | `SECURITY_TPM20` | TPM 2.0 | `SECURITY` |
-| 667 | `SECURITY_TPM_CRB` | TPM CRB | `SECURITY_TPM` |
-| 668 | `SECURITY_TPM_FIFO` | TPM FIFO | `SECURITY_TPM` |
-| 669 | `SECURITY_TEE` | Trusted execution environments | `SECURITY` |
-| 670 | `SECURITY_SE` | Secure elements | `SECURITY` |
-| 671 | `SECURITY_HSM` | Hardware security modules | `SECURITY` |
-| 672 | `SECURITY_PUF` | Physical unclonable functions | `SECURITY` |
-| 673 | `SECURITY_RNG` | Hardware RNG | `SECURITY` |
-| 674 | `SECURITY_TRNG` | True random generators | `SECURITY` |
-| 675 | `SECURITY_CRYPTO` | Cryptographic hardware | `SECURITY` |
-| 676 | `SECURITY_AES` | AES acceleration | `SECURITY` |
-| 677 | `SECURITY_SHA` | SHA acceleration | `SECURITY` |
-| 678 | `SECURITY_RSA` | RSA acceleration | `SECURITY` |
-| 679 | `SECURITY_ECC` | ECC acceleration | `SECURITY` |
-| 680 | `SECURITY_PKCS` | PKCS hardware interfaces | `SECURITY` |
-| 681 | `SECURITY_KEYSTORE` | Hardware key storage | `SECURITY` |
-| 682 | `SECURITY_KEY_MANAGER` | Key management hardware | `SECURITY` |
-| 683 | `SECURITY_ENCRYPTION` | Encryption engines | `SECURITY` |
-| 684 | `SECURITY_DECRYPTION` | Decryption engines | `SECURITY` |
-| 685 | `SECURITY_AUTHENTICATION` | Authentication devices | `SECURITY` |
-| 686 | `SECURITY_BIOMETRIC` | Biometric security | `SECURITY` |
-| 687 | `SECURITY_FINGERPRINT` | Fingerprint security | `SECURITY` |
-| 688 | `SECURITY_SMARTCARD` | Smartcards | `SECURITY` |
-| 689 | `SECURITY_FIDO` | FIDO security devices | `SECURITY` |
-| 690 | `SECURITY_FIDO2` | FIDO2 | `SECURITY` |
-| 691 | `SECURITY_U2F` | U2F | `SECURITY` |
-| 692 | `SECURITY_HID` | Security HID devices | `SECURITY` |
-| 693 | `SECURITY_ATTESTATION` | Hardware attestation | `SECURITY` |
-| 694 | `SECURITY_MEASURED_BOOT` | Measured boot | `SECURITY` |
-| 695 | `SECURITY_SECURE_BOOT` | Secure boot hardware | `SECURITY` |
-| 696 | `SECURITY_DMA_PROTECTION` | DMA protection | `SECURITY` |
-| 697 | `SECURITY_MEMORY_PROTECTION` | Memory protection hardware | `SECURITY` |
-| 698 | `SECURITY_IOMMU` | IOMMU | `SECURITY` |
-| 699 | `SECURITY_VTD` | Intel VT-d | `SECURITY` |
-| 700 | `SECURITY_AMD_VI` | AMD-Vi | `SECURITY` |
-| 701 | `SECURITY_SMM` | System Management Mode interfaces | `SECURITY` |
-| 702 | `SECURITY_OPAL` | TCG Opal storage security | `SECURITY` |
-| 703 | `SECURITY_SELF_ENCRYPTING` | Self-encrypting storage | `SECURITY` |
-| 704 | `SECURITY_PRIVACY` | Privacy/security controllers | `SECURITY` |
-| 705 | `SECURITY_ANTI_TAMPER` | Anti-tamper hardware | `SECURITY` |
-| 706 | `SECURITY_RECOVERY` | Security recovery hardware | `SECURITY` |
-| 707 | `CLOCK` | General clocks | `—` |
-| 708 | `CLOCK_CONTROLLER` | Clock controllers | `CLOCK` |
-| 709 | `CLOCK_REALTIME` | Real-time clocks | `CLOCK` |
-| 710 | `CLOCK_RTC` | RTC | `CLOCK` |
-| 711 | `CLOCK_PIT` | Programmable interval timer | `CLOCK` |
-| 712 | `CLOCK_HPET` | HPET | `CLOCK` |
-| 713 | `CLOCK_TSC` | Time-stamp counter | `CLOCK` |
-| 714 | `CLOCK_APIC` | APIC timers | `CLOCK` |
-| 715 | `CLOCK_PM_TIMER` | ACPI PM timers | `CLOCK` |
-| 716 | `CLOCK_COUNTER` | Hardware counters | `CLOCK` |
-| 717 | `CLOCK_FREQUENCY` | Frequency control | `CLOCK` |
-| 718 | `CLOCK_PLL` | PLL | `CLOCK` |
-| 719 | `CLOCK_OSCILLATOR` | Oscillators | `CLOCK` |
-| 720 | `CLOCK_SYNCHRONIZATION` | Clock synchronization | `CLOCK` |
-| 721 | `CLOCK_PTP` | Precision Time Protocol hardware | `CLOCK` |
-| 722 | `CLOCK_TIMESTAMP` | Timestamping devices | `CLOCK` |
-| 723 | `CLOCK_VIRTUAL` | Virtual clocks | `CLOCK` |
-| 724 | `TIMER` | General timers | `—` |
-| 725 | `TIMER_WATCHDOG` | Watchdogs | `TIMER` |
-| 726 | `TIMER_HARDWARE` | Hardware timers | `TIMER` |
-| 727 | `TIMER_VIRTUAL` | Virtual timers | `TIMER` |
-| 728 | `INTERRUPT` | General interrupt infrastructure | `—` |
-| 729 | `INTERRUPT_CONTROLLER` | Interrupt controllers | `INTERRUPT` |
-| 730 | `INTERRUPT_APIC` | APIC | `INTERRUPT` |
-| 731 | `INTERRUPT_XAPIC` | xAPIC | `INTERRUPT` |
-| 732 | `INTERRUPT_X2APIC` | x2APIC | `INTERRUPT` |
-| 733 | `INTERRUPT_IOAPIC` | IOAPIC | `INTERRUPT` |
-| 734 | `INTERRUPT_PIC` | Legacy PIC | `INTERRUPT` |
-| 735 | `INTERRUPT_GIC` | ARM GIC | `INTERRUPT` |
-| 736 | `INTERRUPT_MSI` | MSI | `INTERRUPT` |
-| 737 | `INTERRUPT_MSIX` | MSI-X | `INTERRUPT` |
-| 738 | `INTERRUPT_ROUTING` | Interrupt routing | `INTERRUPT` |
-| 739 | `INTERRUPT_REMAP` | Interrupt remapping | `INTERRUPT` |
-| 740 | `INTERRUPT_VIRTUAL` | Virtual interrupts | `INTERRUPT` |
-| 741 | `INTERRUPT_IPI` | Interprocessor interrupts | `INTERRUPT` |
-| 742 | `DMA` | General DMA | `—` |
-| 743 | `DMA_CONTROLLER` | DMA controllers | `DMA` |
-| 744 | `DMA_ISA` | ISA DMA | `DMA` |
-| 745 | `DMA_BUSMASTER` | Bus mastering | `DMA` |
-| 746 | `DMA_IOMMU` | DMA translation | `DMA` |
-| 747 | `DMA_VIRTUAL` | Virtual DMA | `DMA` |
-| 748 | `DMA_COHERENCY` | DMA coherency | `DMA` |
-| 749 | `DMA_REMAP` | DMA remapping | `DMA` |
-| 750 | `DMA_PROTECTION` | DMA protection | `DMA` |
-| 751 | `SERIAL` | Serial interfaces | `—` |
-| 752 | `SERIAL_UART` | UART | `SERIAL` |
-| 753 | `SERIAL_8250` | 8250 UART | `SERIAL` |
-| 754 | `SERIAL_16550` | 16550 UART | `SERIAL` |
-| 755 | `SERIAL_PL011` | PL011 UART | `SERIAL` |
-| 756 | `SERIAL_RS232` | RS-232 | `SERIAL` |
-| 757 | `SERIAL_RS422` | RS-422 | `SERIAL` |
-| 758 | `SERIAL_RS485` | RS-485 | `SERIAL` |
-| 759 | `SERIAL_USB` | USB serial | `SERIAL` |
-| 760 | `SERIAL_VIRTUAL` | Virtual serial | `SERIAL` |
-| 761 | `SERIAL_MODEM` | Modem serial | `SERIAL` |
-| 762 | `SERIAL_CONSOLE` | Console serial | `SERIAL` |
-| 763 | `BUS_I2C` | I2C | `BUS` |
-| 764 | `BUS_I3C` | I3C | `BUS` |
-| 765 | `BUS_SPI` | SPI | `BUS` |
-| 766 | `BUS_QSPI` | QSPI | `BUS` |
-| 767 | `BUS_OSPI` | Octal SPI | `BUS` |
-| 768 | `BUS_SMBUS` | SMBus | `BUS` |
-| 769 | `BUS_PMBUS` | PMBus | `BUS` |
-| 770 | `BUS_IPMB` | IPMB | `BUS` |
-| 771 | `BUS_CAN` | CAN | `BUS` |
-| 772 | `BUS_CANFD` | CAN FD | `BUS` |
-| 773 | `BUS_LIN` | LIN | `BUS` |
-| 774 | `BUS_FLEXRAY` | FlexRay | `BUS` |
-| 775 | `BUS_MOST` | MOST | `BUS` |
-| 776 | `BUS_1394` | IEEE 1394 | `BUS` |
-| 777 | `BUS_FIREWIRE` | FireWire | `BUS` |
-| 778 | `BUS_GPIB` | GPIB | `BUS` |
-| 779 | `BUS_SC` | Smartcard bus | `BUS` |
-| 780 | `BUS_1WIRE` | 1-Wire | `BUS` |
-| 781 | `BUS_MDIO` | MDIO | `BUS` |
-| 782 | `BUS_MDC` | MDC | `BUS` |
-| 783 | `BUS_JTAG` | JTAG | `BUS` |
-| 784 | `BUS_SWD` | Serial Wire Debug | `BUS` |
-| 785 | `BUS_TRACE` | Trace buses | `BUS` |
-| 786 | `BUS_DEBUG` | Debug buses | `BUS` |
-| 787 | `BUS_TEST` | Test interfaces | `BUS` |
-| 788 | `BUS_GPIO` | GPIO bus interfaces | `BUS` |
-| 789 | `BUS_RPMSG` | Remote processor messaging | `BUS` |
-| 790 | `BUS_MAILBOX` | Hardware mailbox | `BUS` |
-| 791 | `BUS_DOORBELL` | Doorbell interfaces | `BUS` |
-| 792 | `BUS_INTERPROCESSOR` | Interprocessor communication | `BUS` |
-| 793 | `BUS_CHIP_TO_CHIP` | Chip-to-chip links | `BUS` |
-| 794 | `BUS_DIE_TO_DIE` | Die-to-die links | `BUS` |
-| 795 | `BUS_PACKAGE` | Package interconnect | `BUS` |
-| 796 | `GPIO` | General GPIO | `—` |
-| 797 | `GPIO_CONTROLLER` | GPIO controllers | `GPIO` |
-| 798 | `GPIO_EXPANDER` | GPIO expanders | `GPIO` |
-| 799 | `GPIO_VIRTUAL` | Virtual GPIO | `GPIO` |
-| 800 | `PINCTRL` | Pin control | `—` |
-| 801 | `PINMUX` | Pin multiplexing | `—` |
-| 802 | `PIN_CONFIG` | Pin configuration | `—` |
-| 803 | `PAD_CONTROLLER` | Pad controllers | `—` |
-| 804 | `BOARD_IO` | Board I/O | `—` |
-| 805 | `BOARD_SWITCH` | Board switches | `—` |
-| 806 | `BOARD_BUTTON` | Board buttons | `—` |
-| 807 | `BOARD_LED` | Board LEDs | `—` |
-| 808 | `BOARD_INDICATOR` | Board indicators | `—` |
-| 809 | `BOARD_CONNECTOR` | Board connectors | `—` |
-| 810 | `BOARD_SIGNAL` | Board signal routing | `—` |
-| 811 | `BOARD_RESET` | Board reset control | `—` |
-| 812 | `BOARD_POWER` | Board power control | `—` |
-| 813 | `BOARD_MISC` | Miscellaneous board devices | `—` |
-| 814 | `VIRT` | General virtualization | `—` |
-| 815 | `VIRT_HYPERVISOR` | Hypervisors | `VIRT` |
-| 816 | `VIRT_KVM` | KVM | `VIRT` |
-| 817 | `VIRT_HYPERV` | Hyper-V | `VIRT` |
-| 818 | `VIRT_VMWARE` | VMware | `VIRT` |
-| 819 | `VIRT_XEN` | Xen | `VIRT` |
-| 820 | `VIRT_VBOX` | VirtualBox | `VIRT` |
-| 821 | `VIRT_QEMU` | QEMU | `VIRT` |
-| 822 | `VIRT_VIRTIO` | VirtIO | `VIRT` |
-| 823 | `VIRT_VIRTIO_BLK` | VirtIO block | `VIRT_VIRTIO` |
-| 824 | `VIRT_VIRTIO_NET` | VirtIO network | `VIRT_VIRTIO` |
-| 825 | `VIRT_VIRTIO_GPU` | VirtIO GPU | `VIRT_VIRTIO` |
-| 826 | `VIRT_VIRTIO_INPUT` | VirtIO input | `VIRT_VIRTIO` |
-| 827 | `VIRT_VIRTIO_CONSOLE` | VirtIO console | `VIRT_VIRTIO` |
-| 828 | `VIRT_VIRTIO_FS` | VirtIO filesystem | `VIRT_VIRTIO` |
-| 829 | `VIRT_VIRTIO_SCSI` | VirtIO SCSI | `VIRT_VIRTIO` |
-| 830 | `VIRT_VIRTIO_RNG` | VirtIO RNG | `VIRT_VIRTIO` |
-| 831 | `VIRT_VIRTIO_BALLOON` | VirtIO balloon | `VIRT_VIRTIO` |
-| 832 | `VIRT_VIRTIO_MEM` | VirtIO memory | `VIRT_VIRTIO` |
-| 833 | `VIRT_VIRTIO_IOMMU` | VirtIO IOMMU | `VIRT_VIRTIO` |
-| 834 | `VIRT_VIRTIO_SOUND` | VirtIO sound | `VIRT_VIRTIO` |
-| 835 | `VIRT_VIRTIO_VIDEO` | VirtIO video | `VIRT_VIRTIO` |
-| 836 | `VIRT_VIRTIO_PCI` | VirtIO PCI | `VIRT_VIRTIO` |
-| 837 | `VIRT_VIRTIO_MMIO` | VirtIO MMIO | `VIRT_VIRTIO` |
-| 838 | `VIRT_VIRTIO_TRANSPORT` | VirtIO transports | `VIRT_VIRTIO` |
-| 839 | `VIRT_DEVICE` | Virtual devices | `VIRT` |
-| 840 | `VIRT_PLATFORM` | Virtual platforms | `VIRT` |
-| 841 | `VIRT_CPU` | Virtual CPU | `VIRT` |
-| 842 | `VIRT_MEMORY` | Virtual memory | `VIRT` |
-| 843 | `VIRT_INTERRUPT` | Virtual interrupts | `VIRT` |
-| 844 | `VIRT_CLOCK` | Virtual clocks | `VIRT` |
-| 845 | `VIRT_DMA` | Virtual DMA | `VIRT` |
-| 846 | `VIRT_IOMMU` | Virtual IOMMU | `VIRT` |
-| 847 | `VIRT_PASSTHROUGH` | Device passthrough | `VIRT` |
-| 848 | `VIRT_MEDIATION` | Mediated devices | `VIRT` |
-| 849 | `VIRT_GPU` | Virtual GPU | `VIRT` |
-| 850 | `VIRT_NETWORK` | Virtual network | `VIRT` |
-| 851 | `VIRT_STORAGE` | Virtual storage | `VIRT` |
-| 852 | `VIRT_INPUT` | Virtual input | `VIRT` |
-| 853 | `VIRT_OUTPUT` | Virtual output | `VIRT` |
-| 854 | `VIRT_DEBUG` | Virtual debugging | `VIRT` |
-| 855 | `VIRT_PARAVIRT` | Paravirtualization | `VIRT` |
-| 856 | `VIRT_CONFIDENTIAL` | Confidential computing | `VIRT` |
-| 857 | `ROBOTICS` | Robotics interfaces | `—` |
-| 858 | `ROBOT_MOTOR` | Robot motor control | `—` |
-| 859 | `ROBOT_SERVO` | Robot servos | `—` |
-| 860 | `ROBOT_ACTUATOR` | Robot actuators | `—` |
-| 861 | `ROBOT_SENSOR` | Robot sensors | `—` |
-| 862 | `ROBOT_ARM` | Robot arms | `—` |
-| 863 | `ROBOT_GRIPPER` | Grippers | `—` |
-| 864 | `ROBOT_MOTION` | Motion control | `—` |
-| 865 | `ROBOT_NAVIGATION` | Navigation | `—` |
-| 866 | `ROBOT_LOCALIZATION` | Localization hardware | `—` |
-| 867 | `ROBOT_LIDAR` | Robot LiDAR | `—` |
-| 868 | `ROBOT_RADAR` | Robot radar | `—` |
-| 869 | `ROBOT_CAMERA` | Robot cameras | `—` |
-| 870 | `ROBOT_IMU` | Robot IMUs | `—` |
-| 871 | `ROBOT_FORCE` | Force feedback | `—` |
-| 872 | `ROBOT_HAPTIC` | Robot haptics | `—` |
-| 873 | `INDUSTRIAL` | Industrial devices | `—` |
-| 874 | `INDUSTRIAL_PLC` | PLCs | `INDUSTRIAL` |
-| 875 | `INDUSTRIAL_DCS` | Distributed control | `INDUSTRIAL` |
-| 876 | `INDUSTRIAL_SCADA` | SCADA hardware | `INDUSTRIAL` |
-| 877 | `INDUSTRIAL_FIELD_BUS` | Fieldbus | `INDUSTRIAL` |
-| 878 | `INDUSTRIAL_MODBUS` | Modbus | `INDUSTRIAL` |
-| 879 | `INDUSTRIAL_PROFINET` | PROFINET | `INDUSTRIAL` |
-| 880 | `INDUSTRIAL_ETHERCAT` | EtherCAT | `INDUSTRIAL` |
-| 881 | `INDUSTRIAL_CANOPEN` | CANopen | `INDUSTRIAL` |
-| 882 | `INDUSTRIAL_PROFIBUS` | PROFIBUS | `INDUSTRIAL` |
-| 883 | `INDUSTRIAL_OPC` | OPC interfaces | `INDUSTRIAL` |
-| 884 | `INDUSTRIAL_IO` | Industrial I/O | `INDUSTRIAL` |
-| 885 | `INDUSTRIAL_CONTROL` | Industrial controllers | `INDUSTRIAL` |
-| 886 | `INDUSTRIAL_SAFETY` | Safety controllers | `INDUSTRIAL` |
-| 887 | `INDUSTRIAL_MOTION` | Motion control | `INDUSTRIAL` |
-| 888 | `INDUSTRIAL_DRIVE` | Drives | `INDUSTRIAL` |
-| 889 | `INDUSTRIAL_INVERTER` | Industrial inverters | `INDUSTRIAL` |
-| 890 | `INDUSTRIAL_METER` | Industrial meters | `INDUSTRIAL` |
-| 891 | `INDUSTRIAL_ANALOG` | Analog instrumentation | `INDUSTRIAL` |
-| 892 | `INDUSTRIAL_DIGITAL` | Digital instrumentation | `INDUSTRIAL` |
-| 893 | `INDUSTRIAL_COUNTER` | Counters | `INDUSTRIAL` |
-| 894 | `INDUSTRIAL_TIMER` | Industrial timers | `INDUSTRIAL` |
-| 895 | `INDUSTRIAL_GATEWAY` | Gateways | `INDUSTRIAL` |
-| 896 | `INDUSTRIAL_REMOTE_IO` | Remote I/O | `INDUSTRIAL` |
-| 897 | `AUTO` | Automotive hardware | `—` |
-| 898 | `AUTO_ECU` | ECUs | `AUTO` |
-| 899 | `AUTO_CAN` | Automotive CAN | `AUTO` |
-| 900 | `AUTO_CANFD` | Automotive CAN FD | `AUTO` |
-| 901 | `AUTO_LIN` | Automotive LIN | `AUTO` |
-| 902 | `AUTO_FLEXRAY` | FlexRay | `AUTO` |
-| 903 | `AUTO_ETHERNET` | Automotive Ethernet | `AUTO` |
-| 904 | `AUTO_MOST` | MOST | `AUTO` |
-| 905 | `AUTO_DIAGNOSTICS` | Diagnostic interfaces | `AUTO` |
-| 906 | `AUTO_OBD` | OBD | `AUTO` |
-| 907 | `AUTO_OBD2` | OBD-II | `AUTO` |
-| 908 | `AUTO_TELEMATICS` | Telematics | `AUTO` |
-| 909 | `AUTO_GPS` | Automotive GNSS | `AUTO` |
-| 910 | `AUTO_RADAR` | Automotive radar | `AUTO` |
-| 911 | `AUTO_LIDAR` | Automotive LiDAR | `AUTO` |
-| 912 | `AUTO_CAMERA` | Automotive cameras | `AUTO` |
-| 913 | `AUTO_ULTRASONIC` | Ultrasonic parking sensors | `AUTO` |
-| 914 | `AUTO_BMS` | Vehicle battery management | `AUTO` |
-| 915 | `AUTO_CHARGING` | EV charging | `AUTO` |
-| 916 | `AUTO_POWERTRAIN` | Powertrain interfaces | `AUTO` |
-| 917 | `AUTO_BODY` | Body control | `AUTO` |
-| 918 | `AUTO_INFOTAINMENT` | Infotainment | `AUTO` |
-| 919 | `AUTO_AUDIO` | Automotive audio | `AUTO` |
-| 920 | `AUTO_DISPLAY` | Automotive displays | `AUTO` |
-| 921 | `AUTO_HMI` | Automotive HMI | `AUTO` |
-| 922 | `AUTO_SAFETY` | Safety systems | `AUTO` |
-| 923 | `AUTO_ADAS` | ADAS hardware | `AUTO` |
-| 924 | `AUTO_V2X` | Vehicle-to-everything | `AUTO` |
-| 925 | `AUTO_V2V` | Vehicle-to-vehicle | `AUTO` |
-| 926 | `AUTO_V2I` | Vehicle-to-infrastructure | `AUTO` |
-| 927 | `AUTO_V2P` | Vehicle-to-pedestrian | `AUTO` |
-| 928 | `AUTO_V2N` | Vehicle-to-network | `AUTO` |
-| 929 | `AUTO_TIRE` | Tire pressure systems | `AUTO` |
-| 930 | `AUTO_TPMS` | TPMS | `AUTO` |
-| 931 | `AUTO_GATEWAY` | Automotive gateways | `AUTO` |
-| 932 | `AUTO_SECURE` | Automotive security | `AUTO` |
-| 933 | `AUTO_KEY` | Automotive key systems | `AUTO` |
-| 934 | `AUTO_IMMOBILIZER` | Immobilizers | `AUTO` |
-| 935 | `AUTO_SEAT` | Seat controls | `AUTO` |
-| 936 | `AUTO_CLIMATE` | Climate controls | `AUTO` |
-| 937 | `AUTO_LIGHTING` | Automotive lighting | `AUTO` |
-| 938 | `AUTO_MOTOR` | Automotive motor controllers | `AUTO` |
-| 939 | `MOBILE` | Mobile hardware | `—` |
-| 940 | `MOBILE_MODEM` | Mobile modems | `MOBILE` |
-| 941 | `MOBILE_RF` | RF frontends | `MOBILE` |
-| 942 | `MOBILE_SIM` | SIM interfaces | `MOBILE` |
-| 943 | `MOBILE_ESIM` | eSIM | `MOBILE` |
-| 944 | `MOBILE_UICC` | UICC | `MOBILE` |
-| 945 | `MOBILE_DISPLAY` | Mobile displays | `MOBILE` |
-| 946 | `MOBILE_TOUCH` | Mobile touch | `MOBILE` |
-| 947 | `MOBILE_CAMERA` | Mobile cameras | `MOBILE` |
-| 948 | `MOBILE_AUDIO` | Mobile audio | `MOBILE` |
-| 949 | `MOBILE_SENSOR` | Mobile sensors | `MOBILE` |
-| 950 | `MOBILE_POWER` | Mobile power | `MOBILE` |
-| 951 | `MOBILE_CHARGING` | Mobile charging | `MOBILE` |
-| 952 | `MOBILE_THERMAL` | Mobile thermal | `MOBILE` |
-| 953 | `MOBILE_VIBRATOR` | Vibrator controllers | `MOBILE` |
-| 954 | `MOBILE_BUTTON` | Mobile buttons | `MOBILE` |
-| 955 | `MOBILE_FINGERPRINT` | Fingerprint hardware | `MOBILE` |
-| 956 | `MOBILE_FACE` | Face authentication hardware | `MOBILE` |
-| 957 | `MOBILE_NFC` | Mobile NFC | `MOBILE` |
-| 958 | `MOBILE_UWB` | Mobile UWB | `MOBILE` |
-| 959 | `MOBILE_WIRELESS` | Mobile wireless | `MOBILE` |
-| 960 | `MOBILE_ANTENNA` | Antenna control | `MOBILE` |
-| 961 | `MOBILE_RF_SWITCH` | RF switches | `MOBILE_RF` |
-| 962 | `MOBILE_COEXISTENCE` | Wireless coexistence | `MOBILE` |
-| 963 | `WEARABLE` | Wearable hardware | `—` |
-| 964 | `WEARABLE_WATCH` | Smartwatch | `WEARABLE` |
-| 965 | `WEARABLE_HEALTH` | Health sensors | `WEARABLE` |
-| 966 | `WEARABLE_DISPLAY` | Wearable displays | `WEARABLE` |
-| 967 | `WEARABLE_AUDIO` | Wearable audio | `WEARABLE` |
-| 968 | `WEARABLE_HAPTIC` | Wearable haptics | `WEARABLE` |
-| 969 | `WEARABLE_BATTERY` | Wearable power | `WEARABLE` |
-| 970 | `WEARABLE_BIO` | Wearable biometric devices | `WEARABLE` |
-| 971 | `EMBEDDED` | Embedded hardware | `—` |
-| 972 | `EMBEDDED_CONTROLLER` | Embedded controllers | `EMBEDDED` |
-| 973 | `EMBEDDED_DISPLAY` | Embedded displays | `EMBEDDED` |
-| 974 | `EMBEDDED_SENSOR` | Embedded sensors | `EMBEDDED` |
-| 975 | `EMBEDDED_STORAGE` | Embedded storage | `EMBEDDED` |
-| 976 | `EMBEDDED_NETWORK` | Embedded networking | `EMBEDDED` |
-| 977 | `EMBEDDED_POWER` | Embedded power | `EMBEDDED` |
-| 978 | `EMBEDDED_FIRMWARE` | Embedded firmware interfaces | `EMBEDDED` |
-| 979 | `EMBEDDED_DEBUG` | Embedded debug | `EMBEDDED` |
-| 980 | `EMBEDDED_BOOT` | Embedded boot hardware | `EMBEDDED` |
-| 981 | `PRINTER` | Printer devices | `—` |
-| 982 | `PRINTER_USB` | USB printers | `PRINTER` |
-| 983 | `PRINTER_NETWORK` | Network printers | `PRINTER` |
-| 984 | `PRINTER_SERIAL` | Serial printers | `PRINTER` |
-| 985 | `PRINTER_PARALLEL` | Parallel printers | `PRINTER` |
-| 986 | `PRINTER_RAW` | Raw printer interfaces | `PRINTER` |
-| 987 | `PRINTER_PCL` | PCL devices | `PRINTER` |
-| 988 | `PRINTER_POSTSCRIPT` | PostScript devices | `PRINTER` |
-| 989 | `PRINTER_LABEL` | Label printers | `PRINTER` |
-| 990 | `PRINTER_THERMAL` | Thermal printers | `PRINTER` |
-| 991 | `PRINTER_3D` | 3D printers | `PRINTER` |
-| 992 | `SCANNER` | Scanner devices | `—` |
-| 993 | `SCANNER_USB` | USB scanners | `SCANNER` |
-| 994 | `SCANNER_NETWORK` | Network scanners | `SCANNER` |
-| 995 | `SCANNER_DOCUMENT` | Document scanners | `SCANNER` |
-| 996 | `SCANNER_FLATBED` | Flatbed scanners | `SCANNER` |
-| 997 | `SCANNER_BARCODE` | Barcode scanners | `SCANNER` |
-| 998 | `SCANNER_QR` | QR scanners | `SCANNER` |
-| 999 | `SCANNER_OCR` | OCR hardware | `SCANNER` |
-| 1000 | `SMARTCARD` | Smartcard devices | `—` |
-| 1001 | `SMARTCARD_READER` | Smartcard readers | `SMARTCARD` |
-| 1002 | `SMARTCARD_NFC` | NFC smartcards | `SMARTCARD` |
-| 1003 | `SMARTCARD_CONTACT` | Contact smartcards | `SMARTCARD` |
-| 1004 | `SMARTCARD_CONTACTLESS` | Contactless smartcards | `SMARTCARD` |
-| 1005 | `OFFICE_PERIPHERAL` | Office peripherals | `—` |
-| 1006 | `OFFICE_DOCK` | Office docks | `—` |
-| 1007 | `OFFICE_KVM` | Office KVM | `—` |
-| 1008 | `OFFICE_PRESENTATION` | Presentation devices | `—` |
-| 1009 | `OFFICE_CONF` | Conference devices | `—` |
-| 1010 | `REMOVABLE` | Removable media | `—` |
-| 1011 | `REMOVABLE_FLASH` | Flash media | `REMOVABLE` |
-| 1012 | `REMOVABLE_USB` | USB removable media | `REMOVABLE` |
-| 1013 | `REMOVABLE_SD` | SD media | `REMOVABLE` |
-| 1014 | `REMOVABLE_MMC` | MMC media | `REMOVABLE` |
-| 1015 | `REMOVABLE_CF` | CompactFlash | `REMOVABLE` |
-| 1016 | `REMOVABLE_MS` | Memory Stick | `REMOVABLE` |
-| 1017 | `REMOVABLE_XD` | xD media | `REMOVABLE` |
-| 1018 | `REMOVABLE_OPTICAL` | Removable optical media | `REMOVABLE` |
-| 1019 | `REMOVABLE_TAPE` | Removable tape | `REMOVABLE` |
-| 1020 | `REMOVABLE_HOTPLUG` | Hotplug media | `REMOVABLE` |
-| 1021 | `REMOVABLE_ENCLOSURE` | Removable enclosures | `REMOVABLE` |
-| 1022 | `REMOVABLE_CARD_READER` | Card readers | `REMOVABLE` |
-| 1023 | `REMOVABLE_SECURITY` | Removable media security | `REMOVABLE` |
-| 1024 | `COMMUNICATIONS` | Communications hardware | `—` |
-| 1025 | `COMM_MODEM` | Modems | `—` |
-| 1026 | `COMM_DSL` | DSL | `—` |
-| 1027 | `COMM_CABLE` | Cable modems | `—` |
-| 1028 | `COMM_SATELLITE` | Satellite communications | `—` |
-| 1029 | `COMM_RADIO` | Radio interfaces | `—` |
-| 1030 | `COMM_RF` | RF devices | `—` |
-| 1031 | `COMM_TRANSCEIVER` | Transceivers | `—` |
-| 1032 | `COMM_OPTICAL` | Optical communications | `—` |
-| 1033 | `COMM_FIBER` | Fiber interfaces | `—` |
-| 1034 | `COMM_SFP` | SFP | `—` |
-| 1035 | `COMM_QSFP` | QSFP | `—` |
-| 1036 | `COMM_SWITCH` | Switch ASICs | `—` |
-| 1037 | `COMM_ROUTER` | Router ASICs | `—` |
-| 1038 | `COMM_PACKET` | Packet processing | `—` |
-| 1039 | `COMM_ACCELERATOR` | Communications accelerators | `—` |
-| 1040 | `COMM_BASEBAND` | Baseband | `—` |
-| 1041 | `COMM_RF_FRONTEND` | RF frontend | `COMM_RF` |
-| 1042 | `COMM_ANTENNA` | Antenna systems | `—` |
-| 1043 | `COMM_SIGNAL` | Signal processing | `—` |
-| 1044 | `COMM_SDR` | Software-defined radio | `—` |
-| 1045 | `COMM_DAB` | Digital radio | `—` |
-| 1046 | `COMM_FM` | FM radio | `—` |
-| 1047 | `COMM_AM` | AM radio | `—` |
-| 1048 | `COMM_TV` | TV tuners | `—` |
-| 1049 | `COMM_DVB` | DVB | `—` |
-| 1050 | `COMM_ATSC` | ATSC | `—` |
-| 1051 | `COMM_ISDB` | ISDB | `—` |
-| 1052 | `COMM_DEMODULATOR` | Demodulators | `—` |
-| 1053 | `COMM_TUNER` | Tuners | `—` |
-| 1054 | `COMM_BROADCAST` | Broadcast interfaces | `—` |
-| 1055 | `DEBUG` | Debug devices | `—` |
-| 1056 | `DEBUG_JTAG` | JTAG | `DEBUG` |
-| 1057 | `DEBUG_SWD` | SWD | `DEBUG` |
-| 1058 | `DEBUG_TRACE` | Trace interfaces | `DEBUG` |
-| 1059 | `DEBUG_ETM` | Embedded Trace Macrocell | `DEBUG` |
-| 1060 | `DEBUG_ETE` | Embedded Trace Extension | `DEBUG` |
-| 1061 | `DEBUG_ITM` | Instrumentation Trace Macrocell | `DEBUG` |
-| 1062 | `DEBUG_DWT` | Data Watchpoint and Trace | `DEBUG` |
-| 1063 | `DEBUG_PROBE` | Debug probes | `DEBUG` |
-| 1064 | `DEBUG_UART` | Debug UART | `DEBUG` |
-| 1065 | `DEBUG_USB` | USB debugging | `DEBUG` |
-| 1066 | `DEBUG_PCIE` | PCIe debugging | `DEBUG` |
-| 1067 | `DEBUG_POST` | POST interfaces | `DEBUG` |
-| 1068 | `DEBUG_LED` | Debug indicators | `DEBUG` |
-| 1069 | `DEBUG_DISPLAY` | Debug displays | `DEBUG` |
-| 1070 | `DEBUG_CONSOLE` | Debug consoles | `DEBUG` |
-| 1071 | `DEBUG_PROFILER` | Profiling hardware | `DEBUG` |
-| 1072 | `DEBUG_COUNTER` | Performance counters | `DEBUG` |
-| 1073 | `DEBUG_ANALYZER` | Hardware analyzers | `DEBUG` |
-| 1074 | `DEBUG_LOGGER` | Hardware loggers | `DEBUG` |
-| 1075 | `DEBUG_TEST` | Hardware test interfaces | `DEBUG` |
-| 1076 | `DEBUG_BOUNDARY_SCAN` | Boundary scan | `DEBUG` |
-| 1077 | `DEBUG_BIST` | Built-in self-test | `DEBUG` |
-| 1078 | `DEBUG_DIAGNOSTICS` | Diagnostic hardware | `DEBUG` |
-| 1079 | `DEBUG_FAULT` | Fault-injection test interfaces | `DEBUG` |
-| 1080 | `DEBUG_VIRTUAL` | Virtual debugging | `DEBUG` |
-| 1081 | `LEGACY` | Legacy hardware | `—` |
-| 1082 | `LEGACY_ISA` | ISA | `LEGACY` |
-| 1083 | `LEGACY_EISA` | EISA | `LEGACY` |
-| 1084 | `LEGACY_MCA` | MCA | `LEGACY` |
-| 1085 | `LEGACY_VLB` | VLB | `LEGACY` |
-| 1086 | `LEGACY_PCMCIA` | PCMCIA | `LEGACY` |
-| 1087 | `LEGACY_PS2` | PS/2 | `LEGACY` |
-| 1088 | `LEGACY_LPT` | Parallel port | `LEGACY` |
-| 1089 | `LEGACY_GAMEPORT` | Gameport | `LEGACY` |
-| 1090 | `LEGACY_FDC` | Floppy controller | `LEGACY` |
-| 1091 | `LEGACY_PIC` | Legacy PIC | `LEGACY` |
-| 1092 | `LEGACY_PIT` | Legacy PIT | `LEGACY` |
-| 1093 | `LEGACY_VGA` | VGA | `LEGACY` |
-| 1094 | `LEGACY_BIOS` | Legacy BIOS interfaces | `LEGACY` |
-| 1095 | `LEGACY_SERIAL` | Legacy serial | `LEGACY` |
-| 1096 | `LEGACY_PARALLEL` | Legacy parallel | `LEGACY` |
-| 1097 | `LEGACY_AUDIO` | Legacy audio | `LEGACY` |
-| 1098 | `LEGACY_STORAGE` | Legacy storage | `LEGACY` |
-| 1099 | `LEGACY_NETWORK` | Legacy networking | `LEGACY` |
-| 1100 | `MISC` | Miscellaneous hardware | `—` |
-| 1101 | `MISC_VENDOR` | Vendor-specific devices | `MISC` |
-| 1102 | `MISC_UNKNOWN` | Unknown but identified devices | `MISC` |
-| 1103 | `MISC_BRIDGE` | Miscellaneous bridges | `MISC` |
-| 1104 | `MISC_ADAPTER` | Miscellaneous adapters | `MISC` |
-| 1105 | `MISC_CONVERTER` | Miscellaneous converters | `MISC` |
-| 1106 | `MISC_MUX` | Miscellaneous multiplexers | `MISC` |
-| 1107 | `MISC_EXPANDER` | Miscellaneous expanders | `MISC` |
-| 1108 | `MISC_CONTROLLER` | Miscellaneous controllers | `MISC` |
-| 1109 | `MISC_COPROCESSOR` | Coprocessors | `MISC` |
-| 1110 | `MISC_ACCELERATOR` | Miscellaneous accelerators | `MISC` |
-| 1111 | `MISC_VIRTUAL` | Miscellaneous virtual devices | `MISC` |
-| 1112 | `MISC_PLATFORM` | Miscellaneous platform devices | `MISC` |
-| 1113 | `MISC_EXPERIMENTAL` | Experimental device classes | `MISC` |
+| 225 | `PORTS` | Ports, connectors and high-speed serial buses | `—` |
+| 226 | `PORTS_USB` | USB ports | `PORTS` |
+| 227 | `PORTS_USB_C` | USB-C ports | `PORTS_USB` |
+| 228 | `PORTS_USB4` | USB4 ports | `PORTS` |
+| 229 | `PORTS_THUNDERBOLT` | Thunderbolt ports | `PORTS` |
+| 230 | `PORTS_THUNDERBOLT_1` | Thunderbolt 1 | `PORTS_THUNDERBOLT` |
+| 231 | `PORTS_THUNDERBOLT_2` | Thunderbolt 2 | `PORTS_THUNDERBOLT` |
+| 232 | `PORTS_THUNDERBOLT_3` | Thunderbolt 3 | `PORTS_THUNDERBOLT` |
+| 233 | `PORTS_THUNDERBOLT_4` | Thunderbolt 4 | `PORTS_THUNDERBOLT` |
+| 234 | `PORTS_THUNDERBOLT_5` | Thunderbolt 5 | `PORTS_THUNDERBOLT` |
+| 235 | `NETWORK` | General networking | `—` |
+| 236 | `NETWORK_CONTROLLER` | Network controllers | `NETWORK` |
+| 237 | `NETWORK_ETHERNET` | Ethernet | `NETWORK` |
+| 238 | `NETWORK_WIFI` | Wi-Fi | `NETWORK` |
+| 239 | `NETWORK_WLAN` | Wireless LAN | `NETWORK` |
+| 240 | `NETWORK_BLUETOOTH` | Bluetooth networking | `NETWORK` |
+| 241 | `NETWORK_CELLULAR` | Cellular networking | `NETWORK` |
+| 242 | `NETWORK_MODEM` | Modems | `NETWORK` |
+| 243 | `NETWORK_5G` | 5G | `NETWORK` |
+| 244 | `NETWORK_4G` | 4G/LTE | `NETWORK` |
+| 245 | `NETWORK_3G` | 3G | `NETWORK` |
+| 246 | `NETWORK_2G` | 2G | `NETWORK` |
+| 247 | `NETWORK_NR` | 5G NR | `NETWORK` |
+| 248 | `NETWORK_LTE` | LTE | `NETWORK` |
+| 249 | `NETWORK_GSM` | GSM | `NETWORK` |
+| 250 | `NETWORK_CDMA` | CDMA | `NETWORK` |
+| 251 | `NETWORK_WIMAX` | WiMAX | `NETWORK` |
+| 252 | `NETWORK_ZIGBEE` | Zigbee networking | `NETWORK` |
+| 253 | `NETWORK_THREAD` | Thread | `NETWORK` |
+| 254 | `NETWORK_MATTER` | Matter networking | `NETWORK` |
+| 255 | `NETWORK_ZWAVE` | Z-Wave | `NETWORK` |
+| 256 | `NETWORK_LORA` | LoRa | `NETWORK` |
+| 257 | `NETWORK_LORAWAN` | LoRaWAN | `NETWORK` |
+| 258 | `NETWORK_NFC` | NFC networking | `NETWORK` |
+| 259 | `NETWORK_UWB` | UWB networking | `NETWORK` |
+| 260 | `NETWORK_IR` | Infrared networking | `NETWORK` |
+| 261 | `NETWORK_FIBER` | Fiber network interfaces | `NETWORK` |
+| 262 | `NETWORK_OPTICAL` | Optical networking | `NETWORK` |
+| 263 | `NETWORK_FC` | Fibre Channel networking | `NETWORK` |
+| 264 | `NETWORK_INFINIBAND` | InfiniBand | `NETWORK` |
+| 265 | `NETWORK_RDMA` | RDMA | `NETWORK` |
+| 266 | `NETWORK_ROCE` | RoCE | `NETWORK` |
+| 267 | `NETWORK_IWARP` | iWARP | `NETWORK` |
+| 268 | `NETWORK_DPU` | DPU networking | `NETWORK` |
+| 269 | `NETWORK_SMARTNIC` | SmartNIC | `NETWORK` |
+| 270 | `NETWORK_VIRTUAL` | Virtual network devices | `NETWORK` |
+| 271 | `NETWORK_VIRTIO` | VirtIO networking | `NETWORK` |
+| 272 | `NETWORK_LOOPBACK` | Loopback | `NETWORK` |
+| 273 | `NETWORK_TUN` | TUN | `NETWORK` |
+| 274 | `NETWORK_TAP` | TAP | `NETWORK` |
+| 275 | `NETWORK_BRIDGE` | Network bridge devices | `NETWORK` |
+| 276 | `NETWORK_SWITCH` | Network switch devices | `NETWORK` |
+| 277 | `NETWORK_ROUTER` | Router hardware | `NETWORK` |
+| 278 | `NETWORK_PHY` | PHY devices | `NETWORK` |
+| 279 | `NETWORK_MAC` | MAC devices | `NETWORK` |
+| 280 | `NETWORK_SFP` | SFP interfaces | `NETWORK` |
+| 281 | `NETWORK_QSFP` | QSFP interfaces | `NETWORK` |
+| 282 | `NETWORK_PON` | Passive optical networking | `NETWORK` |
+| 283 | `NETWORK_GPON` | GPON | `NETWORK` |
+| 284 | `NETWORK_EPON` | EPON | `NETWORK` |
+| 285 | `NETWORK_DOCSIS` | DOCSIS | `NETWORK` |
+| 286 | `NETWORK_POWERLINE` | Powerline networking | `NETWORK` |
+| 287 | `NETWORK_AVB` | Audio Video Bridging | `NETWORK` |
+| 288 | `NETWORK_TSN` | Time-Sensitive Networking | `NETWORK` |
+| 289 | `NETWORK_CAN` | CAN networking | `NETWORK` |
+| 290 | `NETWORK_CANFD` | CAN FD | `NETWORK` |
+| 291 | `NETWORK_LIN` | LIN bus networking | `NETWORK` |
+| 292 | `NETWORK_FLEXRAY` | FlexRay | `NETWORK` |
+| 293 | `NETWORK_AUTOMOTIVE_ETH` | Automotive Ethernet | `NETWORK` |
+| 294 | `NETWORK_MESH` | Mesh networking | `NETWORK` |
+| 295 | `NETWORK_OFFLOAD` | Network offload engines | `NETWORK` |
+| 296 | `NETWORK_PACKET_ACCEL` | Packet acceleration | `NETWORK` |
+| 297 | `NETWORK_SECURITY` | Network security hardware | `NETWORK` |
+| 298 | `NETWORK_FIREWALL` | Firewall hardware | `NETWORK` |
+| 299 | `NETWORK_FILTER` | Network filtering devices | `NETWORK` |
+| 300 | `USB` | General USB | `—` |
+| 301 | `USB_HOST` | USB host controllers | `USB` |
+| 302 | `USB_DEVICE` | USB device controllers | `USB` |
+| 303 | `USB_XHCI` | xHCI | `USB` |
+| 304 | `USB_EHCI` | EHCI | `USB` |
+| 305 | `USB_OHCI` | OHCI | `USB` |
+| 306 | `USB_UHCI` | UHCI | `USB` |
+| 307 | `USB_USB1` | USB 1.x | `USB` |
+| 308 | `USB_USB2` | USB 2.0 | `USB` |
+| 309 | `USB_USB3` | USB 3.x | `USB` |
+| 310 | `USB_USB4` | USB4 | `USB` |
+| 311 | `USB_TYPEC` | USB Type-C | `USB` |
+| 312 | `USB_PD` | USB Power Delivery | `USB` |
+| 313 | `USB_ALT_MODE` | USB alternate modes | `USB` |
+| 314 | `USB_HUB` | USB hubs | `USB` |
+| 315 | `USB_DOCK` | USB docks | `USB` |
+| 316 | `USB_STORAGE` | USB mass storage | `USB` |
+| 317 | `USB_AUDIO` | USB audio | `USB` |
+| 318 | `USB_VIDEO` | USB video | `USB` |
+| 319 | `USB_HID` | USB HID | `USB` |
+| 320 | `USB_SERIAL` | USB serial | `USB` |
+| 321 | `USB_PRINTER` | USB printers | `USB` |
+| 322 | `USB_NETWORK` | USB networking | `USB` |
+| 323 | `USB_DEBUG` | USB debug interfaces | `USB` |
+| 324 | `USB_SECURITY` | USB security devices | `USB` |
+| 325 | `USB_CHARGER` | USB charging devices | `USB` |
+| 326 | `USB_ACCESSORY` | USB accessories | `USB` |
+| 327 | `USB_RETIMER` | USB retimers | `USB` |
+| 328 | `USB_MUX` | USB multiplexers | `USB` |
+| 329 | `USB_BRIDGE` | USB bridges | `USB` |
+| 330 | `USB4_ROUTER` | USB4 routers | `—` |
+| 331 | `USB_THUNDERBOLT` | Thunderbolt | `USB` |
+| 332 | `USB_THUNDERBOLT3` | Thunderbolt 3 | `USB` |
+| 333 | `USB_THUNDERBOLT4` | Thunderbolt 4 | `USB` |
+| 334 | `USB_THUNDERBOLT5` | Thunderbolt 5 | `USB` |
+| 335 | `BUS` | General bus infrastructure | `—` |
+| 336 | `BUS_PCI` | PCI | `BUS` |
+| 337 | `BUS_PCIE` | PCI Express | `BUS` |
+| 338 | `BUS_PCI_X` | PCI-X | `BUS_PCI` |
+| 339 | `BUS_AGP` | AGP | `BUS` |
+| 340 | `BUS_CXL` | Compute Express Link | `BUS` |
+| 341 | `BUS_THUNDERBOLT` | Thunderbolt | `BUS` |
+| 342 | `BUS_HYPERTRANSPORT` | HyperTransport | `BUS` |
+| 343 | `BUS_QPI` | Intel QPI | `BUS` |
+| 344 | `BUS_UPI` | Intel UPI | `BUS` |
+| 345 | `BUS_INFINITY_FABRIC` | AMD Infinity Fabric | `BUS` |
+| 346 | `BUS_AMBA` | AMBA | `BUS` |
+| 347 | `BUS_AXI` | AXI | `BUS` |
+| 348 | `BUS_AHB` | AHB | `BUS` |
+| 349 | `BUS_APB` | APB | `BUS` |
+| 350 | `BUS_WISHBONE` | Wishbone | `BUS` |
+| 351 | `BUS_OPENCORES` | OpenCores interconnect | `BUS` |
+| 352 | `BUS_VME` | VME | `BUS` |
+| 353 | `BUS_CAMAC` | CAMAC | `BUS` |
+| 354 | `BUS_PCCARD` | PC Card | `BUS` |
+| 355 | `BUS_CARDBUS` | CardBus | `BUS` |
+| 356 | `BUS_EXPRESSCARD` | ExpressCard | `BUS` |
+| 357 | `BUS_MXM` | MXM | `BUS` |
+| 358 | `BUS_MINIPCIE` | Mini PCIe | `BUS` |
+| 359 | `BUS_M2` | M.2 | `BUS` |
+| 360 | `BUS_OCULINK` | OCuLink | `BUS` |
+| 361 | `BUS_SATA` | SATA interconnect | `BUS` |
+| 362 | `BUS_SAS` | SAS interconnect | `BUS` |
+| 363 | `BUS_FABRIC` | General fabric | `BUS` |
+| 364 | `BUS_BRIDGE` | Bus bridges | `BUS` |
+| 365 | `BUS_SWITCH` | Bus switches | `BUS` |
+| 366 | `BUS_MUX` | Bus multiplexers | `BUS` |
+| 367 | `BUS_RETIMER` | Bus retimers | `BUS` |
+| 368 | `BUS_ENUMERATION` | Bus enumeration | `BUS` |
+| 369 | `BUS_HOTPLUG` | Bus hotplug | `BUS` |
+| 370 | `BUS_RESOURCE` | Bus resource allocation | `BUS` |
+| 371 | `BUS_POWER` | Bus power coordination | `BUS` |
+| 372 | `BUS_SECURITY` | Bus security | `BUS` |
+| 373 | `BUS_VIRTUAL` | Virtual buses | `BUS` |
+| 374 | `BUS_VIRTIO` | VirtIO bus | `BUS` |
+| 375 | `BUS_PLATFORM` | Platform bus | `BUS` |
+| 376 | `BUS_DEVICE_TREE` | Device Tree bus integration | `BUS` |
+| 377 | `ME` | Intel Management Engine | `—` |
+| 378 | `ME_INTEL` | Intel ME | `ME` |
+| 379 | `ME_AMT` | Intel AMT | `ME` |
+| 380 | `ME_HECI` | Host Embedded Controller Interface | `ME` |
+| 381 | `ME_SOL` | Serial-over-LAN | `ME` |
+| 382 | `ME_POWER` | ME power integration | `ME` |
+| 383 | `ME_SECURITY` | ME security integration | `ME` |
+| 384 | `ME_FIRMWARE` | ME firmware interfaces | `ME` |
+| 385 | `ME_STATUS` | ME status and diagnostics | `ME` |
+| 386 | `AMD_PSP` | AMD Platform Security Processor | `—` |
+| 387 | `AMD_SMU` | AMD System Management Unit | `—` |
+| 388 | `AMD_MP2` | AMD Sensor Fusion Hub | `—` |
+| 389 | `PLATFORM_MANAGEMENT` | General platform management | `PLATFORM` |
+| 390 | `PLATFORM_BMC` | Baseboard management controllers | `PLATFORM` |
+| 391 | `PLATFORM_IPMI` | IPMI | `PLATFORM` |
+| 392 | `PLATFORM_REDFISH` | Redfish interfaces | `PLATFORM` |
+| 393 | `PLATFORM_DASH` | DASH management | `PLATFORM` |
+| 394 | `PLATFORM_MANAGEMENT_BUS` | Management bus | `PLATFORM_MANAGEMENT` |
+| 395 | `PLATFORM_MANAGEMENT_NETWORK` | Management networking | `PLATFORM_MANAGEMENT` |
+| 396 | `PLATFORM_MANAGEMENT_STORAGE` | Management storage | `PLATFORM_MANAGEMENT` |
+| 397 | `PLATFORM_MANAGEMENT_POWER` | Management power | `PLATFORM_MANAGEMENT` |
+| 398 | `PLATFORM_MANAGEMENT_THERMAL` | Management thermal | `PLATFORM_MANAGEMENT` |
+| 399 | `INPUT` | General input | `—` |
+| 400 | `INPUT_KEYBOARD` | Keyboards | `INPUT` |
+| 401 | `INPUT_MOUSE` | Mice | `INPUT` |
+| 402 | `INPUT_TOUCHPAD` | Touchpads | `INPUT` |
+| 403 | `INPUT_TOUCHSCREEN` | Touchscreens | `INPUT` |
+| 404 | `INPUT_TRACKBALL` | Trackballs | `INPUT` |
+| 405 | `INPUT_TRACKPOINT` | Trackpoints | `INPUT` |
+| 406 | `INPUT_STYLUS` | Stylus | `INPUT` |
+| 407 | `INPUT_PEN` | Digital pens | `INPUT` |
+| 408 | `INPUT_DIGITIZER` | Digitizers | `INPUT` |
+| 409 | `INPUT_TABLET` | Graphics tablets | `INPUT` |
+| 410 | `INPUT_GAMEPAD` | Gamepads | `INPUT` |
+| 411 | `INPUT_JOYSTICK` | Joysticks | `INPUT` |
+| 412 | `INPUT_FLIGHT_STICK` | Flight sticks | `INPUT` |
+| 413 | `INPUT_WHEEL` | Steering wheels | `INPUT` |
+| 414 | `INPUT_PEDALS` | Pedals | `INPUT` |
+| 415 | `INPUT_CONTROLLER` | Controllers | `INPUT` |
+| 416 | `INPUT_HID` | HID | `INPUT` |
+| 417 | `INPUT_HID_I2C` | HID over I2C | `INPUT_HID` |
+| 418 | `INPUT_HID_SPI` | HID over SPI | `INPUT_HID` |
+| 419 | `INPUT_HID_USB` | HID over USB | `INPUT_HID` |
+| 420 | `INPUT_HID_BLUETOOTH` | HID over Bluetooth | `INPUT_HID` |
+| 421 | `INPUT_BUTTON` | Buttons | `INPUT` |
+| 422 | `INPUT_SWITCH` | Switches | `INPUT` |
+| 423 | `INPUT_ENCODER` | Encoders | `INPUT` |
+| 424 | `INPUT_ROTARY` | Rotary controls | `INPUT` |
+| 425 | `INPUT_REMOTE` | Remote controls | `INPUT` |
+| 426 | `INPUT_IR` | Infrared input | `INPUT` |
+| 427 | `INPUT_NFC` | NFC input | `INPUT` |
+| 428 | `INPUT_FINGERPRINT` | Fingerprint input | `INPUT` |
+| 429 | `INPUT_BIOMETRIC` | Biometric input interfaces | `INPUT` |
+| 430 | `INPUT_GESTURE` | Gesture input | `INPUT` |
+| 431 | `INPUT_PROXIMITY` | Proximity input | `INPUT` |
+| 432 | `INPUT_MOTION` | Motion input | `INPUT` |
+| 433 | `INPUT_VR` | VR controllers | `INPUT` |
+| 434 | `INPUT_AR` | AR controllers | `INPUT` |
+| 435 | `INPUT_ACCESSIBILITY` | Accessibility input | `INPUT` |
+| 436 | `INPUT_BRAILLE` | Braille input | `INPUT` |
+| 437 | `INPUT_EYE_TRACKING` | Eye tracking | `INPUT` |
+| 438 | `INPUT_HEAD_TRACKING` | Head tracking | `INPUT` |
+| 439 | `INPUT_VOICE` | Voice input devices | `INPUT` |
+| 440 | `OUTPUT` | General output | `—` |
+| 441 | `OUTPUT_PRINTER` | Printers | `OUTPUT` |
+| 442 | `OUTPUT_SCANNER` | Scanners | `OUTPUT` |
+| 443 | `OUTPUT_PLOTTER` | Plotters | `OUTPUT` |
+| 444 | `OUTPUT_PROJECTOR` | Projectors | `OUTPUT` |
+| 445 | `OUTPUT_HAPTIC` | Haptic output | `OUTPUT` |
+| 446 | `OUTPUT_VIBRATION` | Vibration devices | `OUTPUT` |
+| 447 | `OUTPUT_LED` | LED indicators | `OUTPUT` |
+| 448 | `OUTPUT_RGB` | RGB lighting | `OUTPUT` |
+| 449 | `OUTPUT_STATUS` | Status indicators | `OUTPUT` |
+| 450 | `OUTPUT_SIGNAGE` | Digital signage | `OUTPUT` |
+| 451 | `OUTPUT_BRAILLE` | Braille output | `OUTPUT` |
+| 452 | `OUTPUT_ACCESSIBILITY` | Accessibility output | `OUTPUT` |
+| 453 | `OUTPUT_SMARTCARD` | Smartcard interfaces | `OUTPUT` |
+| 454 | `OUTPUT_ACTUATOR` | Actuators | `OUTPUT` |
+| 455 | `OUTPUT_RELAY` | Relay devices | `OUTPUT` |
+| 456 | `OUTPUT_MOTOR` | Motor controllers | `OUTPUT` |
+| 457 | `OUTPUT_SERVO` | Servo controllers | `OUTPUT` |
+| 458 | `OUTPUT_LIGHTING` | Lighting controllers | `OUTPUT` |
+| 459 | `OUTPUT_FAN` | Fan controllers | `OUTPUT` |
+| 460 | `OUTPUT_PANEL` | Output panels | `OUTPUT` |
+| 461 | `OUTPUT_KVM` | KVM output | `OUTPUT` |
+| 462 | `OUTPUT_VIRTUAL` | Virtual output | `OUTPUT` |
+| 463 | `AUDIO` | General audio | `—` |
+| 464 | `AUDIO_CONTROLLER` | Audio controllers | `AUDIO` |
+| 465 | `AUDIO_CODEC` | Audio codecs | `AUDIO` |
+| 466 | `AUDIO_DSP` | Audio DSP | `AUDIO` |
+| 467 | `AUDIO_HDA` | Intel High Definition Audio | `AUDIO` |
+| 468 | `AUDIO_AC97` | AC97 | `AUDIO` |
+| 469 | `AUDIO_I2S` | I2S | `AUDIO` |
+| 470 | `AUDIO_TDM` | TDM audio | `AUDIO` |
+| 471 | `AUDIO_PDM` | PDM audio | `AUDIO` |
+| 472 | `AUDIO_SPDIF` | S/PDIF | `AUDIO` |
+| 473 | `AUDIO_AES` | AES audio | `AUDIO` |
+| 474 | `AUDIO_ADAT` | ADAT | `AUDIO` |
+| 475 | `AUDIO_MIDI` | MIDI | `AUDIO` |
+| 476 | `AUDIO_USB` | USB audio | `AUDIO` |
+| 477 | `AUDIO_BLUETOOTH` | Bluetooth audio | `AUDIO` |
+| 478 | `AUDIO_ANALOG` | Analog audio | `AUDIO` |
+| 479 | `AUDIO_DIGITAL` | Digital audio | `AUDIO` |
+| 480 | `AUDIO_INPUT` | Audio input | `AUDIO` |
+| 481 | `AUDIO_OUTPUT` | Audio output | `AUDIO` |
+| 482 | `AUDIO_MICROPHONE` | Microphones | `AUDIO` |
+| 483 | `AUDIO_SPEAKER` | Speakers | `AUDIO` |
+| 484 | `AUDIO_HEADPHONE` | Headphones | `AUDIO` |
+| 485 | `AUDIO_AMPLIFIER` | Amplifiers | `AUDIO` |
+| 486 | `AUDIO_DAC` | DAC | `AUDIO` |
+| 487 | `AUDIO_ADC` | ADC | `AUDIO` |
+| 488 | `AUDIO_MIXER` | Mixers | `AUDIO` |
+| 489 | `AUDIO_INTERFACE` | Audio interfaces | `AUDIO` |
+| 490 | `AUDIO_PRO` | Professional audio | `AUDIO` |
+| 491 | `AUDIO_SURROUND` | Surround audio | `AUDIO` |
+| 492 | `AUDIO_SPATIAL` | Spatial audio hardware | `AUDIO` |
+| 493 | `AUDIO_VOICE` | Voice processing | `AUDIO` |
+| 494 | `AUDIO_ECHO` | Echo cancellation hardware | `AUDIO` |
+| 495 | `AUDIO_NOISE` | Noise processing hardware | `AUDIO` |
+| 496 | `AUDIO_HAPTIC` | Audio-haptic interfaces | `AUDIO` |
+| 497 | `AUDIO_VIRTUAL` | Virtual audio | `AUDIO` |
+| 498 | `AUDIO_HDMI` | HDMI audio | `AUDIO` |
+| 499 | `AUDIO_DISPLAYPORT` | DisplayPort audio | `AUDIO` |
+| 500 | `AUDIO_FIRMWARE` | Audio firmware interfaces | `AUDIO` |
+| 501 | `AUDIO_POWER` | Audio power management | `AUDIO` |
+| 502 | `CAMERA` | Cameras | `—` |
+| 503 | `CAMERA_USB` | USB cameras | `CAMERA` |
+| 504 | `CAMERA_MIPI` | MIPI cameras | `CAMERA` |
+| 505 | `CAMERA_CSI` | CSI cameras | `CAMERA` |
+| 506 | `CAMERA_ISP` | Image signal processors | `CAMERA` |
+| 507 | `CAMERA_DEPTH` | Depth cameras | `CAMERA` |
+| 508 | `CAMERA_STEREO` | Stereo cameras | `CAMERA` |
+| 509 | `CAMERA_TOF` | Time-of-flight cameras | `CAMERA` |
+| 510 | `CAMERA_INFRARED` | Infrared cameras | `CAMERA` |
+| 511 | `CAMERA_THERMAL` | Thermal cameras | `CAMERA` |
+| 512 | `CAMERA_WEBCAM` | Webcams | `CAMERA` |
+| 513 | `CAMERA_DOCUMENT` | Document cameras | `CAMERA` |
+| 514 | `CAMERA_SCANNER` | Imaging scanners | `CAMERA` |
+| 515 | `CAMERA_CAPTURE` | Capture devices | `CAMERA` |
+| 516 | `CAMERA_FRAME_GRABBER` | Frame grabbers | `CAMERA` |
+| 517 | `CAMERA_CODEC` | Camera codecs | `CAMERA` |
+| 518 | `CAMERA_FLASH` | Camera flash | `CAMERA` |
+| 519 | `CAMERA_LENS` | Lens controllers | `CAMERA` |
+| 520 | `CAMERA_FOCUS` | Focus controllers | `CAMERA` |
+| 521 | `CAMERA_STABILIZATION` | Stabilization hardware | `CAMERA` |
+| 522 | `CAMERA_PRIVACY` | Camera privacy controllers | `CAMERA` |
+| 523 | `CAMERA_VIRTUAL` | Virtual cameras | `CAMERA` |
+| 524 | `IMAGE_ACCELERATOR` | Image accelerators | `—` |
+| 525 | `IMAGE_PROCESSING` | Image processing hardware | `—` |
+| 526 | `IMAGE_ENCODING` | Image encoding hardware | `—` |
+| 527 | `IMAGE_DECODING` | Image decoding hardware | `—` |
+| 528 | `SENSOR` | General sensors | `—` |
+| 529 | `SENSOR_ACCELEROMETER` | Accelerometers | `SENSOR` |
+| 530 | `SENSOR_GYROSCOPE` | Gyroscopes | `SENSOR` |
+| 531 | `SENSOR_MAGNETOMETER` | Magnetometers | `SENSOR` |
+| 532 | `SENSOR_COMPASS` | Compass | `SENSOR` |
+| 533 | `SENSOR_BAROMETER` | Barometers | `SENSOR` |
+| 534 | `SENSOR_PRESSURE` | Pressure sensors | `SENSOR` |
+| 535 | `SENSOR_TEMPERATURE` | Temperature sensors | `SENSOR` |
+| 536 | `SENSOR_HUMIDITY` | Humidity sensors | `SENSOR` |
+| 537 | `SENSOR_LIGHT` | Ambient light | `SENSOR` |
+| 538 | `SENSOR_PROXIMITY` | Proximity sensors | `SENSOR` |
+| 539 | `SENSOR_COLOR` | Color sensors | `SENSOR` |
+| 540 | `SENSOR_GESTURE` | Gesture sensors | `SENSOR` |
+| 541 | `SENSOR_MOTION` | Motion sensors | `SENSOR` |
+| 542 | `SENSOR_PRESENCE` | Presence sensors | `SENSOR` |
+| 543 | `SENSOR_OCCUPANCY` | Occupancy sensors | `SENSOR` |
+| 544 | `SENSOR_HALL` | Hall sensors | `SENSOR` |
+| 545 | `SENSOR_HALL_EFFECT` | Hall-effect sensors | `SENSOR_HALL` |
+| 546 | `SENSOR_GPS` | GPS receivers | `SENSOR` |
+| 547 | `SENSOR_GNSS` | GNSS receivers | `SENSOR` |
+| 548 | `SENSOR_ULTRASONIC` | Ultrasonic sensors | `SENSOR` |
+| 549 | `SENSOR_RADAR` | Radar sensors | `SENSOR` |
+| 550 | `SENSOR_LIDAR` | LiDAR | `SENSOR` |
+| 551 | `SENSOR_TOF` | Time-of-flight | `SENSOR` |
+| 552 | `SENSOR_GAS` | Gas sensors | `SENSOR` |
+| 553 | `SENSOR_AIR_QUALITY` | Air quality | `SENSOR` |
+| 554 | `SENSOR_CO2` | CO2 sensors | `SENSOR` |
+| 555 | `SENSOR_PARTICULATE` | Particulate sensors | `SENSOR` |
+| 556 | `SENSOR_FLAME` | Flame sensors | `SENSOR` |
+| 557 | `SENSOR_SMOKE` | Smoke sensors | `SENSOR` |
+| 558 | `SENSOR_WATER` | Water sensors | `SENSOR` |
+| 559 | `SENSOR_LEAK` | Leak sensors | `SENSOR` |
+| 560 | `SENSOR_VIBRATION` | Vibration sensors | `SENSOR` |
+| 561 | `SENSOR_STRAIN` | Strain sensors | `SENSOR` |
+| 562 | `SENSOR_LOAD` | Load sensors | `SENSOR` |
+| 563 | `SENSOR_FORCE` | Force sensors | `SENSOR` |
+| 564 | `SENSOR_TORQUE` | Torque sensors | `SENSOR` |
+| 565 | `SENSOR_FLOW` | Flow sensors | `SENSOR` |
+| 566 | `SENSOR_LEVEL` | Level sensors | `SENSOR` |
+| 567 | `SENSOR_ROTATION` | Rotation sensors | `SENSOR` |
+| 568 | `SENSOR_POSITION` | Position sensors | `SENSOR` |
+| 569 | `SENSOR_DISTANCE` | Distance sensors | `SENSOR` |
+| 570 | `SENSOR_SPEED` | Speed sensors | `SENSOR` |
+| 571 | `SENSOR_CURRENT` | Current sensors | `SENSOR` |
+| 572 | `SENSOR_VOLTAGE` | Voltage sensors | `SENSOR` |
+| 573 | `SENSOR_POWER` | Power sensors | `SENSOR` |
+| 574 | `SENSOR_ENERGY` | Energy sensors | `SENSOR` |
+| 575 | `SENSOR_BATTERY` | Battery sensors | `SENSOR` |
+| 576 | `SENSOR_BIOMETRIC` | Biometric sensors | `SENSOR` |
+| 577 | `SENSOR_HEART_RATE` | Heart-rate interfaces | `SENSOR` |
+| 578 | `SENSOR_BLOOD_OXYGEN` | Oxygen sensors | `SENSOR` |
+| 579 | `SENSOR_MEDICAL` | Medical sensors | `SENSOR` |
+| 580 | `SENSOR_INDUSTRIAL` | Industrial sensors | `SENSOR` |
+| 581 | `SENSOR_AUTOMOTIVE` | Automotive sensors | `SENSOR` |
+| 582 | `SENSOR_VIRTUAL` | Virtual sensors | `SENSOR` |
+| 583 | `POWER` | General power management | `—` |
+| 584 | `POWER_CONTROLLER` | Power controllers | `POWER` |
+| 585 | `POWER_SUPPLY` | Power supplies | `POWER` |
+| 586 | `POWER_PSU` | PSU interfaces | `POWER` |
+| 587 | `POWER_BATTERY` | Batteries | `POWER` |
+| 588 | `POWER_BMS` | Battery management systems | `POWER` |
+| 589 | `POWER_CHARGER` | Chargers | `POWER` |
+| 590 | `POWER_USB_PD` | USB Power Delivery | `POWER` |
+| 591 | `POWER_WIRELESS` | Wireless charging | `POWER` |
+| 592 | `POWER_ACPI` | ACPI power interfaces | `POWER` |
+| 593 | `POWER_PM` | Power management | `POWER` |
+| 594 | `POWER_SLEEP` | Sleep states | `POWER` |
+| 595 | `POWER_HIBERNATION` | Hibernation interfaces | `POWER` |
+| 596 | `POWER_WAKE` | Wake controllers | `POWER` |
+| 597 | `POWER_REGULATOR` | Voltage regulators | `POWER` |
+| 598 | `POWER_VRM` | Voltage regulator modules | `POWER` |
+| 599 | `POWER_VOLTAGE` | Voltage control | `POWER` |
+| 600 | `POWER_CURRENT` | Current control | `POWER` |
+| 601 | `POWER_ENERGY` | Energy monitoring | `POWER` |
+| 602 | `POWER_METER` | Power meters | `POWER` |
+| 603 | `POWER_UPS` | UPS interfaces | `POWER` |
+| 604 | `POWER_SOLAR` | Solar controllers | `POWER` |
+| 605 | `POWER_INVERTER` | Inverters | `POWER` |
+| 606 | `POWER_PMIC` | Power management ICs | `POWER` |
+| 607 | `POWER_DVFS` | Dynamic voltage/frequency scaling | `POWER` |
+| 608 | `POWER_DOMAIN` | Power domains | `POWER` |
+| 609 | `POWER_SEQUENCE` | Power sequencing | `POWER` |
+| 610 | `POWER_THROTTLING` | Power throttling | `POWER` |
+| 611 | `POWER_LIMIT` | Power limits | `POWER` |
+| 612 | `POWER_EFFICIENCY` | Efficiency controls | `POWER` |
+| 613 | `THERMAL` | General thermal management | `—` |
+| 614 | `THERMAL_CONTROLLER` | Thermal controllers | `THERMAL` |
+| 615 | `THERMAL_ZONE` | Thermal zones | `THERMAL` |
+| 616 | `THERMAL_SENSOR` | Thermal sensors | `THERMAL` |
+| 617 | `THERMAL_FAN` | Fan thermal control | `THERMAL` |
+| 618 | `THERMAL_COOLING` | Cooling devices | `THERMAL` |
+| 619 | `THERMAL_PUMP` | Cooling pumps | `THERMAL` |
+| 620 | `THERMAL_LIQUID` | Liquid cooling | `THERMAL` |
+| 621 | `THERMAL_HEATPIPE` | Heat pipe monitoring | `THERMAL` |
+| 622 | `THERMAL_THROTTLING` | Thermal throttling | `THERMAL` |
+| 623 | `THERMAL_EMERGENCY` | Thermal emergency controls | `THERMAL` |
+| 624 | `THERMAL_CHASSIS` | Chassis thermal management | `THERMAL` |
+| 625 | `THERMAL_CPU` | CPU thermal management | `THERMAL` |
+| 626 | `THERMAL_GPU` | GPU thermal management | `THERMAL` |
+| 627 | `THERMAL_STORAGE` | Storage thermal management | `THERMAL` |
+| 628 | `THERMAL_MEMORY` | Memory thermal management | `THERMAL` |
+| 629 | `FIRMWARE` | General firmware interfaces | `—` |
+| 630 | `FIRMWARE_BIOS` | BIOS | `FIRMWARE` |
+| 631 | `FIRMWARE_UEFI` | UEFI | `FIRMWARE` |
+| 632 | `FIRMWARE_ACPI` | ACPI | `FIRMWARE` |
+| 633 | `FIRMWARE_SMBIOS` | SMBIOS | `FIRMWARE` |
+| 634 | `FIRMWARE_DMI` | DMI | `FIRMWARE` |
+| 635 | `FIRMWARE_DEVICE_TREE` | Device Tree | `FIRMWARE` |
+| 636 | `FIRMWARE_EFI_RUNTIME` | EFI runtime services | `FIRMWARE` |
+| 637 | `FIRMWARE_VARIABLES` | Firmware variables | `FIRMWARE` |
+| 638 | `FIRMWARE_UPDATE` | Firmware updates | `FIRMWARE` |
+| 639 | `FIRMWARE_CAPSULE` | Firmware capsules | `FIRMWARE` |
+| 640 | `FIRMWARE_BOOT` | Boot firmware interfaces | `FIRMWARE` |
+| 641 | `FIRMWARE_PLATFORM` | Platform firmware | `FIRMWARE` |
+| 642 | `FIRMWARE_CHIPSET` | Chipset firmware | `FIRMWARE` |
+| 643 | `FIRMWARE_EMBEDDED` | Embedded firmware | `FIRMWARE` |
+| 644 | `FIRMWARE_RECOVERY` | Firmware recovery | `FIRMWARE` |
+| 645 | `FIRMWARE_CONFIGURATION` | Firmware configuration | `FIRMWARE` |
+| 646 | `FIRMWARE_POWER` | Firmware power interfaces | `FIRMWARE` |
+| 647 | `FIRMWARE_SECURITY` | Firmware security | `FIRMWARE` |
+| 648 | `FIRMWARE_MEASURED` | Measured boot interfaces | `FIRMWARE` |
+| 649 | `FIRMWARE_HANDOFF` | Firmware handoff | `FIRMWARE` |
+| 650 | `PLATFORM` | General platform devices | `—` |
+| 651 | `PLATFORM_BOARD` | Board-specific devices | `PLATFORM` |
+| 652 | `PLATFORM_CHIPSET` | Chipsets | `PLATFORM` |
+| 653 | `PLATFORM_SOC` | SoC platform | `PLATFORM` |
+| 654 | `PLATFORM_EMBEDDED` | Embedded platforms | `PLATFORM` |
+| 655 | `PLATFORM_DESKTOP` | Desktop platforms | `PLATFORM` |
+| 656 | `PLATFORM_LAPTOP` | Laptop platforms | `PLATFORM` |
+| 657 | `PLATFORM_SERVER` | Server platforms | `PLATFORM` |
+| 658 | `PLATFORM_WORKSTATION` | Workstations | `PLATFORM` |
+| 659 | `PLATFORM_TABLET` | Tablets | `PLATFORM` |
+| 660 | `PLATFORM_MOBILE` | Mobile platforms | `PLATFORM` |
+| 661 | `PLATFORM_MINIPC` | Mini PCs | `PLATFORM` |
+| 662 | `PLATFORM_SINGLE_BOARD` | Single-board computers | `PLATFORM` |
+| 663 | `PLATFORM_DEVBOARD` | Development boards | `PLATFORM` |
+| 664 | `PLATFORM_RACK` | Rack systems | `PLATFORM` |
+| 665 | `PLATFORM_BACKPLANE` | Platform backplanes | `PLATFORM` |
+| 666 | `PLATFORM_DOCKING` | Docking stations | `PLATFORM` |
+| 667 | `PLATFORM_EXPANSION` | Expansion systems | `PLATFORM` |
+| 668 | `PLATFORM_HOTPLUG` | Platform hotplug | `PLATFORM` |
+| 669 | `PLATFORM_IDENTIFICATION` | Platform identification | `PLATFORM` |
+| 670 | `PLATFORM_CONFIGURATION` | Platform configuration | `PLATFORM` |
+| 671 | `PLATFORM_QUIRKS` | Platform quirks | `PLATFORM` |
+| 672 | `PLATFORM_RESOURCE` | Platform resources | `PLATFORM` |
+| 673 | `SECURITY` | General security hardware | `—` |
+| 674 | `SECURITY_TPM` | TPM | `SECURITY` |
+| 675 | `SECURITY_TPM12` | TPM 1.2 | `SECURITY` |
+| 676 | `SECURITY_TPM20` | TPM 2.0 | `SECURITY` |
+| 677 | `SECURITY_TPM_CRB` | TPM CRB | `SECURITY_TPM` |
+| 678 | `SECURITY_TPM_FIFO` | TPM FIFO | `SECURITY_TPM` |
+| 679 | `SECURITY_TEE` | Trusted execution environments | `SECURITY` |
+| 680 | `SECURITY_SE` | Secure elements | `SECURITY` |
+| 681 | `SECURITY_HSM` | Hardware security modules | `SECURITY` |
+| 682 | `SECURITY_PUF` | Physical unclonable functions | `SECURITY` |
+| 683 | `SECURITY_RNG` | Hardware RNG | `SECURITY` |
+| 684 | `SECURITY_TRNG` | True random generators | `SECURITY` |
+| 685 | `SECURITY_CRYPTO` | Cryptographic hardware | `SECURITY` |
+| 686 | `SECURITY_AES` | AES acceleration | `SECURITY` |
+| 687 | `SECURITY_SHA` | SHA acceleration | `SECURITY` |
+| 688 | `SECURITY_RSA` | RSA acceleration | `SECURITY` |
+| 689 | `SECURITY_ECC` | ECC acceleration | `SECURITY` |
+| 690 | `SECURITY_PKCS` | PKCS hardware interfaces | `SECURITY` |
+| 691 | `SECURITY_KEYSTORE` | Hardware key storage | `SECURITY` |
+| 692 | `SECURITY_KEY_MANAGER` | Key management hardware | `SECURITY` |
+| 693 | `SECURITY_ENCRYPTION` | Encryption engines | `SECURITY` |
+| 694 | `SECURITY_DECRYPTION` | Decryption engines | `SECURITY` |
+| 695 | `SECURITY_AUTHENTICATION` | Authentication devices | `SECURITY` |
+| 696 | `SECURITY_BIOMETRIC` | Biometric security | `SECURITY` |
+| 697 | `SECURITY_FINGERPRINT` | Fingerprint security | `SECURITY` |
+| 698 | `SECURITY_SMARTCARD` | Smartcards | `SECURITY` |
+| 699 | `SECURITY_FIDO` | FIDO security devices | `SECURITY` |
+| 700 | `SECURITY_FIDO2` | FIDO2 | `SECURITY` |
+| 701 | `SECURITY_U2F` | U2F | `SECURITY` |
+| 702 | `SECURITY_HID` | Security HID devices | `SECURITY` |
+| 703 | `SECURITY_ATTESTATION` | Hardware attestation | `SECURITY` |
+| 704 | `SECURITY_MEASURED_BOOT` | Measured boot | `SECURITY` |
+| 705 | `SECURITY_SECURE_BOOT` | Secure boot hardware | `SECURITY` |
+| 706 | `SECURITY_DMA_PROTECTION` | DMA protection | `SECURITY` |
+| 707 | `SECURITY_MEMORY_PROTECTION` | Memory protection hardware | `SECURITY` |
+| 708 | `SECURITY_IOMMU` | IOMMU | `SECURITY` |
+| 709 | `SECURITY_VTD` | Intel VT-d | `SECURITY` |
+| 710 | `SECURITY_AMD_VI` | AMD-Vi | `SECURITY` |
+| 711 | `SECURITY_SMM` | System Management Mode interfaces | `SECURITY` |
+| 712 | `SECURITY_OPAL` | TCG Opal storage security | `SECURITY` |
+| 713 | `SECURITY_SELF_ENCRYPTING` | Self-encrypting storage | `SECURITY` |
+| 714 | `SECURITY_PRIVACY` | Privacy/security controllers | `SECURITY` |
+| 715 | `SECURITY_ANTI_TAMPER` | Anti-tamper hardware | `SECURITY` |
+| 716 | `SECURITY_RECOVERY` | Security recovery hardware | `SECURITY` |
+| 717 | `CLOCK` | General clocks | `—` |
+| 718 | `CLOCK_CONTROLLER` | Clock controllers | `CLOCK` |
+| 719 | `CLOCK_REALTIME` | Real-time clocks | `CLOCK` |
+| 720 | `CLOCK_RTC` | RTC | `CLOCK` |
+| 721 | `CLOCK_PIT` | Programmable interval timer | `CLOCK` |
+| 722 | `CLOCK_HPET` | HPET | `CLOCK` |
+| 723 | `CLOCK_TSC` | Time-stamp counter | `CLOCK` |
+| 724 | `CLOCK_APIC` | APIC timers | `CLOCK` |
+| 725 | `CLOCK_PM_TIMER` | ACPI PM timers | `CLOCK` |
+| 726 | `CLOCK_COUNTER` | Hardware counters | `CLOCK` |
+| 727 | `CLOCK_FREQUENCY` | Frequency control | `CLOCK` |
+| 728 | `CLOCK_PLL` | PLL | `CLOCK` |
+| 729 | `CLOCK_OSCILLATOR` | Oscillators | `CLOCK` |
+| 730 | `CLOCK_SYNCHRONIZATION` | Clock synchronization | `CLOCK` |
+| 731 | `CLOCK_PTP` | Precision Time Protocol hardware | `CLOCK` |
+| 732 | `CLOCK_TIMESTAMP` | Timestamping devices | `CLOCK` |
+| 733 | `CLOCK_VIRTUAL` | Virtual clocks | `CLOCK` |
+| 734 | `TIMER` | General timers | `—` |
+| 735 | `TIMER_WATCHDOG` | Watchdogs | `TIMER` |
+| 736 | `TIMER_HARDWARE` | Hardware timers | `TIMER` |
+| 737 | `TIMER_VIRTUAL` | Virtual timers | `TIMER` |
+| 738 | `INTERRUPT` | General interrupt infrastructure | `—` |
+| 739 | `INTERRUPT_CONTROLLER` | Interrupt controllers | `INTERRUPT` |
+| 740 | `INTERRUPT_APIC` | APIC | `INTERRUPT` |
+| 741 | `INTERRUPT_XAPIC` | xAPIC | `INTERRUPT` |
+| 742 | `INTERRUPT_X2APIC` | x2APIC | `INTERRUPT` |
+| 743 | `INTERRUPT_IOAPIC` | IOAPIC | `INTERRUPT` |
+| 744 | `INTERRUPT_PIC` | Legacy PIC | `INTERRUPT` |
+| 745 | `INTERRUPT_GIC` | ARM GIC | `INTERRUPT` |
+| 746 | `INTERRUPT_MSI` | MSI | `INTERRUPT` |
+| 747 | `INTERRUPT_MSIX` | MSI-X | `INTERRUPT` |
+| 748 | `INTERRUPT_ROUTING` | Interrupt routing | `INTERRUPT` |
+| 749 | `INTERRUPT_REMAP` | Interrupt remapping | `INTERRUPT` |
+| 750 | `INTERRUPT_VIRTUAL` | Virtual interrupts | `INTERRUPT` |
+| 751 | `INTERRUPT_IPI` | Interprocessor interrupts | `INTERRUPT` |
+| 752 | `DMA` | General DMA | `—` |
+| 753 | `DMA_CONTROLLER` | DMA controllers | `DMA` |
+| 754 | `DMA_ISA` | ISA DMA | `DMA` |
+| 755 | `DMA_BUSMASTER` | Bus mastering | `DMA` |
+| 756 | `DMA_IOMMU` | DMA translation | `DMA` |
+| 757 | `DMA_VIRTUAL` | Virtual DMA | `DMA` |
+| 758 | `DMA_COHERENCY` | DMA coherency | `DMA` |
+| 759 | `DMA_REMAP` | DMA remapping | `DMA` |
+| 760 | `DMA_PROTECTION` | DMA protection | `DMA` |
+| 761 | `SERIAL` | Serial interfaces | `—` |
+| 762 | `SERIAL_UART` | UART | `SERIAL` |
+| 763 | `SERIAL_8250` | 8250 UART | `SERIAL` |
+| 764 | `SERIAL_16550` | 16550 UART | `SERIAL` |
+| 765 | `SERIAL_PL011` | PL011 UART | `SERIAL` |
+| 766 | `SERIAL_RS232` | RS-232 | `SERIAL` |
+| 767 | `SERIAL_RS422` | RS-422 | `SERIAL` |
+| 768 | `SERIAL_RS485` | RS-485 | `SERIAL` |
+| 769 | `SERIAL_USB` | USB serial | `SERIAL` |
+| 770 | `SERIAL_VIRTUAL` | Virtual serial | `SERIAL` |
+| 771 | `SERIAL_MODEM` | Modem serial | `SERIAL` |
+| 772 | `SERIAL_CONSOLE` | Console serial | `SERIAL` |
+| 773 | `BUS_I2C` | I2C | `BUS` |
+| 774 | `BUS_I3C` | I3C | `BUS` |
+| 775 | `BUS_SPI` | SPI | `BUS` |
+| 776 | `BUS_QSPI` | QSPI | `BUS` |
+| 777 | `BUS_OSPI` | Octal SPI | `BUS` |
+| 778 | `BUS_SMBUS` | SMBus | `BUS` |
+| 779 | `BUS_PMBUS` | PMBus | `BUS` |
+| 780 | `BUS_IPMB` | IPMB | `BUS` |
+| 781 | `BUS_CAN` | CAN | `BUS` |
+| 782 | `BUS_CANFD` | CAN FD | `BUS` |
+| 783 | `BUS_LIN` | LIN | `BUS` |
+| 784 | `BUS_FLEXRAY` | FlexRay | `BUS` |
+| 785 | `BUS_MOST` | MOST | `BUS` |
+| 786 | `BUS_1394` | IEEE 1394 | `BUS` |
+| 787 | `BUS_FIREWIRE` | FireWire | `BUS` |
+| 788 | `BUS_GPIB` | GPIB | `BUS` |
+| 789 | `BUS_SC` | Smartcard bus | `BUS` |
+| 790 | `BUS_1WIRE` | 1-Wire | `BUS` |
+| 791 | `BUS_MDIO` | MDIO | `BUS` |
+| 792 | `BUS_MDC` | MDC | `BUS` |
+| 793 | `BUS_JTAG` | JTAG | `BUS` |
+| 794 | `BUS_SWD` | Serial Wire Debug | `BUS` |
+| 795 | `BUS_TRACE` | Trace buses | `BUS` |
+| 796 | `BUS_DEBUG` | Debug buses | `BUS` |
+| 797 | `BUS_TEST` | Test interfaces | `BUS` |
+| 798 | `BUS_GPIO` | GPIO bus interfaces | `BUS` |
+| 799 | `BUS_RPMSG` | Remote processor messaging | `BUS` |
+| 800 | `BUS_MAILBOX` | Hardware mailbox | `BUS` |
+| 801 | `BUS_DOORBELL` | Doorbell interfaces | `BUS` |
+| 802 | `BUS_INTERPROCESSOR` | Interprocessor communication | `BUS` |
+| 803 | `BUS_CHIP_TO_CHIP` | Chip-to-chip links | `BUS` |
+| 804 | `BUS_DIE_TO_DIE` | Die-to-die links | `BUS` |
+| 805 | `BUS_PACKAGE` | Package interconnect | `BUS` |
+| 806 | `GPIO` | General GPIO | `—` |
+| 807 | `GPIO_CONTROLLER` | GPIO controllers | `GPIO` |
+| 808 | `GPIO_EXPANDER` | GPIO expanders | `GPIO` |
+| 809 | `GPIO_VIRTUAL` | Virtual GPIO | `GPIO` |
+| 810 | `PINCTRL` | Pin control | `—` |
+| 811 | `PINMUX` | Pin multiplexing | `—` |
+| 812 | `PIN_CONFIG` | Pin configuration | `—` |
+| 813 | `PAD_CONTROLLER` | Pad controllers | `—` |
+| 814 | `BOARD_IO` | Board I/O | `—` |
+| 815 | `BOARD_SWITCH` | Board switches | `—` |
+| 816 | `BOARD_BUTTON` | Board buttons | `—` |
+| 817 | `BOARD_LED` | Board LEDs | `—` |
+| 818 | `BOARD_INDICATOR` | Board indicators | `—` |
+| 819 | `BOARD_CONNECTOR` | Board connectors | `—` |
+| 820 | `BOARD_SIGNAL` | Board signal routing | `—` |
+| 821 | `BOARD_RESET` | Board reset control | `—` |
+| 822 | `BOARD_POWER` | Board power control | `—` |
+| 823 | `BOARD_MISC` | Miscellaneous board devices | `—` |
+| 824 | `VIRT` | General virtualization | `—` |
+| 825 | `VIRT_HYPERVISOR` | Hypervisors | `VIRT` |
+| 826 | `VIRT_KVM` | KVM | `VIRT` |
+| 827 | `VIRT_HYPERV` | Hyper-V | `VIRT` |
+| 828 | `VIRT_VMWARE` | VMware | `VIRT` |
+| 829 | `VIRT_XEN` | Xen | `VIRT` |
+| 830 | `VIRT_VBOX` | VirtualBox | `VIRT` |
+| 831 | `VIRT_QEMU` | QEMU | `VIRT` |
+| 832 | `VIRT_VIRTIO` | VirtIO | `VIRT` |
+| 833 | `VIRT_VIRTIO_BLK` | VirtIO block | `VIRT_VIRTIO` |
+| 834 | `VIRT_VIRTIO_NET` | VirtIO network | `VIRT_VIRTIO` |
+| 835 | `VIRT_VIRTIO_GPU` | VirtIO GPU | `VIRT_VIRTIO` |
+| 836 | `VIRT_VIRTIO_INPUT` | VirtIO input | `VIRT_VIRTIO` |
+| 837 | `VIRT_VIRTIO_CONSOLE` | VirtIO console | `VIRT_VIRTIO` |
+| 838 | `VIRT_VIRTIO_FS` | VirtIO filesystem | `VIRT_VIRTIO` |
+| 839 | `VIRT_VIRTIO_SCSI` | VirtIO SCSI | `VIRT_VIRTIO` |
+| 840 | `VIRT_VIRTIO_RNG` | VirtIO RNG | `VIRT_VIRTIO` |
+| 841 | `VIRT_VIRTIO_BALLOON` | VirtIO balloon | `VIRT_VIRTIO` |
+| 842 | `VIRT_VIRTIO_MEM` | VirtIO memory | `VIRT_VIRTIO` |
+| 843 | `VIRT_VIRTIO_IOMMU` | VirtIO IOMMU | `VIRT_VIRTIO` |
+| 844 | `VIRT_VIRTIO_SOUND` | VirtIO sound | `VIRT_VIRTIO` |
+| 845 | `VIRT_VIRTIO_VIDEO` | VirtIO video | `VIRT_VIRTIO` |
+| 846 | `VIRT_VIRTIO_PCI` | VirtIO PCI | `VIRT_VIRTIO` |
+| 847 | `VIRT_VIRTIO_MMIO` | VirtIO MMIO | `VIRT_VIRTIO` |
+| 848 | `VIRT_VIRTIO_TRANSPORT` | VirtIO transports | `VIRT_VIRTIO` |
+| 849 | `VIRT_DEVICE` | Virtual devices | `VIRT` |
+| 850 | `VIRT_PLATFORM` | Virtual platforms | `VIRT` |
+| 851 | `VIRT_CPU` | Virtual CPU | `VIRT` |
+| 852 | `VIRT_MEMORY` | Virtual memory | `VIRT` |
+| 853 | `VIRT_INTERRUPT` | Virtual interrupts | `VIRT` |
+| 854 | `VIRT_CLOCK` | Virtual clocks | `VIRT` |
+| 855 | `VIRT_DMA` | Virtual DMA | `VIRT` |
+| 856 | `VIRT_IOMMU` | Virtual IOMMU | `VIRT` |
+| 857 | `VIRT_PASSTHROUGH` | Device passthrough | `VIRT` |
+| 858 | `VIRT_MEDIATION` | Mediated devices | `VIRT` |
+| 859 | `VIRT_GPU` | Virtual GPU | `VIRT` |
+| 860 | `VIRT_NETWORK` | Virtual network | `VIRT` |
+| 861 | `VIRT_STORAGE` | Virtual storage | `VIRT` |
+| 862 | `VIRT_INPUT` | Virtual input | `VIRT` |
+| 863 | `VIRT_OUTPUT` | Virtual output | `VIRT` |
+| 864 | `VIRT_DEBUG` | Virtual debugging | `VIRT` |
+| 865 | `VIRT_PARAVIRT` | Paravirtualization | `VIRT` |
+| 866 | `VIRT_CONFIDENTIAL` | Confidential computing | `VIRT` |
+| 867 | `ROBOTICS` | Robotics interfaces | `—` |
+| 868 | `ROBOT_MOTOR` | Robot motor control | `—` |
+| 869 | `ROBOT_SERVO` | Robot servos | `—` |
+| 870 | `ROBOT_ACTUATOR` | Robot actuators | `—` |
+| 871 | `ROBOT_SENSOR` | Robot sensors | `—` |
+| 872 | `ROBOT_ARM` | Robot arms | `—` |
+| 873 | `ROBOT_GRIPPER` | Grippers | `—` |
+| 874 | `ROBOT_MOTION` | Motion control | `—` |
+| 875 | `ROBOT_NAVIGATION` | Navigation | `—` |
+| 876 | `ROBOT_LOCALIZATION` | Localization hardware | `—` |
+| 877 | `ROBOT_LIDAR` | Robot LiDAR | `—` |
+| 878 | `ROBOT_RADAR` | Robot radar | `—` |
+| 879 | `ROBOT_CAMERA` | Robot cameras | `—` |
+| 880 | `ROBOT_IMU` | Robot IMUs | `—` |
+| 881 | `ROBOT_FORCE` | Force feedback | `—` |
+| 882 | `ROBOT_HAPTIC` | Robot haptics | `—` |
+| 883 | `INDUSTRIAL` | Industrial devices | `—` |
+| 884 | `INDUSTRIAL_PLC` | PLCs | `INDUSTRIAL` |
+| 885 | `INDUSTRIAL_DCS` | Distributed control | `INDUSTRIAL` |
+| 886 | `INDUSTRIAL_SCADA` | SCADA hardware | `INDUSTRIAL` |
+| 887 | `INDUSTRIAL_FIELD_BUS` | Fieldbus | `INDUSTRIAL` |
+| 888 | `INDUSTRIAL_MODBUS` | Modbus | `INDUSTRIAL` |
+| 889 | `INDUSTRIAL_PROFINET` | PROFINET | `INDUSTRIAL` |
+| 890 | `INDUSTRIAL_ETHERCAT` | EtherCAT | `INDUSTRIAL` |
+| 891 | `INDUSTRIAL_CANOPEN` | CANopen | `INDUSTRIAL` |
+| 892 | `INDUSTRIAL_PROFIBUS` | PROFIBUS | `INDUSTRIAL` |
+| 893 | `INDUSTRIAL_OPC` | OPC interfaces | `INDUSTRIAL` |
+| 894 | `INDUSTRIAL_IO` | Industrial I/O | `INDUSTRIAL` |
+| 895 | `INDUSTRIAL_CONTROL` | Industrial controllers | `INDUSTRIAL` |
+| 896 | `INDUSTRIAL_SAFETY` | Safety controllers | `INDUSTRIAL` |
+| 897 | `INDUSTRIAL_MOTION` | Motion control | `INDUSTRIAL` |
+| 898 | `INDUSTRIAL_DRIVE` | Drives | `INDUSTRIAL` |
+| 899 | `INDUSTRIAL_INVERTER` | Industrial inverters | `INDUSTRIAL` |
+| 900 | `INDUSTRIAL_METER` | Industrial meters | `INDUSTRIAL` |
+| 901 | `INDUSTRIAL_ANALOG` | Analog instrumentation | `INDUSTRIAL` |
+| 902 | `INDUSTRIAL_DIGITAL` | Digital instrumentation | `INDUSTRIAL` |
+| 903 | `INDUSTRIAL_COUNTER` | Counters | `INDUSTRIAL` |
+| 904 | `INDUSTRIAL_TIMER` | Industrial timers | `INDUSTRIAL` |
+| 905 | `INDUSTRIAL_GATEWAY` | Gateways | `INDUSTRIAL` |
+| 906 | `INDUSTRIAL_REMOTE_IO` | Remote I/O | `INDUSTRIAL` |
+| 907 | `AUTO` | Automotive hardware | `—` |
+| 908 | `AUTO_ECU` | ECUs | `AUTO` |
+| 909 | `AUTO_CAN` | Automotive CAN | `AUTO` |
+| 910 | `AUTO_CANFD` | Automotive CAN FD | `AUTO` |
+| 911 | `AUTO_LIN` | Automotive LIN | `AUTO` |
+| 912 | `AUTO_FLEXRAY` | FlexRay | `AUTO` |
+| 913 | `AUTO_ETHERNET` | Automotive Ethernet | `AUTO` |
+| 914 | `AUTO_MOST` | MOST | `AUTO` |
+| 915 | `AUTO_DIAGNOSTICS` | Diagnostic interfaces | `AUTO` |
+| 916 | `AUTO_OBD` | OBD | `AUTO` |
+| 917 | `AUTO_OBD2` | OBD-II | `AUTO` |
+| 918 | `AUTO_TELEMATICS` | Telematics | `AUTO` |
+| 919 | `AUTO_GPS` | Automotive GNSS | `AUTO` |
+| 920 | `AUTO_RADAR` | Automotive radar | `AUTO` |
+| 921 | `AUTO_LIDAR` | Automotive LiDAR | `AUTO` |
+| 922 | `AUTO_CAMERA` | Automotive cameras | `AUTO` |
+| 923 | `AUTO_ULTRASONIC` | Ultrasonic parking sensors | `AUTO` |
+| 924 | `AUTO_BMS` | Vehicle battery management | `AUTO` |
+| 925 | `AUTO_CHARGING` | EV charging | `AUTO` |
+| 926 | `AUTO_POWERTRAIN` | Powertrain interfaces | `AUTO` |
+| 927 | `AUTO_BODY` | Body control | `AUTO` |
+| 928 | `AUTO_INFOTAINMENT` | Infotainment | `AUTO` |
+| 929 | `AUTO_AUDIO` | Automotive audio | `AUTO` |
+| 930 | `AUTO_DISPLAY` | Automotive displays | `AUTO` |
+| 931 | `AUTO_HMI` | Automotive HMI | `AUTO` |
+| 932 | `AUTO_SAFETY` | Safety systems | `AUTO` |
+| 933 | `AUTO_ADAS` | ADAS hardware | `AUTO` |
+| 934 | `AUTO_V2X` | Vehicle-to-everything | `AUTO` |
+| 935 | `AUTO_V2V` | Vehicle-to-vehicle | `AUTO` |
+| 936 | `AUTO_V2I` | Vehicle-to-infrastructure | `AUTO` |
+| 937 | `AUTO_V2P` | Vehicle-to-pedestrian | `AUTO` |
+| 938 | `AUTO_V2N` | Vehicle-to-network | `AUTO` |
+| 939 | `AUTO_TIRE` | Tire pressure systems | `AUTO` |
+| 940 | `AUTO_TPMS` | TPMS | `AUTO` |
+| 941 | `AUTO_GATEWAY` | Automotive gateways | `AUTO` |
+| 942 | `AUTO_SECURE` | Automotive security | `AUTO` |
+| 943 | `AUTO_KEY` | Automotive key systems | `AUTO` |
+| 944 | `AUTO_IMMOBILIZER` | Immobilizers | `AUTO` |
+| 945 | `AUTO_SEAT` | Seat controls | `AUTO` |
+| 946 | `AUTO_CLIMATE` | Climate controls | `AUTO` |
+| 947 | `AUTO_LIGHTING` | Automotive lighting | `AUTO` |
+| 948 | `AUTO_MOTOR` | Automotive motor controllers | `AUTO` |
+| 949 | `MOBILE` | Mobile hardware | `—` |
+| 950 | `MOBILE_MODEM` | Mobile modems | `MOBILE` |
+| 951 | `MOBILE_RF` | RF frontends | `MOBILE` |
+| 952 | `MOBILE_SIM` | SIM interfaces | `MOBILE` |
+| 953 | `MOBILE_ESIM` | eSIM | `MOBILE` |
+| 954 | `MOBILE_UICC` | UICC | `MOBILE` |
+| 955 | `MOBILE_DISPLAY` | Mobile displays | `MOBILE` |
+| 956 | `MOBILE_TOUCH` | Mobile touch | `MOBILE` |
+| 957 | `MOBILE_CAMERA` | Mobile cameras | `MOBILE` |
+| 958 | `MOBILE_AUDIO` | Mobile audio | `MOBILE` |
+| 959 | `MOBILE_SENSOR` | Mobile sensors | `MOBILE` |
+| 960 | `MOBILE_POWER` | Mobile power | `MOBILE` |
+| 961 | `MOBILE_CHARGING` | Mobile charging | `MOBILE` |
+| 962 | `MOBILE_THERMAL` | Mobile thermal | `MOBILE` |
+| 963 | `MOBILE_VIBRATOR` | Vibrator controllers | `MOBILE` |
+| 964 | `MOBILE_BUTTON` | Mobile buttons | `MOBILE` |
+| 965 | `MOBILE_FINGERPRINT` | Fingerprint hardware | `MOBILE` |
+| 966 | `MOBILE_FACE` | Face authentication hardware | `MOBILE` |
+| 967 | `MOBILE_NFC` | Mobile NFC | `MOBILE` |
+| 968 | `MOBILE_UWB` | Mobile UWB | `MOBILE` |
+| 969 | `MOBILE_WIRELESS` | Mobile wireless | `MOBILE` |
+| 970 | `MOBILE_ANTENNA` | Antenna control | `MOBILE` |
+| 971 | `MOBILE_RF_SWITCH` | RF switches | `MOBILE_RF` |
+| 972 | `MOBILE_COEXISTENCE` | Wireless coexistence | `MOBILE` |
+| 973 | `WEARABLE` | Wearable hardware | `—` |
+| 974 | `WEARABLE_WATCH` | Smartwatch | `WEARABLE` |
+| 975 | `WEARABLE_HEALTH` | Health sensors | `WEARABLE` |
+| 976 | `WEARABLE_DISPLAY` | Wearable displays | `WEARABLE` |
+| 977 | `WEARABLE_AUDIO` | Wearable audio | `WEARABLE` |
+| 978 | `WEARABLE_HAPTIC` | Wearable haptics | `WEARABLE` |
+| 979 | `WEARABLE_BATTERY` | Wearable power | `WEARABLE` |
+| 980 | `WEARABLE_BIO` | Wearable biometric devices | `WEARABLE` |
+| 981 | `EMBEDDED` | Embedded hardware | `—` |
+| 982 | `EMBEDDED_CONTROLLER` | Embedded controllers | `EMBEDDED` |
+| 983 | `EMBEDDED_DISPLAY` | Embedded displays | `EMBEDDED` |
+| 984 | `EMBEDDED_SENSOR` | Embedded sensors | `EMBEDDED` |
+| 985 | `EMBEDDED_STORAGE` | Embedded storage | `EMBEDDED` |
+| 986 | `EMBEDDED_NETWORK` | Embedded networking | `EMBEDDED` |
+| 987 | `EMBEDDED_POWER` | Embedded power | `EMBEDDED` |
+| 988 | `EMBEDDED_FIRMWARE` | Embedded firmware interfaces | `EMBEDDED` |
+| 989 | `EMBEDDED_DEBUG` | Embedded debug | `EMBEDDED` |
+| 990 | `EMBEDDED_BOOT` | Embedded boot hardware | `EMBEDDED` |
+| 991 | `PRINTER` | Printer devices | `—` |
+| 992 | `PRINTER_USB` | USB printers | `PRINTER` |
+| 993 | `PRINTER_NETWORK` | Network printers | `PRINTER` |
+| 994 | `PRINTER_SERIAL` | Serial printers | `PRINTER` |
+| 995 | `PRINTER_PARALLEL` | Parallel printers | `PRINTER` |
+| 996 | `PRINTER_RAW` | Raw printer interfaces | `PRINTER` |
+| 997 | `PRINTER_PCL` | PCL devices | `PRINTER` |
+| 998 | `PRINTER_POSTSCRIPT` | PostScript devices | `PRINTER` |
+| 999 | `PRINTER_LABEL` | Label printers | `PRINTER` |
+| 1000 | `PRINTER_THERMAL` | Thermal printers | `PRINTER` |
+| 1001 | `PRINTER_3D` | 3D printers | `PRINTER` |
+| 1002 | `SCANNER` | Scanner devices | `—` |
+| 1003 | `SCANNER_USB` | USB scanners | `SCANNER` |
+| 1004 | `SCANNER_NETWORK` | Network scanners | `SCANNER` |
+| 1005 | `SCANNER_DOCUMENT` | Document scanners | `SCANNER` |
+| 1006 | `SCANNER_FLATBED` | Flatbed scanners | `SCANNER` |
+| 1007 | `SCANNER_BARCODE` | Barcode scanners | `SCANNER` |
+| 1008 | `SCANNER_QR` | QR scanners | `SCANNER` |
+| 1009 | `SCANNER_OCR` | OCR hardware | `SCANNER` |
+| 1010 | `SMARTCARD` | Smartcard devices | `—` |
+| 1011 | `SMARTCARD_READER` | Smartcard readers | `SMARTCARD` |
+| 1012 | `SMARTCARD_NFC` | NFC smartcards | `SMARTCARD` |
+| 1013 | `SMARTCARD_CONTACT` | Contact smartcards | `SMARTCARD` |
+| 1014 | `SMARTCARD_CONTACTLESS` | Contactless smartcards | `SMARTCARD` |
+| 1015 | `OFFICE_PERIPHERAL` | Office peripherals | `—` |
+| 1016 | `OFFICE_DOCK` | Office docks | `—` |
+| 1017 | `OFFICE_KVM` | Office KVM | `—` |
+| 1018 | `OFFICE_PRESENTATION` | Presentation devices | `—` |
+| 1019 | `OFFICE_CONF` | Conference devices | `—` |
+| 1020 | `REMOVABLE` | Removable media | `—` |
+| 1021 | `REMOVABLE_FLASH` | Flash media | `REMOVABLE` |
+| 1022 | `REMOVABLE_USB` | USB removable media | `REMOVABLE` |
+| 1023 | `REMOVABLE_SD` | SD media | `REMOVABLE` |
+| 1024 | `REMOVABLE_MMC` | MMC media | `REMOVABLE` |
+| 1025 | `REMOVABLE_CF` | CompactFlash | `REMOVABLE` |
+| 1026 | `REMOVABLE_MS` | Memory Stick | `REMOVABLE` |
+| 1027 | `REMOVABLE_XD` | xD media | `REMOVABLE` |
+| 1028 | `REMOVABLE_OPTICAL` | Removable optical media | `REMOVABLE` |
+| 1029 | `REMOVABLE_TAPE` | Removable tape | `REMOVABLE` |
+| 1030 | `REMOVABLE_HOTPLUG` | Hotplug media | `REMOVABLE` |
+| 1031 | `REMOVABLE_ENCLOSURE` | Removable enclosures | `REMOVABLE` |
+| 1032 | `REMOVABLE_CARD_READER` | Card readers | `REMOVABLE` |
+| 1033 | `REMOVABLE_SECURITY` | Removable media security | `REMOVABLE` |
+| 1034 | `COMMUNICATIONS` | Communications hardware | `—` |
+| 1035 | `COMM_MODEM` | Modems | `—` |
+| 1036 | `COMM_DSL` | DSL | `—` |
+| 1037 | `COMM_CABLE` | Cable modems | `—` |
+| 1038 | `COMM_SATELLITE` | Satellite communications | `—` |
+| 1039 | `COMM_RADIO` | Radio interfaces | `—` |
+| 1040 | `COMM_RF` | RF devices | `—` |
+| 1041 | `COMM_TRANSCEIVER` | Transceivers | `—` |
+| 1042 | `COMM_OPTICAL` | Optical communications | `—` |
+| 1043 | `COMM_FIBER` | Fiber interfaces | `—` |
+| 1044 | `COMM_SFP` | SFP | `—` |
+| 1045 | `COMM_QSFP` | QSFP | `—` |
+| 1046 | `COMM_SWITCH` | Switch ASICs | `—` |
+| 1047 | `COMM_ROUTER` | Router ASICs | `—` |
+| 1048 | `COMM_PACKET` | Packet processing | `—` |
+| 1049 | `COMM_ACCELERATOR` | Communications accelerators | `—` |
+| 1050 | `COMM_BASEBAND` | Baseband | `—` |
+| 1051 | `COMM_RF_FRONTEND` | RF frontend | `COMM_RF` |
+| 1052 | `COMM_ANTENNA` | Antenna systems | `—` |
+| 1053 | `COMM_SIGNAL` | Signal processing | `—` |
+| 1054 | `COMM_SDR` | Software-defined radio | `—` |
+| 1055 | `COMM_DAB` | Digital radio | `—` |
+| 1056 | `COMM_FM` | FM radio | `—` |
+| 1057 | `COMM_AM` | AM radio | `—` |
+| 1058 | `COMM_TV` | TV tuners | `—` |
+| 1059 | `COMM_DVB` | DVB | `—` |
+| 1060 | `COMM_ATSC` | ATSC | `—` |
+| 1061 | `COMM_ISDB` | ISDB | `—` |
+| 1062 | `COMM_DEMODULATOR` | Demodulators | `—` |
+| 1063 | `COMM_TUNER` | Tuners | `—` |
+| 1064 | `COMM_BROADCAST` | Broadcast interfaces | `—` |
+| 1065 | `DEBUG` | Debug devices | `—` |
+| 1066 | `DEBUG_JTAG` | JTAG | `DEBUG` |
+| 1067 | `DEBUG_SWD` | SWD | `DEBUG` |
+| 1068 | `DEBUG_TRACE` | Trace interfaces | `DEBUG` |
+| 1069 | `DEBUG_ETM` | Embedded Trace Macrocell | `DEBUG` |
+| 1070 | `DEBUG_ETE` | Embedded Trace Extension | `DEBUG` |
+| 1071 | `DEBUG_ITM` | Instrumentation Trace Macrocell | `DEBUG` |
+| 1072 | `DEBUG_DWT` | Data Watchpoint and Trace | `DEBUG` |
+| 1073 | `DEBUG_PROBE` | Debug probes | `DEBUG` |
+| 1074 | `DEBUG_UART` | Debug UART | `DEBUG` |
+| 1075 | `DEBUG_USB` | USB debugging | `DEBUG` |
+| 1076 | `DEBUG_PCIE` | PCIe debugging | `DEBUG` |
+| 1077 | `DEBUG_POST` | POST interfaces | `DEBUG` |
+| 1078 | `DEBUG_LED` | Debug indicators | `DEBUG` |
+| 1079 | `DEBUG_DISPLAY` | Debug displays | `DEBUG` |
+| 1080 | `DEBUG_CONSOLE` | Debug consoles | `DEBUG` |
+| 1081 | `DEBUG_PROFILER` | Profiling hardware | `DEBUG` |
+| 1082 | `DEBUG_COUNTER` | Performance counters | `DEBUG` |
+| 1083 | `DEBUG_ANALYZER` | Hardware analyzers | `DEBUG` |
+| 1084 | `DEBUG_LOGGER` | Hardware loggers | `DEBUG` |
+| 1085 | `DEBUG_TEST` | Hardware test interfaces | `DEBUG` |
+| 1086 | `DEBUG_BOUNDARY_SCAN` | Boundary scan | `DEBUG` |
+| 1087 | `DEBUG_BIST` | Built-in self-test | `DEBUG` |
+| 1088 | `DEBUG_DIAGNOSTICS` | Diagnostic hardware | `DEBUG` |
+| 1089 | `DEBUG_FAULT` | Fault-injection test interfaces | `DEBUG` |
+| 1090 | `DEBUG_VIRTUAL` | Virtual debugging | `DEBUG` |
+| 1091 | `LEGACY` | Legacy hardware | `—` |
+| 1092 | `LEGACY_ISA` | ISA | `LEGACY` |
+| 1093 | `LEGACY_EISA` | EISA | `LEGACY` |
+| 1094 | `LEGACY_MCA` | MCA | `LEGACY` |
+| 1095 | `LEGACY_VLB` | VLB | `LEGACY` |
+| 1096 | `LEGACY_PCMCIA` | PCMCIA | `LEGACY` |
+| 1097 | `LEGACY_PS2` | PS/2 | `LEGACY` |
+| 1098 | `LEGACY_LPT` | Parallel port | `LEGACY` |
+| 1099 | `LEGACY_GAMEPORT` | Gameport | `LEGACY` |
+| 1100 | `LEGACY_FDC` | Floppy controller | `LEGACY` |
+| 1101 | `LEGACY_PIC` | Legacy PIC | `LEGACY` |
+| 1102 | `LEGACY_PIT` | Legacy PIT | `LEGACY` |
+| 1103 | `LEGACY_VGA` | VGA | `LEGACY` |
+| 1104 | `LEGACY_BIOS` | Legacy BIOS interfaces | `LEGACY` |
+| 1105 | `LEGACY_SERIAL` | Legacy serial | `LEGACY` |
+| 1106 | `LEGACY_PARALLEL` | Legacy parallel | `LEGACY` |
+| 1107 | `LEGACY_AUDIO` | Legacy audio | `LEGACY` |
+| 1108 | `LEGACY_STORAGE` | Legacy storage | `LEGACY` |
+| 1109 | `LEGACY_NETWORK` | Legacy networking | `LEGACY` |
+| 1110 | `MISC` | Miscellaneous hardware | `—` |
+| 1111 | `MISC_VENDOR` | Vendor-specific devices | `MISC` |
+| 1112 | `MISC_UNKNOWN` | Unknown but identified devices | `MISC` |
+| 1113 | `MISC_BRIDGE` | Miscellaneous bridges | `MISC` |
+| 1114 | `MISC_ADAPTER` | Miscellaneous adapters | `MISC` |
+| 1115 | `MISC_CONVERTER` | Miscellaneous converters | `MISC` |
+| 1116 | `MISC_MUX` | Miscellaneous multiplexers | `MISC` |
+| 1117 | `MISC_EXPANDER` | Miscellaneous expanders | `MISC` |
+| 1118 | `MISC_CONTROLLER` | Miscellaneous controllers | `MISC` |
+| 1119 | `MISC_COPROCESSOR` | Coprocessors | `MISC` |
+| 1120 | `MISC_ACCELERATOR` | Miscellaneous accelerators | `MISC` |
+| 1121 | `MISC_VIRTUAL` | Miscellaneous virtual devices | `MISC` |
+| 1122 | `MISC_PLATFORM` | Miscellaneous platform devices | `MISC` |
+| 1123 | `MISC_EXPERIMENTAL` | Experimental device classes | `MISC` |

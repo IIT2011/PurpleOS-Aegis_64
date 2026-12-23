@@ -195,16 +195,157 @@ COMMANDS = [
     ("prompt", "CLI", "ring0:prompt", "Customize interactive shell prompt format", "prompt [format]"),
 ]
 
+# --- Command policy attributes -------------------------------------------
+# These policies used to be match arms and name lists inside the kernel shell.
+# They now travel in the signed database and are enforced by
+# src/kernel/cmddb.rs + src/kernel/shell.rs at runtime.  The generator emits
+# restrictive attributes before availability flags so a truncated policy blob
+# can only lose availability, never a restriction.
+
+# Commands exposed in the Purple Terminal (GUI shell), by target.
+GUI_TARGETS = {
+    "ring0:aegisdetect", "ring0:base64", "ring0:battery", "ring0:bench",
+    "ring0:cal", "ring0:calc", "ring0:cat", "ring0:cd", "ring0:cmd",
+    "ring0:cmp", "ring0:compositor", "ring0:copy", "ring0:cpuinfo",
+    "ring0:crc32", "ring0:cut", "ring0:date", "ring0:del", "ring0:devices",
+    "ring0:df", "ring0:diff", "ring0:dir", "ring0:disk", "ring0:disks",
+    "ring0:dmesg", "ring0:dump", "ring0:echo", "ring0:filesystems",
+    "ring0:fortune", "ring0:gpu3d", "ring0:grep", "ring0:head", "ring0:help",
+    "ring0:ifconfig", "ring0:list", "ring0:ls", "ring0:lsblk", "ring0:lscpu",
+    "ring0:mem", "ring0:mkdir", "ring0:modules", "ring0:mount",
+    "ring0:mouse", "ring0:move", "ring0:native", "ring0:netstat", "ring0:nl",
+    "ring0:path", "ring0:pci", "ring0:peek", "ring0:posix", "ring0:pwd",
+    "ring0:rev", "ring0:rmdir", "ring0:route", "ring0:seq",
+    "ring0:sha256sum", "ring0:smp", "ring0:sort", "ring0:stat",
+    "ring0:strings", "ring0:sysinfo", "ring0:tac", "ring0:tail",
+    "ring0:tasks", "ring0:time", "ring0:top", "ring0:touch", "ring0:tree",
+    "ring0:uname", "ring0:uniq", "ring0:uptime", "ring0:ver", "ring0:video",
+    "ring0:view", "ring0:wc", "ring0:which", "ring0:whoami", "ring0:window",
+    "ring0:write",
+}
+
+# Commands reachable through the development sudo bridge, by target.
+GUI_SUDO_TARGETS = {
+    "ring0:alias", "ring0:append", "ring0:cmd", "ring0:copy", "ring0:del",
+    "ring0:env", "ring0:export", "ring0:history", "ring0:ifconfig",
+    "ring0:insmod", "ring0:jobs", "ring0:ksym", "ring0:mkdir", "ring0:move",
+    "ring0:path", "ring0:prompt", "ring0:remount", "ring0:rmdir", "ring0:sync",
+    "ring0:touch", "ring0:unalias", "ring0:whoami", "ring0:write",
+}
+
+# Allowed subcommands per target.  An empty value allows only no subcommand;
+# an absent attribute allows everything.  The empty subcommand is always
+# allowed when the attribute is present.
+GUI_SUBS = {
+    "ring0:tasks": "info,status",
+    "ring0:devices": "info,status",
+    "ring0:compositor": "info,status",
+    "ring0:video": "info,status,mode",
+    "ring0:gpu3d": "info,status,bench,stats",
+    "ring0:window": "list",
+    "ring0:ifconfig": "",
+    "ring0:posix": "info",
+    "ring0:native": "info,list",
+    "ring0:cmd": "info,verify",
+    "ring0:path": "list,show",
+}
+
+# `video mode <w> <h>` bounds: minW-maxW x minH-maxH x width alignment.
+GUI_MODE = {"ring0:video": "800-1600x600-1080x8"}
+
+# Positional argument that names a file (subject to GUI device-node checks).
+GUI_FILE = {
+    "ring0:cat": "first", "ring0:wc": "first", "ring0:dump": "first",
+    "ring0:stat": "first", "ring0:peek": "first", "ring0:view": "first",
+    "ring0:sort": "first", "ring0:uniq": "first", "ring0:rev": "first",
+    "ring0:tac": "first", "ring0:nl": "first", "ring0:sha256sum": "first",
+    "ring0:crc32": "first", "ring0:strings": "first", "ring0:diff": "first",
+    "ring0:cmp": "first",
+    "ring0:base64": "nonflag", "ring0:cut": "nonflag",
+    "ring0:head": "head", "ring0:tail": "head",
+    "ring0:grep": "second",
+}
+# Per-command overrides win over the target mapping.
+GUI_FILE_OVERRIDES = {"find": "find"}
+
+# Name used to execute the command when it differs from the target suffix.
+GUI_EXEC = {"find": "find"}
+
+# GUI filesystem operation implemented for a target.
+GUI_OPS = {
+    "ring0:mkdir": "mkdir", "ring0:rmdir": "rmdir", "ring0:touch": "touch",
+    "ring0:write": "write", "ring0:del": "del", "ring0:copy": "copy",
+    "ring0:move": "move",
+}
+
+# Subcommands allowed without sudo.  Grammar: comma-separated rules of the
+# form `verb` (any arguments) or `verb/alt|alt|...` (the second word must be
+# one of the alternatives; an empty alternative allows the bare verb).
+GUI_RO = {
+    "ring0:zyrix": (
+        "status,list,info,search,policy,history,verify,plan,"
+        "source/|list|test|apps,repo/list,doctor/|info|status"
+    ),
+}
+
+
+def policy_attributes(name, target):
+    attributes = []
+    if target in GUI_RO:
+        attributes.append(f"gui_ro={GUI_RO[target]}")
+    if target in GUI_SUBS:
+        attributes.append(f"gui_subs={GUI_SUBS[target]}")
+    if target in GUI_MODE:
+        attributes.append(f"gui_mode={GUI_MODE[target]}")
+    if name in GUI_FILE_OVERRIDES:
+        attributes.append(f"gui_file={GUI_FILE_OVERRIDES[name]}")
+    elif target in GUI_FILE:
+        attributes.append(f"gui_file={GUI_FILE[target]}")
+    if name in GUI_EXEC:
+        attributes.append(f"gui_exec={GUI_EXEC[name]}")
+    if target in GUI_OPS:
+        attributes.append(f"gui_op={GUI_OPS[target]}")
+    if target in GUI_SUDO_TARGETS:
+        attributes.append("gui_sudo=1")
+    # Availability is emitted last: it is the only attribute truncation may drop.
+    if target in GUI_TARGETS:
+        attributes.append("gui=1")
+    return attributes
+
+
+# Must match src/kernel/cmddb.rs (MAX_POLICY_LEN / MAX_DATABASE_SIZE).  The
+# kernel truncates an oversized policy blob, so fail the build instead.
+MAX_POLICY_BYTES = 224
+MAX_DATABASE_BYTES = 32768
+
+
 def build_payload():
     lines = []
     for name, cat, target, desc, usage in COMMANDS:
+        attributes = policy_attributes(name, target)
+        for attribute in attributes:
+            # Entries are space-separated in the kernel policy blob.
+            if " " in attribute or "\n" in attribute:
+                raise SystemExit(f"[ERROR] {name}: malformed policy {attribute!r}")
+        policy_bytes = sum(len(attribute) + 1 for attribute in attributes)
+        if policy_bytes > MAX_POLICY_BYTES:
+            raise SystemExit(
+                f"[ERROR] {name}: policy is {policy_bytes} bytes "
+                f"(kernel limit {MAX_POLICY_BYTES})"
+            )
         lines.append(f"[cmd:{name}]")
         lines.append(f"cat={cat}")
         lines.append(f"target={target}")
         lines.append(f"desc={desc}")
         lines.append(f"usage={usage}")
+        lines.extend(attributes)
         lines.append("")
-    return "\n".join(lines).encode("utf-8")
+    payload = "\n".join(lines).encode("utf-8")
+    if len(payload) >= MAX_DATABASE_BYTES:
+        raise SystemExit(
+            f"[ERROR] payload is {len(payload)} bytes (kernel limit {MAX_DATABASE_BYTES})"
+        )
+    return payload
 
 import subprocess
 import shutil
@@ -276,6 +417,10 @@ def generate_database(key_path: str = None):
     return full_content, sig
 
 if __name__ == "__main__":
+    if "--validate" in sys.argv[1:]:
+        payload = build_payload()
+        print(f"[OK] Payload validates: {len(payload)} bytes, {len(COMMANDS)} commands")
+        sys.exit(0)
     out_path = sys.argv[1] if len(sys.argv) > 1 else str(REPOSITORY_ROOT / "build" / "cmd.dtbase")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     content, sig = generate_database()
