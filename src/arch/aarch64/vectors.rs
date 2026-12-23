@@ -19,6 +19,7 @@ pub extern "C" fn aarch64_irq_handler() {
     let intid = crate::arch::aarch64::gic::acknowledge();
     if intid == 30 {
         crate::arch::aarch64::timer::handle_irq();
+        crate::arch::aarch64::sched::preempt();
     }
     crate::arch::aarch64::gic::end_of_interrupt(intid);
 }

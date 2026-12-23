@@ -1,7 +1,6 @@
 #![no_std]
 #![no_main]
 
-#[cfg(target_arch = "x86_64")]
 extern crate alloc;
 
 #[cfg(target_arch = "x86_64")]
@@ -46,6 +45,11 @@ pub mod ui;
 #[cfg(target_arch = "x86_64")]
 pub mod zyrix;
 
+#[cfg(target_arch = "x86_64")]
+pub const KERNEL_NAME: &str = "Aegisx64";
+#[cfg(target_arch = "aarch64")]
+pub const KERNEL_NAME: &str = "AegisARM64";
+
 extern "C" {
     static _kernel_start: u8;
     static _kernel_end: u8;
@@ -70,25 +74,8 @@ fn panic(info: &PanicInfo) -> ! {
         arch::x86_64::cpu::hlt();
     }
     #[cfg(target_arch = "aarch64")]
-    arch::aarch64::vectors::init();
-    let Some(gic) = arch::aarch64::dtb::gic_base() else {
-        crate::kprintln!("aarch64: no GICv2 found, halting");
-        loop {
-            arch::aarch64::halt_wait();
-        }
-    };
-    crate::kprintln!("aarch64: GICv2 at 0x{:x}, starting 100 Hz timer", gic);
-    arch::aarch64::gic::init(gic);
-    arch::aarch64::timer::init(100);
-    unsafe { core::arch::asm!("msr daifclr, #2", options(nostack)) };
-    let mut last_second = 0u64;
     loop {
         arch::aarch64::halt_wait();
-        let ticks = arch::aarch64::timer::ticks();
-        if ticks / 100 != last_second {
-            last_second = ticks / 100;
-            crate::kprintln!("aarch64: {} s ({} ticks)", last_second, ticks);
-        }
     }
 }
 
@@ -100,7 +87,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     security::aegis_detect::init();
 
     drivers::serial::println("=================================================");
-    drivers::serial::println("Aegis64 Kernel (Purple OS) Initializing (Pure Rust Edition)");
+    crate::kprintln!("{} Kernel (Purple OS) Initializing (Pure Rust Edition)", KERNEL_NAME);
     drivers::serial::println("=================================================");
 
     let kstart = &raw const _kernel_start as usize;
@@ -287,6 +274,11 @@ core::arch::global_asm!(
     "mov x1, #0x4010",
     "lsl x1, x1, #16",
     "mov sp, x1",
+    // EL1 must not trap FP/SIMD: the compiler emits NEON for bulk zeroing.
+    "mrs x2, cpacr_el1",
+    "orr x2, x2, #(0x3 << 20)",
+    "msr cpacr_el1, x2",
+    "isb",
     "bl aarch64_main",
     "1:",
     "wfi",
@@ -303,7 +295,7 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
     let dtb_address = if dtb as usize != 0 { dtb as usize } else { 0x4400_0000 };
     crate::kprintln!("DTB: x0=0x{:x} using=0x{:x}", dtb as usize, dtb_address);
     let discovered = arch::aarch64::dtb::init(dtb_address);
-    drivers::serial::println("PurpleOS aarch64: PL011 console online");
+    crate::kprintln!("{}: PL011 console online", KERNEL_NAME);
     if discovered {
         if let Some((base, size)) = arch::aarch64::dtb::memory() {
             crate::kprintln!("DTB: memory 0x{:x} ({} MiB)", base, size / (1024 * 1024));
@@ -312,10 +304,19 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
             crate::kprintln!("DTB: PL011 uart 0x{:x}", base);
         }
         crate::kprintln!("DTB: parsed {} device tree", "aarch64");
+    arch::aarch64::vectors::init();
+    arch::aarch64::memory::init(dtb_address, 1024 * 1024);
+    arch::aarch64::memory::init_heap();
+    arch::aarch64::vmm::init();
+    let probe = alloc::vec![1u32, 2, 3];
+    crate::kprintln!(
+        "AegisARM64 memory: heap probe ok ({} items, {} KiB free)",
+        probe.len(),
+        arch::aarch64::memory::free_bytes() / 1024
+    );
     } else {
         crate::kprintln!("DTB: unavailable, using defaults");
     }
-    arch::aarch64::vectors::init();
     let Some(gic) = arch::aarch64::dtb::gic_base() else {
         crate::kprintln!("aarch64: no GICv2 found, halting");
         loop {
@@ -326,6 +327,13 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
     arch::aarch64::gic::init(gic);
     arch::aarch64::timer::init(100);
     unsafe { core::arch::asm!("msr daifclr, #2", options(nostack)) };
+    arch::aarch64::smp::start();
+    crate::kprintln!("{}: {} online", KERNEL_NAME, arch::aarch64::sched::SCHEDULER_NAME);
+    arch::aarch64::sched::init();
+    let _ = arch::aarch64::sched::spawn(arm_task_a);
+    let _ = arch::aarch64::sched::spawn(arm_task_b);
+    arch::aarch64::sched::run();
+    #[allow(unreachable_code)]
     let mut last_second = 0u64;
     loop {
         arch::aarch64::halt_wait();
@@ -333,6 +341,26 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
         if ticks / 100 != last_second {
             last_second = ticks / 100;
             crate::kprintln!("aarch64: {} s ({} ticks)", last_second, ticks);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn arm_task_a() -> ! {
+    loop {
+        crate::kprintln!("AegisSchedARM64: task A");
+        for _ in 0..200_000u64 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn arm_task_b() -> ! {
+    loop {
+        crate::kprintln!("AegisSchedARM64: task B");
+        for _ in 0..200_000u64 {
+            core::hint::spin_loop();
         }
     }
 }

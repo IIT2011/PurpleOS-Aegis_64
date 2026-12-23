@@ -61,9 +61,13 @@ pub fn read_cntfrq_el0() -> u64 {
 }
 pub mod dtb;
 pub mod gic;
+pub mod memory;
+pub mod sched;
+pub mod smp;
 pub mod serial;
 pub mod timer;
 pub mod vectors;
+pub mod vmm;
 
 /// Mask IRQs (DAIF.I) and return the previous DAIF state.
 pub fn read_and_disable_interrupts() -> u64 {

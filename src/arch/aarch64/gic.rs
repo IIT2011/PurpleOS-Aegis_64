@@ -28,6 +28,16 @@ pub fn init(dist: usize) {
     write32(cpu, 1); // CPU interface on
 }
 
+/// Bring up this core's CPU interface after the distributor is running.
+pub fn init_cpu_interface() {
+    let cpu = CPU.load(Ordering::Relaxed);
+    if cpu == 0 {
+        return;
+    }
+    write32(cpu + 0x4, 0xF0); // priority mask
+    write32(cpu, 1); // CPU interface on
+}
+
 pub fn acknowledge() -> u32 {
     read32(CPU.load(Ordering::Relaxed) + 0xC) // ICCIAR / GICC_IAR
 }

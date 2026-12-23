@@ -1,5 +1,8 @@
 use crate::arch::x86_64::cpu::{hlt, sti};
 use crate::mm::pmm::{alloc_frames, free_frames, PAGE_SIZE};
+/// Name of the x86_64 scheduler implementation.
+pub const SCHEDULER_NAME: &str = "AegisSchedx64";
+
 use crate::sync::Spinlock;
 
 pub const MAX_TASKS: usize = 32;

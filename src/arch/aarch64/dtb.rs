@@ -19,12 +19,29 @@ static UART_BASE: AtomicUsize = AtomicUsize::new(0);
 static MEMORY_BASE: AtomicUsize = AtomicUsize::new(0);
 static MEMORY_SIZE: AtomicUsize = AtomicUsize::new(0);
 static GIC_BASE: AtomicUsize = AtomicUsize::new(0);
+const MAX_CPUS: usize = 8;
+static CPU_IDS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PSCI_METHOD: AtomicUsize = AtomicUsize::new(0); // 0 none, 1 hvc, 2 smc
 
 pub fn uart_base() -> Option<usize> {
     match UART_BASE.load(Ordering::Relaxed) {
         0 => None,
         value => Some(value),
     }
+}
+
+pub fn cpu_count() -> usize {
+    CPU_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn cpu_mpidr(index: usize) -> Option<usize> {
+    (index < cpu_count()).then(|| CPU_IDS[index].load(Ordering::Relaxed))
+}
+
+/// 0 = no PSCI, 1 = HVC conduit, 2 = SMC conduit.
+pub fn psci_method() -> usize {
+    PSCI_METHOD.load(Ordering::Relaxed)
 }
 
 pub fn gic_base() -> Option<usize> {
@@ -88,10 +105,10 @@ pub fn init(address: usize) -> bool {
     let mut depth = 0usize;
     let mut address_cells = 2usize;
     let mut size_cells = 2usize;
-    let mut node_reg: Option<(usize, usize)> = None;
-    let mut node_is_memory = false;
-    let mut node_is_uart = false;
-    let mut node_is_gic = false;
+    // Per-depth node state: property order is not fixed and nodes nest, so a
+    // child must never discard its parent's pending reg/compatible flags.
+    let mut node_regs = [None::<(usize, usize)>; MAX_DEPTH];
+    let mut node_flags = [0u8; MAX_DEPTH]; // bit 0 memory, bit 1 uart, bit 2 gic
     loop {
         let Some(token) = be32(data, offset) else {
             return false;
@@ -106,29 +123,38 @@ pub fn init(address: usize) -> bool {
                     return false;
                 };
                 offset = align4(offset + name.len() + 1);
+                node_regs[depth] = None;
+                let mut flags = 0u8;
+                if name == b"memory" || name.starts_with(b"memory@") {
+                    flags |= 1;
+                }
+                if name.starts_with(b"cpu@") {
+                    flags |= 8;
+                }
+                if name == b"psci" {
+                    flags |= 16;
+                }
+                node_flags[depth] = flags;
                 depth += 1;
-                node_reg = None;
-                node_is_memory = name == b"memory" || name.starts_with(b"memory@");
-                node_is_uart = false;
-                node_is_gic = false;
             }
             FDT_END_NODE => {
                 if depth == 0 {
                     return false;
                 }
-                if let Some((base, size)) = node_reg {
-                    if node_is_memory && MEMORY_BASE.load(Ordering::Relaxed) == 0 {
+                depth -= 1;
+                if let Some((base, size)) = node_regs[depth] {
+                    let flags = node_flags[depth];
+                    if flags & 1 != 0 && MEMORY_BASE.load(Ordering::Relaxed) == 0 {
                         MEMORY_BASE.store(base, Ordering::Relaxed);
                         MEMORY_SIZE.store(size, Ordering::Relaxed);
                     }
-                    if node_is_uart && UART_BASE.load(Ordering::Relaxed) == 0 {
+                    if flags & 2 != 0 && UART_BASE.load(Ordering::Relaxed) == 0 {
                         UART_BASE.store(base, Ordering::Relaxed);
                     }
-                    if node_is_gic && GIC_BASE.load(Ordering::Relaxed) == 0 {
+                    if flags & 4 != 0 && GIC_BASE.load(Ordering::Relaxed) == 0 {
                         GIC_BASE.store(base, Ordering::Relaxed);
                     }
                 }
-                depth -= 1;
             }
             FDT_PROP => {
                 let Some(len) = be32(data, offset).map(|value| value as usize) else {
@@ -155,17 +181,36 @@ pub fn init(address: usize) -> bool {
                     b"#size-cells" if depth == 1 => {
                         size_cells = be32(value, 0).unwrap_or(2) as usize;
                     }
+                    b"method" if node_flags[depth - 1] & 16 != 0 => {
+                        // String properties are NUL-terminated.
+                        let conduit = value.split(|&byte| byte == 0).next().unwrap_or(value);
+                        PSCI_METHOD.store(
+                            match conduit {
+                                b"hvc" => 1,
+                                b"smc" => 2,
+                                _ => 0,
+                            },
+                            Ordering::Relaxed,
+                        );
+                    }
                     b"compatible" => {
                         if compatible_has(value, b"arm,pl011") {
-                            node_is_uart = true;
+                            node_flags[depth - 1] |= 2;
                         }
                         if compatible_has(value, b"memory") {
-                            node_is_memory = true;
+                            node_flags[depth - 1] |= 1;
                         }
                         if compatible_has(value, b"arm,cortex-a15-gic")
                             || compatible_has(value, b"arm,gic-400")
                         {
-                            node_is_gic = true;
+                            node_flags[depth - 1] |= 4;
+                        }
+                    }
+                    b"reg" if node_flags[depth - 1] & 8 != 0 && value.len() == 4 => {
+                        let count = CPU_COUNT.load(Ordering::Relaxed);
+                        if count < MAX_CPUS {
+                            CPU_IDS[count].store(be32(value, 0).unwrap_or(0) as usize, Ordering::Relaxed);
+                            CPU_COUNT.store(count + 1, Ordering::Relaxed);
                         }
                     }
                     b"reg" => {
@@ -187,7 +232,7 @@ pub fn init(address: usize) -> bool {
                             _ => None,
                         };
                         if let (Some(base), Some(size)) = (base, size) {
-                            node_reg = Some((base, size));
+                            node_regs[depth - 1] = Some((base, size));
                         }
                     }
                     _ => {}
