@@ -11,6 +11,15 @@
 - **Driver module ports (`drivers-modules/{sata,nvme,ide,scsi,usb,sd}/`):** ABI v3 ports of the kernel AHCI, NVMe, ATA PIO + ATAPI, virtio-SCSI, xHCI/EHCI/UHCI + USB mass storage, and SDHCI/SD drivers. Each packages for the driver target and documents its handoff gaps (no storage handoff: `set_boot_core` has no callers, no module exports `apdrv_handoff`, the block registry cannot repoint a device). `sata-m2` and `pcie-card` are scope-only: M.2 is a connector and PCIe cards bind through their endpoint driver, so no separate binary was fabricated. Tier T0: compile/package only.
 - **Audio module ABI (`src/drivers/audio.rs`, `drivers-modules/sdk`, `src/kernel/{apdrv,ksym}.rs`):** `AudioOpsV1` PCM-sink table with a priority field, `audio_register`/`audio_unregister` imports under the newly accepted `APDRV_CAP_AUDIO`, and facade routing to the highest-priority registered sink. Ten audio drivers were ported to `drivers-modules/{hda,ac97,es1370,sb16,cs4231a,gus,adlib,pcspk,usb-audio,virtio-snd}/` and packed Creator-signed into `Audio.apdrvb`. `adlib` exports its FM surface instead of registering a PCM sink (no PCM path); `usb-audio` loads inert without a USB host transport. Tier T0: none runtime-verified.
 
+## December 23, 2026 (later) - ARM64: MMU, memory, SMP and preemptive scheduler
+
+- **MMU/VMM (`src/arch/aarch64/vmm.rs`):** stage-1 identity map enabled (39-bit VA, 4 KiB granule, 2 MiB blocks; low 1 GiB device, DTB RAM window normal write-back). Validated with `AT S1E1R`/`PAR_EL1` before enabling; fixed TCR `EPD` bit and L1/L2 block descriptor encoding during bring-up.
+- **Memory (`src/arch/aarch64/memory.rs`):** bitmap PMM over the DTB RAM range (kernel/stacks/DTB/heap reserved), 32 MiB contiguous heap with a `#[global_allocator]` bump allocator; `alloc` enabled for aarch64 and a `Vec` probe runs at boot.
+- **SMP (`src/arch/aarch64/smp.rs`):** `/cpus` + PSCI conduit parsed from the DTB (NUL-terminated string fixed), `PSCI CPU_ON` over HVC (SMC encoded directly for EL3), per-core secondary stacks, FP/SIMD enable, GIC CPU-interface init; QEMU `-smp 4` brings CPUs 1-3 online.
+- **Scheduler (`src/arch/aarch64/sched.rs`):** `AegisSchedARM64` round-robin with a native ARM64 callee-saved context switch, per-task ELR/SPSR, and timer-IRQ preemption. Preemption demonstrably runs tasks that never yield; **known bug:** unfair slices (A:B ~ 1:50) from ELR/SPSR bookkeeping across IRQ switches - open.
+- **Naming:** `Aegisx64`/`AegisSchedx64` for x86_64, `AegisARM64`/`AegisSchedARM64` for ARM64 (`KERNEL_NAME`, `SCHEDULER_NAME`). Repository renamed on GitHub to `PurpleOS-Aegis-x86_64-ARM` and the local checkout renamed to match.
+- **Verification:** both targets compile; ARM64 boots in QEMU `virt` to the console with MMU, heap, 4-core SMP and scheduler running. No hardware verification.
+
 ## December 22, 2026 - Command policy moved into cmd.dtbase; Adreno backend probe wired
 
 Working-tree changes, compile-verified only (`cargo check --target x86_64-unknown-none` passes; no QEMU run because the updated database needs the Creator key to sign).

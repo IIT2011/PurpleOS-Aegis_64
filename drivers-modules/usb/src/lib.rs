@@ -4378,6 +4378,25 @@ pub extern "C" fn apdrv_shutdown(handle: u32) -> i32 {
     0
 }
 
+/// `memcmp` is not part of the driver ABI import surface, but the AArch64
+/// code generator emits calls to it (e.g. for slice comparisons). Keep the
+/// module self-contained with a local implementation. Volatile reads stop
+/// LLVM from recognising the loop and replacing it with a call to itself.
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0usize;
+    while i < n {
+        let x = core::ptr::read_volatile(a.add(i));
+        let y = core::ptr::read_volatile(b.add(i));
+        if x != y {
+            return i32::from(x) - i32::from(y);
+        }
+        i += 1;
+    }
+    0
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {
