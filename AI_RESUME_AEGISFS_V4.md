@@ -20,6 +20,13 @@ x86_64, `AegisARM64`/`AegisSchedARM64` for ARM64; repository renamed
 `PurpleOS-Aegis-x86_64-ARM`. QEMU dev boot needs a DTB loaded at 0x44000000
 (QEMU does not pass x0 to ELF kernels).
 
+**Paused 2026-12-23:** the delegated ARM64 port of AegisDetect, PurpleDetect,
+the APDRV/APDRVB loader, AegisFS v4, the minimal FS driver and the ARM64
+module builds was cancelled before completion; no partial agent edits were
+kept. Resume by re-delegating those subsystems (kernel side owns `src/`,
+module builds own `drivers-modules/`), keeping both targets green. Checkpoint
+pushed: `8292d5a7` on `Aegis_Purple`.
+
 ## Status in one paragraph
 
 AegisFS v4 is **Locked In** (architecture/format finalized after
