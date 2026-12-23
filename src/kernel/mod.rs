@@ -35,6 +35,7 @@ pub mod ipc;
 #[cfg(target_arch = "x86_64")]
 pub mod irq;
 pub mod ksym;
+pub mod livepatch;
 pub mod pathdb;
 #[cfg(target_arch = "x86_64")]
 pub mod posix;
