@@ -16,14 +16,14 @@ static RNG_COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 #[cfg(target_os = "none")]
 const HW_RNG_RETRIES: usize = 10;
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 #[inline]
 fn has_rdrand() -> bool {
     crate::arch::x86_64::cpu::cpuid(0, 0).eax >= 1
         && (crate::arch::x86_64::cpu::cpuid(1, 0).ecx & (1 << 30)) != 0
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 #[inline]
 fn has_rdseed() -> bool {
     crate::arch::x86_64::cpu::cpuid(0, 0).eax >= 7
@@ -31,7 +31,7 @@ fn has_rdseed() -> bool {
 }
 
 /// One RDSEED word, rejecting an all-zero result even when CF=1.
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 #[inline]
 fn rdseed_word() -> Option<u32> {
     let mut value = 0u32;
@@ -49,7 +49,7 @@ fn rdseed_word() -> Option<u32> {
 }
 
 /// One RDRAND word, rejecting an all-zero result even when CF=1.
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 #[inline]
 fn rdrand_word() -> Option<u32> {
     let mut value = 0u32;
@@ -66,26 +66,71 @@ fn rdrand_word() -> Option<u32> {
     if ok != 0 && value != 0 { Some(value) } else { None }
 }
 
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[inline]
+fn has_rndr() -> bool {
+    let isar: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar, options(nostack, nomem));
+    }
+    // RNDR, bits [63:60]: 0b0001 = FEAT_RNG.
+    ((isar >> 60) & 0xF) >= 1
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[inline]
+fn rndr_word() -> Option<u32> {
+    let mut value: u64;
+    let mut ok: u64;
+    unsafe {
+        core::arch::asm!(
+            "mrs {v}, s3_3_c2_c4_0", // RNDR
+            "cset {ok}, ne",
+            v = out(reg) value,
+            ok = out(reg) ok,
+            options(nostack, nomem)
+        );
+    }
+    if ok != 0 && value != 0 {
+        Some(value as u32)
+    } else {
+        None
+    }
+}
+
 /// Fill `out` purely from CPU hardware entropy (RDSEED, falling back to
-/// RDRAND). Returns `false` if no hardware source is present or it keeps
-/// failing; `out` may then be partially written and must not be used.
+/// RDRAND on x86; RNDR on aarch64). Returns `false` if no hardware source
+/// is present or it keeps failing; `out` may then be partially written and
+/// must not be used.
 #[cfg(target_os = "none")]
 fn fill_random_hw(out: &mut [u8]) -> bool {
-    let rdseed = has_rdseed();
-    let rdrand = has_rdrand();
-    if !rdseed && !rdrand {
+    #[cfg(target_arch = "x86_64")]
+    let (primary, fallback_available) = (has_rdseed(), has_rdrand());
+    #[cfg(target_arch = "aarch64")]
+    let (primary, fallback_available) = (has_rndr(), false);
+    if !primary && !fallback_available {
         return false;
     }
     let mut offset = 0usize;
     while offset < out.len() {
         let mut word = None;
         for _ in 0..HW_RNG_RETRIES {
-            word = if rdseed { rdseed_word() } else { rdrand_word() };
+            word = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if primary { rdseed_word() } else { rdrand_word() }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = primary;
+                    rndr_word()
+                }
+            };
             if word.is_some() {
                 break;
             }
         }
-        if word.is_none() && rdseed && rdrand {
+        if word.is_none() && primary && fallback_available {
             for _ in 0..HW_RNG_RETRIES {
                 word = rdrand_word();
                 if word.is_some() {
@@ -117,34 +162,50 @@ fn fill_random_weak(out: &mut [u8]) {
         );
     }
     let mut offset = 0usize;
+    #[cfg(target_arch = "x86_64")]
     let wall = crate::drivers::rtc::get_time();
     while offset < out.len() {
         let ctr = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_arch = "x86_64")]
         let ticks = crate::drivers::pit::get_ticks();
-        let low: u32;
-        let high: u32;
-        unsafe {
+        #[cfg(target_arch = "aarch64")]
+        let ticks = crate::arch::aarch64::timer::ticks();
+        #[cfg(target_arch = "x86_64")]
+        let (low, high): (u32, u32) = unsafe {
+            let mut low: u32;
+            let mut high: u32;
             core::arch::asm!(
                 "rdtsc",
                 out("eax") low,
                 out("edx") high,
                 options(nostack, nomem, preserves_flags),
             );
-        }
+            (low, high)
+        };
+        #[cfg(target_arch = "aarch64")]
+        let (low, high): (u32, u32) = {
+            let counter = crate::arch::aarch64::read_cntvct_el0();
+            (counter as u32, (counter >> 32) as u32)
+        };
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&ctr.to_le_bytes());
         seed[8..16].copy_from_slice(&ticks.to_le_bytes());
         seed[16..20].copy_from_slice(&low.to_le_bytes());
         seed[20..24].copy_from_slice(&high.to_le_bytes());
-        seed[24..26].copy_from_slice(&wall.year.to_le_bytes());
-        seed[26..32].copy_from_slice(&[
-            wall.month,
-            wall.day,
-            wall.hour,
-            wall.minute,
-            wall.second,
-            0xA5,
-        ]);
+        #[cfg(target_arch = "x86_64")]
+        {
+            seed[24..26].copy_from_slice(&wall.year.to_le_bytes());
+            seed[26..32].copy_from_slice(&[
+                wall.month,
+                wall.day,
+                wall.hour,
+                wall.minute,
+                wall.second,
+                0xA5,
+            ]);
+        }
+        #[cfg(target_arch = "aarch64")]
+        seed[24..32].copy_from_slice(&crate::arch::aarch64::read_cntpct_el0().to_le_bytes());
         let digest = sha256::hash(&seed);
         let take = (out.len() - offset).min(32);
         out[offset..offset + take].copy_from_slice(&digest[..take]);
@@ -180,5 +241,12 @@ pub fn fill_random_crypto(out: &mut [u8]) -> bool {
 /// [`fill_random_crypto`].
 #[cfg(target_os = "none")]
 pub fn hardware_rng_available() -> bool {
-    has_rdseed() || has_rdrand()
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_rdseed() || has_rdrand()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        has_rndr()
+    }
 }

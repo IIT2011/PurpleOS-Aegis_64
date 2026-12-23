@@ -114,8 +114,23 @@ const DEFAULT_VOLUME: u8 = 255;
 
 #[inline]
 fn timestamp() -> u64 {
-    // SAFETY: RDTSC is available on every x86_64 CPU this kernel targets.
-    unsafe { core::arch::x86_64::_rdtsc() }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: RDTSC is available on every x86_64 CPU this kernel targets.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // CNTVCT_EL0 is the AArch64 virtual counter, readable at EL0/EL1.
+        let counter: u64;
+        // SAFETY: reading the system counter is side-effect free.
+        unsafe { core::arch::asm!("mrs {0}, cntvct_el0", out(reg) counter) };
+        counter
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        0
+    }
 }
 
 // ---- Raw memory helpers ----

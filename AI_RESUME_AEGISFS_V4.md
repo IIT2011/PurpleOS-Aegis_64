@@ -1,9 +1,24 @@
 # AI Resume — AegisFS v4 (read this first for filesystem work)
 
-Last updated: 2026-12-14. Branch `Aegis_Purple`. This file is the
+Last updated: 2026-12-23. Branch `Aegis_Purple`. This file is the
 handoff for any AI/human session touching AegisFS. Gecko/Firefox
 handoff lives in the applications repo (`applications/firefox/AI_RESUME.md`);
 repository separation policy in `docs/APP_REPOSITORY_SEPARATION.md`.
+
+## ARM64 port status (2026-12-23)
+
+The kernel now builds for both `x86_64-unknown-none` and the custom
+`aarch64-aegis64.json` target (same source layout; all ARM code lives in
+`src/arch/aarch64/`). Verified in QEMU `virt`: PL011 console, DTB discovery
+(RAM/UART/GICv2/CPUs/PSCI), GICv2 + 100 Hz generic timer, PSCI SMP (4 cores),
+bitmap PMM + bump heap with `#[global_allocator]`, stage-1 MMU identity map,
+and `AegisSchedARM64` (cooperative + timer-IRQ preemption). Open: preemption
+fairness (A:B ~ 1:50), VMM/user mode, and the ARM ports of AegisDetect,
+PurpleDetect, the APDRV loader, AegisFS v4 and the storage modules (delegated
+subagent work, not yet integrated). Naming: `Aegisx64`/`AegisSchedx64` for
+x86_64, `AegisARM64`/`AegisSchedARM64` for ARM64; repository renamed
+`PurpleOS-Aegis-x86_64-ARM`. QEMU dev boot needs a DTB loaded at 0x44000000
+(QEMU does not pass x0 to ELF kernels).
 
 ## Status in one paragraph
 

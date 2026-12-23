@@ -414,6 +414,9 @@ pub extern "C" fn net_recv(ptr: *mut u8, cap: usize) -> i32 {
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {
+        #[cfg(target_arch = "x86_64")]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        #[cfg(not(target_arch = "x86_64"))]
+        core::hint::spin_loop();
     }
 }
