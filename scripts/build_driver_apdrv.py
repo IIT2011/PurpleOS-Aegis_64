@@ -510,6 +510,21 @@ def main():
     target, target_arch, target_is_json = resolve_target(args.target)
     env = os.environ.copy()
     flags = "-C relocation-model=static -C code-model=small -C panic=abort -C debuginfo=0 -C codegen-units=1"
+    target_out_name = target
+    if target_is_json:
+        # Hand the JSON spec to rustc itself: RUST_TARGET_PATH points at the
+        # spec's directory and cargo --target gets the bare target name.
+        # No -Zjson-target-spec (a cargo-only unstable flag) is used.
+        # Custom targets are still a rustc unstable feature, hence
+        # -Zunstable-options through RUSTFLAGS.
+        spec = Path(target)
+        search = [str(spec.parent)]
+        if env.get("RUST_TARGET_PATH"):
+            search.append(env["RUST_TARGET_PATH"])
+        env["RUST_TARGET_PATH"] = os.pathsep.join(search)
+        flags += " -Zunstable-options"
+        target_out_name = spec.stem
+        target = spec.stem
     env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " " + flags).strip()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     cargo_cmd = ["cargo", "build", "--manifest-path", str(crate_dir / "Cargo.toml"),
@@ -518,14 +533,13 @@ def main():
         # Custom target specs have no precompiled core in the sysroot:
         # build core/compiler_builtins from rust-src. -Z flags need the
         # bootstrap switch on a stable toolchain.
-        cargo_cmd += ["-Zjson-target-spec", "-Z", "build-std=core,compiler_builtins"]
+        cargo_cmd += ["-Z", "build-std=core,compiler_builtins"]
         env["RUSTC_BOOTSTRAP"] = "1"
     print(f"[build] cargo build {crate_dir} ({target})")
     subprocess.run(cargo_cmd, env=env, check=True, capture_output=True, text=True)
     import tomllib
     pkg_name = tomllib.loads((crate_dir / "Cargo.toml").read_text())["package"]["name"]
     libname = pkg_name.replace("-", "_")
-    target_out_name = Path(target).stem if target_is_json else target
     release = target_dir / target_out_name / "release"
     preferred = release / f"lib{libname}.rlib"
     if preferred.is_file():

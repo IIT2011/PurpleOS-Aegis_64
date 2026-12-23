@@ -1,12 +1,14 @@
 use crate::drivers::block_dev::{
     BlockDevice, StorageCategory, BLOCK_DEV_ERR_IO, BLOCK_DEV_OK,
 };
+#[cfg(target_arch = "x86_64")]
 use crate::drivers::storage::ata_pio::{
     AtaDevice, ATA_PRIMARY_CTRL, ATA_PRIMARY_IO, ATA_SECONDARY_CTRL, ATA_SECONDARY_IO,
 };
 use crate::fs::aegisfs_v4::AegisFsV4;
 use crate::sync::Spinlock;
 
+#[cfg(target_arch = "x86_64")]
 static mut ATA_DEVICES: [AtaDevice; 4] = [
     AtaDevice::new(b"ata0\0", ATA_PRIMARY_IO, ATA_PRIMARY_CTRL, false),
     AtaDevice::new(b"ata1\0", ATA_PRIMARY_IO, ATA_PRIMARY_CTRL, true),
@@ -72,38 +74,47 @@ impl BlockDevice for ReadOnlyBlockDevice<'_> {
 }
 
 pub fn init() {
-    crate::drivers::serial::println(
-        "Storage: Scanning legacy ATA channels (Primary & Secondary)...",
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::drivers::serial::println(
+            "Storage: Scanning legacy ATA channels (Primary & Secondary)...",
+        );
 
-    unsafe {
-        let ata_base = core::ptr::addr_of_mut!(ATA_DEVICES) as *mut AtaDevice;
-        for i in 0..4 {
-            let dev = &mut *ata_base.add(i);
-            if dev.identify().is_ok() {
-                crate::drivers::serial::print("Drive detected: Model=");
-                let model_str = core::str::from_utf8(&dev.model)
-                    .unwrap_or("ATA Disk")
-                    .trim();
-                crate::drivers::serial::print(model_str);
-                crate::drivers::serial::println("");
-                crate::drivers::block_dev::register(dev);
+        unsafe {
+            let ata_base = core::ptr::addr_of_mut!(ATA_DEVICES) as *mut AtaDevice;
+            for i in 0..4 {
+                let dev = &mut *ata_base.add(i);
+                if dev.identify().is_ok() {
+                    crate::drivers::serial::print("Drive detected: Model=");
+                    let model_str = core::str::from_utf8(&dev.model)
+                        .unwrap_or("ATA Disk")
+                        .trim();
+                    crate::drivers::serial::print(model_str);
+                    crate::drivers::serial::println("");
+                    crate::drivers::block_dev::register(dev);
+                }
             }
         }
-    }
 
-    crate::drivers::pci::for_each_device(|device| {
-        use crate::drivers::storage::{ahci, nvme};
-        let result = match (device.class_id, device.subclass_id, device.prog_if) {
-            (1, 6, 1) => ahci::probe(device),
-            (1, 8, 2) => nvme::probe(device),
-            _ => return,
-        };
-        if let Err(error) = result {
-            crate::drivers::serial::println(error);
-        }
-    });
-    crate::drivers::serial::println("Storage: USB mass storage and SD block I/O unavailable");
+        crate::drivers::pci::for_each_device(|device| {
+            use crate::drivers::storage::{ahci, nvme};
+            let result = match (device.class_id, device.subclass_id, device.prog_if) {
+                (1, 6, 1) => ahci::probe(device),
+                (1, 8, 2) => nvme::probe(device),
+                _ => return,
+            };
+            if let Err(error) = result {
+                crate::drivers::serial::println(error);
+            }
+        });
+        crate::drivers::serial::println("Storage: USB mass storage and SD block I/O unavailable");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::drivers::serial::println(
+            "Storage: using ARM64 block devices (virtio-mmio / platform storage)",
+        );
+    }
 
     // Dynamic GPT Scan & AegisFS Auto-Mount across registered block devices
     let dev_count = crate::drivers::block_dev::count();

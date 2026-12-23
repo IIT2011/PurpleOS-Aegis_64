@@ -5,8 +5,8 @@
 //! identity-mapped [`PageBuffer`]) that shared kernel/filesystem code uses.
 
 pub use crate::arch::aarch64::memory::{
-    alloc_frame, alloc_frames, allocated_frames_count, free_frame, free_frames, free_frames_count,
-    reserved_frames_count, total_frames_count,
+    alloc_frame, alloc_frames, alloc_zeroed_frame, allocated_frames_count, free_frame, free_frames,
+    free_frames_count, reserved_frames_count, total_frames_count,
 };
 
 pub const PAGE_SIZE: usize = 4096;

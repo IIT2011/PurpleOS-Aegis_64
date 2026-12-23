@@ -1,392 +1,277 @@
-//! AegisARM64 stage-1 MMU bring-up and page-table manager.
+//! AegisARM64 stage-1 MMU and 4 KiB page-table manager.
 //!
-//! Identity map with 2 MiB blocks: the low 1 GiB as device memory (GIC, UART,
-//! VirtIO-MMIO) and the DTB memory window as normal write-back cacheable RAM.
-//! 39-bit VA (T0SZ=25), 4 KiB granule, TTBR0 only.  Kernel text and data stay
-//! identity-mapped, so enabling the MMU does not move the CPU.
-//!
-//! Beyond the initial map this module is the ARM64 backend behind
-//! `crate::mm::vmm`: it can extend the identity map for high MMIO apertures
-//! (PCIe ECAM lives at 0x40_1000_0000 on QEMU virt) and walk or mutate
-//! arbitrary stage-1 tables.
+//! 48-bit VA (T0SZ=16, 4 KiB granule, TTBR0 only), identity-mapping the low
+//! 1 GiB of MMIO as device memory and the DTB RAM window as normal
+//! write-back cacheable memory with 2 MiB blocks.  The kernel root is shared
+//! into every address space as L0 entry 0; user mappings live in L0 entries
+//! 1..512.  `map`/`unmap` walk the tables, splitting 2 MiB blocks on demand so
+//! the shared kernel identity map can be given per-page W^X permissions.
 
 use core::arch::asm;
-use core::ptr::write_volatile;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::arch::aarch64::{DESC_AF, DESC_SH_INNER, DESC_TABLE_OR_PAGE, DESC_VALID};
-use crate::sync::Spinlock;
+use crate::arch::aarch64::{
+    DESC_AF, DESC_PXN, DESC_SH_INNER, DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID,
+};
 
-const BLOCK_2M: usize = 2 * 1024 * 1024;
-const PAGE_4K: usize = 4096;
-const ATTR_DEVICE: u64 = 1 << 2; // MAIR attr index 1
+pub const PAGE_SIZE: u64 = 4096;
+/// Largest virtual address the kernel maps (48-bit VA).
+pub const VA_LIMIT: u64 = 1 << 48;
+/// Descriptor output-address field for a 48-bit PA space, bits [49:12].
+pub const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
-/// Stage-1 descriptor bits shared with the generic VMM surface.
-pub const PAGE_PRESENT: u64 = 1 << 0;
-pub const PAGE_WRITABLE: u64 = 1 << 1;
-pub const PAGE_USER: u64 = 1 << 2;
-pub const PAGE_WRITE_THROUGH: u64 = 1 << 3;
-pub const PAGE_CACHE_DISABLE: u64 = 1 << 4;
-pub const PAGE_HUGE: u64 = 1 << 7;
-pub const PAGE_SW_OWNED: u64 = 1 << 9;
-pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
-pub const PAGE_MMIO: u64 =
-    PAGE_PRESENT | PAGE_WRITABLE | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH | PAGE_NO_EXECUTE;
+/// MAIR attribute index 1: device nGnRnE.
+pub const ATTR_DEVICE: u64 = 1 << 2;
+/// MAIR attribute index 0: normal write-back cacheable.
+pub const ATTR_NORMAL: u64 = 0;
 
-#[repr(C, align(4096))]
-pub struct PageTable {
-    pub entries: [u64; 512],
-}
+/// Access-permission field (AP[2:1]).
+const AP_MASK: u64 = 3 << 6;
+const AP_EL1_RW: u64 = 0;
+const AP_EL0_RW: u64 = 1 << 6;
+const AP_EL1_RO: u64 = 2 << 6;
+const AP_EL0_RO: u64 = 3 << 6;
 
-impl PageTable {
-    pub const fn new() -> Self {
-        Self { entries: [0; 512] }
-    }
-}
+/// Software bookkeeping bit in an ignored descriptor field: the frame behind
+/// this leaf is private to an address space and must be returned to the PMM
+/// when the mapping is torn down.
+const DESC_SW_OWNED: u64 = 1 << 55;
 
-static ROOT: AtomicUsize = AtomicUsize::new(0);
-static VMM_LOCK: Spinlock<()> = Spinlock::new(());
+// Architecture-neutral mapping flags used by this backend.
+pub const MAP_WRITE: u64 = 1 << 0;
+pub const MAP_USER: u64 = 1 << 1;
+pub const MAP_EXEC: u64 = 1 << 2;
+pub const MAP_DEVICE: u64 = 1 << 3;
+pub const MAP_OWNED: u64 = 1 << 4;
 
-pub fn vm_lock() -> crate::sync::SpinlockGuard<'static, ()> {
-    VMM_LOCK.lock()
-}
+const BLOCK_2M: u64 = 2 * 1024 * 1024;
+const BLOCK_1G: u64 = 1024 * 1024 * 1024;
 
-fn root() -> Option<usize> {
-    match ROOT.load(Ordering::Acquire) {
-        0 => None,
-        value => Some(value),
-    }
-}
-
-fn entry_address(value: u64) -> usize {
-    (value & 0x000F_FFFF_FFFF_F000) as usize
-}
-
-fn is_table(value: u64) -> bool {
-    value & 0x3 == 0x3
-}
-
-fn is_block(value: u64) -> bool {
-    value & 0x3 == 0x1
-}
-
-fn allocate_table() -> Option<usize> {
-    crate::arch::aarch64::memory::alloc_zeroed_frame()
-}
+static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
+static ROOTS_CREATED: AtomicU64 = AtomicU64::new(0);
+static PAGES_MAPPED: AtomicU64 = AtomicU64::new(0);
 
 fn write_entry(table: usize, index: usize, value: u64) {
-    unsafe { write_volatile((table + index * 8) as *mut u64, value) };
+    unsafe { core::ptr::write_volatile((table + index * 8) as *mut u64, value) };
 }
 
 fn read_entry(table: usize, index: usize) -> u64 {
     unsafe { core::ptr::read_volatile((table + index * 8) as *const u64) }
 }
 
-fn descriptor_attributes(flags: u64) -> u64 {
-    let mut desc = DESC_VALID | DESC_AF;
-    if flags & PAGE_CACHE_DISABLE != 0 {
-        desc |= ATTR_DEVICE;
-    } else {
+fn table_address(entry: u64) -> usize {
+    (entry & ADDR_MASK) as usize
+}
+
+fn is_valid(entry: u64) -> bool {
+    entry & DESC_VALID != 0
+}
+
+fn is_table(entry: u64) -> bool {
+    entry & DESC_VALID != 0 && entry & DESC_TABLE_OR_PAGE != 0
+}
+
+fn is_block(entry: u64) -> bool {
+    entry & DESC_VALID != 0 && entry & DESC_TABLE_OR_PAGE == 0
+}
+
+fn indices(vaddr: u64) -> (usize, usize, usize, usize) {
+    (
+        ((vaddr >> 39) & 511) as usize,
+        ((vaddr >> 30) & 511) as usize,
+        ((vaddr >> 21) & 511) as usize,
+        ((vaddr >> 12) & 511) as usize,
+    )
+}
+
+fn invalidate(vaddr: u64) {
+    unsafe {
+        asm!("dsb ishst", options(nostack));
+        asm!("tlbi vaae1, {}", in(reg) vaddr >> 12, options(nostack));
+        asm!("dsb ish", "isb", options(nostack));
+    }
+}
+
+fn invalidate_all() {
+    unsafe {
+        asm!("dsb ishst", options(nostack));
+        asm!("tlbi vmalle1", options(nostack));
+        asm!("dsb ish", "isb", options(nostack));
+    }
+}
+
+/// Encode a leaf descriptor's attribute bits from the neutral flag set.
+fn attributes(flags: u64) -> u64 {
+    let device = flags & MAP_DEVICE != 0;
+    let mut desc = DESC_AF | if device { ATTR_DEVICE } else { ATTR_NORMAL };
+    if !device {
         desc |= DESC_SH_INNER;
     }
-    if flags & PAGE_USER != 0 {
-        desc |= 1 << 6; // AP[1]: EL0 access
+    let write = flags & MAP_WRITE != 0;
+    let user = flags & MAP_USER != 0;
+    desc |= match (user, write) {
+        (false, true) => AP_EL1_RW,
+        (false, false) => AP_EL1_RO,
+        (true, true) => AP_EL0_RW,
+        (true, false) => AP_EL0_RO,
+    };
+    if flags & MAP_EXEC == 0 {
+        desc |= DESC_PXN | DESC_UXN;
     }
-    if flags & PAGE_WRITABLE == 0 {
-        desc |= 1 << 7; // AP[2]: read-only
-    }
-    if flags & PAGE_NO_EXECUTE != 0 {
-        desc |= (1 << 53) | (1 << 54); // PXN | UXN
+    if flags & MAP_OWNED != 0 {
+        desc |= DESC_SW_OWNED;
     }
     desc
 }
 
-fn flush_tlb() {
-    unsafe {
-        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack));
+fn flags_from_descriptor(desc: u64) -> u64 {
+    let mut flags = 0;
+    if desc & AP_MASK != AP_EL1_RO && desc & AP_MASK != AP_EL0_RO {
+        flags |= MAP_WRITE;
     }
+    if desc & AP_MASK == AP_EL0_RW || desc & AP_MASK == AP_EL0_RO {
+        flags |= MAP_USER;
+    }
+    if desc & (DESC_PXN | DESC_UXN) == 0 {
+        flags |= MAP_EXEC;
+    }
+    if desc & (0x7 << 2) == ATTR_DEVICE {
+        flags |= MAP_DEVICE;
+    }
+    if desc & DESC_SW_OWNED != 0 {
+        flags |= MAP_OWNED;
+    }
+    flags
 }
 
-/// Extend the identity map so `base..base+size` is reachable with the given
-/// memory attributes.  Existing mappings are left alone.
-pub fn map_range(base: usize, size: usize, device: bool) -> Result<(), &'static str> {
-    if size == 0 {
-        return Ok(());
-    }
-    let end = base.checked_add(size).ok_or("MMIO range overflows")?;
-    let root = root().ok_or("MMU root table unavailable")?;
-    let _guard = VMM_LOCK.lock();
-    let mut address = base & !(PAGE_4K - 1);
-    while address < end {
-        let l1_index = address >> 30;
-        let mut l1 = read_entry(root, l1_index);
-        if !is_table(l1) && l1 & 1 == 0 {
-            let l2 = allocate_table().ok_or("Out of page-table frames")?;
-            l1 = l2 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE;
-            write_entry(root, l1_index, l1);
-        }
-        if !is_table(l1) {
-            return Err("L1 entry is not a table");
-        }
-        let l2_table = entry_address(l1);
-        let l2_index = (address >> 21) & 0x1FF;
-        let aligned_block = address % BLOCK_2M == 0 && end - address >= BLOCK_2M;
-        if aligned_block {
-            let l2 = read_entry(l2_table, l2_index);
-            if l2 & 1 == 0 {
-                let mut desc = address as u64 | DESC_VALID | DESC_AF;
-                if device {
-                    desc |= ATTR_DEVICE;
-                } else {
-                    desc |= DESC_SH_INNER;
-                }
-                write_entry(l2_table, l2_index, desc);
-            }
-            address += BLOCK_2M;
-            continue;
-        }
-        // 4 KiB granularity: ensure an L3 table.
-        let mut l2 = read_entry(l2_table, l2_index);
-        if is_block(l2) {
-            // Split the 2 MiB block into 512 pages, keeping its attributes.
-            let l3 = allocate_table().ok_or("Out of page-table frames")?;
-            let block_base = entry_address(l2);
-            let attrs = l2 & 0xFFF0_0000_0FFF;
-            for index in 0..512 {
-                write_entry(l3, index, (block_base + index * PAGE_4K) as u64 | attrs);
-            }
-            l2 = l3 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE;
-            write_entry(l2_table, l2_index, l2);
-        } else if l2 & 1 == 0 {
-            let l3 = allocate_table().ok_or("Out of page-table frames")?;
-            l2 = l3 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE;
-            write_entry(l2_table, l2_index, l2);
-        }
-        if !is_table(l2) {
-            return Err("L2 entry is not a table");
-        }
-        let l3_table = entry_address(l2);
-        let l3_index = (address >> 12) & 0x1FF;
-        if read_entry(l3_table, l3_index) & 1 == 0 {
-            let mut desc = address as u64 | DESC_VALID | DESC_AF;
-            if device {
-                desc |= ATTR_DEVICE;
-            } else {
-                desc |= DESC_SH_INNER;
-            }
-            write_entry(l3_table, l3_index, desc);
-        }
-        address += PAGE_4K;
-    }
-    flush_tlb();
-    Ok(())
+fn alloc_table() -> Result<usize, &'static str> {
+    crate::arch::aarch64::memory::alloc_zeroed_frame()
+        .ok_or("out of physical frames for page tables")
 }
 
-/// Map one 4 KiB page, walking (and creating) stage-1 tables as needed.
-pub fn map_page(
-    root_table: *mut PageTable,
-    virtual_address: u64,
-    physical_address: u64,
-    flags: u64,
-) -> Result<(), &'static str> {
-    if root_table.is_null() {
-        return Err("Null page table");
+/// Ensure a table exists at `entry` in `table`, splitting a block if needed.
+/// Returns the child table address.
+fn descend(table: usize, index: usize, level: u8) -> Result<usize, &'static str> {
+    let entry = read_entry(table, index);
+    if is_table(entry) {
+        return Ok(table_address(entry));
     }
-    if virtual_address % PAGE_4K as u64 != 0 || physical_address % PAGE_4K as u64 != 0 {
-        return Err("Unaligned page mapping");
-    }
-    let root = root_table as usize;
-    let _guard = VMM_LOCK.lock();
-    let mut table = root;
-    for level in 0..3u32 {
-        let index = ((virtual_address >> (12 + 9 * (2 - level))) & 0x1FF) as usize;
-        let mut entry = read_entry(table, index);
-        if level == 2 {
-            if is_block(entry) {
-                return Err("Block mapping in the way");
-            }
-            write_entry(
-                table,
-                index,
-                physical_address | descriptor_attributes(flags),
-            );
-            flush_tlb();
-            return Ok(());
+    if is_block(entry) {
+        // Only L2 can hold blocks in this walk (L0/L1 blocks are 512 GiB / 1 GiB
+        // and never produced by this kernel); split the 2 MiB block.
+        if level != 2 {
+            return Err("unexpected block mapping in page-table walk");
         }
-        if is_block(entry) {
-            return Err("Block mapping in the way");
+        let block_base = entry & ADDR_MASK;
+        let child = alloc_table()?;
+        for page in 0..512 {
+            // The block's attribute bits carry over, but an L3 entry is a
+            // page descriptor: bit 1 must be set (a block bit pattern is
+            // an invalid L3 entry).
+            let page_desc = (entry & !ADDR_MASK)
+                | DESC_TABLE_OR_PAGE
+                | (block_base + page as u64 * PAGE_SIZE);
+            write_entry(child, page, page_desc);
         }
-        if entry & 1 == 0 {
-            let next = allocate_table().ok_or("Out of page-table frames")?;
-            entry = next as u64 | DESC_VALID | DESC_TABLE_OR_PAGE;
-            write_entry(table, index, entry);
-        }
-        if !is_table(entry) {
-            return Err("Corrupt page table entry");
-        }
-        table = entry_address(entry);
+        write_entry(table, index, child as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
+        invalidate(block_base);
+        return Ok(child);
     }
-    Err("Unreachable")
+    let child = alloc_table()?;
+    write_entry(table, index, child as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
+    Ok(child)
 }
 
-fn walk(root_table: *mut PageTable, virtual_address: u64) -> Option<(u64, u64)> {
-    if root_table.is_null() {
-        return None;
-    }
-    let root = root_table as usize;
-    let l1_index = ((virtual_address >> 30) & 0x1FF) as usize;
-    let l1 = read_entry(root, l1_index);
-    if l1 & 1 == 0 || is_block(l1) {
-        return None;
-    }
-    let l2_table = entry_address(l1);
-    let l2_index = ((virtual_address >> 21) & 0x1FF) as usize;
-    let l2 = read_entry(l2_table, l2_index);
-    if is_block(l2) {
-        let base = (entry_address(l2) as u64) & !(BLOCK_2M as u64 - 1);
-        return Some((base + (virtual_address & (BLOCK_2M as u64 - 1)), l2));
-    }
-    if l2 & 1 == 0 {
-        return None;
-    }
-    let l3_table = entry_address(l2);
-    let l3_index = ((virtual_address >> 12) & 0x1FF) as usize;
-    let l3 = read_entry(l3_table, l3_index);
-    if l3 & 1 == 0 {
-        return None;
-    }
-    Some((entry_address(l3) as u64 | (virtual_address & 0xFFF), l3))
+/// The kernel's top-level translation table.
+pub fn kernel_root() -> usize {
+    KERNEL_ROOT.load(Ordering::Acquire)
 }
 
-pub fn get_mapping(root_table: *mut PageTable, virtual_address: u64) -> Option<(u64, u64)> {
-    walk(root_table, virtual_address)
+/// Whether the MMU is up and the kernel root exists.
+pub fn is_ready() -> bool {
+    kernel_root() != 0
 }
 
-pub fn unmap_page(root_table: *mut PageTable, virtual_address: u64) -> Result<(), &'static str> {
-    if root_table.is_null() {
-        return Err("Null page table");
-    }
-    let root = root_table as usize;
-    let _guard = VMM_LOCK.lock();
-    let l1 = read_entry(root, ((virtual_address >> 30) & 0x1FF) as usize);
-    if !is_table(l1) {
-        return Err("Not mapped");
-    }
-    let l2_table = entry_address(l1);
-    let l2 = read_entry(l2_table, ((virtual_address >> 21) & 0x1FF) as usize);
-    if !is_table(l2) {
-        return Err("Not mapped");
-    }
-    let l3_table = entry_address(l2);
-    let index = ((virtual_address >> 12) & 0x1FF) as usize;
-    if read_entry(l3_table, index) & 1 == 0 {
-        return Err("Not mapped");
-    }
-    write_entry(l3_table, index, 0);
-    flush_tlb();
-    Ok(())
-}
-
-pub fn get_kernel_pml4() -> *mut PageTable {
-    ROOT.load(Ordering::Acquire) as *mut PageTable
-}
-
-pub fn create_pml4() -> Option<*mut PageTable> {
-    let frame = crate::arch::aarch64::memory::alloc_zeroed_frame()?;
-    let table = frame as *mut PageTable;
-    // Share the kernel identity map by copying every root descriptor.
-    let kernel_root = root();
-    if let Some(kernel_root) = kernel_root {
-        for index in 0..512 {
-            unsafe { (*table).entries[index] = read_entry(kernel_root, index) };
-        }
-    }
-    Some(table)
-}
-
-pub fn destroy_pml4(table: *mut PageTable) {
-    if table.is_null() || table as usize == ROOT.load(Ordering::Acquire) {
+/// Build the initial identity map and enable the MMU.
+pub fn init() {
+    if is_ready() {
         return;
     }
-    // Only the root frame of a private space is reclaimed here; the kernel
-    // tables it shares are pinned.
-    let _ = crate::arch::aarch64::memory::free_frame(table as usize);
-}
-
-pub fn free_user_range(root_table: *mut PageTable, start: u64, end: u64) {
-    let mut address = start & !(PAGE_4K as u64 - 1);
-    while address < end {
-        if let Some((physical, _)) = walk(root_table, address) {
-            let _ = crate::arch::aarch64::memory::free_frame(physical as usize & !(PAGE_4K - 1));
-        }
-        let _ = unmap_page(root_table, address);
-        address += PAGE_4K as u64;
-    }
-}
-
-pub fn map_mmio_range(physical: u64, size: usize) -> Result<(), &'static str> {
-    let base = usize::try_from(physical).map_err(|_| "MMIO address does not fit")?;
-    map_range(base, size, true)
-}
-
-pub fn init() {
     let Some((ram_base, ram_size)) = crate::arch::aarch64::dtb::memory() else {
         crate::kprintln!("AegisARM64 MMU: no memory node, staying with the MMU off");
         return;
     };
-    let Some(l1) = crate::arch::aarch64::memory::alloc_zeroed_frame() else {
-        return;
+    let l0 = match alloc_table() {
+        Ok(table) => table,
+        Err(reason) => {
+            crate::kprintln!("AegisARM64 MMU: {}", reason);
+            return;
+        }
     };
-    let Some(l2_device) = crate::arch::aarch64::memory::alloc_zeroed_frame() else {
-        return;
+    let l1 = match alloc_table() {
+        Ok(table) => table,
+        Err(reason) => {
+            crate::kprintln!("AegisARM64 MMU: {}", reason);
+            return;
+        }
     };
-    let Some(l2_ram) = crate::arch::aarch64::memory::alloc_zeroed_frame() else {
-        return;
+    let l2_device = match alloc_table() {
+        Ok(table) => table,
+        Err(reason) => {
+            crate::kprintln!("AegisARM64 MMU: {}", reason);
+            return;
+        }
+    };
+    let l2_ram = match alloc_table() {
+        Ok(table) => table,
+        Err(reason) => {
+            crate::kprintln!("AegisARM64 MMU: {}", reason);
+            return;
+        }
     };
 
-    // Low 1 GiB: device memory (MMIO apertures).
+    // Low 1 GiB: device memory (MMIO apertures), identity mapped.
     for index in 0..512 {
         write_entry(
             l2_device,
             index,
-            (index * BLOCK_2M) as u64 | DESC_VALID | DESC_AF | ATTR_DEVICE,
+            (index as u64 * BLOCK_2M) | DESC_VALID | DESC_AF | ATTR_DEVICE,
         );
     }
     // RAM window: normal memory, inner-shareable, write-back.
-    let blocks = (ram_size / BLOCK_2M).min(512);
-    for index in 0..blocks {
+    let blocks = ((ram_size as u64) / BLOCK_2M).min(512);
+    for index in 0..blocks as usize {
         write_entry(
             l2_ram,
             index,
-            (ram_base + index * BLOCK_2M) as u64 | DESC_VALID | DESC_AF | DESC_SH_INNER,
+            (ram_base as u64 + index as u64 * BLOCK_2M)
+                | DESC_VALID
+                | DESC_AF
+                | DESC_SH_INNER,
         );
     }
     write_entry(l1, 0, l2_device as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
     write_entry(
         l1,
-        ram_base / (1024 * 1024 * 1024),
+        (ram_base as u64 / BLOCK_1G) as usize,
         l2_ram as u64 | DESC_VALID | DESC_TABLE_OR_PAGE,
     );
-    ROOT.store(l1, Ordering::Release);
+    write_entry(l0, 0, l1 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
+    KERNEL_ROOT.store(l0, Ordering::Release);
 
     // MAIR: attr0 = normal WB, attr1 = device nGnRnE.
     let mair: u64 = 0xff;
-    // TCR: T0SZ=25 (39-bit), EPD0 (no TTBR1), WB inner, 4 KiB granule, IPS=2.
-    let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2 << 32);
+    // TCR: T0SZ=16 (48-bit VA), WB inner, 4 KiB granule, EPD1, IPS=5 (48-bit PA).
+    let tcr: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (5 << 32);
     unsafe {
         asm!("dsb ish", "tlbi vmalle1", "dsb ish", "isb", options(nostack));
         asm!("msr mair_el1, {}", in(reg) mair, options(nostack));
         asm!("msr tcr_el1, {}", in(reg) tcr, options(nostack));
-        asm!("msr ttbr0_el1, {}", in(reg) l1 as u64, options(nostack));
+        asm!("msr ttbr0_el1, {}", in(reg) l0 as u64, options(nostack));
         asm!("isb", options(nostack));
-        let mut par_pc: u64;
-        let mut par_uart: u64;
-        asm!("at s1e1r, {}", "isb", "mrs {}, par_el1", in(reg) 0x4008_0000u64, out(reg) par_pc, options(nostack));
-        asm!("at s1e1r, {}", "isb", "mrs {}, par_el1", in(reg) 0x0900_0000u64, out(reg) par_uart, options(nostack));
-        crate::kprintln!("AegisARM64 MMU: pre-enable PAR pc=0x{:x} uart=0x{:x}", par_pc, par_uart);
         let mut sctlr: u64;
         asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nostack));
-        sctlr &= !(1 << 19); // WXN off: the identity map is RW for text too
+        sctlr &= !(1 << 19); // WXN off: per-page PXN/UXN carry W^X
         sctlr |= 1 << 0; // M
         asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nostack));
         asm!("dsb ish", "isb", options(nostack));
@@ -401,8 +286,243 @@ pub fn init() {
         crate::kprintln!("AegisARM64 MMU: I enabled");
     }
     crate::kprintln!(
-        "AegisARM64 MMU: identity map on ({} MiB RAM at 0x{:x}, 2 MiB blocks)",
+        "AegisARM64 MMU: identity map on ({} MiB RAM at 0x{:x}, 48-bit VA)",
         ram_size / (1024 * 1024),
         ram_base
     );
+}
+
+/// Map one 4 KiB page into `root`.
+pub fn map(root: usize, vaddr: u64, paddr: u64, flags: u64) -> Result<(), &'static str> {
+    if root == 0 {
+        return Err("null address space");
+    }
+    if vaddr % PAGE_SIZE != 0 || paddr % PAGE_SIZE != 0 {
+        return Err("unaligned page mapping");
+    }
+    if vaddr >= VA_LIMIT {
+        return Err("virtual address outside the 48-bit VA space");
+    }
+    let (i0, i1, i2, i3) = indices(vaddr);
+    let l1 = descend(root, i0, 0)?;
+    let l2 = descend(l1, i1, 1)?;
+    let l3 = descend(l2, i2, 2)?;
+    let existing = read_entry(l3, i3);
+    if is_valid(existing) {
+        return Err("page already mapped");
+    }
+    write_entry(l3, i3, paddr | attributes(flags) | DESC_VALID | DESC_TABLE_OR_PAGE);
+    invalidate(vaddr);
+    PAGES_MAPPED.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Map one page, replacing any existing mapping.
+pub fn remap(root: usize, vaddr: u64, paddr: u64, flags: u64) -> Result<(), &'static str> {
+    if root == 0 {
+        return Err("null address space");
+    }
+    if vaddr % PAGE_SIZE != 0 || paddr % PAGE_SIZE != 0 {
+        return Err("unaligned page mapping");
+    }
+    if vaddr >= VA_LIMIT {
+        return Err("virtual address outside the 48-bit VA space");
+    }
+    let (i0, i1, i2, i3) = indices(vaddr);
+    let l1 = descend(root, i0, 0)?;
+    let l2 = descend(l1, i1, 1)?;
+    let l3 = descend(l2, i2, 2)?;
+    let fresh = !is_valid(read_entry(l3, i3));
+    write_entry(l3, i3, paddr | attributes(flags) | DESC_VALID | DESC_TABLE_OR_PAGE);
+    invalidate(vaddr);
+    if fresh {
+        PAGES_MAPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Translate `vaddr` in `root` to `(physical address, flags)`.
+pub fn translate(root: usize, vaddr: u64) -> Option<(u64, u64)> {
+    if root == 0 || vaddr >= VA_LIMIT {
+        return None;
+    }
+    let (i0, i1, i2, i3) = indices(vaddr);
+    let e0 = read_entry(root, i0);
+    if !is_valid(e0) {
+        return None;
+    }
+    if is_block(e0) {
+        return Some(((e0 & ADDR_MASK) + (vaddr & (BLOCK_1G - 1)), flags_from_descriptor(e0)));
+    }
+    let l1 = table_address(e0);
+    let e1 = read_entry(l1, i1);
+    if !is_valid(e1) {
+        return None;
+    }
+    if is_block(e1) {
+        return Some(((e1 & ADDR_MASK) + (vaddr & (BLOCK_1G - 1)), flags_from_descriptor(e1)));
+    }
+    let l2 = table_address(e1);
+    let e2 = read_entry(l2, i2);
+    if !is_valid(e2) {
+        return None;
+    }
+    if is_block(e2) {
+        return Some(((e2 & ADDR_MASK) + (vaddr & (BLOCK_2M - 1)), flags_from_descriptor(e2)));
+    }
+    let l3 = table_address(e2);
+    let e3 = read_entry(l3, i3);
+    if !is_valid(e3) {
+        return None;
+    }
+    Some(((e3 & ADDR_MASK) + (vaddr & (PAGE_SIZE - 1)), flags_from_descriptor(e3)))
+}
+
+/// Remove the mapping for `vaddr`. Returns the physical frame that was mapped.
+pub fn unmap(root: usize, vaddr: u64) -> Result<u64, &'static str> {
+    if root == 0 {
+        return Err("null address space");
+    }
+    if vaddr >= VA_LIMIT {
+        return Err("virtual address outside the 48-bit VA space");
+    }
+    if translate(root, vaddr).is_none() {
+        return Err("address is not mapped");
+    }
+    let (i0, i1, i2, i3) = indices(vaddr);
+    let l1 = descend(root, i0, 0)?;
+    let l2 = descend(l1, i1, 1)?;
+    let l3 = descend(l2, i2, 2)?;
+    let entry = read_entry(l3, i3);
+    write_entry(l3, i3, 0);
+    invalidate(vaddr);
+    Ok(entry & ADDR_MASK)
+}
+
+/// Allocate a fresh top-level table sharing the kernel identity map.
+pub fn create_root() -> Option<usize> {
+    let root = crate::arch::aarch64::memory::alloc_zeroed_frame()?;
+    let kernel = kernel_root();
+    if kernel != 0 {
+        // Share the kernel's L0[0] (low 512 GiB identity map).  User address
+        // spaces live in L0 entries 1.., so their tables never alias.
+        write_entry(root, 0, read_entry(kernel, 0));
+    }
+    ROOTS_CREATED.fetch_add(1, Ordering::Relaxed);
+    Some(root)
+}
+
+/// Install `root` as the current TTBR0 address space.
+pub fn switch_root(root: usize) {
+    if root == 0 {
+        return;
+    }
+    unsafe {
+        asm!("msr ttbr0_el1, {}", in(reg) root as u64, options(nostack));
+        invalidate_all();
+    }
+}
+
+/// Free every user-range page and table under `root`, then the root itself.
+pub fn destroy_root(root: usize) {
+    if root == 0 || root == kernel_root() {
+        return;
+    }
+    for i0 in 1..512 {
+        let e0 = read_entry(root, i0);
+        if !is_valid(e0) {
+            continue;
+        }
+        if !is_table(e0) {
+            continue;
+        }
+        let l1 = table_address(e0);
+        for i1 in 0..512 {
+            let e1 = read_entry(l1, i1);
+            if !is_table(e1) {
+                continue;
+            }
+            let l2 = table_address(e1);
+            for i2 in 0..512 {
+                let e2 = read_entry(l2, i2);
+                if !is_table(e2) {
+                    continue;
+                }
+                let l3 = table_address(e2);
+                for i3 in 0..512 {
+                    let e3 = read_entry(l3, i3);
+                    if is_valid(e3) && e3 & DESC_SW_OWNED != 0 {
+                        let _ = crate::arch::aarch64::memory::free_frame((e3 & ADDR_MASK) as usize);
+                    }
+                }
+                let _ = crate::arch::aarch64::memory::free_frame(l3);
+            }
+            let _ = crate::arch::aarch64::memory::free_frame(l2);
+        }
+        let _ = crate::arch::aarch64::memory::free_frame(l1);
+    }
+    let _ = crate::arch::aarch64::memory::free_frame(root);
+}
+
+/// Clone the user half of `src` into a fresh root (page tables copied, leaf
+/// frames shared until `clone_user_range` deep-copies owned pages).
+pub fn clone_root(src: usize) -> Option<usize> {
+    let dst = create_root()?;
+    for i0 in 1..512 {
+        let e0 = read_entry(src, i0);
+        if !is_table(e0) {
+            continue;
+        }
+        let src_l1 = table_address(e0);
+        let dst_l1 = match alloc_table() {
+            Ok(table) => table,
+            Err(_) => {
+                destroy_root(dst);
+                return None;
+            }
+        };
+        write_entry(dst, i0, dst_l1 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
+        for i1 in 0..512 {
+            let e1 = read_entry(src_l1, i1);
+            if !is_table(e1) {
+                continue;
+            }
+            let src_l2 = table_address(e1);
+            let dst_l2 = match alloc_table() {
+                Ok(table) => table,
+                Err(_) => {
+                    destroy_root(dst);
+                    return None;
+                }
+            };
+            write_entry(dst_l1, i1, dst_l2 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
+            for i2 in 0..512 {
+                let e2 = read_entry(src_l2, i2);
+                if !is_table(e2) {
+                    continue;
+                }
+                let src_l3 = table_address(e2);
+                let dst_l3 = match alloc_table() {
+                    Ok(table) => table,
+                    Err(_) => {
+                        destroy_root(dst);
+                        return None;
+                    }
+                };
+                write_entry(dst_l2, i2, dst_l3 as u64 | DESC_VALID | DESC_TABLE_OR_PAGE);
+                for i3 in 0..512 {
+                    let e3 = read_entry(src_l3, i3);
+                    if is_valid(e3) {
+                        write_entry(dst_l3, i3, e3);
+                    }
+                }
+            }
+        }
+    }
+    Some(dst)
+}
+
+/// Statistics: (roots created, pages mapped).
+pub fn stats() -> (u64, u64) {
+    (ROOTS_CREATED.load(Ordering::Relaxed), PAGES_MAPPED.load(Ordering::Relaxed))
 }

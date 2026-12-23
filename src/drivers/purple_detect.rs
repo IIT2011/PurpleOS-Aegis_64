@@ -1,4 +1,5 @@
 use crate::drivers::serial;
+#[cfg(target_arch = "x86_64")]
 use crate::drivers::video;
 use crate::sync::Spinlock;
 
@@ -147,6 +148,40 @@ pub fn init() {
 }
 
 pub fn scan_all() {
+    #[cfg(target_arch = "x86_64")]
+    scan_all_x86();
+    #[cfg(target_arch = "aarch64")]
+    scan_all_arm64();
+}
+
+/// ARM64 platform discovery: devices come from the device tree.
+#[cfg(target_arch = "aarch64")]
+fn scan_all_arm64() {
+    use crate::arch::aarch64::dtb;
+    if let Some(base) = dtb::uart_base() {
+        register(DeviceCategory::Serial, "PL011", "ARM", "PrimeCell UART",
+                 "MMIO", base as u64, 0x21, DeviceState::Active);
+    }
+    if let Some(base) = dtb::gic_base() {
+        register(DeviceCategory::Interrupt, "GICV2", "ARM", "Generic Interrupt Controller v2",
+                 "MMIO", base as u64, 0, DeviceState::Active);
+    }
+    register(DeviceCategory::Timer, "GENTIMER", "ARM", "ARM Generic Timer",
+             "MMIO", 0, 0x1E, DeviceState::Active);
+    for index in 0..dtb::cpu_count() {
+        if let Some(mpidr) = dtb::cpu_mpidr(index) {
+            register(DeviceCategory::Bus, "CPU", "ARM", "ARM64 CPU core",
+                     "MPIDR", mpidr as u64, 0, DeviceState::Active);
+        }
+    }
+    let reg = REGISTRY.lock();
+    serial::print("PurpleDetect: Hardware inventory completed: ");
+    serial::print_u64(reg.count as u64);
+    serial::println(" discovered peripherals registered.");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn scan_all_x86() {
     // 1. Builtin ISA System Peripherals
     register(
         DeviceCategory::Serial,
@@ -267,6 +302,7 @@ pub fn print_table() {
         "  --------------------------------------------------------------------------------",
     );
 
+    #[cfg(target_arch = "x86_64")]
     if video::is_available() && !crate::compositor::is_running() {
         video::puts(header);
     }
@@ -354,6 +390,7 @@ pub fn has_category(cat: DeviceCategory) -> bool {
 }
 
 /// Check if any discovered PCI device matches the given vendor and device ID
+#[cfg(target_arch = "x86_64")]
 pub fn has_pci_device(vendor_id: u16, device_id: u16) -> bool {
     let mut found = false;
     crate::drivers::pci::for_each_device(|pdev| {
@@ -365,6 +402,7 @@ pub fn has_pci_device(vendor_id: u16, device_id: u16) -> bool {
 }
 
 /// Check if any discovered PCI device matches a given class code
+#[cfg(target_arch = "x86_64")]
 pub fn has_pci_class(class_id: u8) -> bool {
     let mut found = false;
     crate::drivers::pci::for_each_device(|pdev| {
@@ -377,5 +415,12 @@ pub fn has_pci_class(class_id: u8) -> bool {
 
 /// Orchestrate dynamic loading of matching drivers from the APDRV bundle
 pub fn load_matching_drivers() -> (usize, usize) {
-    crate::kernel::apdrv::load_matching_drivers()
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::kernel::apdrv::load_matching_drivers()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        (0, 0)
+    }
 }

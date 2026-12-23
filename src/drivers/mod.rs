@@ -1,3 +1,4 @@
+pub mod block_dev;
 #[cfg(target_arch = "x86_64")]
 pub mod aegis3d;
 #[cfg(target_arch = "x86_64")]
@@ -18,8 +19,6 @@ pub mod audio_virtio_snd;
 pub mod battery;
 #[cfg(target_arch = "x86_64")]
 pub mod boot_splash;
-#[cfg(target_arch = "x86_64")]
-pub mod block_dev;
 #[cfg(target_arch = "x86_64")]
 pub mod dma;
 #[cfg(target_arch = "x86_64")]
@@ -52,14 +51,15 @@ pub mod netdev;
 pub mod pci;
 #[cfg(target_arch = "x86_64")]
 pub mod pit;
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+#[path = "pit_arm64.rs"]
+pub mod pit;
 pub mod purple_detect;
 #[cfg(target_arch = "x86_64")]
 pub mod rtc;
 #[cfg(target_arch = "x86_64")]
 pub mod rtl8139;
 pub mod serial;
-#[cfg(target_arch = "x86_64")]
 pub mod storage;
 #[cfg(target_arch = "x86_64")]
 pub mod usb;

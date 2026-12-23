@@ -605,6 +605,22 @@ fn restore_default_perms(pml4: *mut crate::mm::vmm::PageTable, base: u64, pages:
 }
 
 fn load_binary(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // APDRV members are native machine code and the image format carries
+        // no architecture tag yet: refuse every module on ARM64 instead of
+        // executing x86-64 instructions.
+        let _ = (image, source);
+        return Err("APDRV modules are not tagged for ARM64; refusing native code");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        load_binary_native(image, source)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
     if image.len() < core::mem::size_of::<ApdrvHeader>() {
         return Err("Image smaller than APDRV header");
     }

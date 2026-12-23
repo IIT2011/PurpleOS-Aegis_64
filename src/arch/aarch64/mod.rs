@@ -59,16 +59,6 @@ pub fn read_cntfrq_el0() -> u64 {
     }
     val
 }
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub fn read_cntpct_el0() -> u64 {
-    let val: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntpct_el0", out(reg) val, options(nostack, nomem));
-    }
-    val
-}
 pub mod dtb;
 pub mod gic;
 pub mod memory;

@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::idt::{self, InterruptFrame};
 use crate::sync::Spinlock;
 
@@ -104,6 +105,7 @@ fn free_slot(vector: u32) {
 }
 
 /// Entry point registered in the IDT for module vectors.
+#[cfg(target_arch = "x86_64")]
 fn irq_dispatch(frame: &mut InterruptFrame) {
     let vector = frame.int_no as u32;
     let Some(idx) = vector_to_index(vector) else {
@@ -154,7 +156,12 @@ pub extern "C" fn driver_irq_register(
         slot.handler = Some(handler);
         slot.ctx = ctx;
     }
+    #[cfg(target_arch = "x86_64")]
     idt::register_handler(vector as usize, irq_dispatch);
+    #[cfg(target_arch = "aarch64")]
+    crate::drivers::serial::println(
+        "IRQ/ARM64: handler registered; GIC interrupt routing for module vectors is not wired yet",
+    );
     IRQ_OK
 }
 
@@ -181,16 +188,19 @@ pub extern "C" fn driver_irq_ack(_vector: u32) -> i32 {
 
 // ---- PCI config helpers ------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
 fn cfg_read_byte(bus: u8, slot: u8, func: u8, offset: u8) -> u8 {
     let word = crate::drivers::pci::read_config_u32(bus, slot, func, offset & !3);
     ((word >> ((offset & 3) * 8)) & 0xFF) as u8
 }
 
+#[cfg(target_arch = "x86_64")]
 fn cfg_read_word(bus: u8, slot: u8, func: u8, offset: u8) -> u16 {
     let word = crate::drivers::pci::read_config_u32(bus, slot, func, offset & !3);
     ((word >> ((offset & 3) * 8)) & 0xFFFF) as u16
 }
 
+#[cfg(target_arch = "x86_64")]
 fn cfg_write_word(bus: u8, slot: u8, func: u8, offset: u8, value: u16) {
     let aligned = offset & !3;
     let shift = (offset & 3) * 8;
@@ -202,6 +212,7 @@ fn cfg_write_word(bus: u8, slot: u8, func: u8, offset: u8, value: u16) {
 
 /// Probe a memory BAR's size by writing all-ones and restoring the original
 /// value. Returns 0 when the BAR is absent/I/O or the size is not decodable.
+#[cfg(target_arch = "x86_64")]
 fn pci_bar_size(bus: u8, slot: u8, func: u8, bir: u32) -> u64 {
     if bir > 5 {
         return 0;
@@ -242,6 +253,7 @@ fn pci_bar_size(bus: u8, slot: u8, func: u8, bir: u32) -> u64 {
     (!mask).wrapping_add(1)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn capability_pointer(bus: u8, slot: u8, func: u8) -> Option<u8> {
     let status = crate::drivers::pci::read_config_u32(bus, slot, func, 0x04) >> 16;
     if (status & 0x10) == 0 {
@@ -255,15 +267,18 @@ fn capability_pointer(bus: u8, slot: u8, func: u8) -> Option<u8> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn next_capability(bus: u8, slot: u8, func: u8, cap: u8) -> u8 {
     (cfg_read_byte(bus, slot, func, cap + 1) & 0xFC) as u8
 }
 
+#[cfg(target_arch = "x86_64")]
 fn msi_address() -> u32 {
     let apic_id = crate::drivers::apic::get_id() & 0xFF;
     0xFEE0_0000 | (apic_id << 12)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn alloc_msi_vector(handle: u32, count: u32) -> Result<u32, i32> {
     if count != 1 {
         return Err(IRQ_ERR_NOTSUP);
@@ -314,6 +329,7 @@ fn alloc_msi_vector(handle: u32, count: u32) -> Result<u32, i32> {
     Ok(vector)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn find_capability(bus: u8, slot: u8, func: u8, id: u8) -> Option<u8> {
     let mut cap = capability_pointer(bus, slot, func)?;
     for _ in 0..48 {
@@ -330,6 +346,7 @@ fn find_capability(bus: u8, slot: u8, func: u8, id: u8) -> Option<u8> {
     None
 }
 
+#[cfg(target_arch = "x86_64")]
 fn alloc_msix_vector(handle: u32, count: u32) -> Result<u32, i32> {
     if count != 1 {
         return Err(IRQ_ERR_NOTSUP);
@@ -399,12 +416,21 @@ pub extern "C" fn driver_irq_alloc_msi(handle: u32, count: u32, out_vec: *mut u1
     if out_vec.is_null() {
         return IRQ_ERR_INVALID;
     }
-    match alloc_msi_vector(handle, count) {
-        Ok(vector) => {
-            unsafe { out_vec.write(vector as u16) };
-            IRQ_OK
+    #[cfg(target_arch = "x86_64")]
+    {
+        match alloc_msi_vector(handle, count) {
+            Ok(vector) => {
+                unsafe { out_vec.write(vector as u16) };
+                IRQ_OK
+            }
+            Err(e) => e,
         }
-        Err(e) => e,
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // GICv2 has no MSI support (that requires a GICv3 ITS).
+        let _ = (handle, count);
+        IRQ_ERR_NOTSUP
     }
 }
 
@@ -413,12 +439,21 @@ pub extern "C" fn driver_irq_alloc_msix(handle: u32, count: u32, out_vec: *mut u
     if out_vec.is_null() {
         return IRQ_ERR_INVALID;
     }
-    match alloc_msix_vector(handle, count) {
-        Ok(vector) => {
-            unsafe { out_vec.write(vector as u16) };
-            IRQ_OK
+    #[cfg(target_arch = "x86_64")]
+    {
+        match alloc_msix_vector(handle, count) {
+            Ok(vector) => {
+                unsafe { out_vec.write(vector as u16) };
+                IRQ_OK
+            }
+            Err(e) => e,
         }
-        Err(e) => e,
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // GICv2 has no MSI-X support (that requires a GICv3 ITS).
+        let _ = (handle, count);
+        IRQ_ERR_NOTSUP
     }
 }
 
