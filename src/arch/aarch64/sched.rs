@@ -90,10 +90,17 @@ global_asm!(
     "ldp x29, x30, [sp, #16*5]",
     "add sp, sp, #96",
     "ret",
+    // Fresh tasks are entered from IRQ context with DAIF masked; unmask
+    // before running the task body (x19 holds its entry address).
+    ".global arm64_task_trampoline",
+    "arm64_task_trampoline:",
+    "msr daifclr, #2",
+    "br x19",
 );
 
 unsafe extern "C" {
     fn arm64_switch_to(prev_sp: *mut u64, next_sp: u64);
+    fn arm64_task_trampoline();
 }
 
 /// The boot context becomes task 0; spawned tasks are appended.
@@ -125,8 +132,10 @@ pub fn spawn(entry: extern "C" fn() -> !) -> Option<u32> {
         for slot in 0..(FRAME_BYTES / 8) {
             frame.add(slot).write(0);
         }
-        // x30 is popped into the link register; `ret` enters the task.
-        frame.add(11).write(entry as usize as u64);
+        // x30 returns into the trampoline, which unmasks IRQs and branches
+        // to the entry address held in x19.
+        frame.add(0).write(entry as usize as u64);
+        frame.add(11).write(arm64_task_trampoline as usize as u64);
     }
     sched.tasks[index] = Task {
         sp: (top - FRAME_BYTES) as u64,
@@ -158,7 +167,7 @@ pub fn yield_now() {
         asm!("mrs {}, elr_el1", out(reg) elr, options(nostack, nomem));
         asm!("mrs {}, spsr_el1", out(reg) spsr, options(nostack, nomem));
     }
-    let (prev_sp, next_sp, next_elr, next_spsr) = {
+    let (prev_sp, next_sp) = {
         let mut sched = SCHED.lock();
         let prev = sched.current;
         let next = pick_next(&mut sched);
@@ -175,13 +184,20 @@ pub fn yield_now() {
         // The pointer escapes the lock on purpose: interrupts are masked and
         // no other context can touch this slot until the switch completes.
         let prev_sp = &mut sched.tasks[prev].sp as *mut u64;
-        (prev_sp, sched.tasks[next].sp, sched.tasks[next].elr, sched.tasks[next].spsr)
+        (prev_sp, sched.tasks[next].sp)
     };
     unsafe { arm64_switch_to(prev_sp, next_sp) };
-    // Runs in the resumed task: put its interrupt return state back.
+    // Runs in the resumed task.  A local captured before the switch belongs
+    // to the previous task, so read the resumed task's saved return state
+    // from the registry instead.
+    let (resume_elr, resume_spsr) = {
+        let sched = SCHED.lock();
+        let current = sched.current;
+        (sched.tasks[current].elr, sched.tasks[current].spsr)
+    };
     unsafe {
-        asm!("msr elr_el1, {}", in(reg) next_elr, options(nostack, nomem));
-        asm!("msr spsr_el1, {}", in(reg) next_spsr, options(nostack, nomem));
+        asm!("msr elr_el1, {}", in(reg) resume_elr, options(nostack, nomem));
+        asm!("msr spsr_el1, {}", in(reg) resume_spsr, options(nostack, nomem));
     }
     crate::arch::hal_irq::restore_interrupts(flags);
 }

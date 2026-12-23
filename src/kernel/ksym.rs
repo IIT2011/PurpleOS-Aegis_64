@@ -15,18 +15,27 @@ extern "C" {
 /// Driver ABI v2: locate a PCI device; on success returns its raw BAR0
 /// and writes the packed location (bus<<16 | slot<<8 | func) to `loc_out`.
 pub extern "C" fn driver_pci_find_bar0(vendor: u16, device: u16, loc_out: *mut u32) -> u64 {
-    match crate::drivers::pci::find_device(vendor, device) {
-        Some(dev) => {
-            if !loc_out.is_null() {
-                unsafe {
-                    loc_out.write(
-                        ((dev.bus as u32) << 16) | ((dev.slot as u32) << 8) | dev.func as u32,
-                    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        match crate::drivers::pci::find_device(vendor, device) {
+            Some(dev) => {
+                if !loc_out.is_null() {
+                    unsafe {
+                        loc_out.write(
+                            ((dev.bus as u32) << 16) | ((dev.slot as u32) << 8) | dev.func as u32,
+                        );
+                    }
                 }
+                dev.bar0 as u64
             }
-            dev.bar0 as u64
+            None => 0,
         }
-        None => 0,
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No PCI host bridge driver is bound on ARM64 yet.
+        let _ = (vendor, device, loc_out);
+        0
     }
 }
 
@@ -43,36 +52,77 @@ pub extern "C" fn driver_mmio_map_range(phys: u64, size: u64) -> u64 {
 /// Driver ABI v2: coherent DMA allocation; returns the kernel
 /// virtual pointer (null on failure) and the bus address via out-param.
 pub extern "C" fn driver_dma_alloc_coherent(size: u64, phys_out: *mut u64) -> *mut u8 {
-    match unsafe { crate::drivers::dma::alloc_coherent(size as usize) } {
-        Some((ptr, phys)) => {
-            if !phys_out.is_null() {
-                unsafe { phys_out.write(phys) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        match unsafe { crate::drivers::dma::alloc_coherent(size as usize) } {
+            Some((ptr, phys)) => {
+                if !phys_out.is_null() {
+                    unsafe { phys_out.write(phys) };
+                }
+                ptr
             }
-            ptr
+            None => core::ptr::null_mut(),
         }
-        None => core::ptr::null_mut(),
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Identity-mapped coherent allocation from the frame allocator.
+        let pages = (size as usize).div_ceil(crate::mm::pmm::PAGE_SIZE).max(1);
+        match crate::mm::pmm::alloc_frames(pages) {
+            Some(phys) => {
+                if !phys_out.is_null() {
+                    unsafe { phys_out.write(phys as u64) };
+                }
+                phys as *mut u8
+            }
+            None => core::ptr::null_mut(),
+        }
     }
 }
 
 /// Driver ABI v2: release a coherent DMA allocation.
 pub extern "C" fn driver_dma_free_coherent(ptr: *mut u8, size: u64) {
-    unsafe { crate::drivers::dma::free_coherent(ptr, size as usize) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::drivers::dma::free_coherent(ptr, size as usize) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let pages = (size as usize).div_ceil(crate::mm::pmm::PAGE_SIZE).max(1);
+        let _ = crate::mm::pmm::free_frames(ptr as usize, pages);
+    }
 }
 
 /// Driver ABI v3: PCI config-space access by packed location
 /// (bus<<16 | slot<<8 | func). Offset is dword-aligned by the driver.
 pub extern "C" fn driver_pci_read_config(loc: u32, offset: u32) -> u32 {
-    let bus = ((loc >> 16) & 0xFF) as u8;
-    let slot = ((loc >> 8) & 0xFF) as u8;
-    let func = (loc & 0x07) as u8;
-    crate::drivers::pci::read_config_u32(bus, slot, func, (offset & 0xFC) as u8)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let bus = ((loc >> 16) & 0xFF) as u8;
+        let slot = ((loc >> 8) & 0xFF) as u8;
+        let func = (loc & 0x07) as u8;
+        crate::drivers::pci::read_config_u32(bus, slot, func, (offset & 0xFC) as u8)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No PCIe ECAM backend is bound on ARM64 yet.
+        let _ = (loc, offset);
+        u32::MAX
+    }
 }
 
 pub extern "C" fn driver_pci_write_config(loc: u32, offset: u32, value: u32) {
-    let bus = ((loc >> 16) & 0xFF) as u8;
-    let slot = ((loc >> 8) & 0xFF) as u8;
-    let func = (loc & 0x07) as u8;
-    crate::drivers::pci::write_config_u32(bus, slot, func, (offset & 0xFC) as u8, value)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let bus = ((loc >> 16) & 0xFF) as u8;
+        let slot = ((loc >> 8) & 0xFF) as u8;
+        let func = (loc & 0x07) as u8;
+        crate::drivers::pci::write_config_u32(bus, slot, func, (offset & 0xFC) as u8, value)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (loc, offset, value);
+    }
 }
 
 /// Driver ABI v3: map a physical DMA buffer for device access. Without an
@@ -97,27 +147,72 @@ pub extern "C" fn driver_dma_unmap(dma_addr: u64, len: u64, _direction: u32) -> 
 
 /// Driver ABI v2: x86 port I/O (for PIO NICs such as RTL8139).
 pub extern "C" fn driver_port_read_u8(port: u16) -> u8 {
-    unsafe { crate::arch::x86_64::io::inb(port) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::arch::x86_64::io::inb(port) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        0
+    }
 }
 
 pub extern "C" fn driver_port_read_u16(port: u16) -> u16 {
-    unsafe { crate::arch::x86_64::io::inw(port) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::arch::x86_64::io::inw(port) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        0
+    }
 }
 
 pub extern "C" fn driver_port_read_u32(port: u16) -> u32 {
-    unsafe { crate::arch::x86_64::io::inl(port) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::arch::x86_64::io::inl(port) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        0
+    }
 }
 
 pub extern "C" fn driver_port_write_u8(port: u16, value: u8) {
-    unsafe { crate::arch::x86_64::io::outb(port, value) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::arch::x86_64::io::outb(port, value) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (port, value);
+    }
 }
 
 pub extern "C" fn driver_port_write_u16(port: u16, value: u16) {
-    unsafe { crate::arch::x86_64::io::outw(port, value) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::arch::x86_64::io::outw(port, value) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (port, value);
+    }
 }
 
 pub extern "C" fn driver_port_write_u32(port: u16, value: u32) {
-    unsafe { crate::arch::x86_64::io::outl(port, value) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { crate::arch::x86_64::io::outl(port, value) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (port, value);
+    }
 }
 
 /// Driver ABI v2: write a UTF-8 log string to the serial console.
@@ -285,7 +380,10 @@ pub fn init() {
         syms[5].addr = crate::kernel::task::spawn as *const () as usize as u64;
         syms[6].addr = crate::kernel::task::yield_now as *const () as usize as u64;
         syms[7].addr = crate::drivers::pit::get_ticks as *const () as usize as u64;
-        syms[8].addr = crate::drivers::pci::enable_bus_mastering as *const () as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        {
+            syms[8].addr = crate::drivers::pci::enable_bus_mastering as *const () as usize as u64;
+        }
         syms[9].addr = crate::kernel::storage::sync as *const () as usize as u64;
         syms[10].addr = driver_pci_find_bar0 as *const () as usize as u64;
         syms[11].addr = driver_mmio_map_range as *const () as usize as u64;
@@ -301,27 +399,30 @@ pub fn init() {
         syms[21].addr = driver_port_write_u8 as *const () as usize as u64;
         syms[22].addr = driver_port_write_u16 as *const () as usize as u64;
         syms[23].addr = driver_port_write_u32 as *const () as usize as u64;
-        syms[24].addr = crate::kernel::sys_services::svc_register as *const () as usize as u64;
-        syms[25].addr = crate::kernel::sys_services::svc_lookup as *const () as usize as u64;
-        syms[26].addr = crate::kernel::sys_services::svc_unregister as *const () as usize as u64;
-        syms[27].addr = crate::kernel::sys_services::svc_set_voidgate_ready as *const () as usize as u64;
-        syms[28].addr = crate::kernel::sys_services::svc_lock_acquire as *const () as usize as u64;
-        syms[29].addr = crate::kernel::sys_services::svc_lock_release as *const () as usize as u64;
-        syms[30].addr = crate::kernel::sys_services::vg_vfs_read as *const () as usize as u64;
-        syms[31].addr = crate::kernel::sys_services::vg_vfs_write as *const () as usize as u64;
-        syms[32].addr = crate::kernel::sys_services::vg_vfs_file_size as *const () as usize as u64;
-        syms[33].addr = crate::kernel::sys_services::vg_audit_record as *const () as usize as u64;
-        syms[34].addr = crate::kernel::sys_services::vg_event_emit as *const () as usize as u64;
-        syms[35].addr = crate::kernel::sys_services::vg_current_identity as *const () as usize as u64;
-        syms[36].addr = crate::kernel::sys_services::vg_sha256 as *const () as usize as u64;
-        syms[37].addr = crate::kernel::sys_services::vg_crc32 as *const () as usize as u64;
-        syms[38].addr = crate::kernel::sys_services::vg_verify_control_file as *const () as usize as u64;
-        syms[39].addr = crate::kernel::sys_services::vg_ebpf_load as *const () as usize as u64;
-        syms[40].addr = crate::kernel::sys_services::vg_ebpf_run as *const () as usize as u64;
-        syms[41].addr = crate::kernel::sys_services::vg_ebpf_unload as *const () as usize as u64;
-        syms[42].addr = crate::kernel::sys_services::vg_alloc as *const () as usize as u64;
-        syms[43].addr = crate::kernel::sys_services::vg_alloc_zeroed as *const () as usize as u64;
-        syms[44].addr = crate::kernel::sys_services::vg_dealloc as *const () as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        {
+            syms[24].addr = crate::kernel::sys_services::svc_register as *const () as usize as u64;
+            syms[25].addr = crate::kernel::sys_services::svc_lookup as *const () as usize as u64;
+            syms[26].addr = crate::kernel::sys_services::svc_unregister as *const () as usize as u64;
+            syms[27].addr = crate::kernel::sys_services::svc_set_voidgate_ready as *const () as usize as u64;
+            syms[28].addr = crate::kernel::sys_services::svc_lock_acquire as *const () as usize as u64;
+            syms[29].addr = crate::kernel::sys_services::svc_lock_release as *const () as usize as u64;
+            syms[30].addr = crate::kernel::sys_services::vg_vfs_read as *const () as usize as u64;
+            syms[31].addr = crate::kernel::sys_services::vg_vfs_write as *const () as usize as u64;
+            syms[32].addr = crate::kernel::sys_services::vg_vfs_file_size as *const () as usize as u64;
+            syms[33].addr = crate::kernel::sys_services::vg_audit_record as *const () as usize as u64;
+            syms[34].addr = crate::kernel::sys_services::vg_event_emit as *const () as usize as u64;
+            syms[35].addr = crate::kernel::sys_services::vg_current_identity as *const () as usize as u64;
+            syms[36].addr = crate::kernel::sys_services::vg_sha256 as *const () as usize as u64;
+            syms[37].addr = crate::kernel::sys_services::vg_crc32 as *const () as usize as u64;
+            syms[38].addr = crate::kernel::sys_services::vg_verify_control_file as *const () as usize as u64;
+            syms[39].addr = crate::kernel::sys_services::vg_ebpf_load as *const () as usize as u64;
+            syms[40].addr = crate::kernel::sys_services::vg_ebpf_run as *const () as usize as u64;
+            syms[41].addr = crate::kernel::sys_services::vg_ebpf_unload as *const () as usize as u64;
+            syms[42].addr = crate::kernel::sys_services::vg_alloc as *const () as usize as u64;
+            syms[43].addr = crate::kernel::sys_services::vg_alloc_zeroed as *const () as usize as u64;
+            syms[44].addr = crate::kernel::sys_services::vg_dealloc as *const () as usize as u64;
+        }
         syms[45].addr = driver_pci_read_config as *const () as usize as u64;
         syms[46].addr = driver_pci_write_config as *const () as usize as u64;
         syms[47].addr = crate::kernel::driver_model::driver_dev_get_loc as *const () as usize as u64;
@@ -336,10 +437,13 @@ pub fn init() {
         syms[56].addr = driver_dma_unmap as *const () as usize as u64;
         syms[57].addr = crate::drivers::block_dev::driver_blk_register as *const () as usize as u64;
         syms[58].addr = crate::drivers::block_dev::driver_blk_unregister as *const () as usize as u64;
-        syms[59].addr = crate::kernel::firmware::driver_request_firmware as *const () as usize as u64;
-        syms[60].addr = crate::kernel::firmware::driver_release_firmware as *const () as usize as u64;
-        syms[61].addr = crate::drivers::audio::driver_audio_register as *const () as usize as u64;
-        syms[62].addr = crate::drivers::audio::driver_audio_unregister as *const () as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        {
+            syms[59].addr = crate::kernel::firmware::driver_request_firmware as *const () as usize as u64;
+            syms[60].addr = crate::kernel::firmware::driver_release_firmware as *const () as usize as u64;
+            syms[61].addr = crate::drivers::audio::driver_audio_register as *const () as usize as u64;
+            syms[62].addr = crate::drivers::audio::driver_audio_unregister as *const () as usize as u64;
+        }
     }
 
     crate::drivers::serial::print("KSYM: Kernel Symbol Table Initialized (");

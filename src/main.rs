@@ -301,14 +301,18 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
         crate::kprintln!("DTB: parsed {} device tree", "aarch64");
     arch::aarch64::vectors::init();
     arch::aarch64::memory::init(dtb_address, 1024 * 1024);
-    arch::aarch64::memory::init_heap();
     arch::aarch64::vmm::init();
+    crate::mm::heap::init();
     let probe = alloc::vec![1u32, 2, 3];
     crate::kprintln!(
         "AegisARM64 memory: heap probe ok ({} items, {} KiB free)",
         probe.len(),
         arch::aarch64::memory::free_bytes() / 1024
     );
+    drop(probe);
+    if !mm::vmm::run_vmm_ownership_tests() {
+        crate::kprintln!("AegisARM64 MMU: page-table self-test failed");
+    }
     } else {
         crate::kprintln!("DTB: unavailable, using defaults");
     }
@@ -321,8 +325,35 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
     crate::kprintln!("aarch64: GICv2 at 0x{:x}, starting 100 Hz timer", gic);
     arch::aarch64::gic::init(gic);
     arch::aarch64::timer::init(100);
+    crate::drivers::pit::init(100);
     unsafe { core::arch::asm!("msr daifclr, #2", options(nostack)) };
-    arch::aarch64::smp::start();
+    drivers::purple_detect::init();
+    drivers::purple_detect::scan_all();
+    kernel::smp::init();
+
+    // Storage bring-up: virtio-mmio disks on the QEMU virt aperture, then
+    // the AegisFS mount that the trust chain reads from.
+    drivers::storage::virtio_mmio::init();
+    kernel::driver_model::init();
+    kernel::storage::init();
+    fs::fs_registry::init();
+    if kernel::storage::is_mounted() {
+        kernel::health::mark_boot_phase(kernel::health::BootPhase::StorageMount);
+        drivers::serial::println("Boot milestone: system filesystem mounted");
+    }
+
+    // AegisDetect: manifest, command database and path database verification.
+    security::aegis_detect::init();
+    security::aegis_detect::enforce_boot_policy();
+    drivers::serial::println("Boot milestone: AegisDetect trust checks complete");
+
+    // Native module loading. APDRV modules in /System/Drivers are x86-64
+    // native code; the ARM64 loader refuses them rather than executing a
+    // foreign instruction set.
+    kernel::ksym::init();
+    kernel::apdrv::init();
+    kernel::apexec::init();
+
     crate::kprintln!("{}: {} online", KERNEL_NAME, arch::aarch64::sched::SCHEDULER_NAME);
     arch::aarch64::sched::init();
     let _ = arch::aarch64::sched::spawn(arm_task_a);
