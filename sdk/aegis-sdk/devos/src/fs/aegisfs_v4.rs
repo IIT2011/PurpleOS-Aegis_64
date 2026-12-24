@@ -421,6 +421,9 @@ impl<'a> AegisFsV4<'a> {
             return Err("Unsupported AegisFS version or block size");
         }
         // Signature suffix byte must agree with the version field.
+        // Signature layout is "AEGISFS\0PFS<digit>\0\0\0\0": the digit
+        // sits at byte 11 (AegisFS is 7 chars + NUL, unlike the old
+        // 8-char PurpleFS name which put it at byte 12).
         let expect_suffix = match version {
             2 => b'2',
             3 => b'3',

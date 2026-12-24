@@ -463,6 +463,7 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
     let proto = if kind == SocketKind::Stream { 6 } else { 17 };
     {
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.family = 4;
         ctx.proto = proto;
         ctx.src_ip = cfg.ip;
         ctx.dst_ip = remote_v4;
@@ -617,6 +618,7 @@ fn send_dgram_frame6(
             let mut ctx = crate::kernel::sys_services::PacketCtx::new(
                 crate::kernel::sys_services::HOOK_LOCAL_OUT,
             );
+            ctx.family = 4;
             ctx.proto = 17;
             ctx.src_ip = cfg.ip;
             ctx.dst_ip = v4;
@@ -794,6 +796,7 @@ pub fn send_to(
             }
             {
                 let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+                ctx.family = 4;
                 ctx.proto = 17;
                 ctx.src_ip = cfg.ip;
                 ctx.dst_ip = ip;

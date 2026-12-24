@@ -26,7 +26,7 @@ A comprehensive structural audit was conducted across `D:\OS Development\Other R
 | **Total Repository Disk Size** | 1.14 Gigabytes (1,228,841,984 bytes) |
 | **Total Lines of Source Code** | ~20,500,000+ lines of C |
 | **Top-Level Driver Subsystems** | 134 directories |
-| **Target Architectures Covered** | x86, ARM, ARM64, MIPS, PowerPC, SPARC, s390, m68k, PA-RISC, SuperH, Alpha, Xtensa, etc. |
+| **Target Architectures Covered** | x86, ARM, MIPS, PowerPC, SPARC, s390, m68k, PA-RISC, SuperH, Alpha, Xtensa, etc. |
 
 ### Architectural Mismatch Analysis: Linux ABI vs. Aegis64 Monolithic Rust
 

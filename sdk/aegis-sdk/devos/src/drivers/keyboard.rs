@@ -141,6 +141,9 @@ pub fn poll_hardware() {
         }
     }
     crate::drivers::usb::poll_keyboard();
+    crate::drivers::usb_uhci::poll_keyboard();
+    crate::drivers::usb_ehci::poll_keyboard();
+    crate::drivers::mouse::poll_serial();
 }
 
 /// Inject translated key bytes and modifier flags from USB HID boot keyboards.

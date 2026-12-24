@@ -315,6 +315,29 @@ fn send_tcp_segment(
     flags: u16,
     payload: &[u8],
 ) -> Result<(), &'static str> {
+    // Voidgate LOCAL_OUT with precise ports/flags. IPv6 uses the same
+    // frozen 4-byte address fields (first 4 bytes) plus family = 6.
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.family = if matches!(src_ip, IpAddr::V6(_)) { 6 } else { 4 };
+        ctx.proto = 6;
+        ctx.src_ip = src_ip.octets4();
+        ctx.dst_ip = dst_ip.octets4();
+        ctx.src_port = src_port;
+        ctx.dst_port = dst_port;
+        ctx.tcp_flags = (flags & 0xff) as u8;
+        ctx.pkt_len = (payload.len() + 40) as u32;
+        let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+        ctx.owner_uid = uid;
+        ctx.owner_pid = pid;
+        ctx.owner_app_hash = h1;
+        ctx.owner_app_hash2 = h2;
+        ctx.has_owner = 1;
+        ctx.has_app = has_app as u8;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return Err("blocked by voidgate");
+        }
+    }
     let mut segment = [0u8; 1500];
     let tcp_len = TcpHeader {
         src_port,
@@ -362,7 +385,7 @@ fn send_tcp_segment(
             &dst,
             super::ipv6::NEXT_HEADER_TCP,
             &segment[..tcp_len],
-            0,
+            crate::kernel::sys_services::SVC_SYSTEM,
             src_port,
             dst_port,
         ),

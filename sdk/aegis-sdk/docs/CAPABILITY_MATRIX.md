@@ -34,7 +34,6 @@ Creator-signed image.
 | Command registry (`sdkcmds.dtbase`) + `list/search/which/completions/cmd` | Complete | Mirrors kernel `cmd.dtbase` record format (SHA-256 checksum, not Creator RSA); generate/verify/info tested, parity enforced by test |
 | `aegis sdk update` | Blocked (by design) | Guidance only; SDK never self-modifies |
 | CI (GitHub-hosted) | Planned/pending | Workflows prepared locally; first remote run pending workflow-scope push |
-| aarch64 SDK support | Blocked | Kernel aarch64 is a stub; target is x86_64 only |
 
 ## Templates verified
 

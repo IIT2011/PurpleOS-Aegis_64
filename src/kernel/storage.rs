@@ -109,12 +109,6 @@ pub fn init() {
         });
         crate::drivers::serial::println("Storage: USB mass storage and SD block I/O unavailable");
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::drivers::serial::println(
-            "Storage: using ARM64 block devices (virtio-mmio / platform storage)",
-        );
-    }
 
     // Dynamic GPT Scan & AegisFS Auto-Mount across registered block devices
     let dev_count = crate::drivers::block_dev::count();

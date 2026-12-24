@@ -137,7 +137,7 @@ needs changes that are out of scope here:
 
 ## 6. Verification performed
 
-Environment: aarch64 host cross-building the `x86_64-unknown-none` target.
+Environment: cross-building the `x86_64-unknown-none` target.
 
 1. Build (also run by the packager):
 

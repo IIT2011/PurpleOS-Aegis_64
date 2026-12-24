@@ -13,7 +13,6 @@ pub mod arp;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
-pub mod firewall;
 pub mod sntp;
 pub mod http;
 pub mod https_roots;
@@ -25,6 +24,7 @@ pub mod ndp;
 pub mod sha512;
 pub mod socket;
 pub mod tcp;
+pub mod quic;
 pub mod tls;
 pub mod tls_prim;
 pub mod udp;
@@ -327,6 +327,18 @@ pub fn process_packet(data: &[u8]) {
                 }
 
                 if arp_pkt.opcode == arp::ARP_OP_REQUEST && arp_pkt.target_ip == my_ip {
+                    // Voidgate ARP hook (rate-limited when READY; emergency
+                    // posture does not answer before the engine is READY).
+                    let mut actx = crate::kernel::sys_services::PacketCtx::new(
+                        crate::kernel::sys_services::HOOK_ARP,
+                    );
+                    actx.src_ip = arp_pkt.sender_ip;
+                    actx.dst_ip = arp_pkt.target_ip;
+                    actx.pkt_len = payload.len() as u32;
+                    actx.service = crate::kernel::sys_services::SVC_ARP;
+                    if !crate::kernel::sys_services::dispatch_arp(&actx) {
+                        return;
+                    }
                     // Send ARP reply
                     let reply_arp = arp::ArpPacket {
                         htype: 1,
@@ -380,15 +392,32 @@ pub fn process_packet(data: &[u8]) {
                 } else {
                     (0, 0)
                 };
-                if !firewall::check_packet(
-                    firewall::FwDirection::Inbound,
-                    ip_hdr.protocol,
-                    ip_hdr.src_ip,
-                    ip_hdr.dst_ip,
-                    src_port,
-                    dst_port,
-                ) {
-                    return;
+                {
+                    let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                        crate::kernel::sys_services::HOOK_LOCAL_IN,
+                    );
+                    ctx.proto = ip_hdr.protocol;
+                    ctx.src_ip = ip_hdr.src_ip;
+                    ctx.dst_ip = ip_hdr.dst_ip;
+                    ctx.src_port = src_port;
+                    ctx.dst_port = dst_port;
+                    ctx.pkt_len = ip_hdr.total_len as u32;
+                    if ip_hdr.protocol == ipv4::IP_PROTO_TCP {
+                        ctx.tcp_flags = crate::kernel::sys_services::tcp_flags_of(ip_payload);
+                    }
+                    if ip_hdr.protocol == ipv4::IP_PROTO_ICMP && ip_payload.len() >= 2 {
+                        ctx.icmp_type = ip_payload[0];
+                        ctx.icmp_code = ip_payload[1];
+                        // ICMP pseudo-port = identifier (conntrack pairing,
+                        // mirrors semantics of the ping transmit ctx).
+                        if ip_payload.len() >= 6 {
+                            ctx.src_port =
+                                u16::from_be_bytes([ip_payload[4], ip_payload[5]]);
+                        }
+                    }
+                    if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+                        return;
+                    }
                 }
 
                 if ip_hdr.protocol == ipv4::IP_PROTO_UDP {
@@ -438,7 +467,11 @@ pub fn process_packet(data: &[u8]) {
                 }
             }
         }
-        _ => {}
+        _ => {
+            // Non-IP ethertypes (incl. IPv6 when unsupported) are dropped
+            // before any hook; counted so `voidgate stats` shows why.
+            crate::kernel::sys_services::note_non_ip_drop();
+        }
     }
 }
 
@@ -489,6 +522,24 @@ fn send_icmp_reply(dst_ip: [u8; 4], dst_mac: [u8; 6], id: u16, seq: u16, payload
     }
 
     let total = eth_len + ip_len + icmp_len;
+    {
+        // Kernel-generated echo reply: LOCAL_OUT policy still applies
+        // (design §32 row 8), tagged as the IcmpReply service. No task
+        // owner is attached: this runs in whatever poll context.
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+            crate::kernel::sys_services::HOOK_LOCAL_OUT,
+        );
+        ctx.proto = ipv4::IP_PROTO_ICMP;
+        ctx.src_ip = my_ip;
+        ctx.dst_ip = dst_ip;
+        ctx.src_port = id; // ICMP identifier as pseudo-port (conntrack pairing)
+        ctx.icmp_type = icmp::ICMP_TYPE_ECHO_REPLY;
+        ctx.pkt_len = (ip_len + icmp_len) as u32;
+        ctx.service = crate::kernel::sys_services::SVC_ICMP_REPLY;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return;
+        }
+    }
     let _ = send_raw(&buf[..total]);
 }
 
@@ -641,6 +692,29 @@ pub fn ping(target_ip: [u8; 4]) -> Result<u64, &'static str> {
     buf[eth_len + ip_len..eth_len + ip_len + icmp_len].copy_from_slice(&icmp_buf[..icmp_len]);
 
     let total = (eth_len + ip_len + icmp_len).max(60);
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+            crate::kernel::sys_services::HOOK_LOCAL_OUT,
+        );
+        ctx.proto = ipv4::IP_PROTO_ICMP;
+        ctx.src_ip = my_ip;
+        ctx.dst_ip = target_ip;
+        ctx.src_port = ident;
+        ctx.icmp_type = icmp::ICMP_TYPE_ECHO_REQUEST;
+        ctx.pkt_len = total as u32;
+        ctx.service = crate::kernel::sys_services::SVC_SYSTEM;
+        let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+        ctx.owner_uid = uid;
+        ctx.owner_pid = pid;
+        ctx.owner_app_hash = h1;
+        ctx.owner_app_hash2 = h2;
+        ctx.has_owner = 1;
+        ctx.has_app = has_app as u8;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            *PENDING_PING.lock() = None;
+            return Err("blocked by voidgate");
+        }
+    }
     send_raw(&buf[..total])?;
 
     // Hardware poll loop waiting for actual ICMP Echo Reply
@@ -692,15 +766,17 @@ pub(crate) fn ipv6_source_for(dst: &[u8; 16]) -> Option<[u8; 16]> {
 }
 
 /// Build and transmit an IPv6 frame to a known link-layer destination.
+/// Policy: Voidgate LOCAL_OUT (family=6, first 4 address bytes in the
+/// frozen 4-byte ctx fields) then POSTROUTE in `send_raw`.
 fn send_ipv6_frame(
     src: &[u8; 16],
     dst: &[u8; 16],
     dst_mac: [u8; 6],
     next_header: u8,
     payload: &[u8],
-    _service: u32,
-    _src_port: u16,
-    _dst_port: u16,
+    service: u32,
+    src_port: u16,
+    dst_port: u16,
 ) -> Result<(), &'static str> {
     let my_mac = get_my_mac().ok_or("No active Ethernet NIC online")?;
     let mut buf = [0u8; eth::ETH_HEADER_LEN + ipv6::IPV6_MIN_MTU];
@@ -724,6 +800,34 @@ fn send_ipv6_frame(
     }
     .write_to(&mut buf[eth_len..]);
     buf[eth_len + hdr_len..eth_len + hdr_len + payload.len()].copy_from_slice(payload);
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+            crate::kernel::sys_services::HOOK_LOCAL_OUT,
+        );
+        ctx.family = 6;
+        ctx.proto = next_header;
+        ctx.src_ip = [src[0], src[1], src[2], src[3]];
+        ctx.dst_ip = [dst[0], dst[1], dst[2], dst[3]];
+        ctx.pkt_len = (hdr_len + payload.len()) as u32;
+        ctx.service = service;
+        ctx.src_port = src_port;
+        ctx.dst_port = dst_port;
+        if next_header == ipv6::NEXT_HEADER_ICMPV6 && payload.len() >= 8 {
+            // ICMPv6 identifier as pseudo-port (conntrack pairing,
+            // mirrors the IPv4 ping path).
+            ctx.src_port = u16::from_be_bytes([payload[4], payload[5]]);
+        }
+        let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+        ctx.owner_uid = uid;
+        ctx.owner_pid = pid;
+        ctx.owner_app_hash = h1;
+        ctx.owner_app_hash2 = h2;
+        ctx.has_owner = 1;
+        ctx.has_app = has_app as u8;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return Err("blocked by voidgate");
+        }
+    }
     send_raw(&buf[..eth_len + hdr_len + payload.len()])
 }
 
@@ -755,7 +859,7 @@ pub fn send_ipv6(
             m
         };
         ndp::note_request(target);
-        send_ipv6_frame(&src, &ipv6::solicited_node(&target), sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], 0, 0, 0)?;
+        send_ipv6_frame(&src, &ipv6::solicited_node(&target), sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], crate::kernel::sys_services::SVC_SYSTEM, 0, 0)?;
         let start = crate::drivers::pit::get_ticks();
         while mac.is_none() {
             poll();
@@ -768,7 +872,8 @@ pub fn send_ipv6(
     send_ipv6_frame(&src, dst, mac.unwrap(), next_header, payload, service, 0, 0)
 }
 
-/// `send_ipv6` carrying transport ports (TCP/UDP outbound).
+/// `send_ipv6` carrying transport ports into the Voidgate policy
+/// context (TCP/UDP outbound).
 pub(crate) fn send_ipv6_ports(
     dst: &[u8; 16],
     next_header: u8,
@@ -794,7 +899,7 @@ pub(crate) fn send_ipv6_ports(
         let mut sol_mac = [0x33, 0x33, 0, 0, 0, 0];
         sol_mac[2..].copy_from_slice(&sol[12..16]);
         ndp::note_request(target);
-        send_ipv6_frame(&src, &sol, sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], 0, 0, 0)?;
+        send_ipv6_frame(&src, &sol, sol_mac, ipv6::NEXT_HEADER_ICMPV6, &ns[..n], crate::kernel::sys_services::SVC_SYSTEM, 0, 0)?;
         let start = crate::drivers::pit::get_ticks();
         while mac.is_none() {
             poll();
@@ -869,6 +974,20 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
             let parsed = icmpv6::parse(&hdr.src_ip, &hdr.dst_ip, body);
             match parsed {
                 Some(icmpv6::Parsed::EchoRequest { id, seq, payload }) => {
+                    // Policy gate identical to IPv4 ICMP inbound.
+                    let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                        crate::kernel::sys_services::HOOK_LOCAL_IN,
+                    );
+                    ctx.family = 6;
+                    ctx.proto = ipv6::NEXT_HEADER_ICMPV6;
+                    ctx.src_ip = [hdr.src_ip[0], hdr.src_ip[1], hdr.src_ip[2], hdr.src_ip[3]];
+                    ctx.dst_ip = [hdr.dst_ip[0], hdr.dst_ip[1], hdr.dst_ip[2], hdr.dst_ip[3]];
+                    ctx.icmp_type = icmpv6::TYPE_ECHO_REQUEST;
+                    ctx.src_port = id;
+                    ctx.pkt_len = body.len() as u32;
+                    if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+                        return;
+                    }
                     if let Some(src) = ipv6_reply_source(&hdr.dst_ip) {
                         let mut out = [0u8; 1500];
                         if let Some(n) = icmpv6::write_echo(
@@ -886,7 +1005,7 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                                 eth_hdr.src_mac,
                                 ipv6::NEXT_HEADER_ICMPV6,
                                 &out[..n],
-                                0,
+                                crate::kernel::sys_services::SVC_ICMP_REPLY,
                                 0,
                                 0,
                             );
@@ -894,6 +1013,19 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                     }
                 }
                 Some(icmpv6::Parsed::EchoReply { id, seq }) => {
+                    let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                        crate::kernel::sys_services::HOOK_LOCAL_IN,
+                    );
+                    ctx.family = 6;
+                    ctx.proto = ipv6::NEXT_HEADER_ICMPV6;
+                    ctx.src_ip = [hdr.src_ip[0], hdr.src_ip[1], hdr.src_ip[2], hdr.src_ip[3]];
+                    ctx.dst_ip = [hdr.dst_ip[0], hdr.dst_ip[1], hdr.dst_ip[2], hdr.dst_ip[3]];
+                    ctx.icmp_type = icmpv6::TYPE_ECHO_REPLY;
+                    ctx.src_port = id;
+                    ctx.pkt_len = body.len() as u32;
+                    if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+                        return;
+                    }
                     let mut pending = PENDING_PING6.lock();
                     if let Some(p) = pending.as_mut() {
                         // Match the source like the IPv4 path: a spoofed
@@ -948,7 +1080,7 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
                                 dst_mac,
                                 ipv6::NEXT_HEADER_ICMPV6,
                                 &na[..n],
-                                0,
+                                crate::kernel::sys_services::SVC_ARP,
                                 0,
                                 0,
                             );
@@ -1044,6 +1176,19 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
             else {
                 return;
             };
+            let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                crate::kernel::sys_services::HOOK_LOCAL_IN,
+            );
+            ctx.family = 6;
+            ctx.proto = next_header;
+            ctx.src_ip = [hdr.src_ip[0], hdr.src_ip[1], hdr.src_ip[2], hdr.src_ip[3]];
+            ctx.dst_ip = [hdr.dst_ip[0], hdr.dst_ip[1], hdr.dst_ip[2], hdr.dst_ip[3]];
+            ctx.src_port = udp_hdr.src_port;
+            ctx.dst_port = udp_hdr.dst_port;
+            ctx.pkt_len = body.len() as u32;
+            if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+                return;
+            }
             UDP_RX.fetch_add(1, Ordering::Relaxed);
             crate::net::socket::deliver_udp(
                 crate::net::addr::IpAddr::V6(hdr.dst_ip),
@@ -1054,6 +1199,27 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
             );
         }
         ipv6::NEXT_HEADER_TCP => {
+            let (src_port, dst_port) = if body.len() >= 4 {
+                (
+                    u16::from_be_bytes([body[0], body[1]]),
+                    u16::from_be_bytes([body[2], body[3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                crate::kernel::sys_services::HOOK_LOCAL_IN,
+            );
+            ctx.family = 6;
+            ctx.proto = next_header;
+            ctx.src_ip = [hdr.src_ip[0], hdr.src_ip[1], hdr.src_ip[2], hdr.src_ip[3]];
+            ctx.dst_ip = [hdr.dst_ip[0], hdr.dst_ip[1], hdr.dst_ip[2], hdr.dst_ip[3]];
+            ctx.src_port = src_port;
+            ctx.dst_port = dst_port;
+            ctx.pkt_len = body.len() as u32;
+            if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+                return;
+            }
             TCP_RX.fetch_add(1, Ordering::Relaxed);
             tcp::receive(
                 crate::net::addr::IpAddr::V6(hdr.src_ip),
@@ -1097,7 +1263,7 @@ pub fn send_router_solicit() {
         dst_mac,
         ipv6::NEXT_HEADER_ICMPV6,
         &msg,
-        0,
+        crate::kernel::sys_services::SVC_SYSTEM,
         0,
         0,
     );
@@ -1139,7 +1305,7 @@ pub fn ping6(target_ip: [u8; 16]) -> Result<u64, &'static str> {
         &target_ip,
         ipv6::NEXT_HEADER_ICMPV6,
         &msg[..n],
-        0,
+        crate::kernel::sys_services::SVC_SYSTEM,
     );
     if let Err(e) = send_result {
         *PENDING_PING6.lock() = None;
@@ -1216,6 +1382,9 @@ pub fn ipv6_config_text() -> alloc::string::String {
 }
 
 pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {
+    if !crate::kernel::sys_services::dispatch_postroute(packet) {
+        return Err("blocked by voidgate POSTROUTE");
+    }
     let res = if let Some(ops) = module_net() {
         ops.send(packet)
     } else if crate::drivers::rtl8139::is_ready() {

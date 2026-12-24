@@ -1,5 +1,9 @@
 pub mod heap;
+#[cfg(target_arch = "x86_64")]
 pub mod numa;
+#[cfg(target_arch = "x86_64")]
 pub mod pmm;
+#[cfg(target_arch = "x86_64")]
 pub mod vmm;
+#[cfg(target_arch = "x86_64")]
 pub mod zram;

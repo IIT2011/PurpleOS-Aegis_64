@@ -4935,7 +4935,13 @@ impl Shell {
         serial::print(" MiB (");
         serial::print_u64(total as u64);
         serial::println(" frames)");
-        serial::println("  Total Managed: 4096 MiB (1,048,576 frames)");
+        let managed_limit = crate::mm::pmm::managed_limit();
+        let managed_mib = managed_limit / (1024 * 1024);
+        serial::print("  Total Managed: ");
+        serial::print_u64(managed_mib as u64);
+        serial::print(" MiB (");
+        serial::print_u64((managed_limit / crate::mm::pmm::PAGE_SIZE) as u64);
+        serial::println(" frames)");
         serial::print("  Free Memory:   ");
         serial::print_u64(free_mib as u64);
         serial::print(" MiB (");

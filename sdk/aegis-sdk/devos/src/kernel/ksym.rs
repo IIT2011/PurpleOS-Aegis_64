@@ -59,6 +59,42 @@ pub extern "C" fn driver_dma_free_coherent(ptr: *mut u8, size: u64) {
     unsafe { crate::drivers::dma::free_coherent(ptr, size as usize) }
 }
 
+/// Driver ABI v3: PCI config-space access by packed location
+/// (bus<<16 | slot<<8 | func). Offset is dword-aligned by the driver.
+pub extern "C" fn driver_pci_read_config(loc: u32, offset: u32) -> u32 {
+    let bus = ((loc >> 16) & 0xFF) as u8;
+    let slot = ((loc >> 8) & 0xFF) as u8;
+    let func = (loc & 0x07) as u8;
+    crate::drivers::pci::read_config_u32(bus, slot, func, (offset & 0xFC) as u8)
+}
+
+pub extern "C" fn driver_pci_write_config(loc: u32, offset: u32, value: u32) {
+    let bus = ((loc >> 16) & 0xFF) as u8;
+    let slot = ((loc >> 8) & 0xFF) as u8;
+    let func = (loc & 0x07) as u8;
+    crate::drivers::pci::write_config_u32(bus, slot, func, (offset & 0xFC) as u8, value)
+}
+
+/// Driver ABI v3: map a physical DMA buffer for device access. Without an
+/// IOMMU this is an identity mapping validated for range; with an IOMMU it
+/// will return the domain IOVA. Returns 0 on invalid arguments.
+pub extern "C" fn driver_dma_map(phys: u64, len: u64, _direction: u32) -> u64 {
+    if len == 0 || phys < 0x1000 {
+        return 0;
+    }
+    if phys.checked_add(len).is_none_or(|end| end >= (1u64 << 47)) {
+        return 0;
+    }
+    phys
+}
+
+pub extern "C" fn driver_dma_unmap(dma_addr: u64, len: u64, _direction: u32) -> i32 {
+    if dma_addr == 0 || len == 0 {
+        return -22;
+    }
+    0
+}
+
 /// Driver ABI v2: x86 port I/O (for PIO NICs such as RTL8139).
 pub extern "C" fn driver_port_read_u8(port: u16) -> u8 {
     unsafe { crate::arch::x86_64::io::inb(port) }
@@ -94,7 +130,7 @@ pub extern "C" fn driver_log_str(ptr: *const u8, len: usize) {
     crate::drivers::serial::print(text);
 }
 
-static SYMBOLS: Spinlock<[Symbol; 24]> = Spinlock::new([
+static SYMBOLS: Spinlock<[Symbol; 66]> = Spinlock::new([
     Symbol {
         name: "kprintf",
         addr: 0,
@@ -191,6 +227,51 @@ static SYMBOLS: Spinlock<[Symbol; 24]> = Spinlock::new([
         name: "port_write_u32",
         addr: 0,
     },
+    // Voidgate system-service surface (design §10.5): generic registry +
+    // thin wrappers only — no policy logic. Slots 24..41.
+    Symbol { name: "svc_register", addr: 0 },
+    Symbol { name: "svc_lookup", addr: 0 },
+    Symbol { name: "svc_unregister", addr: 0 },
+    Symbol { name: "svc_set_voidgate_ready", addr: 0 },
+    Symbol { name: "svc_lock_acquire", addr: 0 },
+    Symbol { name: "svc_lock_release", addr: 0 },
+    Symbol { name: "vg_vfs_read", addr: 0 },
+    Symbol { name: "vg_vfs_write", addr: 0 },
+    Symbol { name: "vg_vfs_file_size", addr: 0 },
+    Symbol { name: "vg_audit_record", addr: 0 },
+    Symbol { name: "vg_event_emit", addr: 0 },
+    Symbol { name: "vg_current_identity", addr: 0 },
+    Symbol { name: "vg_sha256", addr: 0 },
+    Symbol { name: "vg_crc32", addr: 0 },
+    Symbol { name: "vg_verify_control_file", addr: 0 },
+    Symbol { name: "vg_ebpf_load", addr: 0 },
+    Symbol { name: "vg_ebpf_run", addr: 0 },
+    Symbol { name: "vg_ebpf_unload", addr: 0 },
+    Symbol { name: "vg_alloc", addr: 0 },
+    Symbol { name: "vg_alloc_zeroed", addr: 0 },
+    Symbol { name: "vg_dealloc", addr: 0 },
+    // ABI v3 driver surface (slots 45..60).
+    Symbol { name: "pci_read_config", addr: 0 },
+    Symbol { name: "pci_write_config", addr: 0 },
+    Symbol { name: "dev_get_loc", addr: 0 },
+    Symbol { name: "dev_get_id", addr: 0 },
+    Symbol { name: "dev_get_bar", addr: 0 },
+    Symbol { name: "irq_alloc_msi", addr: 0 },
+    Symbol { name: "irq_alloc_msix", addr: 0 },
+    Symbol { name: "irq_register", addr: 0 },
+    Symbol { name: "irq_unregister", addr: 0 },
+    Symbol { name: "irq_ack", addr: 0 },
+    Symbol { name: "dma_map", addr: 0 },
+    Symbol { name: "dma_unmap", addr: 0 },
+    Symbol { name: "blk_register", addr: 0 },
+    Symbol { name: "blk_unregister", addr: 0 },
+    Symbol { name: "request_firmware", addr: 0 },
+    Symbol { name: "release_firmware", addr: 0 },
+    Symbol { name: "audio_register", addr: 0 },
+    Symbol { name: "audio_unregister", addr: 0 },
+    Symbol { name: "", addr: 0 },
+    Symbol { name: "", addr: 0 },
+    Symbol { name: "", addr: 0 },
 ]);
 
 pub fn init() {
@@ -204,7 +285,10 @@ pub fn init() {
         syms[5].addr = crate::kernel::task::spawn as *const () as usize as u64;
         syms[6].addr = crate::kernel::task::yield_now as *const () as usize as u64;
         syms[7].addr = crate::drivers::pit::get_ticks as *const () as usize as u64;
-        syms[8].addr = crate::drivers::pci::enable_bus_mastering as *const () as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        {
+            syms[8].addr = crate::drivers::pci::enable_bus_mastering as *const () as usize as u64;
+        }
         syms[9].addr = crate::kernel::storage::sync as *const () as usize as u64;
         syms[10].addr = driver_pci_find_bar0 as *const () as usize as u64;
         syms[11].addr = driver_mmio_map_range as *const () as usize as u64;
@@ -220,6 +304,51 @@ pub fn init() {
         syms[21].addr = driver_port_write_u8 as *const () as usize as u64;
         syms[22].addr = driver_port_write_u16 as *const () as usize as u64;
         syms[23].addr = driver_port_write_u32 as *const () as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        {
+            syms[24].addr = crate::kernel::sys_services::svc_register as *const () as usize as u64;
+            syms[25].addr = crate::kernel::sys_services::svc_lookup as *const () as usize as u64;
+            syms[26].addr = crate::kernel::sys_services::svc_unregister as *const () as usize as u64;
+            syms[27].addr = crate::kernel::sys_services::svc_set_voidgate_ready as *const () as usize as u64;
+            syms[28].addr = crate::kernel::sys_services::svc_lock_acquire as *const () as usize as u64;
+            syms[29].addr = crate::kernel::sys_services::svc_lock_release as *const () as usize as u64;
+            syms[30].addr = crate::kernel::sys_services::vg_vfs_read as *const () as usize as u64;
+            syms[31].addr = crate::kernel::sys_services::vg_vfs_write as *const () as usize as u64;
+            syms[32].addr = crate::kernel::sys_services::vg_vfs_file_size as *const () as usize as u64;
+            syms[33].addr = crate::kernel::sys_services::vg_audit_record as *const () as usize as u64;
+            syms[34].addr = crate::kernel::sys_services::vg_event_emit as *const () as usize as u64;
+            syms[35].addr = crate::kernel::sys_services::vg_current_identity as *const () as usize as u64;
+            syms[36].addr = crate::kernel::sys_services::vg_sha256 as *const () as usize as u64;
+            syms[37].addr = crate::kernel::sys_services::vg_crc32 as *const () as usize as u64;
+            syms[38].addr = crate::kernel::sys_services::vg_verify_control_file as *const () as usize as u64;
+            syms[39].addr = crate::kernel::sys_services::vg_ebpf_load as *const () as usize as u64;
+            syms[40].addr = crate::kernel::sys_services::vg_ebpf_run as *const () as usize as u64;
+            syms[41].addr = crate::kernel::sys_services::vg_ebpf_unload as *const () as usize as u64;
+            syms[42].addr = crate::kernel::sys_services::vg_alloc as *const () as usize as u64;
+            syms[43].addr = crate::kernel::sys_services::vg_alloc_zeroed as *const () as usize as u64;
+            syms[44].addr = crate::kernel::sys_services::vg_dealloc as *const () as usize as u64;
+        }
+        syms[45].addr = driver_pci_read_config as *const () as usize as u64;
+        syms[46].addr = driver_pci_write_config as *const () as usize as u64;
+        syms[47].addr = crate::kernel::driver_model::driver_dev_get_loc as *const () as usize as u64;
+        syms[48].addr = crate::kernel::driver_model::driver_dev_get_id as *const () as usize as u64;
+        syms[49].addr = crate::kernel::driver_model::driver_dev_get_bar as *const () as usize as u64;
+        syms[50].addr = crate::kernel::irq::driver_irq_alloc_msi as *const () as usize as u64;
+        syms[51].addr = crate::kernel::irq::driver_irq_alloc_msix as *const () as usize as u64;
+        syms[52].addr = crate::kernel::irq::driver_irq_register as *const () as usize as u64;
+        syms[53].addr = crate::kernel::irq::driver_irq_unregister as *const () as usize as u64;
+        syms[54].addr = crate::kernel::irq::driver_irq_ack as *const () as usize as u64;
+        syms[55].addr = driver_dma_map as *const () as usize as u64;
+        syms[56].addr = driver_dma_unmap as *const () as usize as u64;
+        syms[57].addr = crate::drivers::block_dev::driver_blk_register as *const () as usize as u64;
+        syms[58].addr = crate::drivers::block_dev::driver_blk_unregister as *const () as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        {
+            syms[59].addr = crate::kernel::firmware::driver_request_firmware as *const () as usize as u64;
+            syms[60].addr = crate::kernel::firmware::driver_release_firmware as *const () as usize as u64;
+            syms[61].addr = crate::drivers::audio::driver_audio_register as *const () as usize as u64;
+            syms[62].addr = crate::drivers::audio::driver_audio_unregister as *const () as usize as u64;
+        }
     }
 
     crate::drivers::serial::print("KSYM: Kernel Symbol Table Initialized (");

@@ -4,6 +4,23 @@ use core::fmt;
 
 const COM1: u16 = 0x3F8;
 
+fn current_cpu() -> usize {
+    crate::kernel::smp::get_current_cpu()
+}
+
+fn write_byte(byte: u8) {
+    unsafe {
+        let mut timeout = 100_000u32;
+        while (inb(COM1 + 5) & 0x20) == 0 && timeout > 0 {
+            timeout -= 1;
+            core::hint::spin_loop();
+        }
+        if timeout > 0 {
+            outb(COM1, byte);
+        }
+    }
+}
+
 pub const CAPTURE_LIMIT: usize = 4096;
 pub const KMSG_CAPACITY: usize = 8192;
 
@@ -29,13 +46,13 @@ pub(crate) fn capturing_here() -> bool {
     SERIAL_LOCK
         .lock()
         .cpu
-        .is_some_and(|cpu| cpu == crate::kernel::smp::get_current_cpu())
+        .is_some_and(|cpu| cpu == current_cpu())
 }
 
 pub(crate) fn capture(output: &mut [u8], action: impl FnOnce()) -> usize {
     {
         let mut serial = SERIAL_LOCK.lock();
-        serial.cpu = Some(crate::kernel::smp::get_current_cpu());
+        serial.cpu = Some(current_cpu());
         serial.length = 0;
     }
     action();
@@ -50,7 +67,7 @@ impl Capture {
     fn write(&mut self, bytes: &[u8]) {
         if self
             .cpu
-            .is_some_and(|cpu| cpu == crate::kernel::smp::get_current_cpu())
+            .is_some_and(|cpu| cpu == current_cpu())
         {
             let length = bytes.len().min(self.buffer.len() - self.length);
             self.buffer[self.length..self.length + length].copy_from_slice(&bytes[..length]);
@@ -63,16 +80,7 @@ impl Capture {
                 self.kmsg_head = (self.kmsg_head + 1) % KMSG_CAPACITY;
                 self.kmsg_total = self.kmsg_total.saturating_add(1);
             }
-            unsafe {
-                let mut timeout = 100_000u32;
-                while (inb(COM1 + 5) & 0x20) == 0 && timeout > 0 {
-                    timeout -= 1;
-                    core::hint::spin_loop();
-                }
-                if timeout > 0 {
-                    outb(COM1, byte);
-                }
-            }
+            write_byte(byte);
         }
     }
 

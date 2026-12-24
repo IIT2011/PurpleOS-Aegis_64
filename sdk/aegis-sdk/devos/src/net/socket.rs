@@ -4,7 +4,7 @@
 //! explicitly AF_INET.
 
 use super::addr::IpAddr;
-use super::{eth, firewall, ipv4, ipv6, tcp, udp};
+use super::{eth, ipv4, ipv6, tcp, udp};
 use crate::sync::Spinlock;
 
 pub const AF_INET: i32 = 2;
@@ -433,7 +433,8 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
         return Ok(enqueue_rx(&mut socks, peer, data));
     }
     let Some(remote_v4) = remote_ip.as_v4() else {
-        // IPv6 destination: handled by the dedicated v6 send paths.
+        // IPv6 destination: the v6 send paths perform their own
+        // Voidgate LOCAL_OUT policy dispatch.
         let remote6 = remote_ip.as_v6().unwrap();
         return match kind {
             SocketKind::Stream => {
@@ -460,15 +461,23 @@ pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
         return Err(-101); // -ENETUNREACH
     }
     let proto = if kind == SocketKind::Stream { 6 } else { 17 };
-    if !firewall::check_packet(
-        firewall::FwDirection::Outbound,
-        proto,
-        cfg.ip,
-        remote_v4,
-        local_port,
-        remote_port,
-    ) {
-        return Err(-1); // -EPERM (blocked by firewall)
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.proto = proto;
+        ctx.src_ip = cfg.ip;
+        ctx.dst_ip = remote_v4;
+        ctx.src_port = local_port;
+        ctx.dst_port = remote_port;
+        let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+        ctx.owner_uid = uid;
+        ctx.owner_pid = pid;
+        ctx.owner_app_hash = h1;
+        ctx.owner_app_hash2 = h2;
+        ctx.has_owner = 1;
+        ctx.has_app = has_app as u8;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return Err(-1); // -EPERM (blocked by voidgate)
+        }
     }
 
     match kind {
@@ -604,15 +613,25 @@ fn send_dgram_frame6(
         if cfg.ip == [0; 4] {
             return Err(-101); // -ENETUNREACH
         }
-        if !firewall::check_packet(
-            firewall::FwDirection::Outbound,
-            17,
-            cfg.ip,
-            v4,
-            local_port,
-            remote_port,
-        ) {
-            return Err(-1); // -EPERM (blocked by firewall)
+        {
+            let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+                crate::kernel::sys_services::HOOK_LOCAL_OUT,
+            );
+            ctx.proto = 17;
+            ctx.src_ip = cfg.ip;
+            ctx.dst_ip = v4;
+            ctx.src_port = local_port;
+            ctx.dst_port = remote_port;
+            let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+            ctx.owner_uid = uid;
+            ctx.owner_pid = pid;
+            ctx.owner_app_hash = h1;
+            ctx.owner_app_hash2 = h2;
+            ctx.has_owner = 1;
+            ctx.has_app = has_app as u8;
+            if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+                return Err(-1); // -EPERM (blocked by voidgate)
+            }
         }
         return send_dgram_frame(cfg.ip, local_port, v4, remote_port, data);
     }
@@ -637,7 +656,7 @@ fn send_dgram_frame6(
         &remote_ip,
         ipv6::NEXT_HEADER_UDP,
         &buf[..len],
-        0,
+        crate::kernel::sys_services::SVC_SYSTEM,
     )
     .map_err(|_| -101i64)?;
     Ok(payload_len)
@@ -773,15 +792,23 @@ pub fn send_to(
             if cfg.ip == [0; 4] {
                 return Err(-101); // -ENETUNREACH
             }
-            if !firewall::check_packet(
-                firewall::FwDirection::Outbound,
-                17,
-                cfg.ip,
-                ip,
-                local_port,
-                port,
-            ) {
-                return Err(-1); // -EPERM (blocked by firewall)
+            {
+                let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+                ctx.proto = 17;
+                ctx.src_ip = cfg.ip;
+                ctx.dst_ip = ip;
+                ctx.src_port = local_port;
+                ctx.dst_port = port;
+                let (uid, h1, h2, pid, has_app) = crate::kernel::sys_services::current_identity();
+                ctx.owner_uid = uid;
+                ctx.owner_pid = pid;
+                ctx.owner_app_hash = h1;
+                ctx.owner_app_hash2 = h2;
+                ctx.has_owner = 1;
+                ctx.has_app = has_app as u8;
+                if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+                    return Err(-1); // -EPERM (blocked by voidgate)
+                }
             }
             send_dgram_frame(cfg.ip, local_port, ip, port, data)
         }

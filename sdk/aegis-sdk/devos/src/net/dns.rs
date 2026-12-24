@@ -282,6 +282,19 @@ fn exchange(
         dst_ip: server,
     }
     .write_to(&mut frame[eth_len..eth_len + ip_len]);
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.proto = super::ipv4::IP_PROTO_UDP;
+        ctx.src_ip = config.ip;
+        ctx.dst_ip = server;
+        ctx.src_port = port;
+        ctx.dst_port = DNS_PORT;
+        ctx.service = crate::kernel::sys_services::SVC_DNS;
+        ctx.pkt_len = (ip_len + udp_len) as u32;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return Err("DNS blocked by voidgate");
+        }
+    }
     super::send_raw(&frame[..eth_len + ip_len + udp_len])?;
     let start = pit::get_ticks();
     loop {

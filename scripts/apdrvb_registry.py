@@ -18,7 +18,6 @@ CPU|General processor
 CPU_X86|x86 processors
 CPU_X86_64|x86-64 processors
 CPU_ARM|ARM processors
-CPU_ARM64|AArch64 processors
 CPU_RISCV|RISC-V processors
 CPU_POWER_ARCH|POWER processors
 CPU_MIPS|MIPS processors

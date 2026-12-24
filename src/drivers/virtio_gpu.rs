@@ -408,13 +408,15 @@ pub struct VirtioDisplay {
     backing_dma: u64,
     width: u32,
     height: u32,
+    native_width: u32,
+    native_height: u32,
     bytes: u64,
     virgl: Option<VirglState>,
 }
 
 impl VirtioDisplay {
     pub const fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.native_width, self.native_height)
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -445,29 +447,226 @@ impl VirtioDisplay {
     /// Copy an ARGB8888/XRGB8888 frame into the scanout resource and flush it.
     /// Returns false on a malformed frame or device error.
     pub fn present(&mut self, pixels: &[u32], width: u32, height: u32) -> bool {
-        if width != self.width || height != self.height {
+        let full = [crate::compositor::surface::Rect::new(0, 0, width as usize, height as usize)];
+        self.present_regions(pixels, width, height, &full)
+    }
+
+    /// Reallocate the 2D scanout resource and DMA backing when the compositor
+    /// uses a different resolution than the device's initial boot scanout
+    /// (for example QEMU GTK reporting 640x480 while the linear framebuffer
+    /// runs at 1280x800).
+    fn resize_scanout(&mut self, width: u32, height: u32) -> bool {
+        let Some(new_bytes) = bgra8_bytes(width, height) else {
+            return false;
+        };
+        if new_bytes == 0 || new_bytes > u32::MAX as u64 {
             return false;
         }
-        let count = match (width as usize).checked_mul(height as usize) {
-            Some(value) if value <= pixels.len() => value,
-            _ => return false,
+        let new_backing = match allocate_dma(new_bytes as usize) {
+            Ok(page) => page,
+            Err(_) => {
+                serial::println("Virtio-GPU: resize DMA allocation failed");
+                return false;
+            }
         };
-        // SAFETY: backing is a kernel-owned DMA allocation of at least
-        // width*height*4 bytes and the source length was checked.
-        unsafe {
-            core::ptr::copy_nonoverlapping(pixels.as_ptr(), self.backing_cpu as *mut u32, count);
+        let mut backing_guard = BackingDma::new(new_backing, new_bytes as usize);
+        let new_resource = match self
+            .gpu
+            .base_mut()
+            .create_resource(width, height, format::B8G8R8A8_UNORM)
+        {
+            Ok(id) => id,
+            Err(_) => {
+                serial::println("Virtio-GPU: resize create_resource failed");
+                return false;
+            }
+        };
+        let entry = MemEntry {
+            addr: new_backing.dma,
+            length: new_bytes as u32,
+            padding: 0,
+        };
+        if self
+            .gpu
+            .base_mut()
+            .attach_backing(new_resource, &[entry])
+            .is_err()
+        {
+            let _ = self.gpu.base_mut().destroy_resource(new_resource);
+            serial::println("Virtio-GPU: resize attach_backing failed");
+            return false;
         }
-        let rect = Rect {
+        let full_rect = Rect {
             x: 0,
             y: 0,
             width,
             height,
         };
+        if self
+            .gpu
+            .base_mut()
+            .set_scanout(0, new_resource, full_rect)
+            .is_err()
+        {
+            let _ = self.gpu.base_mut().destroy_resource(new_resource);
+            serial::println("Virtio-GPU: resize set_scanout failed");
+            return false;
+        }
+        let old_resource = self.resource;
+        let old_backing = DmaPage {
+            cpu: self.backing_cpu,
+            dma: self.backing_dma,
+        };
+        let old_bytes = self.bytes as usize;
+        backing_guard.disarm();
+        self.resource = new_resource;
+        self.backing_cpu = new_backing.cpu;
+        self.backing_dma = new_backing.dma;
+        self.width = width;
+        self.height = height;
+        self.bytes = new_bytes;
+        if self.gpu.base_mut().destroy_resource(old_resource).is_ok() {
+            free_dma(old_backing, old_bytes);
+        } else {
+            serial::println("Virtio-GPU: old scanout backing kept reserved (destroy failed)");
+        }
+        serial::print("Virtio-GPU: resized scanout to ");
+        serial::print_u64(width as u64);
+        serial::print("x");
+        serial::print_u64(height as u64);
+        serial::println("");
+        true
+    }
+
+    /// Copy only the damaged row spans into the scanout resource and flush them.
+    pub fn present_regions(
+        &mut self,
+        pixels: &[u32],
+        width: u32,
+        height: u32,
+        regions: &[crate::compositor::surface::Rect],
+    ) -> bool {
+        let mut resized = false;
+        if width != self.width || height != self.height {
+            if !self.resize_scanout(width, height) {
+                return false;
+            }
+            resized = true;
+        }
+        let count = match (width as usize).checked_mul(height as usize) {
+            Some(value) if value <= pixels.len() => value,
+            _ => return false,
+        };
+        let screen = crate::compositor::surface::Rect::new(0, 0, width as usize, height as usize);
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        if resized {
+            min_x = 0;
+            min_y = 0;
+            max_x = width as usize;
+            max_y = height as usize;
+        } else {
+            for region in regions {
+                if let Some(clamped) = region.intersection(&screen) {
+                    min_x = min_x.min(clamped.x as usize);
+                    min_y = min_y.min(clamped.y as usize);
+                    max_x = max_x.max(clamped.right() as usize);
+                    max_y = max_y.max(clamped.bottom() as usize);
+                }
+            }
+        }
+        if min_y >= max_y || min_x >= max_x {
+            return true;
+        }
+        // Copy only the dirty rows into the DMA backing buffer, then transfer
+        // and flush that row-aligned span so byte `offset` stays exact.
+        let row_pixels = width as usize;
+        let dst_all = unsafe { core::slice::from_raw_parts_mut(self.backing_cpu as *mut u32, count) };
+        for y in min_y..max_y {
+            let start = y * row_pixels + min_x;
+            let end = y * row_pixels + max_x;
+            dst_all[start..end].copy_from_slice(&pixels[start..end]);
+        }
+        let dirty_rect = Rect {
+            x: 0,
+            y: min_y as u32,
+            width,
+            height: (max_y - min_y) as u32,
+        };
+        let offset = (min_y as u64) * (row_pixels as u64) * 4;
+        if let Err(err) = self.gpu.base_mut().transfer_to_host(self.resource, dirty_rect, offset) {
+            serial::print("Virtio-GPU: transfer_to_host failed: ");
+            serial::println(match err {
+                ::aegis3d::virtio_2d::VirtioGpuError::InvalidRect => "InvalidRect",
+                ::aegis3d::virtio_2d::VirtioGpuError::InvalidBacking => "InvalidBacking",
+                ::aegis3d::virtio_2d::VirtioGpuError::NotAttached => "NotAttached",
+                ::aegis3d::virtio_2d::VirtioGpuError::DeviceError(_) => "DeviceError",
+                _ => "other",
+            });
+            return false;
+        }
+        if let Err(err) = self.gpu.base_mut().flush(self.resource, dirty_rect) {
+            serial::print("Virtio-GPU: flush failed: ");
+            serial::println(match err {
+                ::aegis3d::virtio_2d::VirtioGpuError::InvalidRect => "InvalidRect",
+                ::aegis3d::virtio_2d::VirtioGpuError::InvalidBacking => "InvalidBacking",
+                ::aegis3d::virtio_2d::VirtioGpuError::NotAttached => "NotAttached",
+                ::aegis3d::virtio_2d::VirtioGpuError::DeviceError(_) => "DeviceError",
+                _ => "other",
+            });
+            return false;
+        }
+        true
+    }
+    /// Present rows `dirty_y..height` from a linear ARGB8888/XRGB8888 framebuffer
+    /// (such as the GOP framebuffer holding the firmware logo and boot splash).
+    pub fn present_linear_fb(
+        &mut self,
+        fb: *const u32,
+        width: usize,
+        height: usize,
+        pitch: usize,
+        mut dirty_y: usize,
+    ) -> bool {
+        if fb.is_null() || width == 0 || height == 0 || pitch < width {
+            return false;
+        }
+        let w = width as u32;
+        let h = height as u32;
+        if w != self.width || h != self.height {
+            if !self.resize_scanout(w, h) {
+                return false;
+            }
+            dirty_y = 0;
+        }
+        if dirty_y >= height {
+            return true;
+        }
+        let Some(count) = width.checked_mul(height) else {
+            return false;
+        };
+        // SAFETY: backing is a kernel-owned DMA allocation of width*height*4
+        // bytes and `fb` covers `height` rows of stride `pitch`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.backing_cpu as *mut u32, count) };
+        for y in dirty_y..height {
+            let src_row = unsafe { core::slice::from_raw_parts(fb.add(y * pitch), width) };
+            let dst_start = y * width;
+            dst[dst_start..dst_start + width].copy_from_slice(src_row);
+        }
+        let dirty_rect = Rect {
+            x: 0,
+            y: dirty_y as u32,
+            width: w,
+            height: (height - dirty_y) as u32,
+        };
+        let offset = (dirty_y as u64) * (width as u64) * 4;
         self.gpu
             .base_mut()
-            .transfer_to_host(self.resource, rect, 0)
+            .transfer_to_host(self.resource, dirty_rect, offset)
             .is_ok()
-            && self.gpu.base_mut().flush(self.resource, rect).is_ok()
+            && self.gpu.base_mut().flush(self.resource, dirty_rect).is_ok()
     }
 }
 
@@ -475,6 +674,11 @@ static VIRTIO_DISPLAY: Spinlock<Option<VirtioDisplay>> = Spinlock::new(None);
 
 pub fn is_ready() -> bool {
     VIRTIO_DISPLAY.lock().is_some()
+}
+
+/// Active VirtIO-GPU scanout dimensions `(width, height)`, if initialized.
+pub fn dimensions() -> Option<(u32, u32)> {
+    VIRTIO_DISPLAY.lock().as_ref().map(VirtioDisplay::dimensions)
 }
 
 pub fn backend_status() -> Option<BackendStatus> {
@@ -502,6 +706,31 @@ pub fn present(pixels: &[u32], width: u32, height: u32) -> bool {
         .lock()
         .as_mut()
         .is_some_and(|display| display.present(pixels, width, height))
+}
+
+pub fn present_regions(
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+    regions: &[crate::compositor::surface::Rect],
+) -> bool {
+    VIRTIO_DISPLAY
+        .lock()
+        .as_mut()
+        .is_some_and(|display| display.present_regions(pixels, width, height, regions))
+}
+
+pub fn present_linear_fb(
+    fb: *const u32,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    dirty_y: usize,
+) -> bool {
+    VIRTIO_DISPLAY
+        .lock()
+        .as_mut()
+        .is_some_and(|display| display.present_linear_fb(fb, width, height, pitch, dirty_y))
 }
 
 /// Whether a verified Virgl 3D context is active.
@@ -615,30 +844,6 @@ pub fn readback_virgl_resource(resource: u32, width: u32, height: u32, stride: u
         .gpu
         .transfer_from_host_3d(resource, box_, 0, 0, stride, transfer_bytes)
         .is_ok()
-}
-
-fn paint_test_pattern(backing: DmaPage, width: u32, height: u32) {
-    // Unmistakable pattern: violet field, white border and three color bars.
-    // The compositor replaces this through `present`.
-    // SAFETY: backing holds at least width*height*4 bytes.
-    unsafe {
-        let pixels = core::slice::from_raw_parts_mut(backing.cpu as *mut u32, (width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                let border = x < 4 || y < 4 || x + 4 >= width || y + 4 >= height;
-                let color = if border {
-                    0xFFFF_FFFF
-                } else if y < height / 3 {
-                    0xFF2A_1048
-                } else if y < (2 * height) / 3 {
-                    0xFF7B_2FBF
-                } else {
-                    0xFFC0_84FC
-                };
-                pixels[(y * width + x) as usize] = color;
-            }
-        }
-    }
 }
 
 /// Probe a Virgl clear on `resource` and return the first pixel.
@@ -1012,7 +1217,6 @@ fn bring_up_inner(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str
     }
 
     let mut backing = BackingDma::new(allocate_dma(bytes as usize)?, bytes as usize);
-    paint_test_pattern(backing.page, width, height);
     let backing_dma = backing.page.dma;
 
     // Any failure below must stop the device (dropping `gpu` resets the
@@ -1088,6 +1292,8 @@ fn bring_up_inner(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str
         backing_dma,
         width,
         height,
+        native_width: width,
+        native_height: height,
         bytes,
         virgl,
     })

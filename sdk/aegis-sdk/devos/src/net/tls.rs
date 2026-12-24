@@ -21,7 +21,7 @@ use super::tcp::{self, TcpStream};
 use super::tls_prim::{self, CertInfo};
 use crate::crypto::rsa::{self, BigUint2048};
 use crate::crypto::sha256 as ksha;
-use crate::crypto::sha256::{hash as zy_sha256, Sha256 as ZySha256};
+use crate::zyrix::sha256::{sha256 as zy_sha256, Sha256 as ZySha256};
 
 const MAX_RECORD: usize = 18432 + 2048;
 const IO_TIMEOUT_MS: u64 = 500;

@@ -123,9 +123,10 @@ pub fn render_vertical_gradient(dst: &mut Surface, rect: Rect, top_color: u32, b
     }
 }
 
-/// Render a soft alpha drop shadow around a window
+/// Render a soft rounded alpha drop shadow around a surface.
+/// Skipped in Glassy OFF mode so panels/dock stay purely rounded with zero black box.
 pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: usize) {
-    if !dst.is_valid() || shadow_margin == 0 {
+    if !dst.is_valid() || shadow_margin == 0 || !crate::kernel::preferences::glassy_enabled() {
         return;
     }
 
@@ -147,11 +148,11 @@ pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: u
         return;
     }
 
-    // Render only the outer shadow border strips, skipping the window interior completely
     let win_left = (window_rect.x.max(0) as usize).clamp(x_start, x_end);
     let win_right = (window_rect.right().max(0) as usize).clamp(x_start, x_end);
     let win_top = (window_rect.y.max(0) as usize).clamp(y_start, y_end);
     let win_bottom = (window_rect.bottom().max(0) as usize).clamp(y_start, y_end);
+    let m_sq = (shadow_margin * shadow_margin) as i32;
 
     let blend_band = |row_start: usize, row_end: usize, col_start: usize, col_end: usize| {
         if row_start >= row_end || col_start >= col_end {
@@ -177,9 +178,13 @@ pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: u
                     } else {
                         0
                     };
-                    let dist = (dx.max(dy) as usize).min(shadow_margin);
-                    let falloff = shadow_margin - dist;
-                    let alpha = ((falloff * 85) / shadow_margin) as u32;
+                    let d_sq = dx * dx + dy * dy;
+                    if d_sq >= m_sq {
+                        continue;
+                    }
+                    // Smooth rounded falloff (no square corners).
+                    let remain = (m_sq - d_sq) as u64;
+                    let alpha = ((remain * 64) / m_sq as u64) as u32;
                     if alpha > 0 {
                         let px_ptr = row_ptr.add(x);
                         *px_ptr = blend_pixels(alpha << 24, *px_ptr);
@@ -204,6 +209,9 @@ pub fn gray_level(color: u32) -> u32 {
 /// Blur the already composited pixels beneath a glass panel. The scratch grid
 /// is bounded independently of screen resolution and captured before drawing.
 pub fn frost_backdrop(target: &mut Surface, area: Rect, radius: usize) {
+    if !crate::kernel::preferences::glassy_enabled() {
+        return;
+    }
     // Capability comes from the selected Aegis3D backend; a backend without
     // blur-chain support must not pretend to frost.
     if !super::aegis3d::blur_available() {

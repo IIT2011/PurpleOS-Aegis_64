@@ -273,6 +273,22 @@ pub fn desktop_widgets_enabled() -> bool {
     matches!(get(b"desktop.widgets", &mut value), Ok(Some(1))) && value[0] == b'1'
 }
 
+/// Whether the native Glassy Engine (dock springs, chrome materials, drag physics)
+/// is enabled. Defaults to `true` when unset.
+pub fn glassy_enabled() -> bool {
+    let mut value = [0; 1];
+    match get(b"desktop.glassy", &mut value) {
+        Ok(Some(1)) => value[0] != b'0',
+        _ => true,
+    }
+}
+
+/// Persist the Glassy Engine toggle (`desktop.glassy` = `"1"` or `"0"`).
+pub fn set_glassy_enabled(enabled: bool) -> Result<bool, &'static str> {
+    let value: &[u8] = if enabled { b"1" } else { b"0" };
+    set(b"desktop.glassy", value)
+}
+
 /// Cursor preset: 0 white, 1 lavender, 2 high contrast, 3 large white, 4 large lavender.
 pub fn desktop_cursor_style() -> u8 {
     let mut value = [0; 1];

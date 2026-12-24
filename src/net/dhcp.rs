@@ -156,6 +156,7 @@ fn send_dhcp_packet(
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(
             crate::kernel::sys_services::HOOK_LOCAL_OUT,
         );
+        ctx.family = 4;
         ctx.proto = ipv4::IP_PROTO_UDP;
         ctx.src_ip = [0, 0, 0, 0];
         ctx.dst_ip = [255, 255, 255, 255];
@@ -198,6 +199,7 @@ pub(super) fn receive(source_ip: [u8; 4], packet: &[u8]) {
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(
             crate::kernel::sys_services::HOOK_BOOTSTRAP,
         );
+        ctx.family = 4;
         ctx.proto = 17;
         ctx.src_ip = source_ip;
         ctx.dst_ip = yiaddr;

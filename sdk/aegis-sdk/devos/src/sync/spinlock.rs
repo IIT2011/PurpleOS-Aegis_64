@@ -26,7 +26,7 @@ impl<T> Spinlock<T> {
 
     /// Acquires the lock with interrupts safely disabled to prevent IRQ deadlocks.
     pub fn lock(&self) -> SpinlockGuard<'_, T> {
-        let flags = crate::arch::x86_64::cpu::read_and_disable_interrupts();
+        let flags = crate::arch::hal_irq::read_and_disable_interrupts();
         while self.lock.swap(true, Ordering::Acquire) {
             while self.lock.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
@@ -44,7 +44,7 @@ impl<T> Spinlock<T> {
     }
 
     pub fn try_lock(&self) -> Option<SpinlockGuard<'_, T>> {
-        let flags = crate::arch::x86_64::cpu::read_and_disable_interrupts();
+        let flags = crate::arch::hal_irq::read_and_disable_interrupts();
         if !self.lock.swap(true, Ordering::Acquire) {
             Some(SpinlockGuard {
                 lock: &self.lock,
@@ -52,7 +52,7 @@ impl<T> Spinlock<T> {
                 saved_flags: Some(flags),
             })
         } else {
-            crate::arch::x86_64::cpu::restore_interrupts(flags);
+            crate::arch::hal_irq::restore_interrupts(flags);
             None
         }
     }
@@ -79,7 +79,7 @@ impl<'a, T: ?Sized> Drop for SpinlockGuard<'a, T> {
     fn drop(&mut self) {
         self.lock.store(false, Ordering::Release);
         if let Some(flags) = self.saved_flags {
-            crate::arch::x86_64::cpu::restore_interrupts(flags);
+            crate::arch::hal_irq::restore_interrupts(flags);
         }
     }
 }

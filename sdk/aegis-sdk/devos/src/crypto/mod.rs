@@ -16,6 +16,10 @@ static RNG_COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 #[cfg(target_os = "none")]
 const HW_RNG_RETRIES: usize = 10;
 
+// ============================================================================
+// x86-64 hardware entropy: RDSEED, falling back to RDRAND.
+// ============================================================================
+
 #[cfg(target_os = "none")]
 #[inline]
 fn has_rdrand() -> bool {
@@ -66,9 +70,9 @@ fn rdrand_word() -> Option<u32> {
     if ok != 0 && value != 0 { Some(value) } else { None }
 }
 
-/// Fill `out` purely from CPU hardware entropy (RDSEED, falling back to
-/// RDRAND). Returns `false` if no hardware source is present or it keeps
-/// failing; `out` may then be partially written and must not be used.
+/// Fill `out` purely from CPU hardware entropy. Returns `false` if no
+/// hardware source is present or it keeps failing; `out` may then be
+/// partially written and must not be used.
 #[cfg(target_os = "none")]
 fn fill_random_hw(out: &mut [u8]) -> bool {
     let rdseed = has_rdseed();
@@ -105,8 +109,8 @@ fn fill_random_hw(out: &mut [u8]) -> bool {
     true
 }
 
-/// Non-cryptographic fallback: SHA-256 over a counter, TSC, PIT ticks and the
-/// wall clock. This has *no secret entropy*; it only provides per-boot
+/// Non-cryptographic fallback: SHA-256 over a counter, a monotonic clock and
+/// the wall clock. This has *no secret entropy*; it only provides per-boot
 /// uniqueness and must never be used for keys, ASLR, ISNs, DNS/DHCP ids, etc.
 #[cfg(target_os = "none")]
 fn fill_random_weak(out: &mut [u8]) {
@@ -117,34 +121,38 @@ fn fill_random_weak(out: &mut [u8]) {
         );
     }
     let mut offset = 0usize;
-    let wall = crate::drivers::rtc::get_time();
     while offset < out.len() {
         let ctr = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
         let ticks = crate::drivers::pit::get_ticks();
-        let low: u32;
-        let high: u32;
-        unsafe {
-            core::arch::asm!(
-                "rdtsc",
-                out("eax") low,
-                out("edx") high,
-                options(nostack, nomem, preserves_flags),
-            );
-        }
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&ctr.to_le_bytes());
         seed[8..16].copy_from_slice(&ticks.to_le_bytes());
-        seed[16..20].copy_from_slice(&low.to_le_bytes());
-        seed[20..24].copy_from_slice(&high.to_le_bytes());
-        seed[24..26].copy_from_slice(&wall.year.to_le_bytes());
-        seed[26..32].copy_from_slice(&[
-            wall.month,
-            wall.day,
-            wall.hour,
-            wall.minute,
-            wall.second,
-            0xA5,
-        ]);
+
+        {
+            let wall = crate::drivers::rtc::get_time();
+            let low: u32;
+            let high: u32;
+            unsafe {
+                core::arch::asm!(
+                    "rdtsc",
+                    out("eax") low,
+                    out("edx") high,
+                    options(nostack, nomem, preserves_flags),
+                );
+            }
+            seed[16..20].copy_from_slice(&low.to_le_bytes());
+            seed[20..24].copy_from_slice(&high.to_le_bytes());
+            seed[24..26].copy_from_slice(&wall.year.to_le_bytes());
+            seed[26..32].copy_from_slice(&[
+                wall.month,
+                wall.day,
+                wall.hour,
+                wall.minute,
+                wall.second,
+                0xA5,
+            ]);
+        }
+
         let digest = sha256::hash(&seed);
         let take = (out.len() - offset).min(32);
         out[offset..offset + take].copy_from_slice(&digest[..take]);
@@ -152,9 +160,8 @@ fn fill_random_weak(out: &mut [u8]) {
     }
 }
 
-/// Best-effort random fill. Uses hardware entropy (RDSEED/RDRAND) when
-/// available, otherwise the weak, non-cryptographic fallback (with a one-time
-/// warning).
+/// Best-effort random fill. Uses hardware entropy when available, otherwise
+/// the weak, non-cryptographic fallback (with a one-time warning).
 ///
 /// Security-sensitive callers (TLS ephemeral keys, ASLR, TCP ISNs, ...) must
 /// use [`fill_random_crypto`] and fail closed when it returns `false`.
@@ -170,7 +177,7 @@ pub fn fill_random(out: &mut [u8]) {
 }
 
 /// Cryptographically strong random fill: succeeds only when the CPU provides
-/// hardware entropy (RDSEED/RDRAND). On `false`, `out` must not be used.
+/// hardware entropy. On `false`, `out` must not be used.
 #[cfg(target_os = "none")]
 pub fn fill_random_crypto(out: &mut [u8]) -> bool {
     out.is_empty() || fill_random_hw(out)

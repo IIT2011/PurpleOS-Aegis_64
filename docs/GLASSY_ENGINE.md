@@ -251,3 +251,24 @@ the host, which owns recovery.
 - Config, material, morphing, transition, surface and host paths refined
   (16 files, +486/−126). Compile-verified with
   `cargo check --target x86_64-unknown-none`; no runtime validation.
+
+## 2026-12-24 toggle, first-run choice, and Glassy OFF fast paths
+
+- Persistent `desktop.glassy` preference (`"1"` / `"0"`, default on) added
+  in `src/kernel/preferences.rs` (`glassy_enabled()`, `set_glassy_enabled()`).
+- First-run PIN enrollment transitions to `AuthMode::GlassySetup`
+  (`src/kernel/desktop_lock.rs`, `src/ui/lock.rs`,
+  `src/compositor/lock_screen.rs`) so users choose **Enable (1)** or
+  **Disable (2)** before entering the desktop.
+- Purple Settings (`purple-settings/src/ui.rs` in the applications repo)
+  exposes a **Glassy Engine (Effects & Springs)** toggle backed by
+  `desktop.glassy`.
+- **Glassy OFF** bypasses `GlassyDesktop::frame()`, clears published dock
+  chrome (`glassy_bridge::clear_dock_chrome()`), skips `render_drop_shadow()`,
+  `frost_backdrop()`, twinkling stars, and dock reflections, uses
+  `flat_rounded_rect()` (`src/ui/glass.rs`), and renders the top bar with
+  `render_flat()` (`src/ui/bar.rs`, `shell_icon` Wi-Fi/Settings + speaker
+  glyph), cutting full-scene desktop repaints from `~36.0 ms` (~27.8 FPS)
+  to **`~1.59 ms`** (~629 FPS CPU headroom) in QEMU.
+- **Glassy ON** drop shadows (`src/compositor/blend.rs`) now use smooth
+  Euclidean rounded falloff instead of square corners.

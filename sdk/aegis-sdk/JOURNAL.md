@@ -164,8 +164,7 @@ Windows exe rebuilt. Still uncommitted (owner rule).
   MCP stdio client (initialize/tools/list/tools/call, live echo-server
   round-trip test), HTTP OpenAI-compatible via curl (key from env only).
   GUI tests now 12 pass (incl. MCP live test + HTTP parse tests).
-- Linux AppImage: PurpleStudio-aarch64.AppImage (4.4 MB) via
-  appimagetool aarch64; AppDir bundles studio+aegis+dtbase+templates+
+- Linux AppImage via appimagetool; AppDir bundles studio+aegis+dtbase+templates+
   docs, AppRun sets AEGIS_SDK_ROOT. Verified with
   --appimage-extract-and-run + screenshot mode (no FUSE/display).
 - Still uncommitted (owner rule). Windows runtime still untested.

@@ -49,6 +49,12 @@ pub fn dock_chrome() -> Option<(u32, u32)> {
     }
 }
 
+/// Clear published Glassy dock colors so the renderer falls back to defaults
+/// immediately when Glassy Engine is turned off.
+pub fn clear_dock_chrome() {
+    DOCK_CHROME_READY.store(false, Ordering::Release);
+}
+
 fn publish_dock_chrome(engine: &GlassyEngine, surface: Option<SurfaceId>) {    let Some(surface) = surface.and_then(|id| engine.surface(id)) else {
         DOCK_CHROME_READY.store(false, Ordering::Release);
         return;

@@ -132,6 +132,7 @@ fn draw_lock(
     let subtitle = match mode {
         AuthMode::EnrollingNew => "First-Run Setup - Create Session PIN",
         AuthMode::EnrollingConfirm => "First-Run Setup - Confirm Session PIN",
+        AuthMode::GlassySetup => "First-Run Setup - Glassy Engine",
         AuthMode::StorageRecovery => "Storage Read-Only - Enrollment Blocked",
         AuthMode::Enrolled => "Local Session - PIN Required",
     };
@@ -144,10 +145,17 @@ fn draw_lock(
     let btn_label = match mode {
         AuthMode::EnrollingNew => "Next",
         AuthMode::EnrollingConfirm => "Save",
+        AuthMode::GlassySetup => "Enable",
         AuthMode::StorageRecovery => "Locked",
         AuthMode::Enrolled => "Unlock",
     };
     let btn_l = ctx.text.layout(btn_label, &TextStyle::new(12.0).weight(Weight::Bold));
+    let glassy_prompt_l = ctx.text.layout(
+        "Enable frosted glass & spring animations?",
+        &TextStyle::new(13.0).weight(Weight::Bold),
+    );
+    let glassy_on_l = ctx.text.layout("Enable (1)", &TextStyle::new(12.0).weight(Weight::Bold));
+    let glassy_off_l = ctx.text.layout("Disable (2)", &TextStyle::new(12.0).weight(Weight::Bold));
 
     let layer = ctx.layer(Id::new("lock screen"), Order::Content);
     let mut p = ctx.painter(layer, screen);
@@ -207,9 +215,10 @@ fn draw_lock(
     } else {
         argb(0xC8A072FF)
     };
+    let glassy_on = crate::kernel::preferences::glassy_enabled();
     let mut card_mat = Material::REGULAR;
     card_mat.tint = Some(argb(0xDF1B112E));
-    card_mat.blur = 18.0;
+    card_mat.blur = if glassy_on { 18.0 } else { 0.0 };
     p.glass(&Glass::new(card_r, Corner::Radius(20.0), card_mat));
     p.stroke(card_r, Corner::Radius(20.0), 1.0, border);
 
@@ -239,11 +248,51 @@ fn draw_lock(
         1.0,
     );
 
+    if mode == AuthMode::GlassySetup {
+        p.text_centered(
+            GRect::from_min_size(vec2(card.x as f32, card.y as f32 + 128.0), vec2(card.w as f32, 24.0)),
+            &glassy_prompt_l,
+            primary,
+            1.0,
+        );
+        p.text_centered(
+            GRect::from_min_size(vec2(card.x as f32, card.y as f32 + 162.0), vec2(card.w as f32, 18.0)),
+            &status_l,
+            muted_fg,
+            1.0,
+        );
+        let on_rect = lock_screen::glassy_on_button_rect(width as usize, height as usize);
+        let off_rect = lock_screen::glassy_off_button_rect(width as usize, height as usize);
+        let on_g = GRect::from_min_size(
+            vec2(on_rect.x as f32 + shake_x as f32, on_rect.y as f32 + slide_y as f32),
+            vec2(on_rect.w as f32, on_rect.h as f32),
+        );
+        let off_g = GRect::from_min_size(
+            vec2(off_rect.x as f32 + shake_x as f32, off_rect.y as f32 + slide_y as f32),
+            vec2(off_rect.w as f32, off_rect.h as f32),
+        );
+        let ptr = vec2(mouse_x as f32, mouse_y as f32);
+        let on_fill = if on_g.contains(ptr) { argb(0xFF7D50E8) } else { argb(0xFF6139BF) };
+        let off_fill = if off_g.contains(ptr) { argb(0xFF473766) } else { argb(0xFF2D2144) };
+        let mut on_mat = Material::blur(if glassy_on { 6.0 } else { 0.0 });
+        on_mat.tint = Some(on_fill);
+        p.glass(&Glass::new(on_g, Corner::Radius(18.0), on_mat));
+        p.stroke(on_g, Corner::Radius(18.0), 1.0, argb(0xFFB894FF));
+        p.text_centered(on_g, &glassy_on_l, Color::WHITE, 1.0);
+
+        let mut off_mat = Material::blur(if glassy_on { 6.0 } else { 0.0 });
+        off_mat.tint = Some(off_fill);
+        p.glass(&Glass::new(off_g, Corner::Radius(18.0), off_mat));
+        p.stroke(off_g, Corner::Radius(18.0), 1.0, argb(0x888B68CC));
+        p.text_centered(off_g, &glassy_off_l, primary, 1.0);
+        return;
+    }
+
     // PIN pill with masked dots.
     let pill_w = 248.0f32.min(card.w as f32 - 48.0);
     let (pill_h, pill_y) = (38.0, card.y as f32 + 126.0);
     let pill = GRect::from_min_size(vec2(card_cx - pill_w / 2.0, pill_y), vec2(pill_w, pill_h));
-    let mut pill_mat = Material::blur(10.0);
+    let mut pill_mat = Material::blur(if glassy_on { 10.0 } else { 0.0 });
     pill_mat.tint = Some(argb(0xA8110A20));
     p.glass(&Glass::new(pill, Corner::Radius(19.0), pill_mat));
     p.stroke(pill, Corner::Radius(19.0), 1.0, argb(0x888B68CC));
@@ -285,7 +334,7 @@ fn draw_lock(
     } else {
         (argb(0xFF6139BF), argb(0xFF9B72F2))
     };
-    let mut btn_mat = Material::blur(6.0);
+    let mut btn_mat = Material::blur(if glassy_on { 6.0 } else { 0.0 });
     btn_mat.tint = Some(btn_fill);
     p.glass(&Glass::new(btn, Corner::Radius(17.0), btn_mat));
     p.stroke(btn, Corner::Radius(17.0), 1.0, btn_border);
@@ -315,6 +364,7 @@ fn status_line(
     let msg = match mode {
         AuthMode::EnrollingNew => "Choose 4-12 digits, then press Enter",
         AuthMode::EnrollingConfirm => "Re-enter PIN and press Enter (Esc to reset)",
+        AuthMode::GlassySetup => "Change anytime in Purple Settings -> Appearance",
         AuthMode::StorageRecovery => "Writable storage required",
         AuthMode::Enrolled => "Type PIN and press Enter",
     };

@@ -70,8 +70,8 @@ reported as system messages, never fabricated answers.
 
 ## Linux AppImage
 
-`dist/PurpleStudio-aarch64.AppImage` and `dist/PurpleStudio-x86_64.AppImage`
-(built with appimagetool): contain `purple-studio` + `aegis` +
+`dist/PurpleStudio-x86_64.AppImage`
+(built with appimagetool): contains `purple-studio` + `aegis` +
 `sdkcmds.dtbase` + templates/docs + `libraries/` + `build/common`
 (the SDK-root markers the bundled `aegis` needs to resolve its root
 inside the mount). Needs standard glibc + X11/Wayland runtime libraries
@@ -84,8 +84,7 @@ binaries in `usr/bin`, `sdkcmds.dtbase` at AppDir root (`AEGIS_SDK_ROOT`
 is set by AppRun), desktop file + icon included. Note the mount is
 read-only: Dev OS *compile* (which writes into `<sdk>/devos/`) needs a
 real writable SDK checkout; browsing/check/build/package work from the
-AppImage. Override the cargo pin in `sdk/aegis-sdk/.cargo/config.toml`
-(which defaults to aarch64) with an explicit `--target`:
+AppImage. Build explicitly for `x86_64-unknown-linux-gnu`:
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-gnu \
