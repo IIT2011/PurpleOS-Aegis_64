@@ -154,6 +154,6 @@ impl<'a> Bundle<'a> {
         })
     }
 }
-// AegisFS v2's bitmap currently addresses a 128 MiB volume. Bundle sizes are
+// Legacy AegisFS v2 bitmaps address 128 MiB (v4 supports up to 64 TiB). Bundle sizes are
 // bounded by that storage capacity rather than a separate small package cap.
 pub const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;

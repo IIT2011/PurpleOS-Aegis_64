@@ -396,7 +396,7 @@ impl<'a> AegisFsV4<'a> {
         partition_sector_count: u64,
     ) -> Result<Self, &'static str> {
         if dev.block_size() as usize != AFS2_SECTOR_SIZE {
-            return Err("AegisFS v2 requires 512-byte logical sectors");
+            return Err("AegisFS v4 requires 512-byte logical sectors");
         }
         let mut sb_buf = [0u8; AFS2_SECTOR_SIZE];
         if dev.read_blocks(start_lba, 1, &mut sb_buf) != 0 {
@@ -404,7 +404,7 @@ impl<'a> AegisFsV4<'a> {
         }
 
         if &sb_buf[0..8] != &AFS2_MAGIC {
-            return Err("Invalid AegisFS v2 signature");
+            return Err("Invalid AegisFS signature");
         }
 
         let expected_crc = u32::from_le_bytes(
@@ -413,7 +413,7 @@ impl<'a> AegisFsV4<'a> {
                 .unwrap(),
         );
         if crc32(&sb_buf[..AFS2_SUPERBLOCK_CRC_OFFSET]) != expected_crc {
-            return Err("AegisFS v2 superblock CRC mismatch");
+            return Err("AegisFS superblock CRC mismatch");
         }
         let version = u32::from_le_bytes(sb_buf[16..20].try_into().unwrap());
         let block_size = u32::from_le_bytes(sb_buf[20..24].try_into().unwrap());
@@ -423,7 +423,7 @@ impl<'a> AegisFsV4<'a> {
         // Signature suffix byte must agree with the version field.
         // Signature layout is "AEGISFS\0PFS<digit>\0\0\0\0": the digit
         // sits at byte 11 (AegisFS is 7 chars + NUL, unlike the old
-        // 8-char PurpleFS name which put it at byte 12).
+        // legacy 8-char name which put it at byte 12).
         let expect_suffix = match version {
             2 => b'2',
             3 => b'3',
@@ -441,7 +441,7 @@ impl<'a> AegisFsV4<'a> {
         let journal_blocks = field(64) as u64;
         let journal_end = journal_start
             .checked_add(journal_blocks)
-            .ok_or("AegisFS v2 journal range overflow")?;
+            .ok_or("AegisFS journal range overflow")?;
 
         // Older image builders stored free blocks at 24 and free inodes at 28.
         // Their contiguous journal still records the formatted volume boundary.
@@ -461,7 +461,7 @@ impl<'a> AegisFsV4<'a> {
             || (journal_blocks != 0
                 && (journal_start < AFS2_FIRST_DATA_BLOCK as u64 || journal_end > total_blocks))
         {
-            return Err("Invalid AegisFS v2 block counts");
+            return Err("Invalid AegisFS block counts");
         }
         let journal_start = if journal_blocks == 0 {
             total_blocks
@@ -470,18 +470,18 @@ impl<'a> AegisFsV4<'a> {
         };
         let volume_sectors = total_blocks
             .checked_mul(AFS2_SECTORS_PER_BLOCK)
-            .ok_or("AegisFS v2 volume size overflow")?;
+            .ok_or("AegisFS volume size overflow")?;
         let volume_end = start_lba
             .checked_add(volume_sectors)
-            .ok_or("AegisFS v2 volume range overflow")?;
+            .ok_or("AegisFS volume range overflow")?;
         let partition_end = start_lba
             .checked_add(partition_sector_count)
-            .ok_or("AegisFS v2 partition range overflow")?;
+            .ok_or("AegisFS partition range overflow")?;
         if partition_end > dev.total_blocks()
             || volume_end > partition_end
             || volume_sectors > partition_sector_count
         {
-            return Err("AegisFS v2 volume extends past its partition");
+            return Err("AegisFS volume extends past its partition");
         }
 
         let mut label = [0u8; 32];
@@ -8537,7 +8537,7 @@ fn format_test_volume(buf: &mut [u8]) {
     buf[root_ino_off..root_ino_off + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
 }
 
-/// Deterministic block-device fault-injection tests for AegisFS v2 journal durability.
+/// Deterministic block-device fault-injection tests for AegisFS v4 journal durability.
 pub fn run_journal_fault_tests() -> bool {
     let total_bytes = 32 * AFS2_BLOCK_SIZE;
     let mut backing = match crate::mm::pmm::PageBuffer::new(total_bytes) {

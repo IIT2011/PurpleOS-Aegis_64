@@ -35,6 +35,7 @@ pub enum Quality {
     Low,
 }
 
+#[allow(dead_code)]
 impl Quality {
     /// GPU time per frame above which [`Quality::Auto`] steps down.
     pub const AUTO_BUDGET_MS: f32 = 14.0;

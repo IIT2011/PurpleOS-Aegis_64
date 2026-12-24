@@ -22,6 +22,7 @@ pub const BYPASS_TABLE: &[(&str, &str, u32)] = &[
     ("SYS_PURPLE_NET_RECV_RAW", "evaluate-before-delivery", 1),
     ("http/https clients", "via tcp (service tags P2)", 1),
     ("apdrv nic tx", "POSTROUTE@send_raw", 1),
+    ("wlan (iwlwifi/rtlwifi) tx", "POSTROUTE@wlan::tx_frame_checked", 1),
     ("loopback peer sockets", "exempt (IPC, not packets)", 0),
     ("engine-absent window", "emergency posture", 1),
 ];
@@ -81,7 +82,7 @@ mod tests {
 
     #[test]
     fn bypass_table_covers_all_paths() {
-        assert_eq!(BYPASS_TABLE.len(), 15);
+        assert_eq!(BYPASS_TABLE.len(), 16);
         assert!(BYPASS_TABLE.iter().any(|(p, _, _)| p.contains("SEND_RAW")));
         assert!(BYPASS_TABLE.iter().any(|(p, _, _)| p.contains("tcp_exchange")));
     }

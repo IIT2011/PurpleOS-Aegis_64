@@ -70,6 +70,7 @@ const AC97_EAC_VRM: u16 = 0x0002;
 
 // ---- NABM (bus master) register offsets ----
 const PO_BDBAR: u16 = 0x10;
+#[allow(dead_code)]
 const PO_CIV: u16 = 0x14;
 const PO_LVI: u16 = 0x15;
 const PO_SR: u16 = 0x16;
@@ -82,17 +83,23 @@ const ACC_SEMA: u16 = 0x34;
 // Control register bits.
 const CR_RPBM: u8 = 0x01; // Run / pause bus master
 const CR_RR: u8 = 0x02; // Reset registers
+#[allow(dead_code)]
 const CR_LVBIE: u8 = 0x04; // Last valid buffer interrupt enable
 const CR_IOCE: u8 = 0x10; // Interrupt on completion enable
 
 // Status register bits.
 const SR_DCH: u16 = 0x01; // DMA controller halted
+#[allow(dead_code)]
 const SR_CELV: u16 = 0x02; // Current index equals last valid
+#[allow(dead_code)]
 const SR_LVBCI: u16 = 0x04; // Last valid buffer completion interrupt
+#[allow(dead_code)]
 const SR_BCIS: u16 = 0x08; // Buffer completion interrupt status
+#[allow(dead_code)]
 const SR_FIFOE: u16 = 0x10; // FIFO error
 
 // Global control bits.
+#[allow(dead_code)]
 const GC_WARM_RESET: u32 = 0x04;
 const GC_COLD_RESET: u32 = 0x02;
 

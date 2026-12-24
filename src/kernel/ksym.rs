@@ -6,6 +6,7 @@ pub struct Symbol {
     pub addr: u64,
 }
 
+#[allow(suspicious_runtime_symbol_definitions)]
 extern "C" {
     fn memcpy(dest: *mut u8, src: *const u8, n: usize) -> *mut u8;
     fn memset(dst: *mut u8, val: i32, n: usize) -> *mut u8;
@@ -269,8 +270,8 @@ static SYMBOLS: Spinlock<[Symbol; 66]> = Spinlock::new([
     Symbol { name: "release_firmware", addr: 0 },
     Symbol { name: "audio_register", addr: 0 },
     Symbol { name: "audio_unregister", addr: 0 },
-    Symbol { name: "", addr: 0 },
-    Symbol { name: "", addr: 0 },
+    Symbol { name: "wlan_register", addr: 0 },
+    Symbol { name: "wlan_unregister", addr: 0 },
     Symbol { name: "", addr: 0 },
 ]);
 
@@ -348,6 +349,8 @@ pub fn init() {
             syms[60].addr = crate::kernel::firmware::driver_release_firmware as *const () as usize as u64;
             syms[61].addr = crate::drivers::audio::driver_audio_register as *const () as usize as u64;
             syms[62].addr = crate::drivers::audio::driver_audio_unregister as *const () as usize as u64;
+            syms[63].addr = crate::drivers::wlan::driver_wlan_register as *const () as usize as u64;
+            syms[64].addr = crate::drivers::wlan::driver_wlan_unregister as *const () as usize as u64;
         }
     }
 

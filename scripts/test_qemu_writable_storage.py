@@ -17,7 +17,7 @@ def main():
         if mk_res.returncode != 0:
             print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Disposable GPT disk image prepared with AegisFS v2 partition")
+        print("[OK] Disposable GPT disk image prepared with AegisFS v4 partition")
 
         # 2. Launch QEMU with disposable disk attached to IDE controller (index 1 = Primary Slave)
         cmd = [

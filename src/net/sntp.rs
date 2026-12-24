@@ -56,6 +56,7 @@ pub fn synced() -> bool {
     LAST_SYNC_TICK.load(Ordering::Relaxed) >= 0
 }
 
+#[allow(dead_code)]
 fn ntp_ts_to_q32(secs: u64, frac: u32) -> i128 {
     ((secs as i128) << 32) | frac as i128
 }

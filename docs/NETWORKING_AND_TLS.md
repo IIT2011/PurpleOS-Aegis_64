@@ -160,3 +160,13 @@ remaining blockers: `docs/USERSPACE_NETWORKING.md`.
   probes, reads its MAC and takes an MSI-X vector in QEMU
   (`scripts/test_qemu_virtio_drivers.py`) but its RX/TX data path is
   unverified. See `docs/DRIVER_ABI.md` and `STATUS.md`.
+- **Wi-Fi & Bluetooth skeletons (2026-12-25):** `src/drivers/wlan.rs`
+  provides the `wlan` facade (`wlan_register`/`wlan_unregister`,
+  `PurpleDetect` PCI scan, `show_network()` listing, and fail-closed
+  VoidGate `POSTROUTE` TX gating). `build/drivers_apdrv/WiFi.apdrvb`
+  holds 90 unsigned modules (39 Intel + 17 Killer + 34 Realtek), and
+  `drivers-modules/{btintel,btrtl}/` hold 32 unsigned USB Bluetooth
+  skeletons (19 Intel `0x8087` + 13 Realtek `0x0BDA`) wired into
+  `PurpleDetect` and `AegisDetect`. QEMU 7.2.22 has no emulated Wi-Fi
+  hardware, so neither wireless nor Bluetooth data paths are
+  runtime-verified yet.

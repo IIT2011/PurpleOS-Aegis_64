@@ -387,6 +387,7 @@ pub(crate) struct Cursor<'a> {
     pos: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> Cursor<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }

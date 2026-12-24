@@ -52,7 +52,7 @@ def main():
         if mk_res.returncode != 0:
             print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Disposable GPT disk image initialized with AegisFS v2 partition")
+        print("[OK] Disposable GPT disk image initialized with AegisFS v4 partition")
 
         # -------------------------------------------------------------
         # Session 1: Boot, Mount, Remount RW, Write File, Sync, Remount RO

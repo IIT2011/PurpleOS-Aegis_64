@@ -3667,7 +3667,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         serial::println("[FAILED]");
     }
 
-    // Test 21: AegisFS v2 Journal Durability & Power-Failure Injection
+    // Test 21: AegisFS v4 Journal Durability & Power-Failure Injection
     total += 1;
     serial::print("[NATIVE TEST 21/22] AegisFS Journal Fault-Injection & Recovery... ");
     if crate::fs::aegisfs_v4::run_journal_fault_tests() {

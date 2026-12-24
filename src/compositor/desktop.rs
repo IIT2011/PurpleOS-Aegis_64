@@ -417,7 +417,7 @@ fn render_purple_dock(
     let light = crate::kernel::preferences::desktop_light_theme();
     let glassy_on = crate::kernel::preferences::glassy_enabled();
     if !minimal && glassy_on {
-        super::blend::render_drop_shadow(target, dock, 14);
+        super::blend::render_drop_shadow(target, dock, 18);
         frost_backdrop(target, dock, 22);
     }
     let (dock_fill, dock_border) = if light {
@@ -427,7 +427,7 @@ fn render_purple_dock(
     } else {
         // Glassy owns the dock chrome material now; the literal remains only
         // as the pre-engine fallback for the very first frames.
-        crate::compositor::glassy_bridge::dock_chrome().unwrap_or((0xD2150E22, 0x58B48CFF))
+        crate::compositor::glassy_bridge::dock_chrome().unwrap_or((0x6E160E28, 0xB8D8B8FF))
     };
     let dock_radius = scale_px(22, target.height);
     let icon_radius = scale_px(11, target.height);
@@ -443,9 +443,10 @@ fn render_purple_dock(
         dock_border,
     );
     if !minimal && dock.w > 48 {
+        // Pre-blended luminous glass highlight (Surface::fill_rect overwrites pixels).
         target.fill_rect(
             Rect::new(dock.x + dock_radius as i32, dock.y + 1, dock.w - dock_radius * 2, 1),
-            0x38FFFFFF,
+            if light { 0xFFFFFFFF } else { 0xFF9A7ED0 },
         );
     }
     for (i, offset) in lift[..layout.len].iter().copied().enumerate() {
@@ -467,7 +468,7 @@ fn render_purple_dock(
 
         let item = layout.items[i];
         let (_, glyph, accent) = item.appearance();
-        let base = interpolate_color(0xFF191120, accent, 1, 5);
+        let base = interpolate_color(0xC8140E26, accent, 1, 4);
         render_rounded_glass_rect(
             target,
             ix,
@@ -846,6 +847,15 @@ pub struct Launcher {
     len: usize,
     page: usize,
     selection: usize,
+    category: u8,
+}
+
+fn app_category(id: &str) -> u8 {
+    match id {
+        "purple.settings" | "purple.monitor" => 1, // System
+        "terminal" | "purple.files" => 2,          // Tools
+        _ => 0,
+    }
 }
 
 impl Launcher {
@@ -854,6 +864,7 @@ impl Launcher {
         len: 0,
         page: 0,
         selection: 0,
+        category: 0,
     };
 
     fn results(self) -> ([Option<AppId>; PANEL_ROWS], bool) {
@@ -866,7 +877,7 @@ impl Launcher {
                     .any(|part| part.eq_ignore_ascii_case(query))
         };
         let mut matches = app_runtime::launchers()
-            .filter(|id| contains(id.as_str()) || contains(app_appearance(id.as_str()).0))
+            .filter(|id| (self.category == 0 || app_category(id.as_str()) == self.category) && (contains(id.as_str()) || contains(app_appearance(id.as_str()).0)))
             .skip(self.page * PANEL_ROWS);
         let rows = core::array::from_fn(|_| matches.next());
         (rows, matches.next().is_some())
@@ -1165,7 +1176,7 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         Panel::Closed => return Rect::new(0, 0, 0, 0),
         Panel::Applications(launcher) => {
             let rows = launcher.results().0.iter().flatten().count().max(1);
-            (374, 148 + 46 * rows)
+            (420, 174 + 54 * rows)
         }
         Panel::DockWindows(_, _) => (330, 326),
         Panel::AppError(_) => (376, 88),
@@ -1199,7 +1210,7 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         return Rect::new(0, 0, 0, 0);
     }
     match panel {
-        Panel::Applications(_) | Panel::AppError(_) => Rect::new(4, y, w, h),
+        Panel::Applications(_) | Panel::AppError(_) => Rect::new(10, y + 4, w, h),
         Panel::DockWindows(_, _) => {
             let bottom = DOCK_HEIGHT + REFLECTION_HEIGHT + h + 14;
             if height < y as usize + bottom {
@@ -1428,6 +1439,39 @@ fn render_power(target: &mut Surface, panel: Panel, area: Rect, cursor: &Cursor)
     }
 }
 
+const BRAND_MARK_24: &[u8; 24 * 24 * 4] =
+    include_bytes!("../../assets/branding/purple-os-mark-24.rgba");
+
+fn blit_brand_mark(target: &mut Surface, x: i32, y: i32) {
+    if let Some((_, _, swell, p_int, _)) = crate::compositor::motion::liquid_press_sample(x - 4, y - 4, 32, 32) {
+        let s = (swell / 2).clamp(0, 4);
+        let a = (p_int >> 1).min(160);
+        render_rounded_glass_rect(target, x - 3 - s, y - 3 - s, 30 + (s as usize) * 2, 30 + (s as usize) * 2, 9, (a << 24) | 0xA855F7, (a << 24) | 0xF0E0FF);
+    }
+    for sy in 0..24usize {
+        let dy = y + sy as i32;
+        if dy < 0 || dy as usize >= target.height {
+            continue;
+        }
+        for sx in 0..24usize {
+            let dx = x + sx as i32;
+            if dx < 0 || dx as usize >= target.width {
+                continue;
+            }
+            let i = (sy * 24 + sx) * 4;
+            let a = u32::from(BRAND_MARK_24[i + 3]);
+            if a == 0 {
+                continue;
+            }
+            let argb = (a << 24)
+                | (u32::from(BRAND_MARK_24[i]) << 16)
+                | (u32::from(BRAND_MARK_24[i + 1]) << 8)
+                | u32::from(BRAND_MARK_24[i + 2]);
+            target.blend_pixel(dx as usize, dy as usize, argb);
+        }
+    }
+}
+
 pub fn render_panel(
     target: &mut Surface,
     panel: Panel,
@@ -1457,13 +1501,13 @@ pub fn render_panel(
         area.w,
         area.h,
         18,
-        if saver { 0xF51A1126 } else { 0xCC1E142B },
-        0xA88264AA,
+        if saver { 0xF51A1126 } else { 0x7E180E2C },
+        0xB8C4A0FF,
     );
     if area.w > 44 {
         target.fill_rect(
             Rect::new(area.x + 20, area.y + 1, area.w - 40, 1),
-            0x34FFFFFF,
+            0xFF7D66A8,
         );
     }
     let x = area.x + 16;
@@ -1471,90 +1515,156 @@ pub fn render_panel(
     match panel {
         Panel::Closed => {}
         Panel::Applications(launcher) => {
-            text(target, x, y, "Applications", COLOR_TEXT_PRIMARY, true);
-            let search = Rect::new(x - 4, y + 25, area.w - 24, 30);
-            tile(target, search, true, 0xFF261B36);
+            let pad = 20i32;
+            let px = area.x + pad;
+            let py = area.y + 18;
+            let inner_w = area.w.saturating_sub((pad * 2) as usize);
+
+            // Header: new crystalline Purple OS brand mark + title + live app count pill
+            blit_brand_mark(target, px, py - 4);
+            text(target, px + 30, py, "Purple OS", COLOR_TEXT_PRIMARY, true);
+            let brand_w = font::text_width("Purple OS", FontWeight::Bold) as i32;
+            text(target, px + 38 + brand_w, py + 1, "Apps", COLOR_TEXT_MUTED, false);
+
+            let (entries, more) = launcher.results();
+            let app_count = entries.iter().flatten().count();
+            let count_label = match app_count {
+                0 => "0 apps",
+                1 => "1 app",
+                2 => "2 apps",
+                3 => "3 apps",
+                4 => "4 apps",
+                _ => "5+ apps",
+            };
+            let count_tw = font::text_width(count_label, FontWeight::Regular);
+            let cw = count_tw + 20;
+            let cx = area.right() - pad - cw as i32;
+            render_rounded_glass_rect(target, cx, py - 3, cw, 22, 11, 0x36A855F7, 0x80C084FC);
+            text(target, cx + 10, py + 0, count_label, COLOR_NEON_VIOLET, false);
+
+            // Spotlight search capsule
+            let search = Rect::new(px, py + 28, inner_w, 36);
+            render_rounded_glass_rect(target, search.x, search.y, search.w, search.h, 18, 0x42140D24, 0xA8C8A8FF);
             let query = core::str::from_utf8(&launcher.query[..launcher.len]).unwrap_or("");
+            // Subtle magnifier glyph
+            render_rounded_glass_rect(target, search.x + 13, search.y + 11, 10, 10, 5, 0x00000000, COLOR_TEXT_MUTED);
+            target.fill_rect(Rect::new(search.x + 22, search.y + 20, 4, 2), COLOR_TEXT_MUTED);
             if query.is_empty() {
                 text(
                     target,
-                    x + 6,
-                    y + 30,
-                    "Type to search",
+                    search.x + 34,
+                    search.y + 9,
+                    "Search apps & tools...",
                     COLOR_TEXT_MUTED,
                     false,
                 );
             } else {
                 clipped_text(
                     target,
-                    x + 6,
-                    y + 30,
-                    search.w - 20,
+                    search.x + 34,
+                    search.y + 9,
+                    search.w.saturating_sub(48),
                     query,
                     FontWeight::Regular,
                 );
             }
-            let (entries, more) = launcher.results();
+
+            // Category chip pills with measured text widths
+            let chip_y = py + 74;
+            let mut chip_x = px;
+            for (cat_idx, label) in [(0u8, "All"), (1u8, "System"), (2u8, "Tools")] {
+                let active = launcher.category == cat_idx;
+                let weight = if active { FontWeight::Bold } else { FontWeight::Regular };
+                let tw = font::text_width(label, weight);
+                let pill_w = tw + 24;
+                let (bg, border, fg) = if active {
+                    (0x66A855F7, 0xB8C084FC, COLOR_TEXT_PRIMARY)
+                } else {
+                    (0x26FFFFFF, 0x489E78F0, COLOR_TEXT_MUTED)
+                };
+                render_rounded_glass_rect(target, chip_x, chip_y, pill_w, 22, 11, bg, border);
+                text(target, chip_x + 12, chip_y + 2, label, fg, active);
+                chip_x += pill_w as i32 + 8;
+            }
+
+            // Empty state
             if entries[0].is_none() {
                 let message = if query.is_empty() {
                     "No installed applications"
                 } else {
                     "No matching applications"
                 };
-                text(target, x, y + 92, message, COLOR_TEXT_MUTED, false);
+                text(target, px + 8, chip_y + 42, message, COLOR_TEXT_MUTED, false);
             }
-            text(
-                target,
-                x,
-                y + 62,
-                "System & productivity",
-                COLOR_TEXT_MUTED,
-                true,
-            );
-            text(target, x + 218, y + 62, "Media", 0xFF9E88C5, true);
+
+            // App cards
+            let list_top = area.y + 126;
             for (index, entry) in entries.iter().enumerate() {
                 if let Some(entry) = entry {
-                    let row = list_row(area, index, 104);
-                    tile(target, row, hovered(row), 0xFF261B36);
-                    if index == launcher.selection {
-                        target.fill_rect(
-                            Rect::new(row.x + 3, row.y + 9, 2, row.h - 18),
-                            COLOR_NEON_VIOLET,
-                        );
+                    let row = Rect::new(px, list_top + index as i32 * 54, inner_w, 48);
+                    let is_sel = index == launcher.selection;
+                    let is_hov = hovered(row);
+                    let (label, icon, accent) = app_appearance(entry.as_str());
+                    let subtitle = match entry.as_str() {
+                        "terminal" => "AegisShell command line",
+                        "purple.files" => "Browse AegisFS v4 storage",
+                        "purple.monitor" => "CPU, memory & task metrics",
+                        "purple.settings" => "System & glass preferences",
+                        _ => "Native Purple OS application",
+                    };
+
+                    if is_sel {
+                        render_rounded_glass_rect(target, row.x, row.y, row.w, row.h, 13, 0x48A855F7, 0xD0D8B4FE);
+                        target.fill_rect(Rect::new(row.x + 4, row.y + 12, 3, row.h - 24), COLOR_NEON_VIOLET);
+                    } else if is_hov {
+                        render_rounded_glass_rect(target, row.x, row.y, row.w, row.h, 13, 0x2EFFFFFF, 0x80B898FF);
+                    } else {
+                        render_rounded_glass_rect(target, row.x, row.y, row.w, row.h, 13, 0x1EFFFFFF, 0x46B898FF);
                     }
-                    let (label, icon, color) = app_appearance(entry.as_str());
-                    super::icons::tabler_app_icon(target, icon, row.x + 8, row.y + 7, 27, color);
-                    clipped_text(
-                        target,
-                        row.x + 40,
-                        row.y + 12,
-                        row.w - 48,
-                        label,
-                        FontWeight::Bold,
-                    );
-                    let category = "SYSTEM";
-                    let category_w = font::text_width(category, FontWeight::Regular);
+
+                    // Tinted icon squircle
+                    let icon_bg = interpolate_color(0xCC160F26, accent, 1, 4);
+                    render_rounded_glass_rect(target, row.x + 12, row.y + 7, 34, 34, 10, icon_bg, scale_alpha(accent, 145));
+                    super::icons::tabler_app_icon(target, icon, row.x + 17, row.y + 12, 24, accent);
+
+                    // Title + subtitle
+                    clipped_text(target, row.x + 56, row.y + 7, row.w.saturating_sub(128), label, FontWeight::Bold);
                     target.draw_text_styled(
-                        (row.right() - category_w as i32 - 12).max(0) as usize,
-                        (row.y + 14).max(0) as usize,
-                        category,
+                        (row.x + 56).max(0) as usize,
+                        (row.y + 25).max(0) as usize,
+                        subtitle,
                         COLOR_TEXT_MUTED,
                         0,
                         true,
-                        (row.right() - 7).max(0) as usize,
+                        (row.right() - 74).max(0) as usize,
                         FontWeight::Regular,
                     );
+
+                    // Centered right action pill on selected row
+                    if is_sel {
+                        let open_tw = font::text_width("Open", FontWeight::Regular);
+                        let open_w = open_tw + 20;
+                        let open_x = row.right() - open_w as i32 - 10;
+                        render_rounded_glass_rect(target, open_x, row.y + 13, open_w, 22, 11, 0x55A855F7, 0xB8C084FC);
+                        text(target, open_x + 10, row.y + 15, "Open", COLOR_TEXT_PRIMARY, false);
+                    }
                 }
             }
+
+            // Footer divider + dynamically measured keycap badges
+            let footer_y = area.bottom() - 34;
+            target.fill_rect(Rect::new(px, footer_y - 8, inner_w, 1), 0xFF3E3056);
             if launcher.page == 0 && !more && entries[0].is_some() {
-                text(
-                    target,
-                    x,
-                    area.bottom() - 30,
-                    "Tab to select    Enter to open",
-                    COLOR_TEXT_MUTED,
-                    false,
-                );
+                let mut kx = px;
+                for (key, desc) in [("Tab", "Select"), ("Enter", "Open"), ("Esc", "Close")] {
+                    let key_tw = font::text_width(key, FontWeight::Regular);
+                    let cap_w = key_tw + 14;
+                    render_rounded_glass_rect(target, kx, footer_y, cap_w, 20, 5, 0x2EFFFFFF, 0x589E78F0);
+                    text(target, kx + 7, footer_y + 1, key, COLOR_TEXT_PRIMARY, false);
+                    kx += cap_w as i32 + 7;
+                    text(target, kx, footer_y + 1, desc, COLOR_TEXT_MUTED, false);
+                    kx += font::text_width(desc, FontWeight::Regular) as i32 + 18;
+                }
             } else {
                 render_page_buttons(target, area, launcher.page, more, cursor);
             }
@@ -2285,9 +2395,26 @@ pub fn panel_action(
 ) -> DesktopAction {
     match panel {
         Panel::Applications(mut launcher) => {
+            let chip_y = area.y + 92;
+            let mut chip_x = area.x + 20;
+            for (cat_idx, label) in [(0u8, "All"), (1u8, "System"), (2u8, "Tools")] {
+                let weight = if launcher.category == cat_idx {
+                    FontWeight::Bold
+                } else {
+                    FontWeight::Regular
+                };
+                let pill_w = font::text_width(label, weight) + 24;
+                if Rect::new(chip_x, chip_y, pill_w, 22).contains(x, y) {
+                    launcher.category = cat_idx;
+                    launcher.page = 0;
+                    launcher.selection = 0;
+                    return DesktopAction::ShowPanel(Panel::Applications(launcher));
+                }
+                chip_x += pill_w as i32 + 8;
+            }
             let (entries, more) = launcher.results();
             for (index, entry) in entries.into_iter().enumerate() {
-                if let Some(entry) = entry.filter(|_| list_row(area, index, 104).contains(x, y)) {
+                if let Some(entry) = entry.filter(|_| Rect::new(area.x + 20, area.y + 126 + index as i32 * 54, area.w.saturating_sub(40), 48).contains(x, y)) {
                     return if secondary {
                         DesktopAction::PinApp(entry)
                     } else {

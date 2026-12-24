@@ -539,6 +539,59 @@ impl Surface {
         }
     }
 
+    /// Fast SourceOver blit onto an opaque destination (e.g. compositor back buffer).
+    /// Skips destination-alpha math and avoids per-pixel function-call overhead.
+    pub fn blit_over_opaque(&mut self, src: &Surface, src_rect: Rect, dst_x: i32, dst_y: i32) {
+        if !self.is_valid() || !src.is_valid() || src_rect.w == 0 || src_rect.h == 0 {
+            return;
+        }
+        let s_x = src_rect.x.max(0) as usize;
+        let s_y = src_rect.y.max(0) as usize;
+        let s_r = (src_rect.right().max(0) as usize).min(src.width);
+        let s_b = (src_rect.bottom().max(0) as usize).min(src.height);
+        if s_x >= s_r || s_y >= s_b {
+            return;
+        }
+        let copy_w = s_r - s_x;
+        let copy_h = s_b - s_y;
+        let d_x1 = dst_x.max(0) as usize;
+        let d_y1 = dst_y.max(0) as usize;
+        let d_x2 = ((dst_x + copy_w as i32).max(0) as usize).min(self.width);
+        let d_y2 = ((dst_y + copy_h as i32).max(0) as usize).min(self.height);
+        if d_x1 >= d_x2 || d_y1 >= d_y2 {
+            return;
+        }
+        let actual_w = d_x2 - d_x1;
+        let actual_h = d_y2 - d_y1;
+        let src_start_x = if dst_x < 0 { s_x + (-dst_x as usize) } else { s_x };
+        let src_start_y = if dst_y < 0 { s_y + (-dst_y as usize) } else { s_y };
+        unsafe {
+            for row in 0..actual_h {
+                let s_ptr = src.pixels.add((src_start_y + row) * src.stride + src_start_x);
+                let d_ptr = self.pixels.add((d_y1 + row) * self.stride + d_x1);
+                for col in 0..actual_w {
+                    let s_px = *s_ptr.add(col);
+                    let a_hi = s_px & 0xFF00_0000;
+                    if a_hi == 0 {
+                        continue;
+                    }
+                    if a_hi == 0xFF00_0000 {
+                        *d_ptr.add(col) = s_px;
+                        continue;
+                    }
+                    let a = s_px >> 24;
+                    let inv = 256 - a;
+                    let d_px = *d_ptr.add(col);
+                    let rb = (((s_px & 0x00FF_00FF) * a + (d_px & 0x00FF_00FF) * inv) >> 8)
+                        & 0x00FF_00FF;
+                    let g = (((s_px & 0x0000_FF00) * a + (d_px & 0x0000_FF00) * inv) >> 8)
+                        & 0x0000_FF00;
+                    *d_ptr.add(col) = 0xFF00_0000 | rb | g;
+                }
+            }
+        }
+    }
+
     /// Blit a region, with optional alpha blending.
     pub fn blit(&mut self, src: &Surface, src_rect: Rect, dst_x: i32, dst_y: i32, alpha: bool) {
         if !self.is_valid() || !src.is_valid() || src_rect.w == 0 || src_rect.h == 0 {
@@ -588,10 +641,27 @@ impl Surface {
                 let dst_row = (d_y1 + row) * self.stride + d_x1;
 
                 if alpha {
+                    let s_ptr = src.pixels.add(src_row);
+                    let d_ptr = self.pixels.add(dst_row);
                     for col in 0..actual_w {
-                        let s_px = *src.pixels.add(src_row + col);
-                        let d_px = *self.pixels.add(dst_row + col);
-                        *self.pixels.add(dst_row + col) = super::blend::blend_pixels(s_px, d_px);
+                        let s_px = *s_ptr.add(col);
+                        let a = (s_px >> 24) & 0xFF;
+                        if a == 0 {
+                            continue;
+                        }
+                        if a == 255 {
+                            *d_ptr.add(col) = s_px;
+                            continue;
+                        }
+                        let d_px = *d_ptr.add(col);
+                        let inv = 256 - a;
+                        let rb = (((s_px & 0x00FF_00FF) * a + (d_px & 0x00FF_00FF) * inv) >> 8)
+                            & 0x00FF_00FF;
+                        let g = (((s_px & 0x0000_FF00) * a + (d_px & 0x0000_FF00) * inv) >> 8)
+                            & 0x0000_FF00;
+                        let dst_a = (d_px >> 24) & 0xFF;
+                        let out_a = (a + ((dst_a * inv) >> 8)).min(255);
+                        *d_ptr.add(col) = (out_a << 24) | rb | g;
                     }
                 } else {
                     core::ptr::copy_nonoverlapping(

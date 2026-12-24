@@ -1,5 +1,5 @@
 use super::pmm::{alloc_frame, PAGE_SIZE};
-use crate::arch::x86_64::cpu::{invlpg, read_cr0, read_cr3, write_cr0, write_cr3};
+use crate::arch::x86_64::cpu::{invlpg, read_cr3, write_cr3};
 use crate::sync::Spinlock;
 
 pub const PAGE_PRESENT: u64 = 1 << 0;

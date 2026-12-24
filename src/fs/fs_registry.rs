@@ -2,7 +2,7 @@
 //!
 //! Maintains registration, capability introspection, partition probing,
 //! and PurpleDetect hardware daemon integration for all supported filesystem drivers:
-//!   - AegisFS v2 & v3 (Native 64-bit Journaled Engine)
+//!   - AegisFS v4 (Native 64-bit Journaled Engine; mounts legacy v2/v3)
 //!   - FAT12 / FAT16 / FAT32 (Removable Flash, SDXC, UEFI ESP)
 //!   - Ext2 / Ext3 / Ext4 (Linux Compatibility Stack)
 //!   - ISO9660 / El Torito (Optical CD-ROM / DVD Media)
@@ -49,7 +49,7 @@ pub const FS_DRIVERS: &[FsDriverEntry] = &[
         name: "aegisfs_v4",
         category: "NATIVE",
         vendor: "Purple OS",
-        description: "AegisFS v2/v3/v4 unified journaled filesystem driver",
+        description: "AegisFS v4 unified journaled filesystem driver",
         version: "4.0.0",
         active: true,
         supports_write: true,
@@ -196,7 +196,7 @@ pub fn register_with_purple_detect() {
 
 /// Identify a filesystem format on a block device; this does not mount it.
 pub fn probe_filesystem(dev: &mut dyn BlockDevice, start_lba: u64) -> Option<&'static str> {
-    // 1. Probe AegisFS v2 / v3 / v4 (single unified driver)
+    // 1. Probe AegisFS v4 (unified driver; mounts legacy v2/v3)
     let mut sb = [0u8; 512];
     if dev.read_blocks(start_lba, 1, &mut sb) == 0 {
         if &sb[0..8] == b"AEGISFS" {

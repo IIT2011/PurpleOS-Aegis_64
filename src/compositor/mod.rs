@@ -1235,6 +1235,7 @@ impl CompositorEngine {
             } else {
                 desktop::hit_test(x, y, self.width, self.height, &self.dock, &self.dock_lift)
             };
+            motion::trigger_liquid_press(x, y);
             let next = match action {
                 DesktopAction::PurpleLogoClick => {
                     crate::drivers::serial::println("Compositor: Purple logo clicked");

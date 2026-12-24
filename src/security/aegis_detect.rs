@@ -217,6 +217,58 @@ pub fn verify_repo_index(index_bytes: &[u8], signature_hex: &[u8]) -> bool {
 
 /// Verify an APDRV package whose final 512 ASCII bytes hold an RSA signature
 /// over every preceding byte. Unsigned packages are rejected.
+/// Verify a Wi-Fi APDRV module (`iwl-*`, `killer-*`, `iwlwifi`, `wifi`) using
+/// the same Creator RSA-2048 signature verification as `verify_driver`, with an
+/// explicit AegisDetect audit line.
+pub fn is_wifi_module_name(mod_name: &str) -> bool {
+    mod_name.starts_with("iwl-")
+        || mod_name.starts_with("killer-")
+        || mod_name.starts_with("rtl-")
+        || mod_name == "iwlwifi"
+        || mod_name == "rtlwifi"
+        || mod_name == "rtw88"
+        || mod_name == "rtw89"
+        || mod_name == "wifi"
+        || mod_name == "WiFi"
+}
+
+pub fn verify_wifi_module(mod_name: &str, binary: &[u8]) -> bool {
+    let ok = verify_driver(mod_name, binary);
+    if ok {
+        crate::drivers::serial::print("AegisDetect: Wi-Fi driver verified: ");
+        crate::drivers::serial::println(mod_name);
+    } else {
+        crate::drivers::serial::print("AegisDetect: Wi-Fi driver REJECTED: ");
+        crate::drivers::serial::println(mod_name);
+    }
+    ok
+}
+
+/// Verify a Bluetooth APDRV module (`btintel-*`, `btrtl-*`, `btintel`, `btrtl`,
+/// `bluetooth`, `Bluetooth`) using the same Creator RSA-2048 signature
+/// verification as `verify_driver`, with an explicit AegisDetect audit line.
+pub fn is_bt_module_name(mod_name: &str) -> bool {
+    mod_name.starts_with("btintel-")
+        || mod_name.starts_with("btrtl-")
+        || mod_name == "btintel"
+        || mod_name == "btrtl"
+        || mod_name == "bluetooth"
+        || mod_name == "Bluetooth"
+        || mod_name == "purple_bt"
+}
+
+pub fn verify_bt_module(mod_name: &str, binary: &[u8]) -> bool {
+    let ok = verify_driver(mod_name, binary);
+    if ok {
+        crate::drivers::serial::print("AegisDetect: Bluetooth driver verified: ");
+        crate::drivers::serial::println(mod_name);
+    } else {
+        crate::drivers::serial::print("AegisDetect: Bluetooth driver REJECTED: ");
+        crate::drivers::serial::println(mod_name);
+    }
+    ok
+}
+
 pub fn verify_driver(_mod_name: &str, binary: &[u8]) -> bool {
     let header_size = core::mem::size_of::<crate::kernel::apdrv::ApdrvHeader>();
     if binary.len() < header_size + APDRV_SIGNATURE_HEX_SIZE {

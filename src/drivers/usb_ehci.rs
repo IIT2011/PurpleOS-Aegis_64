@@ -37,6 +37,7 @@ const MMIO_WINDOW: usize = 0x1_0000;
 // Host Controller Capability Registers (offsets from BAR0)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 const CAP_CAPLENGTH: usize = 0x00;
 const CAP_HCIVERSION: usize = 0x02;
 const CAP_HCSPARAMS: usize = 0x04;
@@ -196,6 +197,7 @@ pub enum DataDirection {
 
 /// HID boot keyboard state living on the periodic schedule.
 #[derive(Copy, Clone)]
+#[allow(dead_code)]
 struct KbdDevice {
     active: bool,
     addr: u8,

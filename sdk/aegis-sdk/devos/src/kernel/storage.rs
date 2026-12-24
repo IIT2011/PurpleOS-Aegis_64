@@ -122,7 +122,7 @@ pub fn init() {
                 crate::drivers::serial::println(" partition(s)");
 
                 if let Some(p_idx) = info.aegisfs_part_index {
-                    crate::drivers::serial::print("Storage: Found AegisFS v2 partition at index ");
+                    crate::drivers::serial::print("Storage: Found AegisFS v4 partition at index ");
                     crate::drivers::serial::print_u64(p_idx as u64);
                     crate::drivers::serial::print(" (");
                     crate::drivers::serial::print(crate::fs::aegisfs_v4::AEGISFS_CODENAME);

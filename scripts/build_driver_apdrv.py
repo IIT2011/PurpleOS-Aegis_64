@@ -64,7 +64,7 @@ ALLOWED_IMPORTS = {
     "irq_alloc_msi", "irq_alloc_msix", "irq_register", "irq_unregister", "irq_ack",
     "dma_map", "dma_unmap",
     "blk_register", "blk_unregister",
-    "audio_register", "audio_unregister",
+    "audio_register", "audio_unregister", "wlan_register", "wlan_unregister",
     "request_firmware", "release_firmware",
 }
 
@@ -244,7 +244,9 @@ def main():
 
     tmp = Path(tempfile.mkdtemp(prefix="apdrv-build-"))
     try:
-        subprocess.run(["llvm-ar", "x", str(rlib)], cwd=tmp, check=True, capture_output=True)
+        import shutil
+        ar_bin = shutil.which("llvm-ar") or shutil.which("ar") or "llvm-ar"
+        subprocess.run([ar_bin, "x", str(rlib)], cwd=tmp, check=True, capture_output=True)
         obj_paths = sorted(tmp.glob("*.o"))
         if not obj_paths:
             sys.exit("error: no object files in rlib")

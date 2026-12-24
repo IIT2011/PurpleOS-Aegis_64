@@ -165,9 +165,23 @@ impl Drop for PingGuard {
 
 pub fn init() {
     https_roots::init();
+    crate::drivers::wlan::init();
+    crate::drivers::bluetooth::init();
     crate::drivers::serial::println(
-        "Network: Ethernet and IPv4 initialized; IPv4 configuration required",
+        "Network: Ethernet, Wi-Fi (PurpleDetect), and IPv4 initialized; IPv4 configuration required",
     );
+}
+
+pub fn wifi_adapter_count() -> usize {
+    crate::drivers::wlan::registered_count()
+}
+
+pub fn wifi_has_adapter() -> bool {
+    wifi_adapter_count() > 0
+}
+
+pub fn wifi_ready() -> bool {
+    crate::drivers::wlan::any_link_up()
 }
 
 pub fn get_ip() -> [u8; 4] {
@@ -1256,7 +1270,7 @@ pub fn send_router_solicit() {
     msg[4..].copy_from_slice(&body);
     let csum = ipv6::pseudo_header_checksum(&src, &dst, ipv6::NEXT_HEADER_ICMPV6, &msg);
     msg[2..4].copy_from_slice(&csum.to_be_bytes());
-    let mut m = [0x33, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let m = [0x33, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     let mut dst_mac = [0x33, 0x33, 0, 0, 0, 0];
     dst_mac[2..].copy_from_slice(&m[12..16]);
     let _ = m;
@@ -1400,4 +1414,8 @@ pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {
         TX_BYTES.fetch_add(packet.len() as u64, Ordering::Relaxed);
     }
     res
+}
+
+pub fn wifi_tx_frame(slot: usize, frame: &[u8]) -> Result<(), &'static str> {
+    crate::drivers::wlan::tx_frame_checked(slot, frame)
 }

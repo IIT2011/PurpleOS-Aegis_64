@@ -3,7 +3,7 @@
 Systemwide Font Integration Test Suite for PurpleOS / Aegis64.
 Verifies:
   1. Discovery of /System/Resources/Fonts directory and font assets via VFS.
-  2. Byte-accurate reading of multi-block TTF files via AegisFS v2 indirect blocks.
+  2. Byte-accurate reading of multi-block TTF files via AegisFS v4 indirect/tree blocks.
   3. Parsing of TrueType SFNT metadata (Family, Style, Designer, Version, Glyphs, Metrics).
   4. Dynamic systemwide font selection ('font set inter', 'font set vga').
   5. Anti-aliased font rendering pipeline.

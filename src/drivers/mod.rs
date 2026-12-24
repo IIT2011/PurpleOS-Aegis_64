@@ -47,6 +47,8 @@ pub mod keyboard;
 pub mod mouse;
 #[cfg(target_arch = "x86_64")]
 pub mod netdev;
+pub mod bluetooth;
+pub mod wlan;
 #[cfg(target_arch = "x86_64")]
 pub mod pci;
 #[cfg(target_arch = "x86_64")]

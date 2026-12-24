@@ -130,7 +130,7 @@ def main():
         ("disks", "Storage Devices & GPT Partition Status:"),
         ("disk status", "sectors"),
         ("disk list", "sectors"),
-        ("df", "Filesystem Status (AegisFS v3 / v2):"),
+        ("df", "Filesystem Status (AegisFS v4):"),
         ("filesystem status", "Total Blocks:"),
         ("mount", "Active VFS Mountpoints & Filesystems:"),
         ("sync", "Filesystem transactions committed"),
@@ -181,7 +181,7 @@ def main():
 
         # Group 11: Natural Grammar Aliases
         ("show disks", "Storage Devices & GPT Partition Status:"),
-        ("show filesystem", "Filesystem Status (AegisFS v3 / v2):"),
+        ("show filesystem", "Filesystem Status (AegisFS v4):"),
         ("show memory", "Memory Accounting & Physical Memory Status (PMM):"),
         ("show cpu", "CPU Information:"),
         ("show system", "OS Name:     Purple OS"),

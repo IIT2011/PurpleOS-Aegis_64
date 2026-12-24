@@ -38,6 +38,7 @@ pub enum ConnectionState { Created, Active, Terminated }
 
 // Minimal stream
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct Stream {
     id: u64,
     dir: StreamDir,
@@ -60,6 +61,7 @@ impl Stream {
 }
 
 // Minimal congestion-control placeholder
+#[allow(dead_code)]
 struct CongestionControl {
     in_flight: u64, rtt: u64, var: u64, lost: u64, flight: u64,
 }
@@ -68,6 +70,7 @@ impl CongestionControl {
 }
 
 // Client side
+#[allow(dead_code)]
 pub struct QuicClient {
     local_cid: u64, remote_cid: u64,
     send_pn: u64, recv_pn: u64,
@@ -83,7 +86,7 @@ impl QuicClient {
     }
 
     pub fn send_packet(&mut self, payload: &[u8]) {
-        let hdr = encode_long_header(LongHeaderType::Handshake as u8, QUIC_VERSION, self.remote_cid, self.local_cid, payload);
+        let _hdr = encode_long_header(LongHeaderType::Handshake as u8, QUIC_VERSION, self.remote_cid, self.local_cid, payload);
         self.send_pn = self.send_pn.wrapping_add(1);
         self.last_sent_pn = self.send_pn;
         self.state = ConnectionState::Active;
@@ -123,6 +126,7 @@ impl QuicClient {
 }
 
 // Server side
+#[allow(dead_code)]
 pub struct QuicServer {
     local_cid: u64, remote_cid: u64,
     send_pn: u64, recv_pn: u64,
@@ -191,7 +195,7 @@ fn decode_long_header(data: &[u8]) -> Option<(LongHeaderType, u32, u64, u64, u64
     if data.len() < 13 { return None; }
     let dest_cid = u64::from_be_bytes([data[5], data[6], data[7], data[8], data[9], data[10], data[11], data[12]]);
     let src_cid = u64::from_be_bytes([data[13], data[14], data[15], data[16], data[17], data[18], data[19], data[20]]);
-    let pn_len = data[21];
+    let _pn_len = data[21];
     if data.len() < 23 { return None; }
     let packet_number = u64::from(data[22]);
     let payload = data[23..].to_vec();

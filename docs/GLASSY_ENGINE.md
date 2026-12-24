@@ -272,3 +272,18 @@ the host, which owns recovery.
   to **`~1.59 ms`** (~629 FPS CPU headroom) in QEMU.
 - **Glassy ON** drop shadows (`src/compositor/blend.rs`) now use smooth
   Euclidean rounded falloff instead of square corners.
+
+## 2026-12-25 app compositing optimizations
+
+- **Pass 1 (QEMU TCG `1280x800`, Purple Settings open):** SWAR
+  `blend_pixels_coverage`, `X_WEIGHTS` LUT (`blend.rs`),
+  `blend_row_const` (`window.rs`), and inline SWAR `Surface::blit`
+  (`surface.rs`) lowered frame time from `18.01-19.11 ms` (avg
+  `18.50 ms` / `54.0 FPS`) to **`13.86-16.40 ms`** (avg `15.49 ms` /
+  `64.6 FPS`).
+- **Pass 2 (compile-verified, not yet re-booted in QEMU):** added
+  `avg_pixel`, `interpolate_rgb_256`, `frost_backdrop_tinted` (fuses
+  tint onto the `80x36` grid with vertical pre-interpolation and 8.8
+  fixed-point accumulation), and `Surface::blit_over_opaque`;
+  `window.rs` uses `frost_backdrop_tinted(..., 0x76130C1F)` and
+  `blit_over_opaque`.
