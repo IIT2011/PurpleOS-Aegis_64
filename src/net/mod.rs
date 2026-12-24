@@ -24,6 +24,7 @@ pub mod ndp;
 pub mod sha512;
 pub mod socket;
 pub mod tcp;
+pub mod quic;
 pub mod tls;
 pub mod tls_prim;
 pub mod udp;

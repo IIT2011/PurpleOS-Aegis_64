@@ -34,7 +34,6 @@ audio operation table in the driver ABI (tracked below).
 | ISA legacy remainder | AWE32, GUS, CS4231A, Adlib/OPL2 | SB16/8237 groundwork now exists in `audio_sb16.rs`; each chip still needs its own engine |
 | ES1371/5880 | Sound Blaster PCI 128/Audigy-era AudioPCI | Different codec window (0x14) + sample-rate converter at 0x10 |
 | HDMI / DisplayPort audio | GPU HDA codec | Extension of the HDA driver once GPU display bring-up is complete |
-| SoC audio (I2S / ASoC) | ARM platforms | Depends on the AArch64 port (groundwork only, not bootable) |
 | S/PDIF | AC'97 and HDA SPDIF outputs | Register-level work on top of the existing engines |
 | FireWire / AoIP audio | Pro interfaces | Requires FireWire and network-audio stacks |
 | Vendor PCI DSP cards | EMU10K1/2, X-Fi, C-Media, ESS, Yamaha | Each needs its own DSP bring-up; long-term |

@@ -780,6 +780,7 @@ def main():
         rodata_offset = cursor; cursor += len(merged["rodata"])
         data_offset = cursor; cursor += len(data_with_got)
         reserved = (args.caps << 16) | (args.abi_major & 0xFFFF)
+        flags = 0x0001 | 0x0002
         hdr = struct.pack(
             HEADER_FMT,
             b"APDRV100", 3, HEADER_SIZE, b"AEGISMOD",
@@ -794,7 +795,7 @@ def main():
             export_offset, len(exports),
             entry_init, entry_fini, entry_probe, 0xFFFFFFFF,
             args.vendor, args.device,
-            0x0001 | 0x0002,
+            flags,
             0,
             reserved,
         )
