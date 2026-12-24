@@ -337,9 +337,16 @@ core::arch::global_asm!(
 pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
     // QEMU/Firmware passes the flattened device tree in x0.
     drivers::serial::init();
-    // x0 is the firmware contract; the fixed fallback address is the QEMU
-    // development convention (`-device loader,file=...,addr=0x44000000`).
-    let dtb_address = if dtb as usize != 0 { dtb as usize } else { 0x4400_0000 };
+    // x0 is the firmware/bootloader contract (DTB pointer). A fixed QEMU
+    // loader address is used only when firmware passes null; real firmware
+    // must provide x0. The address is a dev-boot convention, not a hardware MMIO map.
+    const QEMU_VIRT_DTB_FALLBACK: usize = 0x4400_0000;
+    let dtb_address = if (dtb as usize) != 0 {
+        dtb as usize
+    } else {
+        crate::kprintln!("DTB: firmware x0 was null; using QEMU dev fallback 0x{:x}", QEMU_VIRT_DTB_FALLBACK);
+        QEMU_VIRT_DTB_FALLBACK
+    };
     crate::kprintln!("DTB: x0=0x{:x} using=0x{:x}", dtb as usize, dtb_address);
     let discovered = arch::aarch64::dtb::init(dtb_address);
     crate::kprintln!("{}: PL011 console online", KERNEL_NAME);
@@ -417,19 +424,11 @@ pub extern "C" fn aarch64_main(dtb: *const u8) -> ! {
 
     crate::kprintln!("{}: {} online", KERNEL_NAME, arch::aarch64::sched::SCHEDULER_NAME);
     arch::aarch64::sched::init();
-    let _ = arch::aarch64::sched::spawn(arm_task_a);
-    let _ = arch::aarch64::sched::spawn(arm_task_b);
-    arch::aarch64::sched::run();
-    #[allow(unreachable_code)]
-    let mut last_second = 0u64;
-    loop {
-        arch::aarch64::halt_wait();
-        let ticks = arch::aarch64::timer::ticks();
-        if ticks / 100 != last_second {
-            last_second = ticks / 100;
-            crate::kprintln!("aarch64: {} s ({} ticks)", last_second, ticks);
-        }
-    }
+
+    // ARM64 bring-up shell: real VFS/cmddb-backed serial REPL.
+    // Full x86 desktop/compositor shell is not ported yet.
+    drivers::serial::println("Boot milestone: ARM64 serial shell ready (desktop/compositor not yet ported)");
+    arch::aarch64::serial_shell::run();
 }
 
 #[cfg(target_arch = "aarch64")]

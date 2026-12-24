@@ -77,7 +77,6 @@ Explicitly **not** in the first slice: network transfer engine (G-8),
 multi-root/revocation formats (G-7 — typed results only), snapshots/atomic
 rename (G-4 — generation fallback semantics only, honestly labelled),
 plugins (designed, gated off), self-update activation (until transaction
-engine + recovery are proven), aarch64 (stub today).
 
 ## Open decisions needed from the user (blockers, not details)
 

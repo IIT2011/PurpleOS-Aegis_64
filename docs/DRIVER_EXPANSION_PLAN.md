@@ -46,7 +46,6 @@ Supporting literally every peripheral ever built is unbounded, so the plan defin
 
 - A full 3D GPU userspace driver stack (2D modeset is in scope; command submission stays with existing IGD/AMD/NVIDIA staging work).
 - 802.11 is scoped as its own sub-design (MLME/regulatory/crypto) inside Wave 7, not treated as a simple driver.
-- ARM64 device-tree driver bring-up is a separate track; this plan is x86-64 first, but the bus/device model is arch-neutral and leaves a clean port point (§10.4).
 - Porting GPL vendor code: drivers are implemented from specs/datasheets in Pure Rust. Public documentation references are recorded per driver.
 
 ---
@@ -509,7 +508,6 @@ QEMU configuration targets (minimum): `q35` AHCI root, `nvme` root, `ide` root, 
 
 ### 10.4 Architecture portability
 
-The driver model is bus-based (`BusKind` + match tables). ARM64 later adds `BusKind::DeviceTree`, FDT parsing, and GIC instead of IOAPIC; match/ops/lifecycle stay the same. Nothing in ABI v3 assumes x86 beyond the relocation/injection format already used by APDRV.
 
 ### 10.5 Licensing and sources
 
@@ -555,7 +553,6 @@ Drivers are original Rust implementations from public specifications/datasheets.
 3. **ACPI AML placement** — kernel service vs. service module; affects the `acpi_*` import surface and boot ordering.
 4. **Legacy USB hosts** — support UHCI/OHCI, or declare them unsupported and keep the boot core to xHCI/EHCI? (Plan assumes support unless cut.)
 5. **GPU 3D boundary** — confirm 2D-only in this plan while IGD/AMD/NVIDIA compute staging proceeds separately.
-6. **ARM64 timing** — defer device-tree driver bring-up until x86 waves are underway, or start the bus abstraction earlier?
 7. **Vendor firmware redistribution** — allowed only when license permits, or always user-supplied? Affects firmware bundle contents.
 8. **Boot-core size ceiling** — approve the initial cap once the boot-core units are written and measured.
 

@@ -1,10 +1,4 @@
 // Kernel subsystems.
-//
-// ARM64 boots the storage/trust chain (AegisFS -> VFS -> command and path
-// databases -> application/APEXEC validation -> AegisDetect).  Subsystems
-// whose hardware or execution model is x86-only (ring-3 process model, the
-// desktop/shell stack, ACPI, power management) stay gated until their ARM64
-// counterparts exist.
 pub(crate) mod accounts;
 #[cfg(target_arch = "x86_64")]
 pub mod acpi;
@@ -44,19 +38,11 @@ pub mod ksym;
 #[cfg(target_arch = "x86_64")]
 pub mod livepatch;
 pub mod pathdb;
-#[cfg(target_arch = "x86_64")]
-pub mod posix;
-#[cfg(target_arch = "aarch64")]
-#[path = "posix_arm64.rs"]
 pub mod posix;
 #[cfg(target_arch = "x86_64")]
 pub mod power;
 #[cfg(target_arch = "x86_64")]
 pub mod preferences;
-#[cfg(target_arch = "x86_64")]
-pub mod purple_abi;
-#[cfg(target_arch = "aarch64")]
-#[path = "purple_abi_arm64.rs"]
 pub mod purple_abi;
 #[cfg(target_arch = "x86_64")]
 pub mod ring3;
@@ -64,20 +50,12 @@ pub mod ring3;
 pub mod screenshot;
 #[cfg(target_arch = "x86_64")]
 pub mod shell;
-#[cfg(target_arch = "x86_64")]
-pub mod smp;
-#[cfg(target_arch = "aarch64")]
-#[path = "smp_arm64.rs"]
 pub mod smp;
 pub mod storage;
 #[cfg(target_arch = "x86_64")]
 pub mod sys_services;
 #[cfg(target_arch = "x86_64")]
 pub mod syscall;
-#[cfg(target_arch = "x86_64")]
-pub mod task;
-#[cfg(target_arch = "aarch64")]
-#[path = "task_arm64.rs"]
 pub mod task;
 #[cfg(target_arch = "x86_64")]
 pub mod topology_sched;

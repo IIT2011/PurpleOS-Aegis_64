@@ -12,7 +12,6 @@ metadata (no kernel rebuild needed to recognize new categories).
 | 2 | `CPU_X86` | x86 processors | `CPU` |
 | 3 | `CPU_X86_64` | x86-64 processors | `CPU_X86` |
 | 4 | `CPU_ARM` | ARM processors | `CPU` |
-| 5 | `CPU_ARM64` | AArch64 processors | `CPU` |
 | 6 | `CPU_RISCV` | RISC-V processors | `CPU` |
 | 7 | `CPU_POWER_ARCH` | POWER processors | `CPU` |
 | 8 | `CPU_MIPS` | MIPS processors | `CPU` |

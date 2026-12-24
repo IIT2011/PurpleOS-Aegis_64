@@ -32,7 +32,6 @@ below is stated as found in the current tree, not as desired.
 Toolchain truth: stable Rust, `x86_64-unknown-none` + `build-std=[core,alloc,compiler_builtins]`
 with `RUSTC_BOOTSTRAP=1` (`.cargo/config.toml`); kernel deps are only
 `ed25519-dalek` + `ttf-parser`. The `*.json` target specs at repo root are
-unreferenced; aarch64 (`src/arch/aarch64/`) is a non-booting stub.
 Only x86_64 is real today.
 
 ## 2. Boot sequence and ZYRIX insertion point
