@@ -50,6 +50,15 @@ pub fn mpidr() -> u64 {
     value
 }
 
+/// Aff0 CPU id (sufficient for QEMU virt; matches GIC CPU interface target).
+pub fn cpu_id() -> usize {
+    (mpidr() & 0xff) as usize
+}
+
+pub fn is_boot_cpu() -> bool {
+    cpu_id() == 0
+}
+
 fn psci_cpu_on(method: usize, target: u64, entry: u64, context: u64) -> i64 {
     let result: i64;
     unsafe {
@@ -114,29 +123,36 @@ pub fn start() {
         let Some(target) = crate::arch::aarch64::dtb::cpu_mpidr(index) else {
             continue;
         };
-        if target as u64 == me {
+        let target_full = (target as u64) & 0x00ff_ffff;
+        if target_full == me {
             continue;
         }
-        let target_mpidr = (target as u64) & 0xff;
+        let target_aff0 = (target_full & 0xff) as usize;
+        if target_aff0 == 0 || target_aff0 >= 8 {
+            crate::kprintln!("AegisARM64 SMP: refusing CPU with unsupported Aff0 {}", target_aff0);
+            continue;
+        }
+        // PSCI CPU_ON takes the target MPIDR affinity fields. Pass full Aff0-2.
         let result = psci_cpu_on(
             method,
-            target_mpidr,
+            target_full,
             arm64_secondary_entry as usize as u64,
-            target_mpidr,
+            target_aff0 as u64,
         );
         if result == PSCI_SUCCESS {
             started += 1;
-            crate::kprintln!("AegisARM64 SMP: CPU{} started", target_mpidr);
+            crate::kprintln!("AegisARM64 SMP: CPU{} (mpidr 0x{:x}) started", target_aff0, target_full);
         } else {
             crate::kprintln!(
-                "AegisARM64 SMP: CPU{} failed: {} ({})",
-                target_mpidr,
+                "AegisARM64 SMP: CPU{} (mpidr 0x{:x}) failed: {} ({})",
+                target_aff0,
+                target_full,
                 psci_error(result),
                 result
             );
         }
     }
-    crate::kprintln!("AegisARM64 SMP: {} secondary CPU(s) requested", started);
+    crate::kprintln!("AegisARM64 SMP: {} secondary CPU(s) started (scheduler remains boot-CPU only)", started);
     let _ = MAX_SECONDARIES;
 }
 

@@ -160,6 +160,9 @@ fn pick_next(sched: &mut Sched) -> usize {
 
 /// Give up the CPU to the next ready task (round robin).
 pub fn yield_now() {
+    if !crate::arch::aarch64::smp::is_boot_cpu() {
+        return;
+    }
     let flags = crate::arch::hal_irq::read_and_disable_interrupts();
     let mut elr: u64;
     let mut spsr: u64;
@@ -205,6 +208,10 @@ pub fn yield_now() {
 /// Timer-driven preemption: switch every 10 ticks when another task is ready.
 pub fn preempt() {
     if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    // Global scheduler state is boot-CPU only until per-CPU runqueues exist.
+    if !crate::arch::aarch64::smp::is_boot_cpu() {
         return;
     }
     let tick = PREEMPT_TICKS.fetch_add(1, Ordering::Relaxed) + 1;

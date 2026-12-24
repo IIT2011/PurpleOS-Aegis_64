@@ -38,6 +38,22 @@ pub fn init_cpu_interface() {
     write32(cpu, 1); // CPU interface on
 }
 
+/// Software Generated Interrupt IDs reserved for kernel IPIs (GICv2 SGIs 0-15).
+pub const SGI_RESCHEDULE: u32 = 0;
+pub const SGI_PANIC_STOP: u32 = 1;
+
+/// Send an SGI to a single target CPU interface (GICv2, target list field).
+/// `target_cpu` is the GIC CPU interface number (matches MPIDR Aff0 on QEMU virt).
+pub fn send_sgi(sgi: u32, target_cpu: u8) {
+    let dist = DIST.load(Ordering::Relaxed);
+    if dist == 0 || sgi > 15 {
+        return;
+    }
+    // GICD_SGIR: [25:24]=0 target list, [23:16]=cpu target list, [3:0]=SGIINTID
+    let value = ((1u32 << (16 + (target_cpu as u32 & 0x7))) & 0x00ff_0000) | (sgi & 0xf);
+    write32(dist + 0xF00, value);
+}
+
 pub fn acknowledge() -> u32 {
     read32(CPU.load(Ordering::Relaxed) + 0xC) // ICCIAR / GICC_IAR
 }
