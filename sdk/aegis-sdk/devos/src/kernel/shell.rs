@@ -4893,7 +4893,7 @@ impl Shell {
                 }
             });
             serial::print(found_canon);
-            serial::print(" (AegisFS v2 block storage, ");
+            serial::print(" (AegisFS v4 block storage, ");
             if st.read_write {
                 serial::println("read-write)");
             } else {
@@ -5730,7 +5730,7 @@ impl Shell {
     }
 
     fn show_df(&self) {
-        serial::println("\nFilesystem Status (AegisFS v3 / v2):");
+        serial::println("\nFilesystem Status (AegisFS v4):");
         let st = crate::kernel::storage::STORAGE.lock();
         if st.fs_mounted {
             if st.read_write {

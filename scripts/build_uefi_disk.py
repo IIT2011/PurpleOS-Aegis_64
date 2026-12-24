@@ -271,7 +271,7 @@ def build_gpt_disk(disk_path, esp_img_path, system_disk, total_disk_sectors=5242
     entries[128:144] = pfs_guid
     entries[144:160] = unique_guid2
     struct.pack_into("<QQQ", entries, 160, p2_start, p2_end, 0)
-    name2 = "AegisFS v2 System".encode("utf-16le")
+    name2 = "AegisFS v4 System".encode("utf-16le")
     entries[184:184 + len(name2)] = name2
 
     entries_crc = crc32_gpt(entries)
@@ -322,7 +322,7 @@ def main():
     parser.add_argument("--efi-signing-cert", type=Path, help="certificate that signed Aegisx64")
     parser.add_argument("--signature-verifier", default="osslsigncode", help="osslsigncode executable path")
     parser.add_argument("--system-disk", type=Path, default=Path("target/aegis-signed-system.img"),
-                        help="GPT disk containing the AegisFS v2 system partition")
+                        help="GPT disk containing the AegisFS v4 system partition")
     args = parser.parse_args()
 
     if args.development and args.efi_signing_cert:

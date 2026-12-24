@@ -368,6 +368,7 @@ impl Default for Context {
     }
 }
 
+#[allow(dead_code)]
 impl Context {
     /// Creates the state of a window with the default theme.
     pub fn new() -> Self {
@@ -1344,6 +1345,7 @@ impl Context {
     }
 }
 
+#[allow(dead_code)]
 impl Adapt {
     fn frame_young(&self, frame: u64) -> bool {
         self.used + 4 >= frame

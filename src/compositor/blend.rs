@@ -24,37 +24,50 @@ pub fn blend_pixels_coverage(src: u32, dst: u32) -> u32 {
         return dst;
     }
 
-    let inv_a = 255 - src_a;
-    let src_r = (src >> 16) & 0xFF;
-    let src_g = (src >> 8) & 0xFF;
-    let src_b = src & 0xFF;
-
-    let dst_r = (dst >> 16) & 0xFF;
-    let dst_g = (dst >> 8) & 0xFF;
-    let dst_b = dst & 0xFF;
+    // SWAR packed RB and AG SourceOver blend (cuts shifts/masks/multiplies in half).
+    let inv = 256 - src_a;
+    let rb = (((src & 0x00FF_00FF) * src_a + (dst & 0x00FF_00FF) * inv) >> 8) & 0x00FF_00FF;
+    let g = (((src & 0x0000_FF00) * src_a + (dst & 0x0000_FF00) * inv) >> 8) & 0x0000_FF00;
     let dst_a = (dst >> 24) & 0xFF;
-
-    let rr = src_r * src_a + dst_r * inv_a;
-    let gg = src_g * src_a + dst_g * inv_a;
-    let bb = src_b * src_a + dst_b * inv_a;
-    let aa = dst_a * inv_a;
-
-    let out_r = (rr + 1 + (rr >> 8)) >> 8;
-    let out_g = (gg + 1 + (gg >> 8)) >> 8;
-    let out_b = (bb + 1 + (bb >> 8)) >> 8;
-    let out_a = (src_a + ((aa + 1 + (aa >> 8)) >> 8)).min(255);
-
-    (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+    let out_a = (src_a + ((dst_a * inv) >> 8)).min(255);
+    (out_a << 24) | rb | g
 }
 
 #[inline(always)]
-fn interpolate_256(c1: u32, c2: u32, weight: u32) -> u32 {
+fn avg_pixel(c1: u32, c2: u32) -> u32 {
+    // Branchless SWAR 50/50 average of two pixels (opaque output).
+    ((c1 & c2) + (((c1 ^ c2) & 0xFEFE_FEFE) >> 1)) | 0xFF00_0000
+}
+
+#[inline(always)]
+fn interpolate_rgb_256(c1: u32, c2: u32, weight: u32) -> u32 {
+    // Fast SWAR RGB interpolation for opaque backdrops (no alpha channel math).
     let inv = 256 - weight;
-    let r = (((c1 >> 16) & 0xFF) * inv + ((c2 >> 16) & 0xFF) * weight) >> 8;
-    let g = (((c1 >> 8) & 0xFF) * inv + ((c2 >> 8) & 0xFF) * weight) >> 8;
-    let b = ((c1 & 0xFF) * inv + (c2 & 0xFF) * weight) >> 8;
-    let a = (((c1 >> 24) & 0xFF) * inv + ((c2 >> 24) & 0xFF) * weight) >> 8;
-    (a << 24) | (r << 16) | (g << 8) | b
+    let rb = (((c1 & 0x00FF_00FF) * inv + (c2 & 0x00FF_00FF) * weight) >> 8) & 0x00FF_00FF;
+    let g = (((c1 & 0x0000_FF00) * inv + (c2 & 0x0000_FF00) * weight) >> 8) & 0x0000_FF00;
+    0xFF00_0000 | rb | g
+}
+
+/// Fast SWAR Porter-Duff SourceOver blend of a constant ARGB overlay over a row.
+#[inline(always)]
+pub fn blend_row_const(dst: &mut [u32], overlay: u32) {
+    let a = (overlay >> 24) & 0xFF;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        dst.fill(overlay);
+        return;
+    }
+    let inv = 256 - a;
+    let s_rb = (overlay & 0x00FF_00FF) * a;
+    let s_g = (overlay & 0x0000_FF00) * a;
+    for p in dst.iter_mut() {
+        let d = *p;
+        let rb = ((s_rb + (d & 0x00FF_00FF) * inv) >> 8) & 0x00FF_00FF;
+        let g = ((s_g + (d & 0x0000_FF00) * inv) >> 8) & 0x0000_FF00;
+        *p = 0xFF00_0000 | rb | g;
+    }
 }
 
 /// Linear color interpolation between c1 (factor = 0) and c2 (factor = max)
@@ -153,6 +166,7 @@ pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: u
     let win_top = (window_rect.y.max(0) as usize).clamp(y_start, y_end);
     let win_bottom = (window_rect.bottom().max(0) as usize).clamp(y_start, y_end);
     let m_sq = (shadow_margin * shadow_margin) as i32;
+    let inv_m_sq = (64u32 << 16) / (m_sq as u32);
 
     let blend_band = |row_start: usize, row_end: usize, col_start: usize, col_end: usize| {
         if row_start >= row_end || col_start >= col_end {
@@ -183,8 +197,8 @@ pub fn render_drop_shadow(dst: &mut Surface, window_rect: Rect, shadow_margin: u
                         continue;
                     }
                     // Smooth rounded falloff (no square corners).
-                    let remain = (m_sq - d_sq) as u64;
-                    let alpha = ((remain * 64) / m_sq as u64) as u32;
+                    let remain = (m_sq - d_sq) as u32;
+                    let alpha = (remain * inv_m_sq) >> 16;
                     if alpha > 0 {
                         let px_ptr = row_ptr.add(x);
                         *px_ptr = blend_pixels(alpha << 24, *px_ptr);
@@ -209,6 +223,12 @@ pub fn gray_level(color: u32) -> u32 {
 /// Blur the already composited pixels beneath a glass panel. The scratch grid
 /// is bounded independently of screen resolution and captured before drawing.
 pub fn frost_backdrop(target: &mut Surface, area: Rect, radius: usize) {
+    frost_backdrop_tinted(target, area, radius, 0);
+}
+
+/// Blur the backdrop beneath a glass panel and fuse a constant ARGB tint overlay
+/// directly onto the coarse backdrop grid (eliminating a full-screen tint pass).
+pub fn frost_backdrop_tinted(target: &mut Surface, area: Rect, radius: usize, tint_overlay: u32) {
     if !crate::kernel::preferences::glassy_enabled() {
         return;
     }
@@ -241,68 +261,113 @@ pub fn frost_backdrop(target: &mut Surface, area: Rect, radius: usize) {
     let top = visible.y as usize;
     let right = visible.right() as usize;
     let bottom = visible.bottom() as usize;
+    let t_a = (tint_overlay >> 24) & 0xFF;
+    let t_inv = 256 - t_a;
+    let t_rb = (tint_overlay & 0x00FF_00FF) * t_a;
+    let t_g = (tint_overlay & 0x0000_FF00) * t_a;
+
     let mut backdrop = BACKDROP.lock();
+    let max_x = target.width - 1;
+    let max_y = target.height - 1;
+    let delta = step / 2;
     for row in 0..rows {
         let y = (top + row * step).min(bottom - 1);
+        let yu = y.saturating_sub(delta);
+        let yd = (y + delta).min(max_y);
         for col in 0..cols {
             let x = (left + col * step).min(right - 1);
-            let delta = step / 2;
-            let point = |px: usize, py: usize| {
-                target.get_pixel(px.min(target.width - 1), py.min(target.height - 1))
-            };
-            let h = interpolate_color(point(x.saturating_sub(delta), y), point(x + delta, y), 1, 2);
-            let v = interpolate_color(point(x, y.saturating_sub(delta)), point(x, y + delta), 1, 2);
-            backdrop[row * GRID_W + col] = interpolate_color(h, v, 1, 2);
+            let xl = x.saturating_sub(delta);
+            let xr = (x + delta).min(max_x);
+            let h = avg_pixel(target.get_pixel(xl, y), target.get_pixel(xr, y));
+            let v = avg_pixel(target.get_pixel(x, yu), target.get_pixel(x, yd));
+            let mut px = avg_pixel(h, v);
+            if t_a > 0 {
+                let rb = ((t_rb + (px & 0x00FF_00FF) * t_inv) >> 8) & 0x00FF_00FF;
+                let g = ((t_g + (px & 0x0000_FF00) * t_inv) >> 8) & 0x0000_FF00;
+                px = 0xFF00_0000 | rb | g;
+            }
+            backdrop[row * GRID_W + col] = px;
         }
-    }
-    let mut x_weights = [0u32; 512];
-    let mut cached_fx = false;
-    let vis_w = right - left;
-    if vis_w <= x_weights.len() {
-        for x in left..right {
-            let fx = (x - left) % step;
-            x_weights[x - left] = ((fx * 256) / step) as u32;
-        }
-        cached_fx = true;
     }
 
+    let fx_step = (256u32 << 8) / (step as u32);
+    let fy_step = fx_step;
     let radius = radius.min(area.w / 2).min(area.h / 2);
     let r_sq = radius * radius;
+    let mut row = 0usize;
+    let mut fy = 0usize;
+    let mut fy_acc = 0u32;
+
     for y in top..bottom {
-        let row = (y - top) / step;
         let next_row = (row + 1).min(rows - 1);
-        let fy = (y - top) % step;
-        let fy_w = ((fy * 256) / step) as u32;
+        let fy_w = fy_acc >> 8;
         let rel_y = (y as i32 - area.y) as usize;
         let dy = radius.saturating_sub(rel_y.min(area.h - 1 - rel_y) + 1);
         let dy_sq = dy * dy;
+        let row_base = row * GRID_W;
+        let next_base = next_row * GRID_W;
+        let mut col = 0usize;
+        let mut next_col = 1usize.min(cols - 1);
+        let mut fx = 0usize;
+        let mut fx_acc = 0u32;
+        let mut l = interpolate_rgb_256(backdrop[row_base], backdrop[next_base], fy_w);
+        let mut r = interpolate_rgb_256(
+            backdrop[row_base + next_col],
+            backdrop[next_base + next_col],
+            fy_w,
+        );
         unsafe {
             let dst_row = target.pixels.add(y * target.stride);
-            for x in left..right {
-                let rel_x = (x as i32 - area.x) as usize;
-                let dx = radius.saturating_sub(rel_x.min(area.w - 1 - rel_x) + 1);
-                if dx * dx + dy_sq > r_sq {
-                    continue;
+            if dy == 0 {
+                // Interior fast path: 1 vertical lerp per `step` px, 1 horizontal lerp per px,
+                // zero Spinlock, zero bounds checks, zero divisions.
+                for x in left..right {
+                    *dst_row.add(x) = interpolate_rgb_256(l, r, fx_acc >> 8);
+                    fx += 1;
+                    fx_acc += fx_step;
+                    if fx == step {
+                        fx = 0;
+                        fx_acc = 0;
+                        col += 1;
+                        next_col = (col + 1).min(cols - 1);
+                        l = r;
+                        r = interpolate_rgb_256(
+                            backdrop[row_base + next_col],
+                            backdrop[next_base + next_col],
+                            fy_w,
+                        );
+                    }
                 }
-                let col = (x - left) / step;
-                let next_col = (col + 1).min(cols - 1);
-                let fx_w = if cached_fx {
-                    x_weights[x - left]
-                } else {
-                    (((x - left) % step) * 256 / step) as u32
-                };
-                let a = interpolate_256(
-                    backdrop[row * GRID_W + col],
-                    backdrop[row * GRID_W + next_col],
-                    fx_w,
-                );
-                let b = interpolate_256(
-                    backdrop[next_row * GRID_W + col],
-                    backdrop[next_row * GRID_W + next_col],
-                    fx_w,
-                );
-                *dst_row.add(x) = interpolate_256(a, b, fy_w);
+            } else {
+                for x in left..right {
+                    let rel_x = (x as i32 - area.x) as usize;
+                    let dx = radius.saturating_sub(rel_x.min(area.w - 1 - rel_x) + 1);
+                    if dx * dx + dy_sq <= r_sq {
+                        *dst_row.add(x) = interpolate_rgb_256(l, r, fx_acc >> 8);
+                    }
+                    fx += 1;
+                    fx_acc += fx_step;
+                    if fx == step {
+                        fx = 0;
+                        fx_acc = 0;
+                        col += 1;
+                        next_col = (col + 1).min(cols - 1);
+                        l = r;
+                        r = interpolate_rgb_256(
+                            backdrop[row_base + next_col],
+                            backdrop[next_base + next_col],
+                            fy_w,
+                        );
+                    }
+                }
             }
+        }
+        fy += 1;
+        fy_acc += fy_step;
+        if fy == step {
+            fy = 0;
+            fy_acc = 0;
+            row += 1;
         }
     }
 }

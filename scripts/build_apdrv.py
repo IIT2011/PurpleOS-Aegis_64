@@ -343,7 +343,7 @@ def main():
     build_module(
         os.path.join(out_dir, "filesystems.apdrv"),
         "filesystems",
-        "Unified Filesystem Drivers (AegisFS v2/v3, FAT32, Ext4, ISO9660, RAMFS)",
+        "Unified Filesystem Drivers (AegisFS v4, FAT32, Ext4, ISO9660, RAMFS)",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
         ["kinfo", "vfs_register_fs", "block_dev_get"], signing_key
@@ -514,11 +514,11 @@ def main():
         ["kinfo", "gpu_register", "pci_enable_bus_mastering"], signing_key
     )
 
-    # 17. aegisfs.apdrv (AegisFS v2/v3 Native Journaled Filesystem Driver)
+    # 17. aegisfs.apdrv (AegisFS v4 Native Journaled Filesystem Driver)
     build_module(
         os.path.join(out_dir, "aegisfs.apdrv"),
         "aegisfs",
-        "AegisFS v2/v3 Native 64-bit Journaled Filesystem Driver",
+        "AegisFS v4 Native 64-bit Journaled Filesystem Driver",
         "Purple OS Filesystem Group",
         0x0000, 0x0000,
         ["kinfo", "vfs_register_fs"], signing_key
@@ -643,6 +643,78 @@ def main():
             drv_cmd += ["--signing-key", signing_key]
         subprocess.run(drv_cmd, check=True)
 
+    # Intel & Killer Wi-Fi: 56 individual APDRV ABI v3 modules (39 Intel + 17 Killer)
+    import json
+    wifi_manifest_path = os.path.join(repo_root, "drivers-modules", "iwlwifi", "modules_56.json")
+    with open(wifi_manifest_path, "r", encoding="utf-8") as wf:
+        wifi_modules = json.load(wf)
+    wifi_apdrv_names = []
+    for mod in wifi_modules:
+        iwl_cmd = [
+            sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
+            "--crate-dir", os.path.join(repo_root, "drivers-modules", "iwlwifi"),
+            "--name", mod["name"],
+            "--desc", mod["desc"],
+            "--vendor", mod["vendor"],
+            "--device", mod["device"],
+            "--caps", "0x4047",
+            "--abi-major", "3",
+            "--exports", "iwlwifi_hw_rev,iwlwifi_family,iwlwifi_is_killer,iwlwifi_fw_loaded,iwlwifi_alive,iwlwifi_dma_ready,iwlwifi_supported_count",
+            "--out", os.path.join(out_dir, mod["apdrv"]),
+        ]
+        if signing_key:
+            iwl_cmd += ["--signing-key", signing_key]
+        subprocess.run(iwl_cmd, check=True)
+        wifi_apdrv_names.append(mod["apdrv"])
+
+    # Realtek Wi-Fi: 34 individual APDRV ABI v3 modules (Wi-Fi 4 through Wi-Fi 7)
+    rtl_manifest_path = os.path.join(repo_root, "drivers-modules", "rtlwifi", "modules_34.json")
+    with open(rtl_manifest_path, "r", encoding="utf-8") as rf:
+        rtl_modules = json.load(rf)
+    for mod in rtl_modules:
+        rtl_cmd = [
+            sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
+            "--crate-dir", os.path.join(repo_root, "drivers-modules", "rtlwifi"),
+            "--name", mod["name"],
+            "--desc", mod["desc"],
+            "--vendor", mod["vendor"],
+            "--device", mod["device"],
+            "--caps", "0x4047",
+            "--abi-major", "3",
+            "--exports", "rtlwifi_sys_cfg,rtlwifi_family,rtlwifi_fw_loaded,rtlwifi_supported_count",
+            "--out", os.path.join(out_dir, mod["apdrv"]),
+        ]
+        if signing_key:
+            rtl_cmd += ["--signing-key", signing_key]
+        subprocess.run(rtl_cmd, check=True)
+        wifi_apdrv_names.append(mod["apdrv"])
+
+    # Intel & Realtek USB Bluetooth: 32 individual APDRV ABI v3 modules (19 Intel + 13 Realtek)
+    bt_apdrv_names = []
+    for bt_crate, bt_manifest in [
+        ("btintel", "modules_19.json"),
+        ("btrtl", "modules_13.json"),
+    ]:
+        bt_manifest_path = os.path.join(repo_root, "drivers-modules", bt_crate, bt_manifest)
+        with open(bt_manifest_path, "r", encoding="utf-8") as bf:
+            bt_modules = json.load(bf)
+        for mod in bt_modules:
+            bt_cmd = [
+                sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
+                "--crate-dir", os.path.join(repo_root, "drivers-modules", bt_crate),
+                "--name", mod["name"],
+                "--desc", mod["desc"],
+                "--vendor", mod["vendor"],
+                "--device", mod["device"],
+                "--caps", "0x40",
+                "--abi-major", "3",
+                "--out", os.path.join(out_dir, mod["apdrv"]),
+            ]
+            if signing_key:
+                bt_cmd += ["--signing-key", signing_key]
+            subprocess.run(bt_cmd, check=True)
+            bt_apdrv_names.append(mod["apdrv"])
+
     # TitleCase aliases
     title_cases = {
         "storage.apdrv": "Storage.apdrv",
@@ -694,6 +766,8 @@ def main():
             ("FS", "Filesystems.apdrvb", ["filesystems.apdrv", "aegisfs.apdrv",
                                            "fat32.apdrv", "ext4.apdrv",
                                            "iso9660.apdrv", "ramfs.apdrv"]),
+            ("NETWORK_WIFI", "WiFi.apdrvb", wifi_apdrv_names),
+            ("NETWORK_BLUETOOTH", "Bluetooth.apdrvb", bt_apdrv_names),
             ("ME", "ME.apdrvb", []),
         ]
         for cat, fname, names in bundle_map:
@@ -714,7 +788,7 @@ def main():
         "Filesystems.apdrv",
         "Graphics.apdrv", "bochs_gpu.apdrv", "r8139.apdrv", "e1000.apdrv",
         "igd.apdrv", "radeongd.apdrv", "nvgd.apdrv",
-        "gpu-intel.apdrv", "gpu-amd.apdrv", "gpu-nvidia.apdrv"
+        "gpu-intel.apdrv", "gpu-amd.apdrv", "gpu-nvidia.apdrv", "iwlwifi.apdrv"
     ]:
         p = os.path.join(out_dir, extra)
         if os.path.exists(p):

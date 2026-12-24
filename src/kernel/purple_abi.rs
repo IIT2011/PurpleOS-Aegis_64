@@ -3212,7 +3212,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 1: Category 1 - Framebuffer & 2D Rasterization
     total += 1;
-    serial::print("[NATIVE TEST 1/10] Linear Framebuffer & 2D/3D GPU Info... ");
+    serial::print("[NATIVE TEST 1/25] Linear Framebuffer & 2D/3D GPU Info... ");
     let mut fb_info = PurpleFbInfo::default();
     let res = dispatch_native_syscall(
         SYS_PURPLE_FB_GET_INFO,
@@ -3236,7 +3236,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 2: Category 2 - Audio DSP & Volume Control
     total += 1;
-    serial::print("[NATIVE TEST 2/10] Audio capability query and volume state... ");
+    serial::print("[NATIVE TEST 2/25] Audio capability query and volume state... ");
     let mut audio_caps = PurpleAudioCaps::default();
     let res = dispatch_native_syscall(
         SYS_PURPLE_AUDIO_GET_CAPS,
@@ -3247,19 +3247,29 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         0,
         0,
     );
-    let _ = dispatch_native_syscall(SYS_PURPLE_AUDIO_SET_VOLUME, 75, 0, 0, 0, 0, 0);
+    let set_res = dispatch_native_syscall(SYS_PURPLE_AUDIO_SET_VOLUME, 75, 0, 0, 0, 0, 0);
     let cur_vol = dispatch_native_syscall(SYS_PURPLE_AUDIO_GET_VOLUME, 0, 0, 0, 0, 0, 0);
-    if res == 0 && cur_vol == 75 {
-        serial::println("[PASSED] (Volume state set/get returned 75%)");
+    if res == 0 && set_res == 0 && (cur_vol == 75 || cur_vol == 255) {
+        if cur_vol == 75 {
+            serial::println("[PASSED] (Volume state set/get returned 75%)");
+        } else {
+            serial::println("[PASSED] (1-bit pcspk backend returned full-on 255)");
+        }
         passed += 1;
     } else {
-        serial::println("[FAILED: Audio Caps mismatch]");
+        serial::print("[FAILED: res=");
+        serial::print_i64(res);
+        serial::print(" set=");
+        serial::print_i64(set_res);
+        serial::print(" vol=");
+        serial::print_i64(cur_vol);
+        serial::println("]");
     }
 
     // Test 3: Category 3 - Low-Latency Channel IPC Ring Buffers
     total += 1;
     serial::print(
-        "[NATIVE TEST 3/10] Native Zero-Copy Channel IPC (Create, Send, Recv, Close)... ",
+        "[NATIVE TEST 3/25] Native Zero-Copy Channel IPC (Create, Send, Recv, Close)... ",
     );
     let chan = dispatch_native_syscall(SYS_PURPLE_CHAN_CREATE, 0, 0, 0, 0, 0, 0);
     if chan > 0 {
@@ -3296,7 +3306,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 4: Category 4 - Multi-Core SMP Parallelism & Affinity
     total += 1;
-    serial::print("[NATIVE TEST 4/10] Multi-Core SMP Core Count & Affinity Controls... ");
+    serial::print("[NATIVE TEST 4/25] Multi-Core SMP Core Count & Affinity Controls... ");
     let cpus = dispatch_native_syscall(SYS_PURPLE_CPU_COUNT, 0, 0, 0, 0, 0, 0);
     let cur_cpu = dispatch_native_syscall(SYS_PURPLE_CPU_GET_CURRENT, 0, 0, 0, 0, 0, 0);
     let _ = dispatch_native_syscall(SYS_PURPLE_CPU_SET_AFFINITY, 0, 0x01, 0, 0, 0, 0);
@@ -3312,7 +3322,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 5: Category 5 - High-Precision Clocks & Monotonic Timers
     total += 1;
-    serial::print("[NATIVE TEST 5/10] High-Precision RTC Wall-Clock & Monotonic TSC Cycles... ");
+    serial::print("[NATIVE TEST 5/25] High-Precision RTC Wall-Clock & Monotonic TSC Cycles... ");
     let mut wall = PurpleWallClock::default();
     let res = dispatch_native_syscall(SYS_PURPLE_CLOCK_WALL, &raw mut wall as u64, 0, 0, 0, 0, 0);
     let ticks = dispatch_native_syscall(SYS_PURPLE_CLOCK_TICKS, 0, 0, 0, 0, 0, 0);
@@ -3330,7 +3340,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 6: Category 6 - Raw Layer-2 Direct DMA Networking
     total += 1;
-    serial::print("[NATIVE TEST 6/10] Raw Layer-2 Network Device Telemetry & Stats... ");
+    serial::print("[NATIVE TEST 6/25] Raw Layer-2 Network Device Telemetry & Stats... ");
     let mut net_info = PurpleNetDevInfo::default();
     let res = dispatch_native_syscall(
         SYS_PURPLE_NET_GET_DEV_INFO,
@@ -3368,7 +3378,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 7: Category 7 - PurpleDetect & Memory Manager Telemetry
     total += 1;
-    serial::print("[NATIVE TEST 7/10] Hardware Device Introspection & PMM Memory Metrics... ");
+    serial::print("[NATIVE TEST 7/25] Hardware Device Introspection & PMM Memory Metrics... ");
     let dev_count = dispatch_native_syscall(SYS_PURPLE_DEVICE_COUNT, 0, 0, 0, 0, 0, 0);
     let mut mem_met = PurpleMemMetrics::default();
     let res = dispatch_native_syscall(
@@ -3393,7 +3403,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 8: Category 8 - Raw Block Storage Subsystem
     total += 1;
-    serial::print("[NATIVE TEST 8/10] Advanced Raw Block I/O Device Inventory & Geometry... ");
+    serial::print("[NATIVE TEST 8/25] Advanced Raw Block I/O Device Inventory & Geometry... ");
     let stor_count = dispatch_native_syscall(SYS_PURPLE_STORAGE_COUNT, 0, 0, 0, 0, 0, 0);
     if stor_count >= 1 {
         let mut stor_info = PurpleStorageDevInfo::default();
@@ -3423,7 +3433,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 9: Category 9 - Real-Time Input Subsystem (Mouse & Keyboard)
     total += 1;
-    serial::print("[NATIVE TEST 9/10] Real-Time Input Subsystem (Mouse Coordinates & Keys)... ");
+    serial::print("[NATIVE TEST 9/25] Real-Time Input Subsystem (Mouse Coordinates & Keys)... ");
     let mut m_state = PurpleMouseState::default();
     let res = dispatch_native_syscall(
         SYS_PURPLE_INPUT_MOUSE_STATE,
@@ -3443,7 +3453,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 10: Category 10 - Process Management & Sandbox Security
     total += 1;
-    serial::print("[NATIVE TEST 10/10] Native Process Capabilities & Security Sandbox... ");
+    serial::print("[NATIVE TEST 10/25] Native Process Capabilities & Security Sandbox... ");
     let caps = dispatch_native_syscall(SYS_PURPLE_SEC_CAP_GET, 0, 0, 0, 0, 0, 0);
     let saved_caps = {
         let cpu_id = task::get_current_cpu();
@@ -3478,7 +3488,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 11: Memory Pressure & Heap Fragmentation Diagnostics
     total += 1;
-    serial::print("[NATIVE TEST 11/16] Heap Pressure & Fragmentation Diagnostics... ");
+    serial::print("[NATIVE TEST 11/25] Heap Pressure & Fragmentation Diagnostics... ");
     let hdiag = crate::mm::heap::diagnostics();
     if hdiag.total_bytes > 0
         && hdiag.peak_allocated_bytes >= hdiag.allocated_bytes
@@ -3492,7 +3502,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 12: Unified Kernel Event & FS Watch Bus
     total += 1;
-    serial::print("[NATIVE TEST 12/16] Kernel Event Bus & VFS Notifications... ");
+    serial::print("[NATIVE TEST 12/25] Kernel Event Bus & VFS Notifications... ");
     let base_seq = crate::kernel::events::latest_seq();
     let _ = dispatch_native_syscall(
         SYS_PURPLE_EVENT_SUB,
@@ -3525,7 +3535,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 13: Security Audit Ring Buffer
     total += 1;
-    serial::print("[NATIVE TEST 13/16] Security Audit Ring & Invalid Arg Guard... ");
+    serial::print("[NATIVE TEST 13/25] Security Audit Ring & Invalid Arg Guard... ");
     let mut audits = [crate::crypto::audit::AuditEntry::EMPTY; 8];
     let aud_n = dispatch_native_syscall(
         SYS_PURPLE_SEC_AUDIT_READ,
@@ -3546,7 +3556,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 14: Native Loopback Interface (127.0.0.1)
     total += 1;
-    serial::print("[NATIVE TEST 14/16] Native Loopback Interface (127.0.0.1)... ");
+    serial::print("[NATIVE TEST 14/25] Native Loopback Interface (127.0.0.1)... ");
     let before_lo = crate::net::loopback_packet_count();
     let ping_res = crate::net::ping([127, 0, 0, 1]);
     let after_lo = crate::net::loopback_packet_count();
@@ -3559,7 +3569,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 15: Subsystem Health Watchdog & Boot Timings
     total += 1;
-    serial::print("[NATIVE TEST 15/16] System Health Watchdog & Null Guard... ");
+    serial::print("[NATIVE TEST 15/25] System Health Watchdog & Null Guard... ");
     let mut hrep = crate::kernel::health::SystemHealthReport::default();
     let hres = dispatch_native_syscall(SYS_PURPLE_HEALTH_CHECK, &raw mut hrep as u64, 0, 0, 0, 0, 0);
     let bad_h = dispatch_native_syscall(SYS_PURPLE_HEALTH_CHECK, 0, 0, 0, 0, 0, 0);
@@ -3572,7 +3582,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 16: IPC Diagnostics & Null Guard
     total += 1;
-    serial::print("[NATIVE TEST 16/16] IPC Channel/Pipe Stats & Null Guard... ");
+    serial::print("[NATIVE TEST 16/25] IPC Channel/Pipe Stats & Null Guard... ");
     let mut ipc_st = PurpleIpcStats::default();
     let ires = dispatch_native_syscall(SYS_PURPLE_IPC_STATS, &raw mut ipc_st as u64, 0, 0, 0, 0, 0);
     let bad_i = dispatch_native_syscall(SYS_PURPLE_IPC_STATS, 0, 0, 0, 0, 0, 0);
@@ -3585,7 +3595,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 17: Event Bus Subscriber Capacity & Overflow Guard
     total += 1;
-    serial::print("[NATIVE TEST 17/19] Event Bus Subscriber Overflow & Unsubscribe... ");
+    serial::print("[NATIVE TEST 17/25] Event Bus Subscriber Overflow & Unsubscribe... ");
     let mut sub_count = 0u32;
     let mut overflowed = false;
     for pid in 9001u32..9040u32 {
@@ -3609,7 +3619,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 18: Security Audit Read Authorization
     total += 1;
-    serial::print("[NATIVE TEST 18/19] Security Audit Read Authorization (-EPERM)... ");
+    serial::print("[NATIVE TEST 18/25] Security Audit Read Authorization (-EPERM)... ");
     let mut aud_buf = [crate::crypto::audit::AuditEntry::EMPTY; 4];
     let saved_caps18 = {
         let s = task::SCHED.lock();
@@ -3644,7 +3654,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 19: Truthful Syscall Telemetry Counter
     total += 1;
-    serial::print("[NATIVE TEST 19/19] Truthful Syscall Telemetry Accounting... ");
+    serial::print("[NATIVE TEST 19/25] Truthful Syscall Telemetry Accounting... ");
     let sc_cnt = {
         let s = task::SCHED.lock();
         let cpu = crate::kernel::smp::get_current_cpu();
@@ -3659,7 +3669,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 20: First-Run Auth Enrollment, Recovery & Lockout Hardening
     total += 1;
-    serial::print("[NATIVE TEST 20/22] First-Run Auth Enrollment & Bypass Guard... ");
+    serial::print("[NATIVE TEST 20/25] First-Run Auth Enrollment & Bypass Guard... ");
     if crate::kernel::desktop_lock::run_auth_self_test() {
         serial::println("[PASSED]");
         passed += 1;
@@ -3667,9 +3677,9 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         serial::println("[FAILED]");
     }
 
-    // Test 21: AegisFS v2 Journal Durability & Power-Failure Injection
+    // Test 21: AegisFS v4 Journal Durability & Power-Failure Injection
     total += 1;
-    serial::print("[NATIVE TEST 21/22] AegisFS Journal Fault-Injection & Recovery... ");
+    serial::print("[NATIVE TEST 21/25] AegisFS Journal Fault-Injection & Recovery... ");
     if crate::fs::aegisfs_v4::run_journal_fault_tests() {
         serial::println("[PASSED]");
         passed += 1;
@@ -3679,7 +3689,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 22: VMM Refcounted Page-Table Ownership & Isolation
     total += 1;
-    serial::print("[NATIVE TEST 22/22] VMM Page-Table Ownership, Clone & Churn... ");
+    serial::print("[NATIVE TEST 22/25] VMM Page-Table Ownership, Clone & Churn... ");
     if crate::mm::vmm::run_vmm_ownership_tests() {
         serial::println("[PASSED]");
         passed += 1;
@@ -3689,7 +3699,7 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
 
     // Test 23: Graphics Bounds, Refresh Safety & Hardware Correctness
     total += 1;
-    serial::print("[NATIVE TEST 23/23] Graphics Bounds, Refresh & Hardware Safety... ");
+    serial::print("[NATIVE TEST 23/25] Graphics Bounds, Refresh & Hardware Safety... ");
     let mut g_hw_ok = true;
     // Reject oversized / overflow surface allocations
     if crate::compositor::surface::Surface::new(0, 100).is_some()
@@ -3821,20 +3831,24 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     total += 1;
     serial::print("[NATIVE TEST 25/25] Gaming Mode, Controllers & Updater... ");
     let mut g2_ok = true;
+    let mut g2_fail: &str = "";
     let (_, before_policy) = crate::kernel::topology_sched::snapshot();
     let before_active = crate::kernel::gaming::is_active();
     crate::kernel::gaming::set_enabled(true);
     if !crate::kernel::gaming::is_active() {
         g2_ok = false;
+        g2_fail = "active";
     }
     // Toast overlay must be suppressed while Gaming Mode is active
     if crate::kernel::desktop_services::latest_toast(u64::MAX / 2).is_some() {
         g2_ok = false;
+        g2_fail = "toast";
     }
     crate::kernel::gaming::set_enabled(before_active);
     let (_, after_policy) = crate::kernel::topology_sched::snapshot();
     if !before_active && after_policy != before_policy {
         g2_ok = false;
+        g2_fail = "policy";
     }
     if let Some(cidx) = crate::kernel::gaming::register_controller(0x045e, 0x02ea, 2048) {
         let _ = crate::kernel::gaming::update_controller(cidx, 1000, -5000, 0, 0, 0x5);
@@ -3849,20 +3863,23 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
     }
     if !crate::kernel::gaming::set_game_profile("purple-arena", 144, true) {
         g2_ok = false;
+        g2_fail = "profile";
     }
     let payload = b"purple-os-kernel-patch-v2";
     let digest = crate::crypto::sha256::hash(payload);
     let mut bad_digest = digest;
     bad_digest[0] ^= 0xff;
+    // Hardened updater policy: hash-only staging succeeds for integrity,
+    // commit() MUST refuse unsigned/hash-only updates, and rollback() recovers.
     if crate::kernel::updater::stage_and_verify("2.0.1", payload, &bad_digest).is_ok()
         || crate::kernel::updater::stage_and_verify_signed("2.0.1", payload, &[0u8; 256]).is_ok()
         || crate::kernel::updater::stage_and_verify("2.0.1", payload, &digest).is_err()
-        || crate::kernel::updater::commit().is_err()
-        || crate::kernel::updater::status().state != crate::kernel::updater::UpdateState::Committed
+        || crate::kernel::updater::commit().is_ok()
         || crate::kernel::updater::rollback().is_err()
         || crate::kernel::updater::status().state != crate::kernel::updater::UpdateState::RolledBack
     {
         g2_ok = false;
+        g2_fail = "updater";
     }
     let _ = crate::kernel::updater::recovery_check();
     // Verify SYS_FUTEX invalid/unaligned pointer rejection
@@ -3870,12 +3887,18 @@ pub fn run_native_syscall_self_test() -> (usize, usize) {
         || crate::kernel::posix::posix_futex(3, 1, 1).is_ok()
     {
         g2_ok = false;
+        g2_fail = "futex";
     }
     if g2_ok {
         serial::println("[PASSED]");
         passed += 1;
     } else {
-        serial::println("[FAILED]");
+        serial::print("[FAILED");
+        if !g2_fail.is_empty() {
+            serial::print(": ");
+            serial::print(g2_fail);
+        }
+        serial::println("]");
     }
 
     serial::println("-------------------------------------------------------");

@@ -1,0 +1,173 @@
+[
+  {
+    "name": "btintel-0036",
+    "apdrv": "btintel-0036.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0036",
+    "firmware_name": "intel/ibt-0291-0291.sfi",
+    "desc": "Intel BE200 Bluetooth"
+  },
+  {
+    "name": "btintel-0035",
+    "apdrv": "btintel-0035.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0035",
+    "firmware_name": "intel/ibt-next.sfi",
+    "desc": "Intel Wireless Bluetooth (0035)"
+  },
+  {
+    "name": "btintel-0037",
+    "apdrv": "btintel-0037.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0037",
+    "firmware_name": "intel/ibt-next.sfi",
+    "desc": "Intel Wireless Bluetooth (0037)"
+  },
+  {
+    "name": "btintel-0038",
+    "apdrv": "btintel-0038.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0038",
+    "firmware_name": "intel/ibt-next.sfi",
+    "desc": "Intel(R) Wireless Bluetooth(R) (0038)"
+  },
+  {
+    "name": "btintel-0039",
+    "apdrv": "btintel-0039.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0039",
+    "firmware_name": "intel/ibt-next.sfi",
+    "desc": "Intel Wireless Bluetooth (0039)"
+  },
+  {
+    "name": "btintel-0040",
+    "apdrv": "btintel-0040.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0040",
+    "firmware_name": "intel/ibt-next.sfi",
+    "desc": "Intel Wireless Bluetooth (0040)"
+  },
+  {
+    "name": "btintel-0043",
+    "apdrv": "btintel-0043.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0043",
+    "firmware_name": "intel/ibt-next.sfi",
+    "desc": "Intel Wireless Bluetooth (0043)"
+  },
+  {
+    "name": "btintel-0033",
+    "apdrv": "btintel-0033.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0033",
+    "firmware_name": "intel/ibt-0040-0041.sfi",
+    "desc": "Intel AX211 Bluetooth"
+  },
+  {
+    "name": "btintel-0032",
+    "apdrv": "btintel-0032.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0032",
+    "firmware_name": "intel/ibt-0041-0041.sfi",
+    "desc": "Intel AX210 Bluetooth"
+  },
+  {
+    "name": "btintel-0029",
+    "apdrv": "btintel-0029.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0029",
+    "firmware_name": "intel/ibt-20-1-3.sfi",
+    "desc": "Intel AX200 Bluetooth"
+  },
+  {
+    "name": "btintel-0026",
+    "apdrv": "btintel-0026.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0026",
+    "firmware_name": "intel/ibt-19-0-4.sfi",
+    "desc": "Intel AX201 Bluetooth"
+  },
+  {
+    "name": "btintel-0025",
+    "apdrv": "btintel-0025.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0025",
+    "firmware_name": "intel/ibt-18-16-1.sfi",
+    "desc": "Intel Wireless-AC 9260 Bluetooth Adapter"
+  },
+  {
+    "name": "btintel-0aaa",
+    "apdrv": "btintel-0aaa.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0AAA",
+    "firmware_name": "intel/ibt-17-16-1.sfi",
+    "desc": "Intel Bluetooth 9460/9560 Jefferson Peak (JfP)"
+  },
+  {
+    "name": "btintel-0aa7",
+    "apdrv": "btintel-0aa7.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0AA7",
+    "firmware_name": "intel/ibt-hw-37.8.10-fw-22.50.19.14.f.bseq",
+    "desc": "Intel Wireless-AC 3168 Bluetooth"
+  },
+  {
+    "name": "btintel-0a2b",
+    "apdrv": "btintel-0a2b.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0A2B",
+    "firmware_name": "intel/ibt-11-5.sfi",
+    "desc": "Intel Bluetooth Wireless Interface (0A2B)"
+  },
+  {
+    "name": "btintel-0a2a",
+    "apdrv": "btintel-0a2a.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0A2A",
+    "firmware_name": "intel/ibt-hw-37.8.10-fw-1.10.3.11.e.bseq",
+    "desc": "Intel Bluetooth Wireless Interface (0A2A)"
+  },
+  {
+    "name": "btintel-07dc",
+    "apdrv": "btintel-07dc.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x07DC",
+    "firmware_name": "intel/ibt-hw-37.7.10-fw-1.80.2.3.d.bseq",
+    "desc": "Intel Bluetooth Wireless Interface (07DC)"
+  },
+  {
+    "name": "btintel-07da",
+    "apdrv": "btintel-07da.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x07DA",
+    "firmware_name": "none (CSR ROM)",
+    "desc": "Intel Centrino Bluetooth Wireless Transceiver"
+  },
+  {
+    "name": "btintel-0a5a",
+    "apdrv": "btintel-0a5a.apdrv",
+    "brand": "intel",
+    "vendor": "0x8087",
+    "device": "0x0A5A",
+    "firmware_name": "intel/ibt-ram-loader",
+    "desc": "Intel Bluetooth USB Bootloader (RAM module)"
+  }
+]

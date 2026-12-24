@@ -185,7 +185,7 @@ def build_300m_gpt_image(image_path: str):
     """
     Creates a 600 MiB disk image:
     - Partition 1: 300 MiB FAT32 EFI System Partition (614400 sectors)
-    - Partition 2: ~299 MiB AegisFS v2 Partition (612319 sectors)
+    - Partition 2: ~299 MiB AegisFS v4 Partition (612319 sectors)
     """
     total_disk_sectors = 1228800 # 600 MiB
     disk = bytearray(total_disk_sectors * 512)
@@ -211,7 +211,7 @@ def build_300m_gpt_image(image_path: str):
     fat32_bpb = build_fat32_bpb(p1_sectors)
     disk[p1_start * 512 : p1_start * 512 + 512] = fat32_bpb
 
-    # Format Partition 2 with AegisFS v2
+    # Format Partition 2 with AegisFS v4
     files = {
         "motd": "Purple OS: Correctness, Memory Safety, and Recoverability.\n"
     }
@@ -240,7 +240,7 @@ def build_300m_gpt_image(image_path: str):
     entries[128:144] = pfs_guid
     entries[144:160] = os.urandom(16)
     struct.pack_into("<QQQ", entries, 160, p2_start, p2_end, 0)
-    pfs_name = "AegisFS v2 Data".encode("utf-16le")
+    pfs_name = "AegisFS v4 Data".encode("utf-16le")
     entries[184:184+len(pfs_name)] = pfs_name
 
     entries_crc = crc32_gpt(entries)
@@ -329,7 +329,7 @@ def verify_with_qemu(image_path: str):
     assertions = [
         ("Valid GPT with 2 Partitions", "Valid GPT detected with 2 partition(s)"),
         ("EFI System Partition Found", "Part 0: 'EFI System Partition' [2048..616447, 614400 sectors] AegisFS=0"),
-        ("AegisFS v2 Partition Found", "Part 1: 'AegisFS v2 Data' [616448..1228766, 612319 sectors] AegisFS=1"),
+        ("AegisFS v4 Partition Found", "Part 1: 'AegisFS v4 Data' [616448..1228766, 612319 sectors] AegisFS=1"),
         ("AegisFS Mounted", "AegisFS: Mounted volume 'PurpleSystem'"),
         ("Seed motd Verified", "AegisDetect: Component 'motd' [TRUSTED] (SHA-256 verified, 59 bytes)")
     ]

@@ -398,6 +398,7 @@ fn response_code(response: &[u8]) -> u32 {
     u32::from_be_bytes([response[6], response[7], response[8], response[9]])
 }
 
+#[allow(dead_code)]
 fn response_length(response: &[u8]) -> Option<usize> {
     if response.len() < TPM_HEADER_SIZE {
         return None;

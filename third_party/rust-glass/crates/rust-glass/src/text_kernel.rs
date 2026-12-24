@@ -260,6 +260,7 @@ impl Default for TextEngine {
     }
 }
 
+#[allow(dead_code)]
 impl TextEngine {
     /// Creates an engine with the interface fonts compiled in.
     pub fn new() -> Self {
@@ -631,6 +632,7 @@ impl TextEngine {
 }
 
 /// Horizontal kerning adjustment between two glyphs of `face`, in font units.
+#[allow(dead_code)]
 fn kern(face: &Face<'_>, left: GlyphId, right: GlyphId) -> f32 {
     let Some(kern) = face.tables().kern else {
         return 0.0;

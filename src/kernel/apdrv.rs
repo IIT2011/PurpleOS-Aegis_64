@@ -72,7 +72,8 @@ pub const APDRV_CAPS_SUPPORTED: u32 = APDRV_CAP_DMA_COHERENT
     | APDRV_CAP_DMA_MAP
     | APDRV_CAP_FIRMWARE
     | APDRV_CAP_BLOCK
-    | APDRV_CAP_AUDIO;
+    | APDRV_CAP_AUDIO
+    | APDRV_CAP_WIRELESS;
 
 /// ABI v3 metadata descriptor, placed at `.rodata` offset 0 by the driver
 /// SDK and the module packager (`drivers-modules/sdk`).
@@ -742,7 +743,14 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
     let mod_name = core::str::from_utf8(&hdr.name)
         .unwrap_or("module")
         .trim_matches('\0');
-    if !crate::security::aegis_detect::verify_driver(mod_name, image) {
+    let driver_ok = if crate::security::aegis_detect::is_wifi_module_name(mod_name) {
+        crate::security::aegis_detect::verify_wifi_module(mod_name, image)
+    } else if crate::security::aegis_detect::is_bt_module_name(mod_name) {
+        crate::security::aegis_detect::verify_bt_module(mod_name, image)
+    } else {
+        crate::security::aegis_detect::verify_driver(mod_name, image)
+    };
+    if !driver_ok {
         return Err("APDRV signature verification failed");
     }
     let payload_len = image.len() - crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE;
@@ -1051,6 +1059,8 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
                             APDRV_CAP_BLOCK
                         } else if name.starts_with("audio_") {
                             APDRV_CAP_AUDIO
+                        } else if name.starts_with("wlan_") {
+                            APDRV_CAP_WIRELESS
                         } else if name.starts_with("pci_")
                             || name.starts_with("dev_")
                             || name.starts_with("port_")
@@ -1126,7 +1136,7 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
                 | crate::mm::vmm::PAGE_NO_EXECUTE,
         ),
     ];
-    let mut mapped_pages = 0usize;
+    let _mapped_pages = 0usize;
     for (start_addr, page_count, permissions) in ranges {
         for page in 0..page_count {
             let address = (start_addr + page * PAGE_SIZE) as u64;
@@ -1135,7 +1145,7 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
                 let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
                 return Err("Failed to enforce APDRV W^X page permissions");
             }
-            mapped_pages += 1;
+            let _ = _mapped_pages;
         }
     }
 

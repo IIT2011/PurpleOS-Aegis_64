@@ -13,8 +13,29 @@ use crate::compositor::desktop::BAR_HEIGHT;
 use crate::compositor::surface::Surface;
 use crate::sync::Spinlock;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BarCacheKey {
+    width: usize,
+    clock: [u8; 5],
+    title_hash: u64,
+    quick_open: bool,
+    glassy_on: bool,
+    net_ready: bool,
+}
+
 struct BarHost {
     host: PurpleGlass,
+    cache_key: Option<BarCacheKey>,
+    cache_pixels: alloc::vec::Vec<u32>,
+}
+
+fn fnv1a_str(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 // The UI host is only touched from the compositor path, which holds the
@@ -50,10 +71,10 @@ fn liquid_chip(p: &mut rust_glass::paint::Painter<'_>, x0: f32, x1: f32, y0: f32
     m.blur = 0.0;
     // Light touch: mostly backdrop showing through, with a wide, bright rim
     // so the traveling caustic is what you actually notice.
-    m.tint_follow = 0.35;
+    m.tint_follow = 0.65;
     m.rim = 1.0;
-    m.rim_width = 1.6;
-    m.tint = Some(Color { r: 0.62, g: 0.47, b: 0.92, a: 0.14 });
+    m.rim_width = 1.7;
+    m.tint = Some(Color { r: 0.72, g: 0.58, b: 1.0, a: 0.18 });
     p.glass(&Glass::new(rect, Corner::Capsule, m));
 }
 
@@ -72,22 +93,19 @@ fn draw_bar(ctx: &mut Context, title: &str, clock: &str, quick_open: bool, secon
     let layer = ctx.layer(Id::new("purple bar"), Order::Content);
     let mut p = ctx.painter(layer, screen);
     let glassy_on = crate::kernel::preferences::glassy_enabled();
-    if glassy_on {
-        // Frosted acrylic bar over whatever is behind it.
-        p.blur(screen, Corner::Radius(0.0), 8.0);
-    }
+    let _ = glassy_on; // Frosted via fast compositor frost_backdrop in render()
     p.fill(
         screen,
         Corner::Radius(0.0),
         Color {
-            r: 0.10,
-            g: 0.07,
-            b: 0.14,
-            a: if glassy_on { 0.88 } else { 0.96 },
+            r: 0.08,
+            g: 0.06,
+            b: 0.16,
+            a: if glassy_on { 0.42 } else { 0.94 },
         },
     );
     // Specular top sheen and bottom separator.
-    p.line(vec2(0.0, 0.5), vec2(screen.max.x, 0.5), 1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 });
+    p.line(vec2(0.0, 0.5), vec2(screen.max.x, 0.5), 1.0, Color { r: 0.88, g: 0.80, b: 1.0, a: 0.18 });
     if glassy_on {
         // A slow highlight drifting along the top edge: the liquid part of the
         // acrylic. It wraps around the strip, with a softer trailing band.
@@ -103,7 +121,7 @@ fn draw_bar(ctx: &mut Context, title: &str, clock: &str, quick_open: bool, secon
         vec2(0.0, screen.max.y - 0.5),
         vec2(screen.max.x, screen.max.y - 0.5),
         1.0,
-        Color { r: 0.55, g: 0.40, b: 0.78, a: 0.45 },
+        Color { r: 0.72, g: 0.56, b: 1.0, a: 0.34 },
     );
     // Left: brand mark (drawn by the caller), system name, then the focused
     // app. Painter::text takes the layout's top-left corner, so center the
@@ -215,7 +233,12 @@ pub fn render(target: &mut Surface, active_app: Option<&str>, quick_open: bool) 
     }
     if !crate::kernel::preferences::glassy_enabled() {
         render_flat(target, active_app, quick_open);
-        crate::compositor::icons::render_purple_mark(target, 8, 3);
+        if let Some((_, _, swell, p_int, _)) = crate::compositor::motion::liquid_press_sample(0, 0, 120, BAR_HEIGHT) {
+        let s = (swell / 2).clamp(0, 3);
+        let a = (p_int >> 1).min(140);
+        crate::ui::glass::rounded_glass(target, 6 - s, 1 - s, 26 + (s as usize) * 2, 26 + (s as usize) * 2, 8, (a << 24) | 0xA855F7, (a << 24) | 0xE8D4FF);
+    }
+    crate::compositor::icons::render_purple_mark(target, 8, 3);
         return;
     }
     let width = target.width;
@@ -226,20 +249,63 @@ pub fn render(target: &mut Surface, active_app: Option<&str>, quick_open: bool) 
     let clock = core::str::from_utf8(&clock_buf).unwrap_or("--:--");
     let title = active_app.unwrap_or("");
 
+    let glassy_on = crate::kernel::preferences::glassy_enabled();
+    let key = BarCacheKey {
+        width,
+        clock: clock_buf,
+        title_hash: fnv1a_str(title),
+        quick_open,
+        glassy_on,
+        net_ready: crate::net::nic_ready(),
+    };
     let mut guard = BAR_HOST.lock();
     let entry = guard.get_or_insert_with(|| {
         let mut host = PurpleGlass::new(width, BAR_HEIGHT);
-        // The bar sits on a live backdrop, so its strip is redrawn fully.
-        // Overlay mode preserves that backdrop for the blur; a full redraw
-        // without it would clear the strip first and lose the blur.
         host.renderer_mut().set_overlay(true);
-        host.renderer_mut().set_full_redraw(true);
+        host.renderer_mut().set_full_redraw(false);
         host.context_mut().clear_color = Color { r: 0.055, g: 0.039, b: 0.078, a: 1.0 };
-        BarHost { host }
+        BarHost {
+            host,
+            cache_key: None,
+            cache_pixels: alloc::vec::Vec::new(),
+        }
     });
+    let bar_pressed = crate::compositor::motion::liquid_press_sample(0, 0, width, BAR_HEIGHT).is_some();
+    if !bar_pressed && entry.cache_key == Some(key) && entry.cache_pixels.len() == width * BAR_HEIGHT {
+        unsafe {
+            for y in 0..BAR_HEIGHT {
+                let src = &entry.cache_pixels[y * width..(y + 1) * width];
+                let dst = core::slice::from_raw_parts_mut(target.pixels.add(y * stride), width);
+                dst.copy_from_slice(src);
+            }
+        }
+        return;
+    }
+    if glassy_on {
+        crate::compositor::blend::frost_backdrop(
+            target,
+            crate::compositor::surface::Rect::new(0, 0, width, BAR_HEIGHT),
+            0,
+        );
+    }
     let pixels = unsafe { core::slice::from_raw_parts_mut(target.pixels, stride * BAR_HEIGHT) };
     let mut soft = SoftTarget { pixels, width, height: BAR_HEIGHT, stride };
     entry.host.frame(&mut soft, time, |ctx| draw_bar(ctx, title, clock, quick_open, time as f32));
     // Brand mark on top of the toolkit frame; the text layout starts after it.
+    if let Some((_, _, swell, p_int, _)) = crate::compositor::motion::liquid_press_sample(0, 0, 120, BAR_HEIGHT) {
+        let s = (swell / 2).clamp(0, 3);
+        let a = (p_int >> 1).min(140);
+        crate::ui::glass::rounded_glass(target, 6 - s, 1 - s, 26 + (s as usize) * 2, 26 + (s as usize) * 2, 8, (a << 24) | 0xA855F7, (a << 24) | 0xE8D4FF);
+    }
     crate::compositor::icons::render_purple_mark(target, 8, 3);
+    if entry.cache_pixels.len() != width * BAR_HEIGHT {
+        entry.cache_pixels.resize(width * BAR_HEIGHT, 0);
+    }
+    unsafe {
+        for y in 0..BAR_HEIGHT {
+            let src = core::slice::from_raw_parts(target.pixels.add(y * stride), width);
+            entry.cache_pixels[y * width..(y + 1) * width].copy_from_slice(src);
+        }
+    }
+    entry.cache_key = Some(key);
 }

@@ -118,6 +118,7 @@ pub struct ImageId(pub u32);
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Cmd {
     Shapes { start: u32, end: u32, image: ImageId },
+    #[allow(dead_code)]
     Glass { index: u32, probe: u32 },
 }
 

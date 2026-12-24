@@ -208,7 +208,9 @@ fn first_overlap(intervals: &[(u64, u64)], singles: &[u64]) -> Option<u64> {
 /// Validated layout of a v4 tree-mapped inode (flag 2 plain / 3 compressed).
 struct TreeLayout {
     size: u64,
+    #[allow(dead_code)]
     compressed: bool,
+    #[allow(dead_code)]
     stored_len: u64,
     root: u64,
     /// Coalesced physical (start, len) intervals in traversal order.
@@ -252,7 +254,7 @@ fn lz_compress(input: &[u8], out: &mut [u8]) -> Option<usize> {
     };
     let hash3 = |pos: usize| -> usize {
         if pos + 2 < input.len() {
-            (((input[pos] as usize) * 257 + (input[pos + 1] as usize) * 17 + input[pos + 2] as usize) % 4096)
+            ((input[pos] as usize) * 257 + (input[pos + 1] as usize) * 17 + input[pos + 2] as usize) % 4096
         } else {
             0
         }
@@ -396,7 +398,7 @@ impl<'a> AegisFsV4<'a> {
         partition_sector_count: u64,
     ) -> Result<Self, &'static str> {
         if dev.block_size() as usize != AFS2_SECTOR_SIZE {
-            return Err("AegisFS v2 requires 512-byte logical sectors");
+            return Err("AegisFS v4 requires 512-byte logical sectors");
         }
         let mut sb_buf = [0u8; AFS2_SECTOR_SIZE];
         if dev.read_blocks(start_lba, 1, &mut sb_buf) != 0 {
@@ -404,7 +406,7 @@ impl<'a> AegisFsV4<'a> {
         }
 
         if &sb_buf[0..8] != &AFS2_MAGIC {
-            return Err("Invalid AegisFS v2 signature");
+            return Err("Invalid AegisFS signature");
         }
 
         let expected_crc = u32::from_le_bytes(
@@ -413,7 +415,7 @@ impl<'a> AegisFsV4<'a> {
                 .unwrap(),
         );
         if crc32(&sb_buf[..AFS2_SUPERBLOCK_CRC_OFFSET]) != expected_crc {
-            return Err("AegisFS v2 superblock CRC mismatch");
+            return Err("AegisFS superblock CRC mismatch");
         }
         let version = u32::from_le_bytes(sb_buf[16..20].try_into().unwrap());
         let block_size = u32::from_le_bytes(sb_buf[20..24].try_into().unwrap());
@@ -423,7 +425,7 @@ impl<'a> AegisFsV4<'a> {
         // Signature suffix byte must agree with the version field.
         // Signature layout is "AEGISFS\0PFS<digit>\0\0\0\0": the digit
         // sits at byte 11 (AegisFS is 7 chars + NUL, unlike the old
-        // 8-char PurpleFS name which put it at byte 12).
+        // legacy 8-char name which put it at byte 12).
         let expect_suffix = match version {
             2 => b'2',
             3 => b'3',
@@ -441,7 +443,7 @@ impl<'a> AegisFsV4<'a> {
         let journal_blocks = field(64) as u64;
         let journal_end = journal_start
             .checked_add(journal_blocks)
-            .ok_or("AegisFS v2 journal range overflow")?;
+            .ok_or("AegisFS journal range overflow")?;
 
         // Older image builders stored free blocks at 24 and free inodes at 28.
         // Their contiguous journal still records the formatted volume boundary.
@@ -461,7 +463,7 @@ impl<'a> AegisFsV4<'a> {
             || (journal_blocks != 0
                 && (journal_start < AFS2_FIRST_DATA_BLOCK as u64 || journal_end > total_blocks))
         {
-            return Err("Invalid AegisFS v2 block counts");
+            return Err("Invalid AegisFS block counts");
         }
         let journal_start = if journal_blocks == 0 {
             total_blocks
@@ -470,18 +472,18 @@ impl<'a> AegisFsV4<'a> {
         };
         let volume_sectors = total_blocks
             .checked_mul(AFS2_SECTORS_PER_BLOCK)
-            .ok_or("AegisFS v2 volume size overflow")?;
+            .ok_or("AegisFS volume size overflow")?;
         let volume_end = start_lba
             .checked_add(volume_sectors)
-            .ok_or("AegisFS v2 volume range overflow")?;
+            .ok_or("AegisFS volume range overflow")?;
         let partition_end = start_lba
             .checked_add(partition_sector_count)
-            .ok_or("AegisFS v2 partition range overflow")?;
+            .ok_or("AegisFS partition range overflow")?;
         if partition_end > dev.total_blocks()
             || volume_end > partition_end
             || volume_sectors > partition_sector_count
         {
-            return Err("AegisFS v2 volume extends past its partition");
+            return Err("AegisFS volume extends past its partition");
         }
 
         let mut label = [0u8; 32];
@@ -1502,9 +1504,9 @@ impl<'a> AegisFsV4<'a> {
         for phys in 0..phys_blocks {
             let ptr = if phys < AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + phys * 4;
-                (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64
             } else if phys < AFS2_SINGLE_END {
-                let table = (u32::from_le_bytes(iblock[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+                let table = u32::from_le_bytes(iblock[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
                 if !self.valid_data_block(table) {
                     return false;
                 }
@@ -1513,9 +1515,9 @@ impl<'a> AegisFsV4<'a> {
                     return false;
                 }
                 let p = (phys - AFS2_DIRECT_BLOCKS) * 4;
-                (u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64
             } else {
-                let root = (u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64);
+                let root = u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64;
                 if !self.valid_data_block(root) {
                     return false;
                 }
@@ -1526,7 +1528,7 @@ impl<'a> AegisFsV4<'a> {
                 let idx = phys - AFS2_SINGLE_END;
                 let group = idx / AFS2_INDIRECT_POINTERS;
                 let rp = group * 4;
-                let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+                let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
                 if !self.valid_data_block(leaf) {
                     return false;
                 }
@@ -1535,7 +1537,7 @@ impl<'a> AegisFsV4<'a> {
                     return false;
                 }
                 let p = (idx % AFS2_INDIRECT_POINTERS) * 4;
-                (u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64
             };
             if !self.valid_data_block(ptr) || self.read_fs_block(ptr, block).is_err() {
                 return false;
@@ -1636,14 +1638,14 @@ impl<'a> AegisFsV4<'a> {
         let mut block_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut indirect_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut loaded_group = None;
-        let indirect_blk = (u32::from_le_bytes(
+        let indirect_blk = u32::from_le_bytes(
             inode_block[ino_off + 0x5C..ino_off + 0x60]
                 .try_into()
                 .unwrap(),
-        ) as u64);
-        let double_indirect = (u32::from_le_bytes(
+        ) as u64;
+        let double_indirect = u32::from_le_bytes(
             inode_block[ino_off + 0x60..ino_off + 0x64].try_into().unwrap(),
-        ) as u64);
+        ) as u64;
 
         for i in offset / AFS2_BLOCK_SIZE..total_file_blocks.min(AFS2_MAX_FILE_BLOCKS) {
             if bytes_copied >= buf.len() {
@@ -1666,7 +1668,7 @@ impl<'a> AegisFsV4<'a> {
 
             let data_blk = if i < AFS2_DIRECT_BLOCKS {
                 let ptr_off = ino_off + 0x2C + i * 4;
-                (u32::from_le_bytes(inode_block[ptr_off..ptr_off + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(inode_block[ptr_off..ptr_off + 4].try_into().unwrap()) as u64
             } else {
                 let (group, index) = if i < AFS2_SINGLE_END {
                     (0, i - AFS2_DIRECT_BLOCKS)
@@ -1682,7 +1684,7 @@ impl<'a> AegisFsV4<'a> {
                             break;
                         }
                         let pointer = (group - 1) * size_of::<u32>();
-                        (u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64)
+                        u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64
                     };
                     if !self.valid_data_block(leaf) || self.read_fs_block(leaf, &mut indirect_buf).is_err() {
                         break;
@@ -1690,7 +1692,7 @@ impl<'a> AegisFsV4<'a> {
                     loaded_group = Some(group);
                 }
                 let pointer = index * size_of::<u32>();
-                (u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64
             };
             if !self.valid_data_block(data_blk) {
                 break;
@@ -2254,7 +2256,7 @@ impl<'a> AegisFsV4<'a> {
 
             let data_block = if logical < AFS2_DIRECT_BLOCKS {
                 let pointer = direct_base + logical * size_of::<u32>();
-                let mut block = (u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64);
+                let block = u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64;
                 if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt direct block pointer");
                 }
@@ -2262,7 +2264,7 @@ impl<'a> AegisFsV4<'a> {
             } else if logical < AFS2_SINGLE_END {
                 let pointer_offset = ino_off + 0x5C;
                 let single_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *single_page).try_into().unwrap();
-                let mut table = (u32::from_le_bytes(inode_block[pointer_offset..pointer_offset + 4].try_into().unwrap()) as u64);
+                let mut table = u32::from_le_bytes(inode_block[pointer_offset..pointer_offset + 4].try_into().unwrap()) as u64;
                 if table == 0 {
                     table = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[pointer_offset..pointer_offset + 4].copy_from_slice(&(table as u32).to_le_bytes());
@@ -2288,7 +2290,7 @@ impl<'a> AegisFsV4<'a> {
                 }
                 let index = logical - AFS2_DIRECT_BLOCKS;
                 single_entry_off = index * size_of::<u32>();
-                let block = (u32::from_le_bytes(single_buf[single_entry_off..single_entry_off + 4].try_into().unwrap()) as u64);
+                let block = u32::from_le_bytes(single_buf[single_entry_off..single_entry_off + 4].try_into().unwrap()) as u64;
                 if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt indirect data block pointer");
                 }
@@ -2297,7 +2299,7 @@ impl<'a> AegisFsV4<'a> {
                 let root_offset = ino_off + 0x60;
                 let roots_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
                 let leaf_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *leaf_page).try_into().unwrap();
-                let mut root = (u32::from_le_bytes(inode_block[root_offset..root_offset + 4].try_into().unwrap()) as u64);
+                let mut root = u32::from_le_bytes(inode_block[root_offset..root_offset + 4].try_into().unwrap()) as u64;
                 if root == 0 {
                     root = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[root_offset..root_offset + 4].copy_from_slice(&(root as u32).to_le_bytes());
@@ -2323,7 +2325,7 @@ impl<'a> AegisFsV4<'a> {
                     return Err("File exceeds double-indirect pointer range");
                 }
                 let root_pointer = group * size_of::<u32>();
-                let mut leaf = (u32::from_le_bytes(roots_buf[root_pointer..root_pointer + 4].try_into().unwrap()) as u64);
+                let mut leaf = u32::from_le_bytes(roots_buf[root_pointer..root_pointer + 4].try_into().unwrap()) as u64;
                 if leaf == 0 {
                     leaf = self.allocate_pointer_block(&mut bitmap)?;
                     roots_buf[root_pointer..root_pointer + 4].copy_from_slice(&(leaf as u32).to_le_bytes());
@@ -2346,7 +2348,7 @@ impl<'a> AegisFsV4<'a> {
                     }
                 }
                 leaf_entry_off = (index % AFS2_INDIRECT_POINTERS) * size_of::<u32>();
-                let block = (u32::from_le_bytes(leaf_buf[leaf_entry_off..leaf_entry_off + 4].try_into().unwrap()) as u64);
+                let block = u32::from_le_bytes(leaf_buf[leaf_entry_off..leaf_entry_off + 4].try_into().unwrap()) as u64;
                 if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt double-indirect data pointer");
                 }
@@ -3120,7 +3122,7 @@ impl<'a> AegisFsV4<'a> {
             crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
-        let rd32 = |off: usize| (u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64);
+        let rd32 = |off: usize| u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64;
         let mode = u16::from_le_bytes(iblock[ino_off..ino_off + 2].try_into().unwrap());
         let mut layout = InodeLayout {
             mode,
@@ -3205,7 +3207,7 @@ impl<'a> AegisFsV4<'a> {
             let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(s_ptr, tbl)?;
             for idx in 0..AFS2_INDIRECT_POINTERS {
-                let ptr = (u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64);
+                let ptr = u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64;
                 if AFS2_DIRECT_BLOCKS + idx < n {
                     mark!(ptr);
                     layout.phys_blocks.push(ptr);
@@ -3235,7 +3237,7 @@ impl<'a> AegisFsV4<'a> {
             self.read_fs_block(d_ptr, roots)?;
             let need_groups = (n - AFS2_SINGLE_END).div_ceil(AFS2_INDIRECT_POINTERS);
             for group in 0..AFS2_INDIRECT_POINTERS {
-                let leaf = (u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap()) as u64);
+                let leaf = u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap()) as u64;
                 if group < need_groups {
                     mark!(leaf);
                     layout.table_blocks.push(leaf);
@@ -3244,7 +3246,7 @@ impl<'a> AegisFsV4<'a> {
                     self.read_fs_block(leaf, tbl)?;
                     for idx in 0..AFS2_INDIRECT_POINTERS {
                         let ptr =
-                            (u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64);
+                            u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64;
                         if AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < n {
                             mark!(ptr);
                             layout.phys_blocks.push(ptr);
@@ -4138,7 +4140,7 @@ impl<'a> AegisFsV4<'a> {
             for stage in 0..4u32 {
                 let shift = 9 * (3 - stage);
                 let idx = ((logical >> shift) & 511) as usize;
-                let (blk, mut buf) = if cur_blk == 0 {
+                let (blk, buf) = if cur_blk == 0 {
                     let nb = self.txn_alloc(&mut txn)?;
                     (nb, crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?)
                 } else {
@@ -4758,11 +4760,11 @@ impl<'a> AegisFsV4<'a> {
             let mut dup_retained = false;
             for logical in 0..AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + logical * size_of::<u32>();
-                let blk = (u32::from_le_bytes(inode_block[p..p + 4].try_into().unwrap()) as u64);
+                let blk = u32::from_le_bytes(inode_block[p..p + 4].try_into().unwrap()) as u64;
                 Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, logical < keep_blocks, js);
             }
             let s_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
-            let s_tbl = (u32::from_le_bytes(inode_block[s_off..s_off + 4].try_into().unwrap()) as u64);
+            let s_tbl = u32::from_le_bytes(inode_block[s_off..s_off + 4].try_into().unwrap()) as u64;
             if self.valid_data_block(s_tbl) {
                 // L1: a retained table block already referenced as retained
                 // (data or another table) is corrupt aliasing - reject here,
@@ -4775,12 +4777,12 @@ impl<'a> AegisFsV4<'a> {
                 self.read_fs_block(s_tbl, &mut table)?;
                 for idx in 0..AFS2_INDIRECT_POINTERS {
                     let p = idx * size_of::<u32>();
-                    let blk = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                    let blk = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                     Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, AFS2_DIRECT_BLOCKS + idx < keep_blocks, js);
                 }
             }
             let d_off = s_off + size_of::<u32>();
-            let d_root = (u32::from_le_bytes(inode_block[d_off..d_off + 4].try_into().unwrap()) as u64);
+            let d_root = u32::from_le_bytes(inode_block[d_off..d_off + 4].try_into().unwrap()) as u64;
             if self.valid_data_block(d_root) {
                 if keep_blocks > AFS2_SINGLE_END && Self::block_marked(&retained_set, d_root) {
                     return Err("Duplicate block reference in truncate range");
@@ -4795,7 +4797,7 @@ impl<'a> AegisFsV4<'a> {
                 self.read_fs_block(d_root, &mut roots_v)?;
                 for group in 0..AFS2_INDIRECT_POINTERS {
                     let rp = group * size_of::<u32>();
-                    let leaf = (u32::from_le_bytes(roots_v[rp..rp + 4].try_into().unwrap()) as u64);
+                    let leaf = u32::from_le_bytes(roots_v[rp..rp + 4].try_into().unwrap()) as u64;
                     if !self.valid_data_block(leaf) {
                         continue;
                     }
@@ -4807,7 +4809,7 @@ impl<'a> AegisFsV4<'a> {
                     self.read_fs_block(leaf, &mut table)?;
                     for idx in 0..AFS2_INDIRECT_POINTERS {
                         let p = idx * size_of::<u32>();
-                        let blk = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                        let blk = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                         Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < keep_blocks, js);
                     }
                 }
@@ -4850,7 +4852,7 @@ impl<'a> AegisFsV4<'a> {
         };
         for logical in keep_blocks..AFS2_DIRECT_BLOCKS {
             let pointer = ino_off + 0x2C + logical * size_of::<u32>();
-            let block = (u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64);
+            let block = u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64;
             free_block(block);
             inode_block[pointer..pointer + 4].copy_from_slice(&0u32.to_le_bytes());
         }
@@ -4867,7 +4869,7 @@ impl<'a> AegisFsV4<'a> {
         let mut roots_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut roots_modified = false;
         let single_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
-        let single = (u32::from_le_bytes(inode_block[single_off..single_off + 4].try_into().unwrap()) as u64);
+        let single = u32::from_le_bytes(inode_block[single_off..single_off + 4].try_into().unwrap()) as u64;
         if single != 0 {
             if self.valid_data_block(single) {
                 let mut table = [0u8; AFS2_BLOCK_SIZE];
@@ -4892,14 +4894,14 @@ impl<'a> AegisFsV4<'a> {
             }
         }
         let double_off = single_off + size_of::<u32>();
-        let double = (u32::from_le_bytes(inode_block[double_off..double_off + 4].try_into().unwrap()) as u64);
+        let double = u32::from_le_bytes(inode_block[double_off..double_off + 4].try_into().unwrap()) as u64;
         if double != 0 {
             if self.valid_data_block(double) {
                 let mut roots = [0u8; AFS2_BLOCK_SIZE];
                 self.read_fs_block(double, &mut roots)?;
                 if keep_blocks <= AFS2_SINGLE_END {
                     for ptr in roots.chunks_exact(size_of::<u32>()) {
-                        let leaf = (u32::from_le_bytes(ptr.try_into().unwrap()) as u64);
+                        let leaf = u32::from_le_bytes(ptr.try_into().unwrap()) as u64;
                         if self.valid_data_block(leaf) {
                             let mut table = [0u8; AFS2_BLOCK_SIZE];
                             self.read_fs_block(leaf, &mut table)?;
@@ -4918,7 +4920,7 @@ impl<'a> AegisFsV4<'a> {
                     let mut roots_changed = false;
                     for group in 0..AFS2_INDIRECT_POINTERS {
                         let rp = group * size_of::<u32>();
-                        let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+                        let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
                         if leaf == 0 || group < keep_group {
                             continue;
                         }
@@ -5340,11 +5342,11 @@ impl<'a> AegisFsV4<'a> {
         for ptr in inode_block[ino_off + 0x2C..direct_end].chunks_exact(size_of::<u32>()) {
             release(u32::from_le_bytes(ptr.try_into().unwrap()) as u64)?;
         }
-        let indirect = (u32::from_le_bytes(
+        let indirect = u32::from_le_bytes(
             inode_block[direct_end..direct_end + size_of::<u32>()]
                 .try_into()
                 .unwrap(),
-        ) as u64);
+        ) as u64;
         if indirect != 0 {
             release(indirect)?;
             self.read_fs_block(indirect, &mut dir_block)?;
@@ -5352,9 +5354,9 @@ impl<'a> AegisFsV4<'a> {
                 release(u32::from_le_bytes(ptr.try_into().unwrap()) as u64)?;
             }
         }
-        let double_indirect = (u32::from_le_bytes(
+        let double_indirect = u32::from_le_bytes(
             inode_block[direct_end + 4..direct_end + 8].try_into().unwrap(),
-        ) as u64);
+        ) as u64;
         if double_indirect != 0 {
             release(double_indirect)?;
             let mut pointers = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)
@@ -5362,7 +5364,7 @@ impl<'a> AegisFsV4<'a> {
             let pointers: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *pointers).try_into().unwrap();
             self.read_fs_block(double_indirect, pointers)?;
             for pointer in pointers.chunks_exact(4) {
-                let leaf = (u32::from_le_bytes(pointer.try_into().unwrap()) as u64);
+                let leaf = u32::from_le_bytes(pointer.try_into().unwrap()) as u64;
                 if leaf == 0 {
                     continue;
                 }
@@ -6721,7 +6723,7 @@ impl<'a> AegisFsV4<'a> {
         let refbits: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
         refbits.fill(0);
         let journal_start = self.journal_start;
-        let mut mark = |blk: u64, refbits: &mut [u8; AFS2_BLOCK_SIZE]| {
+        let mark = |blk: u64, refbits: &mut [u8; AFS2_BLOCK_SIZE]| {
             if blk >= AFS2_FIRST_DATA_BLOCK as u64 && blk < journal_start {
                 refbits[(blk / 8) as usize] |= 1u8 << ((blk % 8) as u8);
             }
@@ -7563,7 +7565,7 @@ impl<'a> AegisFsV4<'a> {
         };
         let refbits: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
         refbits.fill(0);
-        let mut refbit = |blk: u64, bits: &mut [u8; AFS2_BLOCK_SIZE]| -> bool {
+        let refbit = |blk: u64, bits: &mut [u8; AFS2_BLOCK_SIZE]| -> bool {
             let already = bits[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
             bits[(blk / 8) as usize] |= 1u8 << ((blk % 8) as u8);
             already
@@ -7718,7 +7720,7 @@ impl<'a> AegisFsV4<'a> {
             // Direct
             for i in 0..AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + i * 4;
-                let ptr = (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64);
+                let ptr = u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64;
                 if i < size_blocks {
                     if !self.valid_data_block(ptr) {
                         fail!("referenced block out of range");
@@ -7735,7 +7737,7 @@ impl<'a> AegisFsV4<'a> {
             }
             // Single-indirect
             let s_off = ino_off + 0x5C;
-            let stable = (u32::from_le_bytes(iblock[s_off..s_off + 4].try_into().unwrap()) as u64);
+            let stable = u32::from_le_bytes(iblock[s_off..s_off + 4].try_into().unwrap()) as u64;
             if size_blocks <= AFS2_DIRECT_BLOCKS {
                 if stable != 0 {
                     fail!("stale indirect pointer beyond file size");
@@ -7756,7 +7758,7 @@ impl<'a> AegisFsV4<'a> {
                 } else {
                     for idx in 0..AFS2_INDIRECT_POINTERS {
                         let p = idx * 4;
-                        let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                        let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                         if AFS2_DIRECT_BLOCKS + idx < size_blocks {
                             if !self.valid_data_block(ptr) {
                                 fail!("referenced block out of range");
@@ -7775,7 +7777,7 @@ impl<'a> AegisFsV4<'a> {
             }
             // Double-indirect
             let d_off = s_off + 4;
-            let droot = (u32::from_le_bytes(iblock[d_off..d_off + 4].try_into().unwrap()) as u64);
+            let droot = u32::from_le_bytes(iblock[d_off..d_off + 4].try_into().unwrap()) as u64;
             if size_blocks <= AFS2_SINGLE_END {
                 if droot != 0 {
                     fail!("stale double-indirect pointer beyond file size");
@@ -7796,7 +7798,7 @@ impl<'a> AegisFsV4<'a> {
                 } else {
                     for group in 0..AFS2_INDIRECT_POINTERS {
                         let rp = group * 4;
-                        let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+                        let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
                         let first_logical = AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS;
                         if first_logical >= size_blocks {
                             if leaf != 0 {
@@ -7822,7 +7824,7 @@ impl<'a> AegisFsV4<'a> {
                         }
                         for idx in 0..AFS2_INDIRECT_POINTERS {
                             let p = idx * 4;
-                            let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                            let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                             if first_logical + idx < size_blocks {
                                 if !self.valid_data_block(ptr) {
                                     fail!("referenced block out of range");
@@ -8374,7 +8376,7 @@ fn verify_bounds(
     }
     for i in 0..AFS2_DIRECT_BLOCKS {
         let p = ino_off + 0x2C + i * 4;
-        let ptr = (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64);
+        let ptr = u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64;
         if i < keep {
             if !fs.valid_data_block(ptr) || !bit(ptr) {
                 return false;
@@ -8384,7 +8386,7 @@ fn verify_bounds(
         }
     }
     let single_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * 4;
-    let single = (u32::from_le_bytes(iblock[single_off..single_off + 4].try_into().unwrap()) as u64);
+    let single = u32::from_le_bytes(iblock[single_off..single_off + 4].try_into().unwrap()) as u64;
     if keep > AFS2_DIRECT_BLOCKS {
         if !fs.valid_data_block(single) || !bit(single) {
             return false;
@@ -8395,7 +8397,7 @@ fn verify_bounds(
         }
         for idx in 0..AFS2_INDIRECT_POINTERS {
             let p = idx * 4;
-            let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+            let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
             if AFS2_DIRECT_BLOCKS + idx < keep {
                 if !fs.valid_data_block(ptr) || !bit(ptr) {
                     return false;
@@ -8408,7 +8410,7 @@ fn verify_bounds(
         return false;
     }
     let double_off = single_off + 4;
-    let double = (u32::from_le_bytes(iblock[double_off..double_off + 4].try_into().unwrap()) as u64);
+    let double = u32::from_le_bytes(iblock[double_off..double_off + 4].try_into().unwrap()) as u64;
     if keep > AFS2_SINGLE_END {
         if !fs.valid_data_block(double) || !bit(double) {
             return false;
@@ -8420,7 +8422,7 @@ fn verify_bounds(
         let keep_group = (keep - AFS2_SINGLE_END) / AFS2_INDIRECT_POINTERS;
         for group in 0..AFS2_INDIRECT_POINTERS {
             let rp = group * 4;
-            let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+            let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
             if group > keep_group {
                 if leaf != 0 {
                     return false;
@@ -8436,7 +8438,7 @@ fn verify_bounds(
             }
             for idx in 0..AFS2_INDIRECT_POINTERS {
                 let p = idx * 4;
-                let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                 if AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < keep {
                     if !fs.valid_data_block(ptr) || !bit(ptr) {
                         return false;
@@ -8537,7 +8539,7 @@ fn format_test_volume(buf: &mut [u8]) {
     buf[root_ino_off..root_ino_off + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
 }
 
-/// Deterministic block-device fault-injection tests for AegisFS v2 journal durability.
+/// Deterministic block-device fault-injection tests for AegisFS v4 journal durability.
 pub fn run_journal_fault_tests() -> bool {
     let total_bytes = 32 * AFS2_BLOCK_SIZE;
     let mut backing = match crate::mm::pmm::PageBuffer::new(total_bytes) {
@@ -8711,7 +8713,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(blk_idx, &mut inode_block).is_err() {
             return false;
         }
-        let single_tbl = (u32::from_le_bytes(inode_block[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+        let single_tbl = u32::from_le_bytes(inode_block[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
         let direct12 = u32::from_le_bytes(inode_block[ino_off + 0x2C + 12 * 4..ino_off + 0x2C + 13 * 4].try_into().unwrap());
         if single_tbl == 0 || direct12 == 0 {
             return false;
@@ -8839,7 +8841,7 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.read_fs_block(dblk, &mut iblock).is_err() {
                 return false;
             }
-            let single_tbl = (u32::from_le_bytes(iblock[doff + 0x5C..doff + 0x60].try_into().unwrap()) as u64);
+            let single_tbl = u32::from_le_bytes(iblock[doff + 0x5C..doff + 0x60].try_into().unwrap()) as u64;
             let mut stable = [0u8; AFS2_BLOCK_SIZE];
             if single_tbl == 0 || fs.read_fs_block(single_tbl, &mut stable).is_err() {
                 return false;
@@ -8961,7 +8963,7 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.read_fs_block(blk_idx, &mut iblock).is_err() {
                 return false;
             }
-            let d_root = (u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64);
+            let d_root = u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64;
             let mut roots = [0u8; AFS2_BLOCK_SIZE];
             if d_root == 0 || fs.read_fs_block(d_root, &mut roots).is_err() {
                 return false;
@@ -9073,7 +9075,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing5[bm5 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
 
-        let mut fail_lba: u64 = 0;
+        let fail_lba: u64;
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
             let mut fs = match AegisFsV4::mount(&mut dev, 0, (total5_bytes / AFS2_SECTOR_SIZE) as u64) {
@@ -9544,12 +9546,12 @@ pub fn run_journal_fault_tests() -> bool {
                 if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                     return false;
                 }
-                let stable = (u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+                let stable = u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
                 let mut tbl = [0u8; AFS2_BLOCK_SIZE];
                 if stable == 0 || fs.read_fs_block(stable, &mut tbl).is_err() {
                     return false;
                 }
-                let blk20 = (u32::from_le_bytes(tbl[8 * 4..9 * 4].try_into().unwrap()) as u64);
+                let blk20 = u32::from_le_bytes(tbl[8 * 4..9 * 4].try_into().unwrap()) as u64;
                 if blk20 == 0 || fs.read_fs_block(blk20, &mut blk).is_err() || blk[..] != exp[..] {
                     return false;
                 }
@@ -9712,7 +9714,7 @@ pub fn run_journal_fault_tests() -> bool {
                 if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                     return false;
                 }
-                let stable = (u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+                let stable = u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
                 if stable == 0 || fs.read_fs_block(stable, &mut tbl).is_err() {
                     return false;
                 }
@@ -10358,8 +10360,8 @@ pub fn run_journal_fault_tests() -> bool {
         }
         let chunk_a = [0xA1u8; AFS2_BLOCK_SIZE];
         let chunk_b = [0xB2u8; AFS2_BLOCK_SIZE];
-        let mut snap_blk0: u32 = 0;
-        let mut snap_id: u64 = 0;
+        let snap_blk0: u32;
+        let snap_id: u64;
         {
             let mut dev = FaultRamDisk::new(&mut backing11);
             let mut fs = match AegisFsV4::mount(&mut dev, 0, (total11_bytes / AFS2_SECTOR_SIZE) as u64) {
@@ -10573,7 +10575,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(blk_idx, &mut ib).is_err() {
             return false;
         }
-        let first_blk = (u32::from_le_bytes(ib[ino_off + 0x2C..ino_off + 0x30].try_into().unwrap()) as u64);
+        let first_blk = u32::from_le_bytes(ib[ino_off + 0x2C..ino_off + 0x30].try_into().unwrap()) as u64;
         let mut raw = [0u8; AFS2_BLOCK_SIZE];
         if first_blk == 0 || fs.read_fs_block(first_blk, &mut raw).is_err() {
             return false;
@@ -10833,7 +10835,7 @@ pub fn run_journal_fault_tests() -> bool {
         let ca = [0xA1u8; AFS2_BLOCK_SIZE];
         let cb = [0xB2u8; AFS2_BLOCK_SIZE];
         let cc = [0xC3u8; AFS2_BLOCK_SIZE];
-        let mut snap17: u64 = 0;
+        let snap17: u64;
         {
             let mut dev = FaultRamDisk::new(&mut backing14);
             let mut fs = match AegisFsV4::mount(&mut dev, 0, (total14_bytes / AFS2_SECTOR_SIZE) as u64) {
@@ -10964,7 +10966,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(ablk, &mut aib).is_err() || fs.read_fs_block(bblk, &mut bib).is_err() {
             return false;
         }
-        let b_first = (u32::from_le_bytes(bib[boff + 0x2C..boff + 0x30].try_into().unwrap()) as u64);
+        let b_first = u32::from_le_bytes(bib[boff + 0x2C..boff + 0x30].try_into().unwrap()) as u64;
         let a_saved = aib;
         let mut blk = [0u8; AFS2_BLOCK_SIZE];
         // (a) Cross-file sharing: a.direct[1] = b.direct[0]. Truncate and
@@ -10989,7 +10991,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         // (b) Duplicate within inode: a.direct[2] = a.direct[1] (restored).
         aib = a_saved;
-        let a_d1 = (u32::from_le_bytes(aib[aoff + 0x2C + 4..aoff + 0x2C + 8].try_into().unwrap()) as u64);
+        let a_d1 = u32::from_le_bytes(aib[aoff + 0x2C + 4..aoff + 0x2C + 8].try_into().unwrap()) as u64;
         aib[aoff + 0x2C + 8..aoff + 0x2C + 12].copy_from_slice(&(a_d1 as u32).to_le_bytes());
         AegisFsV4::stamp_inode_crc(&mut aib, aoff);
         if fs.write_raw_block(ablk, &aib).is_err() || fs.truncate_file("a.bin", 0).is_ok() {
@@ -11154,7 +11156,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(cblk_idx, &mut cib).is_err() {
             return false;
         }
-        let c_first = (u32::from_le_bytes(cib[coff + 0x2C..coff + 0x30].try_into().unwrap()) as u64);
+        let c_first = u32::from_le_bytes(cib[coff + 0x2C..coff + 0x30].try_into().unwrap()) as u64;
         let mut raw = [0u8; AFS2_BLOCK_SIZE];
         if c_first == 0 || fs.read_fs_block(c_first, &mut raw).is_err() {
             return false;
@@ -11489,7 +11491,7 @@ pub fn run_journal_fault_tests() -> bool {
         let pb = [0xB2u8; AFS2_BLOCK_SIZE];
         let pc = [0xC3u8; AFS2_BLOCK_SIZE];
         let pz = [0x5Au8; AFS2_BLOCK_SIZE];
-        let mut snap23: u64 = 0;
+        let snap23: u64;
         {
             let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors23) {
                 Ok(f) => f,
@@ -12391,7 +12393,7 @@ pub fn run_journal_fault_tests() -> bool {
         if dev.write_blocks(blk34 * 8, 8, &orig_table34) != 0 {
             return false;
         }
-        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors34) {
+        let fs = match AegisFsV4::mount(&mut dev, 0, sectors34) {
             Ok(f) => f,
             Err(_) => return false,
         };

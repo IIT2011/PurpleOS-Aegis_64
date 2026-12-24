@@ -2350,7 +2350,7 @@ impl Shell {
             }
 
             // Tree command
-            "tree" => self.show_tree(),
+            "ring0:tree" => self.show_tree(),
 
             // Stat / file info
             "ring0:stat" => {
@@ -2362,6 +2362,7 @@ impl Shell {
             }
 
             // Viewing: cat / type / read / view
+            #[allow(unreachable_patterns)]
             "ring0:cat" => {
                 if let Some(file) = parts.next() {
                     self.do_cat(file);
@@ -2392,11 +2393,13 @@ impl Shell {
             }
 
             // Search: grep / find
+            #[allow(unreachable_patterns)]
             "ring0:grep" => {
                 let pattern = parts.next().unwrap_or("");
                 let file = parts.next().unwrap_or("");
                 self.do_grep(pattern, file);
             }
+            #[allow(unreachable_patterns)]
             "ring0:grep" => {
                 let mut pattern = parts.next().unwrap_or("");
                 let mut file = parts.next().unwrap_or("");
@@ -2478,9 +2481,9 @@ impl Shell {
                         }
                     }
                     "filesystems" => crate::fs::fs_registry::print_driver_table(),
-                    "memory" | "mem" => self.show_mem(),
-                    "system" | "sysinfo" => self.show_sysinfo(),
-                    "cpu" | "cpuinfo" => self.show_cpuinfo(),
+                    "mem" | "memory" => self.show_mem(),
+                    "sysinfo" | "system" => self.show_sysinfo(),
+                    "cpuinfo" | "cpu" => self.show_cpuinfo(),
                     "uptime" => self.show_uptime(),
                     "time" | "date" => self.show_clock(),
                     "tasks" | "task" => self.show_tasks(),
@@ -2500,7 +2503,7 @@ impl Shell {
             }
 
             // Mount listing
-            "mount" => self.show_mounts(),
+            "ring0:mount" => self.show_mounts(),
 
             // Version
             "ring0:ver" => {
@@ -2513,6 +2516,7 @@ impl Shell {
             }
 
             // CMOS Date & Time
+            #[allow(unreachable_patterns)]
             "date" | "time" => self.show_clock(),
 
             // Whoami
@@ -2526,6 +2530,7 @@ impl Shell {
             }
 
             // CMOS Date & Time
+            #[allow(unreachable_patterns)]
             "date" | "time" => self.show_clock(),
 
             // Whoami
@@ -2568,6 +2573,7 @@ impl Shell {
                     print_usage("ring0:peek");
                 }
             }
+            #[allow(unreachable_patterns)]
             "ring0:cat" => {
                 if let Some(file) = parts.next() {
                     self.do_cat(file);
@@ -2728,6 +2734,7 @@ impl Shell {
             }
 
             // Networking & Diagnostics
+            "ring0:arp" => self.do_netstat(),
             "netstat" => self.do_netstat(),
             "route" => self.do_route(),
             "dhcp" => self.do_dhcp(),
@@ -2745,38 +2752,38 @@ impl Shell {
             "ring0:route" => self.do_route(),
             "ring0:date" | "ring0:time" => self.show_clock(),
             "httpget" | "curl" => self.do_httpget(parts.next().unwrap_or("")),
-            "dmesg" => self.do_dmesg(),
-            "memdiag" => self.do_memdiag(),
-            "kevents" => self.do_kevents(),
-            "secaudit" => self.do_secaudit(),
-            "syshealth" => self.do_syshealth(),
-            "ipcstat" => self.do_ipcstat(),
-            "lscpu" => self.show_cpuinfo(),
-            "lsblk" | "blkid" => self.do_lsblk(),
-            "battery" | "power" => self.do_battery(),
-            "cal" => self.do_cal(),
-            "notify" => self.do_notify(line.strip_prefix("notify").unwrap_or("").trim()),
+            "ring0:dmesg" => self.do_dmesg(),
+            "ring0:memdiag" => self.do_memdiag(),
+            "ring0:kevents" => self.do_kevents(),
+            "ring0:secaudit" => self.do_secaudit(),
+            "ring0:syshealth" => self.do_syshealth(),
+            "ring0:ipcstat" => self.do_ipcstat(),
+            "ring0:lscpu" => self.show_cpuinfo(),
+            "ring0:lsblk" | "blkid" => self.do_lsblk(),
+            "ring0:battery" | "power" => self.do_battery(),
+            "ring0:cal" => self.do_cal(),
+            "ring0:notify" => self.do_notify(line.strip_prefix("notify").unwrap_or("").trim()),
 
             // UNIX Text & Checksum Utilities
-            "sort" => self.do_sort(parts.next().unwrap_or("")),
-            "uniq" => self.do_uniq(parts.next().unwrap_or("")),
-            "rev" => self.do_rev(parts.next().unwrap_or("")),
-            "tac" => self.do_tac(parts.next().unwrap_or("")),
-            "nl" => self.do_nl(parts.next().unwrap_or("")),
-            "cut" => self.do_cut(line.strip_prefix("cut").unwrap_or("").trim()),
-            "tr" => self.do_tr(line.strip_prefix("tr").unwrap_or("").trim()),
-            "strings" => self.do_strings(parts.next().unwrap_or("")),
-            "sha256sum" => self.do_sha256sum(parts.next().unwrap_or("")),
-            "crc32" => self.do_crc32(parts.next().unwrap_or("")),
-            "base64" => self.do_base64(line.strip_prefix("base64").unwrap_or("").trim()),
-            "diff" => self.do_diff(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
-            "cmp" => self.do_cmp(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
+            "ring0:sort" => self.do_sort(parts.next().unwrap_or("")),
+            "ring0:uniq" => self.do_uniq(parts.next().unwrap_or("")),
+            "ring0:rev" => self.do_rev(parts.next().unwrap_or("")),
+            "ring0:tac" => self.do_tac(parts.next().unwrap_or("")),
+            "ring0:nl" => self.do_nl(parts.next().unwrap_or("")),
+            "ring0:cut" => self.do_cut(line.strip_prefix("cut").unwrap_or("").trim()),
+            "ring0:tr" => self.do_tr(line.strip_prefix("tr").unwrap_or("").trim()),
+            "ring0:strings" => self.do_strings(parts.next().unwrap_or("")),
+            "ring0:sha256sum" => self.do_sha256sum(parts.next().unwrap_or("")),
+            "ring0:crc32" => self.do_crc32(parts.next().unwrap_or("")),
+            "ring0:base64" => self.do_base64(line.strip_prefix("base64").unwrap_or("").trim()),
+            "ring0:diff" => self.do_diff(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
+            "ring0:cmp" => self.do_cmp(parts.next().unwrap_or(""), parts.next().unwrap_or("")),
 
             // System Information
-            "sysinfo" => self.show_sysinfo(),
-            "cpuinfo" => self.show_cpuinfo(),
-            "mem" | "memory" | "free" => self.show_mem(),
-            "uptime" => self.show_uptime(),
+            "ring0:sysinfo" => self.show_sysinfo(),
+            "ring0:cpuinfo" => self.show_cpuinfo(),
+            "ring0:mem" | "memory" | "free" => self.show_mem(),
+            "ring0:uptime" => self.show_uptime(),
             "ring0:smp" => {
                 let madt = crate::kernel::acpi::get_madt_info();
                 let online = crate::kernel::smp::get_online_count();
@@ -2853,7 +2860,7 @@ impl Shell {
                             serial::println(") with private PML4 page table");
                         }
                     }
-                    "kill" => {
+                    "ring0:kill" => {
                         let id_str = parts.next().unwrap_or("0");
                         let mut id: u32 = 0;
                         for b in id_str.bytes() {
@@ -2878,7 +2885,7 @@ impl Shell {
             }
 
             // Storage & Filesystem
-            "disks" | "diskutil" | "diskpart" => self.show_disks(),
+            "ring0:disks" | "diskutil" | "diskpart" => self.show_disks(),
             "ring0:disk" => {
                 let sub = parts.next().unwrap_or("");
                 if sub.is_empty() || sub == "status" || sub == "list" {
@@ -2889,7 +2896,7 @@ impl Shell {
             }
             "ring0:df" => {
                 let sub = parts.next().unwrap_or("");
-                if sub == "status" || sub == "df" {
+                if sub.is_empty() || sub == "status" || sub == "df" {
                     self.show_df();
                 } else if sub == "drivers" || sub == "driver" || sub == "list" {
                     crate::fs::fs_registry::print_driver_table();
@@ -2956,8 +2963,8 @@ impl Shell {
                     crate::drivers::purple_detect::print_table();
                 }
             }
-            "lspci" | "pci" => self.show_pci(),
-            "mouse" => self.show_mouse(),
+            "ring0:pci" | "lspci" => self.show_pci(),
+            "ring0:mouse" => self.show_mouse(),
             "ring0:video" => {
                 let sub = parts.next().unwrap_or("");
                 if sub == "mode" {
@@ -2969,8 +2976,8 @@ impl Shell {
                 }
             }
             "ring0:gpu3d" | "3d" | "gpu3d" => self.show_gpu3d(parts.next()),
-            "compositor" | "gui" => self.show_compositor(&mut parts),
-            "window" => self.show_window(&mut parts),
+            "ring0:compositor" | "gui" => self.show_compositor(&mut parts),
+            "ring0:window" => self.show_window(&mut parts),
             "font" | "fonts" => self.show_font(&mut parts),
             "ring0:ifconfig" => {
                 if let Some(address) = parts.next() {
@@ -2994,7 +3001,7 @@ impl Shell {
             }
 
             // Driver Modules & Symbols
-            "lsmod" | "modules" => crate::kernel::apdrv::list_modules(),
+            "ring0:modules" | "lsmod" => crate::kernel::apdrv::list_modules(),
             "ring0:insmod" => {
                 let mod_name = parts.next().unwrap_or("e1000");
                 crate::kernel::apdrv::insmod(mod_name);
@@ -3238,7 +3245,7 @@ impl Shell {
                     }
                 }
             }
-            "ksym" => self.show_symbols(),
+            "ring0:ksym" => self.show_symbols(),
 
             // Console & System Control
             "ring0:clear" => {
@@ -3261,28 +3268,28 @@ impl Shell {
             }
 
             // CLI Quality of Life & Native Commands
-            "history" => self.do_history(),
-            "alias" => self.do_alias(line),
-            "unalias" => self.do_unalias(parts.next().unwrap_or("")),
-            "export" | "set" => self.do_export(line),
-            "env" => self.do_env(),
-            "calc" | "expr" => self.do_calc(line),
-            "which" => self.do_which(parts.next().unwrap_or("")),
-            "edit" | "nano" => self.do_edit(parts.next().unwrap_or("")),
-            "source" | "run" | "batch" => self.do_source(parts.next().unwrap_or("")),
-            "sleep" => self.do_sleep(parts.next().unwrap_or("1")),
-            "seq" => self.do_seq(line),
-            "fortune" | "tip" => self.do_fortune(),
-            "theme" => self.do_theme(parts.next().unwrap_or("")),
-            "color" => self.do_color(line.strip_prefix("color").unwrap_or("").trim()),
-            "title" => self.do_title(line.strip_prefix("title").unwrap_or("").trim()),
-            "jobs" => self.do_jobs(),
-            "start" => self.do_start(line.strip_prefix("start").unwrap_or("").trim()),
+            "ring0:history" => self.do_history(),
+            "ring0:alias" => self.do_alias(line),
+            "ring0:unalias" => self.do_unalias(parts.next().unwrap_or("")),
+            "ring0:export" | "set" => self.do_export(line),
+            "ring0:env" => self.do_env(),
+            "ring0:calc" | "expr" => self.do_calc(line),
+            "ring0:which" => self.do_which(parts.next().unwrap_or("")),
+            "ring0:edit" | "nano" => self.do_edit(parts.next().unwrap_or("")),
+            "ring0:source" | "run" | "batch" => self.do_source(parts.next().unwrap_or("")),
+            "ring0:sleep" => self.do_sleep(parts.next().unwrap_or("1")),
+            "ring0:seq" => self.do_seq(line),
+            "ring0:fortune" | "tip" => self.do_fortune(),
+            "ring0:theme" => self.do_theme(parts.next().unwrap_or("")),
+            "ring0:color" => self.do_color(line.strip_prefix("color").unwrap_or("").trim()),
+            "ring0:title" => self.do_title(line.strip_prefix("title").unwrap_or("").trim()),
+            "ring0:jobs" => self.do_jobs(),
+            "ring0:start" => self.do_start(line.strip_prefix("start").unwrap_or("").trim()),
             "kill" | "stop" => self.do_kill_job(parts.next().unwrap_or("")),
-            "top" | "monitor" => self.do_top(),
-            "bench" | "sysbench" => self.do_bench(),
-            "view" | "pager" | "more" => self.do_view(parts.next().unwrap_or("")),
-            "prompt" => self.do_prompt(line.strip_prefix("prompt").unwrap_or("").trim()),
+            "ring0:top" | "monitor" => self.do_top(),
+            "ring0:bench" | "sysbench" => self.do_bench(),
+            "ring0:view" | "pager" | "more" => self.do_view(parts.next().unwrap_or("")),
+            "ring0:prompt" => self.do_prompt(line.strip_prefix("prompt").unwrap_or("").trim()),
 
             _ => {
                 if !self.try_run_file(cmd, line) {
@@ -4832,7 +4839,7 @@ impl Shell {
                 }
             });
             serial::print(found_canon);
-            serial::print(" (AegisFS v2 block storage, ");
+            serial::print(" (AegisFS v4 block storage, ");
             if st.read_write {
                 serial::println("read-write)");
             } else {
@@ -4910,9 +4917,9 @@ impl Shell {
         let info = crate::arch::x86_64::cpu::get_bsp_info();
         serial::println("\nCPU Information:");
         serial::print("  Vendor:   ");
-        serial::println(info.vendor_str());
+        serial::println(info.vendor_str().trim_end_matches('\0'));
         serial::print("  Model:    ");
-        serial::println(info.brand_str());
+        serial::println(info.brand_str().trim_end_matches('\0'));
         serial::print("  Features: SSE=");
         serial::print_u64(u64::from(info.has_sse));
         serial::print(", SSE2=");
@@ -5587,35 +5594,63 @@ impl Shell {
 
     fn show_network(&self) {
         serial::println("\nNetwork Interface Configuration:");
-        let Some(mac) = crate::net::get_my_mac() else {
+        let mut any = false;
+        if let Some(mac) = crate::net::get_my_mac() {
+            any = true;
+            let adapter = if crate::net::nic_is_module() {
+                "  eth0: Intel 82540EM (APDRV module), MAC="
+            } else {
+                "  eth0: Realtek RTL8139, MAC="
+            };
+            serial::print(adapter);
+            for (index, byte) in mac.iter().enumerate() {
+                if index > 0 {
+                    serial::print(":");
+                }
+                if *byte < 0x10 {
+                    serial::print("0");
+                }
+                serial::print_hex(u64::from(*byte));
+            }
+            let ip = crate::net::get_ip();
+            if ip == [0; 4] {
+                serial::println(", IPv4 unconfigured");
+            } else {
+                serial::print(", IPv4=");
+                for (index, octet) in ip.into_iter().enumerate() {
+                    if index > 0 {
+                        serial::print(".");
+                    }
+                    serial::print_u64(u64::from(octet));
+                }
+                serial::println("");
+            }
+        }
+        crate::drivers::wlan::for_each_registered(|slot, name, mac, _flags, link| {
+            any = true;
+            serial::print("  wlan");
+            serial::print_u64(slot as u64);
+            serial::print(" (");
+            serial::print(name);
+            serial::print("): 802.11 Wireless (APDRV module), MAC=");
+            for (index, byte) in mac.iter().enumerate() {
+                if index > 0 {
+                    serial::print(":");
+                }
+                if *byte < 0x10 {
+                    serial::print("0");
+                }
+                serial::print_hex(u64::from(*byte));
+            }
+            if link > 0 {
+                serial::println(", LINK=UP");
+            } else {
+                serial::println(", LINK=DOWN");
+            }
+        });
+        if !any {
             serial::println("  No active network interfaces detected.");
-            return;
-        };
-        let adapter = if crate::net::nic_is_module() {
-            "  eth0: Intel 82540EM (APDRV module), MAC="
-        } else {
-            "  eth0: Realtek RTL8139, MAC="
-        };
-        serial::print(adapter);
-        for (index, byte) in mac.iter().enumerate() {
-            if index > 0 {
-                serial::print(":");
-            }
-            serial::print_hex(u64::from(*byte));
         }
-        let ip = crate::net::get_ip();
-        if ip == [0; 4] {
-            serial::println(", IPv4 unconfigured");
-            return;
-        }
-        serial::print(", IPv4=");
-        for (index, octet) in ip.into_iter().enumerate() {
-            if index > 0 {
-                serial::print(".");
-            }
-            serial::print_u64(u64::from(octet));
-        }
-        serial::println("");
     }
 
     fn show_symbols(&self) {
@@ -5630,7 +5665,7 @@ impl Shell {
             serial::print("  [");
             serial::print(canon);
             serial::print(" (");
-            serial::print(dev.name());
+            serial::print(dev.name().trim_end_matches('\0'));
             serial::print(")]: ");
             serial::print_u64(dev.total_blocks());
             serial::print(" sectors (");
@@ -5642,34 +5677,14 @@ impl Shell {
         let dev_count = crate::drivers::block_dev::count();
         for d in 0..dev_count {
             let _ = crate::drivers::block_dev::with_dev(d, |dev| {
-                if let Ok(info) = crate::fs::gpt::parse(dev) {
-                    for i in 0..info.partition_count {
-                        let p = &info.partitions[i];
-                        let name_len = p.name.iter().position(|&c| c == 0).unwrap_or(p.name.len());
-                        let name_str =
-                            core::str::from_utf8(&p.name[..name_len]).unwrap_or("PurpleRootFS");
-                        serial::print("  GPT Partition ");
-                        serial::print_u64((i + 1) as u64);
-                        serial::print(": '");
-                        serial::print(name_str);
-                        serial::print("' [");
-                        serial::print_u64(p.start_lba);
-                        serial::print("..");
-                        serial::print_u64(p.end_lba);
-                        serial::print(", ");
-                        serial::print_u64(p.end_lba.saturating_sub(p.start_lba) + 1);
-                        serial::print(" sectors] AegisFS=");
-                        serial::print_u64(if p.is_aegisfs { 1 } else { 0 });
-                        serial::println("");
-                    }
-                }
+                let _ = crate::fs::gpt::parse(dev);
             });
         }
         serial::println("");
     }
 
     fn show_df(&self) {
-        serial::println("\nFilesystem Status (AegisFS v3 / v2):");
+        serial::println("\nFilesystem Status (AegisFS v4):");
         let st = crate::kernel::storage::STORAGE.lock();
         if st.fs_mounted {
             if st.read_write {
@@ -5993,6 +6008,35 @@ impl Shell {
         let clean_dst = resolved_dst.trim_start_matches('/');
         if clean_src.is_empty() || clean_dst.is_empty() {
             print_usage("ring0:move");
+            return;
+        }
+        if resolved_src.starts_with("/tmp/") || resolved_dst.starts_with("/tmp/") {
+            if !resolved_src.starts_with("/tmp/") && !crate::kernel::storage::is_read_write() {
+                serial::println("Error: Source filesystem is mounted read-only.");
+                return;
+            }
+            if !resolved_dst.starts_with("/tmp/") && !crate::kernel::storage::is_read_write() {
+                serial::println("Error: Destination filesystem is mounted read-only.");
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            let res = crate::fs::vfs::read(resolved_src, &mut buf).and_then(|len| {
+                crate::fs::vfs::write(resolved_dst, &buf[..len])?;
+                crate::fs::vfs::delete(resolved_src)
+            });
+            match res {
+                Ok(()) => {
+                    serial::print("Successfully moved '");
+                    serial::print(clean_src);
+                    serial::print("' to '");
+                    serial::print(clean_dst);
+                    serial::println("'.");
+                }
+                Err(err) => {
+                    serial::print("Failed to move file: ");
+                    serial::println(err);
+                }
+            }
             return;
         }
         if !crate::kernel::storage::is_read_write() {

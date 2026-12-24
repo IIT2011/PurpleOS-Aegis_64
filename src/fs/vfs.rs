@@ -1,7 +1,7 @@
 //! Aegis64 Virtual File System (VFS)
 //!
 //! Provides a unified hierarchical namespace over:
-//!   - `/`       -> AegisFS v2 Persistent Storage
+//!   - `/`       -> AegisFS v4 Persistent Storage
 //!   - `/dev`    -> DevFS (character & pseudo devices: null, zero, console)
 //!   - `/proc`   -> ProcFS (virtual system introspection: version, meminfo, uptime, cpuinfo, tasks)
 //!   - `/tmp`    -> TmpFS (in-memory volatile RAM disk)

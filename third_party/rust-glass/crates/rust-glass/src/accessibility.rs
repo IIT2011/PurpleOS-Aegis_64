@@ -73,6 +73,7 @@ pub enum Role {
     Group,
 }
 
+#[allow(dead_code)]
 impl Role {
     /// Returns `true` for roles that react to a click.
     pub fn clickable(self) -> bool {
@@ -217,8 +218,10 @@ pub(crate) struct Access {
 }
 
 /// Window title, kept as the label of the root node.
+#[allow(dead_code)]
 pub(crate) const ROOT: Id = Id(0x9e37_79b9_7f4a_7c15);
 
+#[allow(dead_code)]
 pub(crate) struct LayerInfo {
     pub index: usize,
     pub id: Id,

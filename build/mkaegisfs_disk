@@ -64,7 +64,7 @@ def format_aegisfs_v2(total_blocks, label, files):
     # Root dir dirents block (block 10)
     names = [name.encode("ascii") for name in files]
     if any(len(name) > 55 for name in names) or 64 + sum(64 if len(name) > 23 else 32 for name in names) > 4096:
-        raise ValueError("System files exceed the AegisFS v2 root directory limits")
+        raise ValueError("System files exceed the AegisFS root directory limits")
     dir_block = bytearray(4096)
     def pack_dirent(offset, ino, name, ftype):
         name_b = name.encode("ascii")
@@ -718,7 +718,7 @@ Library = libcompositor.a
         f.seek(backup_entries_lba * 512)
         f.write(entries)
         f.write(backup_hdr)
-    print(f"[OK] Formatted GPT disk with AegisFS v2 (AegisFS64V4) at {disk_path}")
+    print(f"[OK] Formatted GPT disk with AegisFS {fs_format} (AegisFS64V4) at {disk_path}")
 
 if __name__ == "__main__":
     import argparse

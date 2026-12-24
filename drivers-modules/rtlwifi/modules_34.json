@@ -1,0 +1,308 @@
+[
+  {
+    "name": "rtl-8922",
+    "apdrv": "rtl-8922.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8922",
+    "firmware_name": "rtw89/rtw8922a_fw.bin",
+    "desc": "Realtek RTL8922AE 802.11be"
+  },
+  {
+    "name": "rtl-892b",
+    "apdrv": "rtl-892b.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x892B",
+    "firmware_name": "rtw89/rtw8922a_fw.bin",
+    "desc": "Realtek RTL8922AE-VS 802.11be"
+  },
+  {
+    "name": "rtl-892d",
+    "apdrv": "rtl-892d.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x892D",
+    "firmware_name": "rtw89/rtw8922d_fw.bin",
+    "desc": "Realtek RTL8922DE-VS 802.11be"
+  },
+  {
+    "name": "rtl-895d",
+    "apdrv": "rtl-895d.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x895D",
+    "firmware_name": "rtw89/rtw8922d_fw.bin",
+    "desc": "Realtek RTL8922DE-VV 802.11be"
+  },
+  {
+    "name": "rtl-8852",
+    "apdrv": "rtl-8852.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8852",
+    "firmware_name": "rtw89/rtw8852a_fw.bin",
+    "desc": "Realtek RTL8852AE 802.11ax"
+  },
+  {
+    "name": "rtl-a85a",
+    "apdrv": "rtl-a85a.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xA85A",
+    "firmware_name": "rtw89/rtw8852a_fw.bin",
+    "desc": "Realtek RTL8852AE 802.11ax (SKU 2)"
+  },
+  {
+    "name": "rtl-b851",
+    "apdrv": "rtl-b851.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB851",
+    "firmware_name": "rtw89/rtw8851b_fw.bin",
+    "desc": "Realtek RTL8851BE 802.11ax"
+  },
+  {
+    "name": "rtl-b852",
+    "apdrv": "rtl-b852.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB852",
+    "firmware_name": "rtw89/rtw8852b_fw.bin",
+    "desc": "Realtek RTL8852BE 802.11ax"
+  },
+  {
+    "name": "rtl-b85b",
+    "apdrv": "rtl-b85b.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB85B",
+    "firmware_name": "rtw89/rtw8852b_fw.bin",
+    "desc": "Realtek RTL8852BE 802.11ax [1T1R]"
+  },
+  {
+    "name": "rtl-b520",
+    "apdrv": "rtl-b520.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB520",
+    "firmware_name": "rtw89/rtw8852bt_fw.bin",
+    "desc": "Realtek RTL8852BE-VT 802.11ax"
+  },
+  {
+    "name": "rtl-c852",
+    "apdrv": "rtl-c852.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xC852",
+    "firmware_name": "rtw89/rtw8852c_fw.bin",
+    "desc": "Realtek RTL8852CE 802.11ax"
+  },
+  {
+    "name": "rtl-b821",
+    "apdrv": "rtl-b821.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB821",
+    "firmware_name": "rtw88/rtw8821c_fw.bin",
+    "desc": "Realtek RTL8821CE 802.11ac (SKU 2)"
+  },
+  {
+    "name": "rtl-c821",
+    "apdrv": "rtl-c821.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xC821",
+    "firmware_name": "rtw88/rtw8821c_fw.bin",
+    "desc": "Realtek RTL8821CE 802.11ac"
+  },
+  {
+    "name": "rtl-b822",
+    "apdrv": "rtl-b822.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB822",
+    "firmware_name": "rtw88/rtw8822b_fw.bin",
+    "desc": "Realtek RTL8822BE 802.11ac"
+  },
+  {
+    "name": "rtl-c822",
+    "apdrv": "rtl-c822.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xC822",
+    "firmware_name": "rtw88/rtw8822c_fw.bin",
+    "desc": "Realtek RTL8822CE 802.11ac"
+  },
+  {
+    "name": "rtl-c82f",
+    "apdrv": "rtl-c82f.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xC82F",
+    "firmware_name": "rtw88/rtw8822c_fw.bin",
+    "desc": "Realtek RTL8822CE 802.11ac (SKU 2)"
+  },
+  {
+    "name": "rtl-8812",
+    "apdrv": "rtl-8812.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8812",
+    "firmware_name": "rtlwifi/rtl8812aefw.bin",
+    "desc": "Realtek RTL8812AE 802.11ac"
+  },
+  {
+    "name": "rtl-8813",
+    "apdrv": "rtl-8813.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8813",
+    "firmware_name": "rtlwifi/rtl8813aefw.bin",
+    "desc": "Realtek RTL8813AE 802.11ac"
+  },
+  {
+    "name": "rtl-8821",
+    "apdrv": "rtl-8821.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8821",
+    "firmware_name": "rtlwifi/rtl8821aefw.bin",
+    "desc": "Realtek RTL8821AE 802.11ac"
+  },
+  {
+    "name": "rtl-8723",
+    "apdrv": "rtl-8723.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8723",
+    "firmware_name": "rtlwifi/rtl8723fw.bin",
+    "desc": "Realtek RTL8723AE 802.11n"
+  },
+  {
+    "name": "rtl-b723",
+    "apdrv": "rtl-b723.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xB723",
+    "firmware_name": "rtlwifi/rtl8723befw.bin",
+    "desc": "Realtek RTL8723BE 802.11n"
+  },
+  {
+    "name": "rtl-d723",
+    "apdrv": "rtl-d723.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0xD723",
+    "firmware_name": "rtlwifi/rtl8723defw.bin",
+    "desc": "Realtek RTL8723DE 802.11n"
+  },
+  {
+    "name": "rtl-8179",
+    "apdrv": "rtl-8179.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8179",
+    "firmware_name": "rtlwifi/rtl8188efw.bin",
+    "desc": "Realtek RTL8188EE 802.11n"
+  },
+  {
+    "name": "rtl-818b",
+    "apdrv": "rtl-818b.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x818B",
+    "firmware_name": "rtlwifi/rtl8192eefw.bin",
+    "desc": "Realtek RTL8192EE 802.11n"
+  },
+  {
+    "name": "rtl-8176",
+    "apdrv": "rtl-8176.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8176",
+    "firmware_name": "rtlwifi/rtl8192cfw.bin",
+    "desc": "Realtek RTL8188CE 802.11n"
+  },
+  {
+    "name": "rtl-8177",
+    "apdrv": "rtl-8177.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8177",
+    "firmware_name": "rtlwifi/rtl8192cfw.bin",
+    "desc": "Realtek RTL8191CE 802.11n"
+  },
+  {
+    "name": "rtl-8178",
+    "apdrv": "rtl-8178.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8178",
+    "firmware_name": "rtlwifi/rtl8192cfw.bin",
+    "desc": "Realtek RTL8192CE 802.11n"
+  },
+  {
+    "name": "rtl-8191",
+    "apdrv": "rtl-8191.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8191",
+    "firmware_name": "rtlwifi/rtl8192cfw.bin",
+    "desc": "Realtek RTL8192CE 802.11n (SKU 2)"
+  },
+  {
+    "name": "rtl-8193",
+    "apdrv": "rtl-8193.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8193",
+    "firmware_name": "rtlwifi/rtl8192defw.bin",
+    "desc": "Realtek RTL8192DE 802.11n"
+  },
+  {
+    "name": "rtl-8171",
+    "apdrv": "rtl-8171.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8171",
+    "firmware_name": "rtlwifi/rtl8192sefw.bin",
+    "desc": "Realtek RTL8191SEvA 802.11n"
+  },
+  {
+    "name": "rtl-8172",
+    "apdrv": "rtl-8172.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8172",
+    "firmware_name": "rtlwifi/rtl8192sefw.bin",
+    "desc": "Realtek RTL8191SEvB 802.11n"
+  },
+  {
+    "name": "rtl-8173",
+    "apdrv": "rtl-8173.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8173",
+    "firmware_name": "rtlwifi/rtl8192sefw.bin",
+    "desc": "Realtek RTL8192SE 802.11n (SKU 1)"
+  },
+  {
+    "name": "rtl-8174",
+    "apdrv": "rtl-8174.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8174",
+    "firmware_name": "rtlwifi/rtl8192sefw.bin",
+    "desc": "Realtek RTL8192SE 802.11n (SKU 2)"
+  },
+  {
+    "name": "rtl-8192",
+    "apdrv": "rtl-8192.apdrv",
+    "brand": "realtek",
+    "vendor": "0x10EC",
+    "device": "0x8192",
+    "firmware_name": "rtlwifi/rtl8192sefw.bin",
+    "desc": "Realtek RTL8192E/RTL8192SE 802.11n"
+  }
+]

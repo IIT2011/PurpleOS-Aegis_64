@@ -388,7 +388,7 @@ pub fn init() {
             serial::println("); usb.rs must call usb_hid::attach() for HID pointer interfaces");
         }
         Some((false, _, _)) => {
-            serial::println("USB-HID: xHCI present but not ready; waiting for usb::init()");
+            serial::println("USB-HID: no xHCI controller ready; waiting for usb::init()");
         }
         None => {
             serial::println("USB-HID: xHCI busy; attach() is driven by usb.rs");

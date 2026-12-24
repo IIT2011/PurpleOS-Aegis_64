@@ -21,6 +21,7 @@ pub const CAP_DMA_MAP: u32 = 1 << 5;
 pub const CAP_FIRMWARE: u32 = 1 << 6;
 pub const CAP_BLOCK: u32 = 1 << 7;
 pub const CAP_AUDIO: u32 = 1 << 10;
+pub const CAP_WIRELESS: u32 = 1 << 14;
 
 // ---- Probe results ----
 pub const PROBE_OK: i32 = 0;
@@ -191,6 +192,8 @@ extern "C" {
     fn blk_unregister(slot: u32) -> i32;
     fn audio_register(ops: *const AudioOpsV1, out_slot: *mut u32) -> i32;
     fn audio_unregister(slot: u32) -> i32;
+    fn wlan_register(ops: *const WlanOpsV1, out_slot: *mut u32) -> i32;
+    fn wlan_unregister(slot: u32) -> i32;
     fn request_firmware(
         name_ptr: *const u8,
         name_len: usize,
@@ -470,6 +473,80 @@ pub fn audio_pcm_register(ops: &'static AudioOpsV1) -> Option<u32> {
 #[inline(always)]
 pub fn audio_pcm_unregister(slot: u32) -> i32 {
     unsafe { audio_unregister(slot) }
+}
+
+// ---- Wireless LAN (802.11) device ops (ABI v3, CAP_WIRELESS) ----
+
+pub const WLAN_FLAG_CNVI: u32 = 1 << 0;
+pub const WLAN_FLAG_KILLER: u32 = 1 << 1;
+pub const WLAN_FLAG_WIFI6: u32 = 1 << 2;
+pub const WLAN_FLAG_WIFI6E: u32 = 1 << 3;
+pub const WLAN_FLAG_WIFI7: u32 = 1 << 4;
+pub const WLAN_FLAG_FW_LOADED: u32 = 1 << 5;
+pub const WLAN_FLAG_ALIVE: u32 = 1 << 6;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WlanScanEntryV1 {
+    pub bssid: [u8; 6],
+    pub channel: u8,
+    pub rssi_dbm: i8,
+    pub ssid: [u8; 32],
+    pub ssid_len: u8,
+    pub security_flags: u8,
+    pub reserved: u16,
+}
+
+/// 802.11 wireless adapter ops table registered with the kernel wireless facade.
+///
+/// The table is immutable shared driver memory; callbacks are plain C function
+/// pointers matching `docs/DRIVER_EXPANSION_PLAN.md` (`wlan_register`).
+#[repr(C)]
+pub struct WlanOpsV1 {
+    pub version: u32,
+    pub size: u32,
+    pub name: *const u8,
+    pub name_len: u32,
+    pub caps: u32,
+    pub flags: u32,
+    pub mac_addr: [u8; 6],
+    pub reserved_pad: u16,
+    pub scan: Option<unsafe extern "C" fn(out: *mut WlanScanEntryV1, max: u32) -> i32>,
+    pub connect: Option<
+        unsafe extern "C" fn(
+            ssid: *const u8,
+            ssid_len: u32,
+            passphrase: *const u8,
+            pass_len: u32,
+        ) -> i32,
+    >,
+    pub disconnect: Option<unsafe extern "C" fn() -> i32>,
+    pub tx_frame: Option<unsafe extern "C" fn(data: *const u8, len: u32) -> i32>,
+    pub get_link_state: Option<unsafe extern "C" fn() -> i32>,
+    pub set_rfkill: Option<unsafe extern "C" fn(blocked: u8) -> i32>,
+    pub quiesce: Option<unsafe extern "C" fn() -> i32>,
+    pub release: Option<unsafe extern "C" fn() -> i32>,
+    pub reserved: [u32; 4],
+}
+
+unsafe impl Sync for WlanOpsV1 {}
+unsafe impl Send for WlanOpsV1 {}
+
+pub const WLAN_OPS_SIZE: u32 = core::mem::size_of::<WlanOpsV1>() as u32;
+
+#[inline(always)]
+pub fn wlan_dev_register(ops: &'static WlanOpsV1) -> Option<u32> {
+    let mut slot = 0u32;
+    if unsafe { wlan_register(ops as *const WlanOpsV1, &mut slot) } == 0 {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn wlan_dev_unregister(slot: u32) -> i32 {
+    unsafe { wlan_unregister(slot) }
 }
 
 // ---- Bounds-checked MMIO register window ----

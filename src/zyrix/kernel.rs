@@ -32,6 +32,7 @@ use super::resolver::{Action, Candidate, Installed, Plan};
 use super::trust::{PackageClass, TrustResult};
 use crate::crypto::sha256::Sha256 as KernelSha256;
 
+#[allow(non_upper_case_globals)]
 const ZYrix_DIR: &str = "System/Zyrix";
 const MAX_BUNDLE: usize = crate::kernel::apapplication::MAX_BUNDLE_BYTES;
 const INDEX_MAX_BYTES: usize = 1024 * 1024;
@@ -68,6 +69,7 @@ pub struct RepoCfg {
     pub priority: u32,
 }
 
+#[allow(dead_code)]
 pub struct PendingSystem {
     digest: [u8; 32],
     prepared: DbGen,
@@ -135,6 +137,7 @@ pub(crate) struct Caller {
     home: String,
 }
 
+#[allow(dead_code)]
 impl Caller {
     fn console() -> Self {
         let acc = crate::kernel::accounts::local();
@@ -387,6 +390,7 @@ fn file_digest(path: &str) -> Result<([u8; 32], usize), &'static str> {
     .ok_or("file not found")
 }
 
+#[allow(dead_code)]
 fn write_new_file(
     path: &str,
     bytes: &[u8],
@@ -979,6 +983,7 @@ enum CandSource {
     Index(usize),
 }
 
+#[allow(dead_code)]
 struct ExecContext {
     candidates: Vec<Candidate>,
     sources: Vec<CandSource>,
@@ -1020,7 +1025,7 @@ fn download_to_slot(
         let mut offset = 0usize;
         let mut hasher = KernelSha256::new();
         let expected_size = entry.size as usize;
-        let mut fs_ref = fs;
+        let fs_ref = fs;
         let mut sink = |chunk: &[u8]| -> bool {
             let mut coff = 0usize;
             while coff < chunk.len() {
@@ -1179,6 +1184,7 @@ fn execute_plan(
     .map_err(|e| format!("resolution failed: {e:?}"))?;
 
     // Stage artifacts and verify trust for every install/upgrade step.
+    #[allow(dead_code)]
     struct Staged {
         step_index: usize,
         cand_index: usize,
@@ -3111,6 +3117,7 @@ pub fn shell_command(args: &str) -> String {
 /// Shell-command execution with an explicit caller identity. The
 /// serial console uses [`shell_command`]; the GUI terminal uses this
 /// with a Gui (read-only) or Elevated (sudo-verified) caller.
+#[allow(private_interfaces)]
 pub fn shell_command_as(args: &str, caller: &Caller) -> String {
     let caller_owned = caller.clone();
     let caller = &caller_owned;

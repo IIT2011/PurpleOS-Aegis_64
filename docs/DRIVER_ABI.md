@@ -313,3 +313,17 @@ file, or empty bundle) / failed with reason).
   boot-core handoff, IOMMU-backed DMA, hotplug, and SOF/power
   lifecycle; the boot core is still compiled in. Full plan coverage
   (Waves 2–8) remains open in `DRIVER_EXPANSION_PLAN.md`.
+
+7. **Wireless LAN & USB Bluetooth (2026-12-25):** ABI v3 now enables
+   `CAP_WIRELESS = 1 << 14` (`0x4000`) with `WlanOpsV1`,
+   `WlanScanEntryV1`, and `wlan_register`/`wlan_unregister`
+   (`ksym` slots `63`/`64`). `WiFi.apdrvb` (`NETWORK_WIFI`) packs 90
+   unsigned driver skeletons (39 Intel + 17 Killer in
+   `drivers-modules/iwlwifi/`, 34 Realtek in `drivers-modules/rtlwifi/`)
+   verified through `aegis_detect::verify_wifi_module` and gated on TX
+   by VoidGate `POSTROUTE@wlan::tx_frame_checked`. USB Bluetooth
+   skeletons (19 Intel `0x8087` in `drivers-modules/btintel/`, 13
+   Realtek `0x0BDA` in `drivers-modules/btrtl/`) route through
+   `aegis_detect::verify_bt_module` and `src/drivers/bluetooth.rs`
+   (`Bluetooth.apdrvb` / `NETWORK_BLUETOOTH` wired in
+   `scripts/build_apdrv.py`).

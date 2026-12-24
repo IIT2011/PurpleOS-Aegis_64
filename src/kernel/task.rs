@@ -718,6 +718,7 @@ fn spawn_user_program_impl(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn install_user_task(
     name_str: &str,
     prio: TaskPriority,
@@ -1338,7 +1339,9 @@ pub fn spawn_fork_child(
         }
     };
     let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
+    #[allow(unused_assignments)]
     let mut fork_cgroup: u16 = 0;
+    #[allow(unused_assignments)]
     let mut fork_vma_bytes: u64 = 0;
 
     let (tid, idx) = {

@@ -1072,6 +1072,7 @@ fn u256_from_be(bytes: &[u8]) -> U256 {
     out
 }
 
+#[allow(dead_code)]
 fn u256_to_be(a: &U256) -> [u8; 32] {
     let mut out = [0u8; 32];
     for i in 0..4 {

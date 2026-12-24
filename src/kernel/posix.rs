@@ -2175,6 +2175,7 @@ pub struct ExecHandoff {
     pub destroy_old: bool,
 }
 
+#[allow(dead_code)]
 fn exec_stack_push(
     buf: &mut [u8],
     cursor: &mut usize,
@@ -5918,6 +5919,7 @@ pub fn run_posix_self_test() {
                 let mut buf = [0u8; 4];
                 let n = posix_read(fd2, &mut buf).unwrap_or(0);
                 let _ = posix_close(fd1);
+    let _ = crate::fs::vfs::delete("/tmp/posix_dup.txt");
                 let _ = posix_close(fd2);
 
                 if n == 4 && &buf == b"ABCD" {
@@ -5963,6 +5965,7 @@ pub fn run_posix_self_test() {
         Ok(vaddr) => {
             // K-01/SMAP: user pages are only touched via uaccess STAC/CLAC.
             let mut buf = [0u8; 8];
+            #[allow(unused_assignments)]
             let mut val = 0u64;
             let _ = crate::kernel::uaccess::copy_to_user(
                 &0xAE64_BEEF_CAFE_0001u64.to_le_bytes(),
@@ -6106,7 +6109,7 @@ pub fn run_posix_self_test() {
 
     // Extended POSIX.1-2024 Self-Tests
     // EXT 1: uname / sysinfo / clock_getres
-    crate::drivers::serial::print("[POSIX EXT 1/10] uname / sysinfo / clock_getres... ");
+    crate::drivers::serial::print("[POSIX EXT 1/15] uname / sysinfo / clock_getres... ");
     let mut uts = PosixUtsname::default();
     let mut sinfo = PosixSysinfo::default();
     let mut cres = Timespec::default();
@@ -6130,7 +6133,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 2: pread64 / pwrite64 (non-advancing offset I/O)
-    crate::drivers::serial::print("[POSIX EXT 2/10] pread64 / pwrite64 offset preservation... ");
+    crate::drivers::serial::print("[POSIX EXT 2/15] pread64 / pwrite64 offset preservation... ");
     if let Ok(fd) = posix_open("/tmp/posix_pwrite.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644) {
         let _ = posix_write(fd, b"ABCDEFGH");
         let _ = posix_lseek(fd, 0, SEEK_SET);
@@ -6150,7 +6153,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 3: truncate / ftruncate
-    crate::drivers::serial::print("[POSIX EXT 3/10] truncate / ftruncate... ");
+    crate::drivers::serial::print("[POSIX EXT 3/15] truncate / ftruncate... ");
     if let Ok(fd) = posix_open("/tmp/posix_trunc.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644) {
         let _ = posix_write(fd, b"1234567890");
         let ok1 = posix_ftruncate(fd, 5).is_ok();
@@ -6169,7 +6172,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 4: rename inside /tmp
-    crate::drivers::serial::print("[POSIX EXT 4/10] rename semantics (/tmp)... ");
+    crate::drivers::serial::print("[POSIX EXT 4/15] rename semantics (/tmp)... ");
     if let Ok(fd) = posix_open("/tmp/posix_old.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644) {
         let _ = posix_write(fd, b"RENAME_OK");
         let _ = posix_close(fd);
@@ -6187,7 +6190,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 5: poll() on pipe + stdout
-    crate::drivers::serial::print("[POSIX EXT 5/10] poll() I/O readiness (pipe + stdout)... ");
+    crate::drivers::serial::print("[POSIX EXT 5/15] poll() I/O readiness (pipe + stdout)... ");
     let mut pfds = [0i32; 2];
     if posix_pipe2(&mut pfds, O_CLOEXEC | O_NONBLOCK).is_ok() {
         let _ = posix_write(pfds[1] as usize, b"POLL");
@@ -6208,7 +6211,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 6: dup3 + FD_CLOEXEC
-    crate::drivers::serial::print("[POSIX EXT 6/10] dup3 O_CLOEXEC + self-dup EINVAL... ");
+    crate::drivers::serial::print("[POSIX EXT 6/15] dup3 O_CLOEXEC + self-dup EINVAL... ");
     let self_err = posix_dup3(1, 1, O_CLOEXEC) == Err(-EINVAL);
     if let Ok(fd) = posix_dup3(1, 12, O_CLOEXEC) {
         let clo = posix_fcntl(fd, 1 /* F_GETFD */, 0).unwrap_or(0);
@@ -6223,7 +6226,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 7: getrandom entropy
-    crate::drivers::serial::print("[POSIX EXT 7/10] getrandom() cryptographic entropy... ");
+    crate::drivers::serial::print("[POSIX EXT 7/15] getrandom() cryptographic entropy... ");
     let mut rng1 = [0u8; 32];
     let mut rng2 = [0u8; 32];
     if posix_getrandom(&mut rng1, 0).is_ok()
@@ -6237,7 +6240,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 8: /dev/urandom and /proc/gpu3d VFS reads
-    crate::drivers::serial::print("[POSIX EXT 8/10] /dev/urandom & /proc/gpu3d VFS reads... ");
+    crate::drivers::serial::print("[POSIX EXT 8/15] /dev/urandom & /proc/gpu3d VFS reads... ");
     let mut dbuf = [0u8; 16];
     let mut pbuf = [0u8; 128];
     if let (Ok(dfd), Ok(pfd)) = (
@@ -6258,7 +6261,7 @@ pub fn run_posix_self_test() {
     }
 
     // EXT 9: Process groups & sessions (getpgid/setpgid/getsid)
-    crate::drivers::serial::print("[POSIX EXT 9/10] Process groups & session introspection... ");
+    crate::drivers::serial::print("[POSIX EXT 9/15] Process groups & session introspection... ");
     let pg = posix_getpgid(0).unwrap_or(-1);
     let sg = posix_getsid(0).unwrap_or(-1);
     if pg >= 0 && sg >= 0 {

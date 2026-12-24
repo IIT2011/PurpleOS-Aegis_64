@@ -608,24 +608,10 @@ impl Window {
         let glass = self.is_glass;
         if glass {
             let area = Rect::new(dst_x, dst_y, self.client_w, self.client_h);
-            frost_backdrop(dst, area, 0);
-            let screen = Rect::new(0, 0, dst.width, dst.height);
-            if let Some(visible) = area.intersection(&screen) {
-                let y0 = visible.y as usize;
-                let y1 = visible.bottom() as usize;
-                let x0 = visible.x as usize;
-                let x1 = visible.right() as usize;
-                unsafe {
-                    for y in y0..y1 {
-                        let row_ptr = dst.pixels.add(y * dst.stride);
-                        for x in x0..x1 {
-                            let p = row_ptr.add(x);
-                            *p = super::blend::blend_pixels(0x76130C1F, *p);
-                        }
-                    }
-                }
-            }
+            super::blend::frost_backdrop_tinted(dst, area, 0, 0x76130C1F);
+            dst.blit_over_opaque(&self.surface, src_rect, dst_x, dst_y);
+        } else {
+            dst.blit(&self.surface, src_rect, dst_x, dst_y, false);
         }
-        dst.blit(&self.surface, src_rect, dst_x, dst_y, glass);
     }
 }

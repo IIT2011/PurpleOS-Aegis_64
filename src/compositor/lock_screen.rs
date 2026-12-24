@@ -6,7 +6,6 @@
 //! unlock button bounds used for hit-testing, the responsive card rectangle,
 //! calendar helpers, and the violet backdrop under the glass.
 
-use super::blend::blend_pixels;
 use super::surface::{Rect, Surface};
 use super::Wallpaper;
 
@@ -124,15 +123,41 @@ pub(crate) fn month_name(month: u8) -> &'static str {
     MONTHS[(month.saturating_sub(1) as usize).min(11)]
 }
 
+struct BackdropCache {
+    width: usize,
+    height: usize,
+    pixels: alloc::vec::Vec<u32>,
+}
+
+static LOCK_BACKDROP_CACHE: crate::sync::Spinlock<Option<BackdropCache>> =
+    crate::sync::Spinlock::new(None);
+
 pub(crate) fn draw_atmospheric_backdrop(target: &mut Surface, entrance_pct: u32) {
-    let bounds = Rect::new(0, 0, target.width, target.height);
-    Wallpaper::restore_regions(target, &[bounds]);
-    if !target.is_valid() || target.height == 0 {
+    if !target.is_valid() || target.height == 0 || target.width == 0 {
         return;
     }
-
     let h = target.height;
     let w = target.width;
+    let settled = entrance_pct >= 100;
+
+    if settled {
+        let cache = LOCK_BACKDROP_CACHE.lock();
+        if let Some(c) = cache.as_ref() {
+            if c.width == w && c.height == h && c.pixels.len() == w * h {
+                unsafe {
+                    for row in 0..h {
+                        let dst = core::slice::from_raw_parts_mut(target.pixels.add(row * target.stride), w);
+                        dst.copy_from_slice(&c.pixels[row * w..(row + 1) * w]);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let bounds = Rect::new(0, 0, w, h);
+    Wallpaper::restore_regions(target, &[bounds]);
+
     let base_alpha = (150 + (40 * entrance_pct) / 100).min(210);
     for row in 0..h {
         let t = (row * 255) / h.max(1);
@@ -143,11 +168,20 @@ pub(crate) fn draw_atmospheric_backdrop(target: &mut Surface, entrance_pct: u32)
         let overlay =
             ((base_alpha as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
         unsafe {
-            let line = target.pixels.add(row * target.stride);
-            for col in 0..w {
-                let p = line.add(col);
-                *p = blend_pixels(overlay, *p);
+            let line = core::slice::from_raw_parts_mut(target.pixels.add(row * target.stride), w);
+            super::blend::blend_row_const(line, overlay);
+        }
+    }
+
+    if settled {
+        let mut pixels = alloc::vec::Vec::new();
+        pixels.resize(w * h, 0);
+        unsafe {
+            for row in 0..h {
+                let src = core::slice::from_raw_parts(target.pixels.add(row * target.stride), w);
+                pixels[row * w..(row + 1) * w].copy_from_slice(src);
             }
         }
+        *LOCK_BACKDROP_CACHE.lock() = Some(BackdropCache { width: w, height: h, pixels });
     }
 }

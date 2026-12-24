@@ -1,0 +1,119 @@
+[
+  {
+    "name": "btrtl-8922",
+    "apdrv": "btrtl-8922.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0x8922",
+    "firmware_name": "rtl_bt/rtl8922au_fw.bin",
+    "desc": "Realtek RTL8922AE Bluetooth Radio"
+  },
+  {
+    "name": "btrtl-a82d",
+    "apdrv": "btrtl-a82d.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xA82D",
+    "firmware_name": "rtl_bt/rtl8922du_fw.bin",
+    "desc": "Realtek RTL8922D Bluetooth Radio"
+  },
+  {
+    "name": "btrtl-4853",
+    "apdrv": "btrtl-4853.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0x4853",
+    "firmware_name": "rtl_bt/rtl8852bu_fw.bin",
+    "desc": "Realtek RTL8852BE Bluetooth Radio (4853)"
+  },
+  {
+    "name": "btrtl-b85b",
+    "apdrv": "btrtl-b85b.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xB85B",
+    "firmware_name": "rtl_bt/rtl8852bu_fw.bin",
+    "desc": "Realtek RTL8852BE Bluetooth Radio (B85B)"
+  },
+  {
+    "name": "btrtl-b86a",
+    "apdrv": "btrtl-b86a.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xB86A",
+    "firmware_name": "rtl_bt/rtl8852btu_fw.bin",
+    "desc": "Realtek RTL8852BE-VT Bluetooth Radio"
+  },
+  {
+    "name": "btrtl-2852",
+    "apdrv": "btrtl-2852.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0x2852",
+    "firmware_name": "rtl_bt/rtl8852au_fw.bin",
+    "desc": "Realtek RTL8852AE Bluetooth Radio (2852)"
+  },
+  {
+    "name": "btrtl-385a",
+    "apdrv": "btrtl-385a.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0x385A",
+    "firmware_name": "rtl_bt/rtl8852au_fw.bin",
+    "desc": "Realtek RTL8852AE Bluetooth Radio (385A)"
+  },
+  {
+    "name": "btrtl-4852",
+    "apdrv": "btrtl-4852.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0x4852",
+    "firmware_name": "rtl_bt/rtl8852au_fw.bin",
+    "desc": "Realtek RTL8852AE Bluetooth Radio (4852)"
+  },
+  {
+    "name": "btrtl-c852",
+    "apdrv": "btrtl-c852.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xC852",
+    "firmware_name": "rtl_bt/rtl8852au_fw.bin",
+    "desc": "Realtek RTL8852AE Bluetooth Radio (C852)"
+  },
+  {
+    "name": "btrtl-b00c",
+    "apdrv": "btrtl-b00c.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xB00C",
+    "firmware_name": "rtl_bt/rtl8822cu_fw.bin",
+    "desc": "Realtek RTL8822CE Bluetooth Radio (B00C)"
+  },
+  {
+    "name": "btrtl-c822",
+    "apdrv": "btrtl-c822.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xC822",
+    "firmware_name": "rtl_bt/rtl8822cu_fw.bin",
+    "desc": "Realtek RTL8822CE Bluetooth Radio (C822)"
+  },
+  {
+    "name": "btrtl-c024",
+    "apdrv": "btrtl-c024.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xC024",
+    "firmware_name": "rtl_bt/rtl8821cu_fw.bin",
+    "desc": "Realtek RTL8821CE Bluetooth Radio (C024)"
+  },
+  {
+    "name": "btrtl-b009",
+    "apdrv": "btrtl-b009.apdrv",
+    "brand": "realtek",
+    "vendor": "0x0BDA",
+    "device": "0xB009",
+    "firmware_name": "rtl_bt/rtl8723du_fw.bin",
+    "desc": "Realtek RTL8723DE Bluetooth Radio"
+  }
+]

@@ -17,7 +17,7 @@ def main():
         if mk_res.returncode != 0:
             print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Disposable GPT disk image prepared with AegisFS v2 partition")
+        print("[OK] Disposable GPT disk image prepared with AegisFS v4 partition")
 
         # 2. Launch QEMU with disposable disk attached to IDE controller (index 1 = Primary Slave)
         cmd = [
@@ -83,7 +83,7 @@ def main():
         required_assertions = [
             ("Drive Discovery", "Drive detected: Model="),
             ("GPT Table Validation", "Valid GPT detected with 1 partition(s)"),
-            ("AegisFS Partition Detection", "Found AegisFS v2 partition at index 0"),
+            ("AegisFS Partition Detection", "Found AegisFS v4 partition at index 0"),
             ("AegisFS Mount Success", "AegisFS: Mounted volume 'PurpleSystem'"),
             ("Disk Status Output", "Storage Devices & GPT Partition Status"),
             ("Partition List in Shell", "PurpleRootFS"),

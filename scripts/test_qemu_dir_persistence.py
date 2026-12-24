@@ -2,7 +2,7 @@
 """
 PurpleOS / Aegis64 — Multi-Boot Directory Persistence Verification Suite
 Tests persistent creation, traversal, child file creation, reboot persistence,
-and rmdir lifecycle directly on AegisFS v2 disk partitions.
+and rmdir lifecycle directly on AegisFS v4 disk partitions.
 """
 
 import subprocess
@@ -57,7 +57,7 @@ def main():
         if mk_res.returncode != 0:
             print(f"[FAIL] mkaegisfs_disk failed:\n{mk_res.stderr}")
             return 1
-        print("[OK] Initialized test disk with AegisFS v2 partition")
+        print("[OK] Initialized test disk with AegisFS v4 partition")
 
         # -------------------------------------------------------------
         # Session 1: Boot, Remount RW, Create Directory & Child File, Sync
