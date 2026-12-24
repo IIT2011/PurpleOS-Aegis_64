@@ -9,6 +9,7 @@ const CREDENTIAL_SIZE: usize = 60;
 pub enum AuthMode {
     EnrollingNew,
     EnrollingConfirm,
+    GlassySetup,
     Enrolled,
     StorageRecovery,
 }
@@ -314,9 +315,47 @@ pub fn ui_snapshot() -> LockUiSnapshot {
 
 pub fn clear() { *STATE.lock() = LockState::EMPTY; }
 
+pub fn choose_glassy(enabled: bool) -> bool {
+    let is_setup = {
+        let state = STATE.lock();
+        state.locked && state.mode == AuthMode::GlassySetup
+    };
+    if !is_setup {
+        return false;
+    }
+    let _ = crate::kernel::preferences::set_glassy_enabled(enabled);
+    crate::drivers::serial::println(if enabled {
+        "Glassy Engine: enabled during first-run setup"
+    } else {
+        "Glassy Engine: disabled during first-run setup"
+    });
+    let mut state = STATE.lock();
+    if state.locked && state.mode == AuthMode::GlassySetup {
+        state.mode = AuthMode::Enrolled;
+        state.locked = false;
+        state.failures = 0;
+        state.blocked_until = 0;
+        state.error_tick = 0;
+        state.input.fill(0);
+        state.input_len = 0;
+        state.unlock_tick = crate::drivers::pit::get_ticks();
+        true
+    } else {
+        false
+    }
+}
+
 pub fn key(byte: u8) -> bool {
     let mut state = STATE.lock();
     if !state.locked || state.mode == AuthMode::StorageRecovery { return false; }
+    if state.mode == AuthMode::GlassySetup {
+        drop(state);
+        return match byte {
+            b'1' | b'y' | b'Y' | b'\r' | b'\n' => choose_glassy(true),
+            b'0' | b'2' | b'n' | b'N' | 27 => choose_glassy(false),
+            _ => false,
+        };
+    }
     match byte {
         b'0'..=b'9' if state.input_len < state.input.len() => {
             let i = state.input_len; state.input[i] = byte; state.input_len += 1;
@@ -377,20 +416,24 @@ pub fn key(byte: u8) -> bool {
                     candidate.fill(0);
                     let mut state = STATE.lock();
                     if saved.is_ok() {
-                        state.mode = AuthMode::Enrolled;
-                        state.locked = false;
+                        state.mode = AuthMode::GlassySetup;
+                        state.locked = true;
                         state.failures = 0;
                         state.blocked_until = 0;
                         state.error_tick = 0;
-                        state.unlock_tick = crate::drivers::pit::get_ticks();
-                        return true;
+                        state.input.fill(0);
+                        state.input_len = 0;
+                        crate::drivers::serial::println(
+                            "First-run setup: enable Glassy Engine? (1=Enable / Enter, 2=Disable)",
+                        );
+                        return false;
                     }
                     state.mode = AuthMode::EnrollingNew;
                     state.locked = true;
                     state.error_tick = crate::drivers::pit::get_ticks().max(1);
                     return false;
                 }
-                AuthMode::StorageRecovery => return false,
+                AuthMode::StorageRecovery | AuthMode::GlassySetup => return false,
                 AuthMode::Enrolled => {
                     let mut candidate_pin = [0u8; 12];
                     let input_len = state.input_len;

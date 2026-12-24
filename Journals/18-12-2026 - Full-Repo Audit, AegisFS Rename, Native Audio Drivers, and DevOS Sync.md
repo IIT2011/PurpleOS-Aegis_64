@@ -55,8 +55,7 @@ emulation sources and the corresponding Linux drivers. No runtime audio test
 was possible in this checkout (`keys/` is empty, so no signed image can be
 built); all five are compile-verified. The remaining classes and their
 blockers (USB Audio needs xHCI isochronous support, HDMI/DP waits on the GPU
-display path, I2S/ASoC on the AArch64 port, FireWire and vendor DSP cards are
-long-term) are listed in `docs/AUDIO_DRIVERS.md`.
+display path, FireWire and vendor DSP cards are long-term) are listed in `docs/AUDIO_DRIVERS.md`.
 
 ## 4. DevOS sync
 

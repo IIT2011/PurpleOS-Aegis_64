@@ -195,11 +195,65 @@ pub fn init_pat() {
     }
 }
 
+/// Extend the early 4 GiB identity map in `boot_pdpt` (PML4[0]) up to
+/// `pmm::managed_limit()` (capped at 512 GiB). Prefers 1 GiB huge pages when
+/// `CPUID.80000001H:EDX.PDPE1GB[26]` is available, falling back to 2 MiB huge
+/// pages in freshly allocated PD tables below 4 GiB.
+unsafe fn extend_identity_map(k_pml4: *mut PageTable) {
+    let limit = crate::mm::pmm::managed_limit() as u64;
+    if limit <= 0x1_0000_0000 {
+        return;
+    }
+    let pml4_0 = (*k_pml4).entries[0];
+    if (pml4_0 & PAGE_PRESENT) == 0 {
+        return;
+    }
+    let pdpt = (pml4_0 & ENTRY_ADDR_MASK) as *mut PageTable;
+    let gib_count = (limit.div_ceil(1 << 30)).min(512) as usize;
+    let has_1gb = (core::arch::x86_64::__cpuid_count(0x8000_0001, 0).edx & (1 << 26)) != 0;
+
+    let mut mapped_gib = 4usize;
+    for i in 4..gib_count {
+        if ((*pdpt).entries[i] & PAGE_PRESENT) != 0 {
+            mapped_gib = i + 1;
+            continue;
+        }
+        let base_addr = (i as u64) << 30;
+        if has_1gb {
+            (*pdpt).entries[i] = base_addr | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE;
+            mapped_gib = i + 1;
+        } else {
+            let Some(pd_phys) = crate::mm::pmm::alloc_frames_below(1, 0x1_0000_0000) else {
+                crate::drivers::serial::println("VMM: failed to allocate PD for >4 GiB identity map");
+                break;
+            };
+            let pd = pd_phys as *mut PageTable;
+            core::ptr::write_bytes(pd, 0, 1);
+            for j in 0..512usize {
+                let paddr = base_addr + ((j as u64) << 21);
+                (*pd).entries[j] = paddr | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE;
+            }
+            (*pdpt).entries[i] = (pd_phys as u64) | PAGE_PRESENT | PAGE_WRITABLE;
+            mapped_gib = i + 1;
+        }
+    }
+    // Flush TLB for the updated kernel PML4.
+    write_cr3(read_cr3());
+    crate::drivers::serial::print("VMM: Identity map extended to ");
+    crate::drivers::serial::print_u64(mapped_gib as u64);
+    crate::drivers::serial::println(if has_1gb {
+        " GiB (1 GiB huge pages)"
+    } else {
+        " GiB (2 MiB huge pages)"
+    });
+}
+
 pub fn init() {
     let _guard = VMM_LOCK.lock();
     let cr3 = read_cr3();
     unsafe {
         KERNEL_PML4 = (cr3 & ENTRY_ADDR_MASK) as *mut PageTable;
+        extend_identity_map(KERNEL_PML4);
         if let Err(e) = pin_kernel_tables(KERNEL_PML4) {
             // Without pinning, teardown could free shared kernel tables.
             crate::drivers::serial::print("VMM: failed to pin kernel page tables: ");

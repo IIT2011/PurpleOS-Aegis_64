@@ -11,6 +11,11 @@ opt-level = 2
 debug = true
 overflow-checks = false
 
+# Dependencies are built without debug info: it keeps the kernel ELF small
+# enough for the system image while the kernel itself stays debuggable.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 panic = "abort"
 opt-level = 3
@@ -20,17 +25,23 @@ debug = false
 overflow-checks = false
 
 [features]
+default = ["zyrix-kernel"]
+zyrix-kernel = []
 signed-components = []
 development-sudo = []
+iommu-enforce = []
 # SDK DEV-OS ONLY (in SDK/devos copy; never enable in the production kernel):
-# direct QEMU boot, unsigned-app runtime confirmation prompt, embedded
-# dev apps, install-syscall lockdown, session time limit, offline zyrix.
+# direct QEMU boot, unsigned-app launch, embedded dev apps, install-syscall
+# lockdown, skipped first-run PIN enrollment, watermark, offline zyrix.
 dev-os = []
 
 [dependencies]
 aegis3d = { path = "../../../drivers-modules/aegis3d" }
 ed25519-dalek = { version = "2.2.0", default-features = false }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std-float"] }
+# Kernel desktop UI toolkit (vendored, no_std build) and its Aegis64 adapter.
+rust-glass = { path = "../../../third_party/rust-glass/crates/rust-glass", default-features = false, features = ["kernel"] }
+purple-glass = { path = "../../../third_party/rust-glass/crates/rust-glass-purple" }
 
 # Standalone by design (SDK/devos copy): must never join the parent
 # applications workspace — different target, features, and lifecycle.

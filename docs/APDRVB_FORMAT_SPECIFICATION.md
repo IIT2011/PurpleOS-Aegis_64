@@ -4,17 +4,32 @@ Category-organized container for independently signed `.apdrv` driver
 modules. One bundle per category (see `docs/DRIVER_CATEGORIES.md`),
 staged as `/System/Drivers/<Category>.apdrvb` on AegisFS.
 
-**Status (2026-12-16): implemented and kernel-loaded.** The loader
-(`src/kernel/apdrv.rs`, `load_matching_drivers`) discovers every
+**Status (2026-12-24): implemented and kernel-loaded with hardware-matched filtering.**
+The loader (`src/kernel/apdrv.rs`, `load_matching_drivers`) initializes
+`driver_model::init()` before bundle discovery, then discovers every
 staged `*.apdrvb` (and legacy standalone `*.apdrv`) in `/System/Drivers/`
-in name order — no kernel boot table. `build/mkaegisfs_disk` stages the
-bundles in `build/drivers_apdrv/*.apdrvb` **instead of** individual
-`.apdrv` files when bundles exist (staging both would let legacy
-fixtures shadow bundle members); standalone staging is the dev
-fallback only. Current bundles: CPU, RAM, GPU, Storage, Network,
-Input, Audio, USB, Filesystems, and ME (empty). Member binding after
-load uses specificity-ordered PCI probing (exact > wildcard) — see
-`docs/DRIVER_ABI.md`.
+in name order — no kernel boot table. Inside `load_bundle()`, bundle-level
+validation runs first (signature, header, `total_size`, CRC-32, manifest
+bounds, duplicate/overlap checks). Before calling `load_binary()` on a
+member, `member_matches_present_hardware()` checks the member against
+discovered `driver_model` PCI devices without allocating PMM frames or
+mapping W^X pages:
+- **ABI v3:** inspects `ApdrvMetaV3` / `ApdrvMatchV3` directly in `.rodata`
+  using the same matching logic as `v3_match_score()`. Members with
+  `match_count == 0` (non-PCI/ISA/USB/virtual) are never skipped.
+- **Legacy (`abi_major < 3`):** checks `packed_vendor_device` with `0xFFFF`
+  wildcard support; `0000:0000` (non-PCI/virtual/filesystem/core) members
+  are never skipped.
+- Malformed headers/metadata fall through to `load_binary()` so validation
+  errors are still logged, and manual `insmod` loads bypass filtering.
+- Each bundle emits one concise summary line (`loaded`, `skipped (no
+  matching hardware)`, `rejected`).
+
+`build/mkaegisfs_disk` stages the bundles in `build/drivers_apdrv/*.apdrvb`
+**instead of** individual `.apdrv` files when bundles exist (staging both
+would let legacy fixtures shadow bundle members); standalone staging is the
+dev fallback only. Member binding after load uses specificity-ordered PCI
+probing (exact > wildcard) — see `docs/DRIVER_ABI.md`.
 
 ## Layout
 

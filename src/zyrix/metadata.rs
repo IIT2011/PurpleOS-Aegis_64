@@ -32,7 +32,6 @@ pub enum PackageType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
     X86_64 = 1,
-    AArch64 = 2,
 }
 
 /// Advisory only. Authority for scope is policy + placement (see
@@ -274,7 +273,6 @@ impl Metadata {
         };
         let arch = match cur.u8()? {
             1 => Arch::X86_64,
-            2 => Arch::AArch64,
             _ => return Err(ZyrixError::Malformed("arch")),
         };
         let apexec_abi = cur.u32()?;

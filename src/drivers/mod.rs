@@ -51,9 +51,6 @@ pub mod netdev;
 pub mod pci;
 #[cfg(target_arch = "x86_64")]
 pub mod pit;
-#[cfg(target_arch = "aarch64")]
-#[path = "pit_arm64.rs"]
-pub mod pit;
 pub mod purple_detect;
 #[cfg(target_arch = "x86_64")]
 pub mod rtc;

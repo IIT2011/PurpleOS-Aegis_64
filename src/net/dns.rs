@@ -284,6 +284,7 @@ fn exchange(
     .write_to(&mut frame[eth_len..eth_len + ip_len]);
     {
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.family = 4;
         ctx.proto = super::ipv4::IP_PROTO_UDP;
         ctx.src_ip = config.ip;
         ctx.dst_ip = server;

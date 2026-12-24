@@ -625,35 +625,14 @@ pub fn file_size(path: &str) -> Result<usize, &'static str> {
             } else if sub == "kmsg" {
                 Ok(crate::drivers::serial::kmsg_len())
             } else if sub == "rtc0" {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    Ok(24)
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    Err("File not found in /dev")
-                }
+                Ok(24)
             } else if sub == "compositor" {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    Ok(256)
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    Err("File not found in /dev")
-                }
+                Ok(256)
             } else if sub == "storage" {
                 Ok(256)
             } else if sub == "fb0" {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    let v = crate::drivers::video::VIDEO.lock();
-                    Ok(v.pitch.saturating_mul(v.height).saturating_mul(v.bpp / 8))
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    Err("File not found in /dev")
-                }
+                let v = crate::drivers::video::VIDEO.lock();
+                Ok(v.pitch.saturating_mul(v.height).saturating_mul(v.bpp / 8))
             } else {
                 let mut sz = 0;
                 let mut found = false;
@@ -1114,31 +1093,14 @@ fn read_devfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
                 buf[..len].copy_from_slice(&tmp[..len]);
                 Ok(len)
             }
-            #[cfg(target_arch = "aarch64")]
-            {
-                // No RTC source is wired on ARM64 yet; the virtual counter
-                // provides monotonic time only.
-                let _ = buf;
-                Err("File not found in /dev")
-            }
         }
         "console" => Ok(0),
         "compositor" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let len = crate::compositor::format_status(buf);
-                Ok(len)
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                let _ = buf;
-                Err("File not found in /dev")
-            }
+            let len = crate::compositor::format_status(buf);
+            Ok(len)
         }
         "fb0" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let (w, h, bpp, pitch) = {
+            let (w, h, bpp, pitch) = {
                 let v = crate::drivers::video::VIDEO.lock();
                 (v.width, v.height, v.bpp, v.pitch)
             };
@@ -1188,12 +1150,6 @@ fn read_devfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
             let len = pos.min(buf.len());
             buf[..len].copy_from_slice(&info_buf[..len]);
             Ok(len)
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                let _ = buf;
-                Err("File not found in /dev")
-            }
         }
         "storage" => {
             let msg = b"Aegis64 Unified Device VFS: /dev/null, /dev/zero, /dev/console, dynamic block devices online\n";
@@ -1239,30 +1195,22 @@ fn write_devfs(name: &str, content: &[u8]) -> Result<usize, &'static str> {
             Ok(content.len())
         }
         "compositor" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if let Ok(cmd_str) = core::str::from_utf8(content) {
-                    let trimmed = cmd_str.trim();
-                    let mut parts = trimmed.split_whitespace();
-                    match parts.next().unwrap_or("") {
-                        "start" | "run" => crate::compositor::start(),
-                        "stop" => crate::compositor::stop(),
-                        "demo" => {
-                            crate::compositor::start();
-                            crate::compositor::setup_demo_windows();
-                            crate::compositor::render_frame();
-                        }
-                        "render" | "frame" => crate::compositor::render_frame(),
-                        _ => {}
+            if let Ok(cmd_str) = core::str::from_utf8(content) {
+                let trimmed = cmd_str.trim();
+                let mut parts = trimmed.split_whitespace();
+                match parts.next().unwrap_or("") {
+                    "start" | "run" => crate::compositor::start(),
+                    "stop" => crate::compositor::stop(),
+                    "demo" => {
+                        crate::compositor::start();
+                        crate::compositor::setup_demo_windows();
+                        crate::compositor::render_frame();
                     }
+                    "render" | "frame" => crate::compositor::render_frame(),
+                    _ => {}
                 }
-                Ok(content.len())
             }
-            #[cfg(target_arch = "aarch64")]
-            {
-                let _ = content;
-                Err("Device is read-only or unsupported in /dev")
-            }
+            Ok(content.len())
         }
         _ => Err("Device is read-only or unsupported in /dev"),
     }
@@ -1313,17 +1261,10 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
             Ok(written)
         }
         "cpuinfo" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let info = crate::arch::x86_64::cpu::get_bsp_info();
-                write_str("Vendor: ");
-                let vendor = core::str::from_utf8(&info.vendor).unwrap_or("Unknown");
-                write_str(vendor);
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                write_str("Vendor: AArch64 (ARMv8-A)");
-            }
+            let info = crate::arch::x86_64::cpu::get_bsp_info();
+            write_str("Vendor: ");
+            let vendor = core::str::from_utf8(&info.vendor).unwrap_or("Unknown");
+            write_str(vendor);
             write_str("\nCores:  ");
             let mut num_buf = [0u8; 16];
             let num_len = format_u64(crate::kernel::smp::get_online_count() as u64, &mut num_buf);
@@ -1387,43 +1328,29 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
             Ok(written)
         }
         "gpu3d" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let st = crate::drivers::gpu3d::get_stats();
-                let mut nb = [0u8; 20];
-                write_str("Engine: Aegis3D Q16.16 Pipeline\nFrames: ");
-                let l = format_u64(st.frames_rendered, &mut nb);
-                if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
-                write_str("\nDraws:  ");
-                let l = format_u64(st.draw_calls, &mut nb);
-                if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
-                write_str("\nTris:   ");
-                let l = format_u64(st.tris_rasterized, &mut nb);
-                if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
-                write_str("\nPixels: ");
-                let l = format_u64(st.pixels_shaded, &mut nb);
-                if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
-                write_str("\n");
-                Ok(written)
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                Err("File not found in /proc")
-            }
+            let st = crate::drivers::gpu3d::get_stats();
+            let mut nb = [0u8; 20];
+            write_str("Engine: Aegis3D Q16.16 Pipeline\nFrames: ");
+            let l = format_u64(st.frames_rendered, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nDraws:  ");
+            let l = format_u64(st.draw_calls, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nTris:   ");
+            let l = format_u64(st.tris_rasterized, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\nPixels: ");
+            let l = format_u64(st.pixels_shaded, &mut nb);
+            if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+            write_str("\n");
+            Ok(written)
         }
         "battery" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let st = crate::drivers::battery::status();
-                write_str(if crate::drivers::battery::ec_present() { "EC: present\n" } else { "EC: absent\n" });
-                write_str(if st.ac_online { "AC: online\n" } else { "AC: offline\n" });
-                write_str(if st.present { "Battery: present\n" } else { "Battery: absent\n" });
-                Ok(written)
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                Err("File not found in /proc")
-            }
+            let st = crate::drivers::battery::status();
+            write_str(if crate::drivers::battery::ec_present() { "EC: present\n" } else { "EC: absent\n" });
+            write_str(if st.ac_online { "AC: online\n" } else { "AC: offline\n" });
+            write_str(if st.present { "Battery: present\n" } else { "Battery: absent\n" });
+            Ok(written)
         }
         "stat" => {
             let ticks = crate::drivers::pit::get_ticks();
@@ -1439,54 +1366,40 @@ fn read_procfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
             Ok(written)
         }
         "net" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let cfg = *crate::net::NET_CONFIG.lock();
-                let mut nb = [0u8; 16];
-                let mut write_ip = |label: &str, ip: [u8; 4]| {
-                    write_str(label);
-                    for (i, &b) in ip.iter().enumerate() {
-                        if i > 0 { write_str("."); }
-                        let l = format_u64(b as u64, &mut nb);
-                        if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
-                    }
-                    write_str("\n");
-                };
-                write_ip("IP:      ", cfg.ip);
-                write_ip("Subnet:  ", cfg.subnet);
-                write_ip("Gateway: ", cfg.gateway);
-                if let Some(dns) = cfg.dns { write_ip("DNS:     ", dns); }
-                Ok(written)
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                Err("File not found in /proc")
-            }
+            let cfg = *crate::net::NET_CONFIG.lock();
+            let mut nb = [0u8; 16];
+            let mut write_ip = |label: &str, ip: [u8; 4]| {
+                write_str(label);
+                for (i, &b) in ip.iter().enumerate() {
+                    if i > 0 { write_str("."); }
+                    let l = format_u64(b as u64, &mut nb);
+                    if let Ok(s) = core::str::from_utf8(&nb[..l]) { write_str(s); }
+                }
+                write_str("\n");
+            };
+            write_ip("IP:      ", cfg.ip);
+            write_ip("Subnet:  ", cfg.subnet);
+            write_ip("Gateway: ", cfg.gateway);
+            if let Some(dns) = cfg.dns { write_ip("DNS:     ", dns); }
+            Ok(written)
         }
         "pci" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut hb = [0u8; 16];
-                crate::drivers::pci::for_each_device(|dev| {
-                    let lv = format_hex(dev.vendor_id as u64, &mut hb);
-                    for _ in lv..4 { write_str("0"); }
-                    if let Ok(s) = core::str::from_utf8(&hb[..lv]) { write_str(s); }
-                    write_str(":");
-                    let ld = format_hex(dev.device_id as u64, &mut hb);
-                    for _ in ld..4 { write_str("0"); }
-                    if let Ok(s) = core::str::from_utf8(&hb[..ld]) { write_str(s); }
-                    write_str(" ");
-                    write_str(dev.vendor_name());
-                    write_str(" ");
-                    write_str(dev.model_name());
-                    write_str("\n");
-                });
-                Ok(written)
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                Err("File not found in /proc")
-            }
+            let mut hb = [0u8; 16];
+            crate::drivers::pci::for_each_device(|dev| {
+                let lv = format_hex(dev.vendor_id as u64, &mut hb);
+                for _ in lv..4 { write_str("0"); }
+                if let Ok(s) = core::str::from_utf8(&hb[..lv]) { write_str(s); }
+                write_str(":");
+                let ld = format_hex(dev.device_id as u64, &mut hb);
+                for _ in ld..4 { write_str("0"); }
+                if let Ok(s) = core::str::from_utf8(&hb[..ld]) { write_str(s); }
+                write_str(" ");
+                write_str(dev.vendor_name());
+                write_str(" ");
+                write_str(dev.model_name());
+                write_str("\n");
+            });
+            Ok(written)
         }
         "tasks" => {
             // K-03: no CR3 column — physical PML4 addresses are not

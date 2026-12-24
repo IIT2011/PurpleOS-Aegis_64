@@ -3,29 +3,44 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 // Link early boot & low-level assembly stubs directly into the binary
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("boot.s"), options(att_syntax));
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     include_str!("arch/x86_64/interrupts.s"),
     options(att_syntax)
 );
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("kernel/switch.s"), options(att_syntax));
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("kernel/syscall_entry.s"), options(att_syntax));
+#[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("kernel/smp_trampoline.s"), options(att_syntax));
-
 pub mod arch;
+#[cfg(target_arch = "x86_64")]
 pub mod compositor;
 pub mod crypto;
 pub mod drivers;
 pub mod fs;
+#[cfg(target_arch = "x86_64")]
+pub mod glassy;
 pub mod kernel;
 pub mod mm;
+#[cfg(target_arch = "x86_64")]
 pub mod net;
 pub mod security;
 pub mod sync;
+#[cfg(target_arch = "x86_64")]
+pub mod ui;
+#[cfg(target_arch = "x86_64")]
+pub mod zyrix;
+
+pub const KERNEL_NAME: &str = "Aegisx64";
 
 extern "C" {
     static _kernel_start: u8;
@@ -57,7 +72,10 @@ fn panic(info: &PanicInfo) -> ! {
 #[cfg(feature = "dev-os")]
 mod dev_boot {
     use crate::arch::x86_64::boot::MultibootInfo;
-    static mut MMAP: [u8; 48] = [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 252, 9, 0, 0, 0, 0, 0, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 240, 15, 0, 0, 0, 0, 1, 0, 0, 0];
+    static mut MMAP: [u8; 48] = [
+        20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 252, 9, 0, 0, 0, 0, 0, 1, 0, 0, 0, 20, 0, 0, 0, 0,
+        0, 16, 0, 0, 0, 0, 0, 0, 0, 240, 15, 0, 0, 0, 0, 1, 0, 0, 0,
+    ];
     static mut INFO: MultibootInfo = MultibootInfo {
         flags: 0x41, // MEM_VALID | MEM_MAP
         mem_lower: 639,
@@ -96,6 +114,7 @@ mod dev_boot {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     // 1. Initialize COM1 UART serial logging
@@ -103,7 +122,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     security::aegis_detect::init();
 
     drivers::serial::println("=================================================");
-    drivers::serial::println("Aegis64 Kernel (Purple OS) Initializing (Pure Rust Edition)");
+    crate::kprintln!("{} Kernel (Purple OS) Initializing (Pure Rust Edition)", KERNEL_NAME);
     drivers::serial::println("=================================================");
 
     let kstart = &raw const _kernel_start as usize;
@@ -116,30 +135,30 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     use arch::x86_64::boot::{AEGIS_UEFI_BOOT_MAGIC, AEGIS_UEFI_DISK_KERNEL, MultibootInfo};
     #[cfg(feature = "dev-os")]
+    {
+        drivers::serial::println("=================================================");
+        drivers::serial::println("DEV-OS BUILD — FOR DEVELOPMENT ONLY");
+        drivers::serial::println("Not for daily use. User installs and online repos are disabled.");
+        drivers::serial::println("=================================================");
+    }
+    #[cfg(feature = "dev-os")]
     let dev_direct_boot = magic != AEGIS_UEFI_BOOT_MAGIC || mbi_addr == 0;
     let boot_info: &MultibootInfo = 'boot: {
         // DEV-OS ONLY (SDK copy): relaxed direct boot for QEMU `-kernel`.
         // Production kernels halt here and require the UEFI disk loader.
-        // The whole branch is cfg-gated: without `dev-os`, `dev_boot` does not
-        // exist and must not be name-resolved.
         #[cfg(feature = "dev-os")]
         if dev_direct_boot {
-            drivers::serial::println("=================================================");
-            drivers::serial::println("DEV-OS BUILD — FOR DEVELOPMENT ONLY");
-            drivers::serial::println("Not for daily use. Unsigned apps need per-launch confirmation.");
-            drivers::serial::println("Session is time-limited; user installs and online repos are disabled.");
-            drivers::serial::println("=================================================");
             break 'boot dev_boot::info();
         }
         if magic != AEGIS_UEFI_BOOT_MAGIC || mbi_addr == 0 {
             security::aegis_detect::halt_boot("kernel requires the native UEFI disk loader");
         }
-        let loader_info = unsafe { &*(mbi_addr as *const MultibootInfo) };
-        if loader_info.flags & AEGIS_UEFI_DISK_KERNEL == 0 {
+        let info = unsafe { &*(mbi_addr as *const MultibootInfo) };
+        if info.flags & AEGIS_UEFI_DISK_KERNEL == 0 {
             security::aegis_detect::halt_boot("kernel must be loaded from /System/Kernel");
         }
         drivers::serial::println("AegisX64 native UEFI disk loader detected");
-        loader_info
+        info
     };
     let mbi = Some(boot_info);
 
@@ -195,6 +214,9 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 11. PCI Bus Enumeration
     drivers::pci::init();
+    #[cfg(feature = "iommu-enforce")]
+    drivers::iommu::enable_identity_translation();
+    kernel::driver_model::init();
 
     // 12. Storage Subsystem & AegisFS Auto-Mount
     kernel::storage::init();
@@ -220,6 +242,8 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::preferences::init();
     kernel::cpu_power::apply(kernel::preferences::power_profile());
     kernel::app_runtime::init();
+    #[cfg(feature = "zyrix-kernel")]
+    zyrix::kernel::init();
     drivers::serial::println("Boot milestone: system trust checks complete");
 
     // 14. Peripheral Discovery Daemon
@@ -228,6 +252,9 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
 
     // 15. Dynamic Linker, Symbols & Drivers
     kernel::ksym::init();
+    // Voidgate system services load here (after trust policy + ksym,
+    // before network use; emergency posture covers frames until READY).
+    kernel::sys_services::init();
     drivers::netdev::init();
     net::init();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::NetworkInit);

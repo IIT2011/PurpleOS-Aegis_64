@@ -208,7 +208,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
         let fence = self.base.next_fence();
         let length = {
             let mut writer = Writer::new(&mut self.request);
-            writer.header(cmd::CTX_CREATE, fence, 0);
+            writer.header(cmd::CTX_CREATE, fence, id);
             writer.u32(debug_name.len() as u32);
             writer.u32(if context_init { capset_id & 0xff } else { 0 });
             let mut name = [0u8; 64];
@@ -554,6 +554,7 @@ impl<Q: ControlQueue> VirtioGpu3d<Q> {
             let mut writer = Writer::new(&mut self.request);
             writer.header(cmd::RESOURCE_UNREF, fence, 0);
             writer.u32(resource);
+            writer.u32(0);
             writer.len()
         };
         let mut response = [0u8; 64];

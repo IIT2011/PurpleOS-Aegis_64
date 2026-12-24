@@ -1,7 +1,6 @@
 //! Storage drivers.
 //!
-//! x86-64 drives ATA/AHCI/NVMe/USB/SCSI over port I/O and PCI; ARM64 uses
-//! the virtio-mmio aperture on the QEMU `virt` platform.
+//! x86-64 drives ATA/AHCI/NVMe/USB/SCSI over port I/O and PCI.
 
 #[cfg(target_arch = "x86_64")]
 pub mod ahci;
@@ -17,8 +16,6 @@ pub mod sd;
 pub mod usb;
 #[cfg(target_arch = "x86_64")]
 pub mod virtio_scsi;
-#[cfg(target_arch = "aarch64")]
-pub mod virtio_mmio;
 
 #[cfg(target_arch = "x86_64")]
 use crate::drivers::block_dev::BLOCK_DEV_ERR_BOUNDS;
@@ -41,67 +38,44 @@ fn wait_for(ready: impl FnMut() -> bool) -> bool {
     wait_for_ms(IO_TIMEOUT_MS, ready)
 }
 
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)]
-fn wait_for(ready: impl FnMut() -> bool) -> bool {
-    wait_for_ms(30_000, ready)
-}
-
 fn wait_for_ms(timeout_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     if ready() {
         return true;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::drivers::apic::{read_reg, LAPIC_TIMER_CURR, LAPIC_TIMER_INIT};
-        let period = u64::from(unsafe { read_reg(LAPIC_TIMER_INIT) });
-        let budget = timeout_ms
-            .saturating_mul(period)
-            .div_ceil(APIC_TIMER_PERIOD_MS);
-        let mut previous = u64::from(unsafe { read_reg(LAPIC_TIMER_CURR) });
-        let mut elapsed = 0u64;
-        let mut stalled = 0;
-        while stalled < STOPPED_TIMER_LIMIT {
-            for _ in 0..TIMER_SAMPLE_INTERVAL {
-                if ready() {
-                    return true;
-                }
-                spin_loop();
-            }
-
-            let current = u64::from(unsafe { read_reg(LAPIC_TIMER_CURR) });
-            if current == previous || current > period || previous > period {
-                stalled += TIMER_SAMPLE_INTERVAL;
-            } else {
-                let delta = if current < previous {
-                    previous - current
-                } else {
-                    period - current + previous
-                };
-                elapsed = elapsed.saturating_add(delta);
-                if elapsed >= budget {
-                    return false;
-                }
-                stalled = 0;
-            }
-            previous = current;
-        }
-        false
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let deadline =
-            crate::drivers::pit::monotonic_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));
-        loop {
+    use crate::drivers::apic::{read_reg, LAPIC_TIMER_CURR, LAPIC_TIMER_INIT};
+    let period = u64::from(unsafe { read_reg(LAPIC_TIMER_INIT) });
+    let budget = timeout_ms
+        .saturating_mul(period)
+        .div_ceil(APIC_TIMER_PERIOD_MS);
+    let mut previous = u64::from(unsafe { read_reg(LAPIC_TIMER_CURR) });
+    let mut elapsed = 0u64;
+    let mut stalled = 0;
+    while stalled < STOPPED_TIMER_LIMIT {
+        for _ in 0..TIMER_SAMPLE_INTERVAL {
             if ready() {
                 return true;
             }
-            if crate::drivers::pit::monotonic_nanos() > deadline {
-                return false;
-            }
             spin_loop();
         }
+
+        let current = u64::from(unsafe { read_reg(LAPIC_TIMER_CURR) });
+        if current == previous || current > period || previous > period {
+            stalled += TIMER_SAMPLE_INTERVAL;
+        } else {
+            let delta = if current < previous {
+                previous - current
+            } else {
+                period - current + previous
+            };
+            elapsed = elapsed.saturating_add(delta);
+            if elapsed >= budget {
+                return false;
+            }
+            stalled = 0;
+        }
+        previous = current;
     }
+    false
 }
 
 #[cfg(target_arch = "x86_64")]

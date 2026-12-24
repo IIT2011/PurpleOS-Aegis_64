@@ -43,8 +43,13 @@ pub fn show() {
 
     let spinner_x = width / 2;
     let spinner_y = logo_y + logo_height + 12 + 18;
+    let virtio_active = super::virtio_gpu::is_ready();
     for phase in 0..18 {
         draw_spinner(fb, width, height, pitch, spinner_x, spinner_y, phase, panel, accent);
+        if virtio_active {
+            let dirty_y = if phase == 0 { 0 } else { panel_top };
+            let _ = super::virtio_gpu::present_linear_fb(fb, width, height, pitch, dirty_y);
+        }
         super::pit::delay_us_long(70_000);
     }
 }

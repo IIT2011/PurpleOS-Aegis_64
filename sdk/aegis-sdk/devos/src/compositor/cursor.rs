@@ -131,7 +131,10 @@ impl Cursor {
                             }
                         }
                     }
-                    if edge { alpha = 230; color = 0xFF090811; }
+                    if edge {
+                        alpha = 230;
+                        color = 0xFF090811;
+                    }
                 }
                 if alpha != 0 {
                     let color = (u32::from(alpha) << 24) | (color & 0x00FF_FFFF);
@@ -164,5 +167,9 @@ impl Cursor {
 }
 
 fn cursor_size() -> usize {
-    if crate::kernel::preferences::desktop_cursor_style() >= 3 { MAX_SIZE } else { SIZE }
+    if crate::kernel::preferences::desktop_cursor_style() >= 3 {
+        MAX_SIZE
+    } else {
+        SIZE
+    }
 }

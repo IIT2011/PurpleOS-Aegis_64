@@ -51,7 +51,7 @@ pub enum WindowHitArea {
     ResizeBorder(ResizeEdge),
 }
 
-const RESIZE_GRAB: i32 = 7;
+const RESIZE_GRAB: i32 = 10;
 pub const MIN_CLIENT_WIDTH: usize = 160;
 pub const MIN_CLIENT_HEIGHT: usize = 96;
 

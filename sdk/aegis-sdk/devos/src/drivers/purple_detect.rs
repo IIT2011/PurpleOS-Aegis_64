@@ -1,4 +1,5 @@
 use crate::drivers::serial;
+#[cfg(target_arch = "x86_64")]
 use crate::drivers::video;
 use crate::sync::Spinlock;
 
@@ -147,6 +148,9 @@ pub fn init() {
 }
 
 pub fn scan_all() {
+    scan_all_x86();
+}
+fn scan_all_x86() {
     // 1. Builtin ISA System Peripherals
     register(
         DeviceCategory::Serial,
@@ -267,6 +271,7 @@ pub fn print_table() {
         "  --------------------------------------------------------------------------------",
     );
 
+    #[cfg(target_arch = "x86_64")]
     if video::is_available() && !crate::compositor::is_running() {
         video::puts(header);
     }
@@ -354,6 +359,7 @@ pub fn has_category(cat: DeviceCategory) -> bool {
 }
 
 /// Check if any discovered PCI device matches the given vendor and device ID
+#[cfg(target_arch = "x86_64")]
 pub fn has_pci_device(vendor_id: u16, device_id: u16) -> bool {
     let mut found = false;
     crate::drivers::pci::for_each_device(|pdev| {
@@ -365,6 +371,7 @@ pub fn has_pci_device(vendor_id: u16, device_id: u16) -> bool {
 }
 
 /// Check if any discovered PCI device matches a given class code
+#[cfg(target_arch = "x86_64")]
 pub fn has_pci_class(class_id: u8) -> bool {
     let mut found = false;
     crate::drivers::pci::for_each_device(|pdev| {

@@ -234,6 +234,7 @@ mod con {
 }
 
 use self::con as serial;
+use alloc::borrow::ToOwned;
 use crate::drivers::keyboard;
 use crate::drivers::video;
 
@@ -404,21 +405,6 @@ pub(crate) fn gui_prompt(owner: u32, output: &mut [u8; GUI_PROMPT_CAPACITY]) -> 
     used
 }
 
-pub(crate) fn gui_command(owner: u32, command: &str, output: &mut [u8]) -> usize {
-    // DEV-OS (SDK copy): ZYRIX is offline-only and handled by the serial
-    // shell builtin; the online zyrix-kernel GUI path is not part of devos.
-    let mut session = gui_session(owner);
-    session.1.history_push(command);
-    run_gui_command(&mut session.1, command, output)
-}
-
-fn run_gui_command(shell: &mut Shell, command: &str, output: &mut [u8]) -> usize {
-    match gui_pipeline(shell, command, output) {
-        Ok(length) => length,
-        Err(error) => crate::drivers::serial::capture(output, || serial::println(error)),
-    }
-}
-
 /// Print the signed database usage record for `target` and return a generic
 /// error message.  Help text stays single-sourced in cmd.dtbase.
 fn print_usage(target: &str) -> &'static str {
@@ -430,6 +416,156 @@ fn print_usage(target: &str) -> &'static str {
         _ => serial::println("Usage: <command> [arguments]"),
     }
     "Invalid arguments."
+}
+
+struct SudoPending {
+    owner: u32,
+    command: alloc::string::String,
+    tick: u64,
+}
+
+static SUDO_PENDING: crate::sync::Spinlock<[Option<SudoPending>; 8]> =
+    crate::sync::Spinlock::new([None, None, None, None, None, None, None, None]);
+
+/// Enforce the `gui_ro` rule list carried by the command record.
+///
+/// Grammar: comma-separated rules, each `verb` (any arguments) or
+/// `verb/alt|alt|...` (second word must be one of the alternatives; an empty
+/// alternative allows the bare verb).
+fn zyrix_gui_readonly(record: &crate::kernel::cmddb::CmdRecord, args: &str) -> bool {
+    let Some(rules) = record.policy_value("gui_ro") else {
+        return false;
+    };
+    let mut words = args.split_ascii_whitespace();
+    let verb = words.next().unwrap_or("");
+    let second = words.next().unwrap_or("");
+    for rule in rules.split(',') {
+        let (name, alternatives) = rule
+            .split_once('/')
+            .map_or((rule, None), |(name, alts)| (name, Some(alts)));
+        if name != verb {
+            continue;
+        }
+        return match alternatives {
+            None => true,
+            Some(alts) => alts.split('|').any(|alt| alt == second),
+        };
+    }
+    false
+}
+
+fn write_gui_text(output: &mut [u8], text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(output.len());
+    output[..n].copy_from_slice(&bytes[..n]);
+    n
+}
+
+/// ZYRIX in the GUI terminal: browsing verbs run as the calling user;
+/// mutating verbs require `sudo` (desktop-PIN verified elevation).
+/// Returns Some(bytes written) when the line was handled here.
+fn gui_zyrix_command(owner: u32, command: &str, output: &mut [u8]) -> Option<usize> {
+    let trimmed = command.trim();
+    // Pending sudo password: this line is the password attempt.
+    {
+        let mut pending = SUDO_PENDING.lock();
+        if let Some(idx) = pending.iter().position(|p| {
+            matches!(p, Some(entry) if entry.owner == owner)
+        }) {
+            let entry = pending[idx].take().expect("position checked");
+            let expired = crate::drivers::pit::get_ticks()
+                .saturating_sub(entry.tick)
+                > 120 * 100;
+            if expired {
+                return Some(capture_gui_output(output, || {
+                    serial::println("sudo: password prompt expired");
+                }));
+            }
+            if crate::kernel::desktop_lock::verify_pin(trimmed.as_bytes()) {
+                crate::crypto::audit::record(
+                    crate::crypto::audit::AuditKind::PolicyCheck,
+                    owner,
+                    0,
+                    "sudo zyrix",
+                );
+                // The stored line is `<command> <args>`; only the args are
+                // replayed, and the command was checked against ring0:zyrix
+                // before the prompt was issued.
+                let args = entry
+                    .command
+                    .split_once(' ')
+                    .map_or("", |(_, args)| args)
+                    .trim()
+                    .to_owned();
+                drop(pending);
+                let caller = crate::zyrix::kernel::Caller::elevated_from_current();
+                let out = crate::zyrix::kernel::shell_command_as(&args, &caller);
+                return Some(write_gui_text(output, &out));
+            }
+            return Some(capture_gui_output(output, || {
+                serial::println("sudo: incorrect password");
+            }));
+        }
+    }
+    if trimmed == "sudo" || trimmed.starts_with("sudo ") {
+        let rest = trimmed[4..].trim();
+        let (name, _) = rest.split_once(' ').unwrap_or((rest, ""));
+        let is_zyrix = crate::kernel::cmddb::lookup(name)
+            .is_some_and(|record| record.target() == "ring0:zyrix");
+        if is_zyrix {
+            let mut pending = SUDO_PENDING.lock();
+            let slot_pos = pending
+                .iter()
+                .position(|p| p.is_none())
+                .or_else(|| pending.iter().position(|p| matches!(p, Some(e) if e.owner == owner)));
+            return match slot_pos {
+                Some(idx) => {
+                    pending[idx] = Some(SudoPending {
+                        owner,
+                        command: rest.to_owned(),
+                        tick: crate::drivers::pit::get_ticks(),
+                    });
+                    Some(capture_gui_output(output, || {
+                        serial::print("[sudo] password: ");
+                    }))
+                }
+                None => Some(capture_gui_output(output, || {
+                    serial::println("sudo: too many pending prompts");
+                })),
+            };
+        }
+        return None;
+    }
+    let (name, args) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let record = crate::kernel::cmddb::lookup(name)?;
+    if record.target() != "ring0:zyrix" {
+        return None;
+    }
+    let args = args.trim();
+    if zyrix_gui_readonly(&record, args) {
+        let caller = crate::zyrix::kernel::Caller::gui_from_current();
+        let out = crate::zyrix::kernel::shell_command_as(args, &caller);
+        return Some(write_gui_text(output, &out));
+    }
+    let verb = args.split_ascii_whitespace().next().unwrap_or("");
+    let text = alloc::format!("{name}: '{verb}' requires sudo — run: sudo {name} {args}\n");
+    Some(write_gui_text(output, &text))
+}
+
+pub(crate) fn gui_command(owner: u32, command: &str, output: &mut [u8]) -> usize {
+    if let Some(length) = gui_zyrix_command(owner, command, output) {
+        return length;
+    }
+    let mut session = gui_session(owner);
+    session.1.history_push(command);
+    run_gui_command(&mut session.1, command, output)
+}
+
+fn run_gui_command(shell: &mut Shell, command: &str, output: &mut [u8]) -> usize {
+    match gui_pipeline(shell, command, output) {
+        Ok(length) => length,
+        Err(error) => crate::drivers::serial::capture(output, || serial::println(error)),
+    }
 }
 
 #[cfg(feature = "development-sudo")]
@@ -2141,24 +2277,31 @@ impl Shell {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
 
-        // DEV-OS ONLY (SDK copy): offline-only zyrix shell builtin.
-        // The zyrix-kernel feature is not part of devos; online
-        // repositories are disabled by design and only pre-seeded
-        // embedded bundles (`aegis compile`) can be installed.
-        #[cfg(feature = "dev-os")]
-        if cmd == "zyrix" {
-            self.do_dev_zyrix(parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            return;
-        }
-
         // Command availability and dispatch come from the signed
         // /System/CLI/cmd.dtbase record target (AGENTS.md): handlers
         // bind by target string, never by hardcoded command name.
         // No record -> fall through to file execution / unknown.
+        // The Ring-3 gui_command path must not resolve ring0:zyrix.
         let target_owned: alloc::string::String =
             crate::kernel::cmddb::lookup(cmd)
                 .map(|r| alloc::string::String::from(r.target()))
                 .unwrap_or_default();
+        if target_owned == "ring0:zyrix" {
+            // DEV-OS ONLY (SDK copy): ZYRIX is offline-only and only manages
+            // staged embedded dev bundles (`aegis compile`).
+            #[cfg(feature = "dev-os")]
+            {
+                self.do_dev_zyrix(parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                return;
+            }
+            #[cfg(not(feature = "dev-os"))]
+            {
+                let rest = line[cmd.len()..].trim_start();
+                let out = crate::zyrix::kernel::shell_command(rest);
+                serial::print(&out);
+                return;
+            }
+        }
 
         match target_owned.as_str() {
             "ring0:voidgate" => {
@@ -2852,8 +2995,8 @@ impl Shell {
                             }
                         }
                         _ => {
-                            print_usage("ring0:ifconfig");
-                        }
+                        print_usage("ring0:ifconfig");
+                    }
                     }
                 } else {
                     self.show_network();
@@ -3347,9 +3490,9 @@ impl Shell {
         }
     }
 
-    /// DEV-OS ONLY (SDK copy): offline-only zyrix shell builtin.
-    /// Online repositories are disabled in dev-os by design; only
-    /// pre-seeded embedded bundles (`aegis compile`) can be installed.
+    /// DEV-OS ONLY (SDK copy): offline-only zyrix handler bound to
+    /// `ring0:zyrix`. Online repositories are disabled in dev-os by design;
+    /// only pre-seeded embedded bundles (`aegis compile`) can be installed.
     #[cfg(feature = "dev-os")]
     fn do_dev_zyrix(&self, sub: &str, arg: &str) {
         match sub {
@@ -3362,7 +3505,11 @@ impl Shell {
                 for (id, registered) in apps {
                     serial::print("  ");
                     serial::print(id);
-                    serial::println(if registered { " [registered]" } else { " [available]" });
+                    serial::println(if registered {
+                        " [registered]"
+                    } else {
+                        " [available]"
+                    });
                 }
             }
             "install" => {
@@ -3373,17 +3520,23 @@ impl Shell {
                 if crate::kernel::app_runtime::dev_register(arg) {
                     serial::print("zyrix: offline-installed ");
                     serial::println(arg);
-                    serial::println("zyrix: launch it with `launch <id>` (unsigned dev apps allowed in DEV-OS)");
+                    serial::println(
+                        "zyrix: launch it with `launch <id>` (unsigned dev apps allowed in DEV-OS)",
+                    );
                 } else {
                     serial::println("zyrix: no such embedded dev app (try: zyrix list)");
                 }
             }
             "repo" | "online" | "update" => {
-                serial::println("zyrix: online repositories are DISABLED in DEV-OS (offline bundles only).");
+                serial::println(
+                    "zyrix: online repositories are DISABLED in DEV-OS (offline bundles only).",
+                );
             }
             _ => {
                 serial::println("Usage: zyrix list | zyrix install <app-id>");
-                serial::println("DEV-OS: offline only - online repos disabled, user installs disabled.");
+                serial::println(
+                    "DEV-OS: offline only - online repos disabled, user installs disabled.",
+                );
             }
         }
     }
@@ -4843,7 +4996,13 @@ impl Shell {
         serial::print(" MiB (");
         serial::print_u64(total as u64);
         serial::println(" frames)");
-        serial::println("  Total Managed: 4096 MiB (1,048,576 frames)");
+        let managed_limit = crate::mm::pmm::managed_limit();
+        let managed_mib = managed_limit / (1024 * 1024);
+        serial::print("  Total Managed: ");
+        serial::print_u64(managed_mib as u64);
+        serial::print(" MiB (");
+        serial::print_u64((managed_limit / crate::mm::pmm::PAGE_SIZE) as u64);
+        serial::println(" frames)");
         serial::print("  Free Memory:   ");
         serial::print_u64(free_mib as u64);
         serial::print(" MiB (");

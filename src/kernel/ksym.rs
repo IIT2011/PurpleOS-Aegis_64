@@ -15,27 +15,18 @@ extern "C" {
 /// Driver ABI v2: locate a PCI device; on success returns its raw BAR0
 /// and writes the packed location (bus<<16 | slot<<8 | func) to `loc_out`.
 pub extern "C" fn driver_pci_find_bar0(vendor: u16, device: u16, loc_out: *mut u32) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        match crate::drivers::pci::find_device(vendor, device) {
-            Some(dev) => {
-                if !loc_out.is_null() {
-                    unsafe {
-                        loc_out.write(
-                            ((dev.bus as u32) << 16) | ((dev.slot as u32) << 8) | dev.func as u32,
-                        );
-                    }
+    match crate::drivers::pci::find_device(vendor, device) {
+        Some(dev) => {
+            if !loc_out.is_null() {
+                unsafe {
+                    loc_out.write(
+                        ((dev.bus as u32) << 16) | ((dev.slot as u32) << 8) | dev.func as u32,
+                    );
                 }
-                dev.bar0 as u64
             }
-            None => 0,
+            dev.bar0 as u64
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // No PCI host bridge driver is bound on ARM64 yet.
-        let _ = (vendor, device, loc_out);
-        0
+        None => 0,
     }
 }
 
@@ -52,77 +43,36 @@ pub extern "C" fn driver_mmio_map_range(phys: u64, size: u64) -> u64 {
 /// Driver ABI v2: coherent DMA allocation; returns the kernel
 /// virtual pointer (null on failure) and the bus address via out-param.
 pub extern "C" fn driver_dma_alloc_coherent(size: u64, phys_out: *mut u64) -> *mut u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        match unsafe { crate::drivers::dma::alloc_coherent(size as usize) } {
-            Some((ptr, phys)) => {
-                if !phys_out.is_null() {
-                    unsafe { phys_out.write(phys) };
-                }
-                ptr
+    match unsafe { crate::drivers::dma::alloc_coherent(size as usize) } {
+        Some((ptr, phys)) => {
+            if !phys_out.is_null() {
+                unsafe { phys_out.write(phys) };
             }
-            None => core::ptr::null_mut(),
+            ptr
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // Identity-mapped coherent allocation from the frame allocator.
-        let pages = (size as usize).div_ceil(crate::mm::pmm::PAGE_SIZE).max(1);
-        match crate::mm::pmm::alloc_frames(pages) {
-            Some(phys) => {
-                if !phys_out.is_null() {
-                    unsafe { phys_out.write(phys as u64) };
-                }
-                phys as *mut u8
-            }
-            None => core::ptr::null_mut(),
-        }
+        None => core::ptr::null_mut(),
     }
 }
 
 /// Driver ABI v2: release a coherent DMA allocation.
 pub extern "C" fn driver_dma_free_coherent(ptr: *mut u8, size: u64) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::drivers::dma::free_coherent(ptr, size as usize) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let pages = (size as usize).div_ceil(crate::mm::pmm::PAGE_SIZE).max(1);
-        let _ = crate::mm::pmm::free_frames(ptr as usize, pages);
-    }
+    unsafe { crate::drivers::dma::free_coherent(ptr, size as usize) }
 }
 
 /// Driver ABI v3: PCI config-space access by packed location
 /// (bus<<16 | slot<<8 | func). Offset is dword-aligned by the driver.
 pub extern "C" fn driver_pci_read_config(loc: u32, offset: u32) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let bus = ((loc >> 16) & 0xFF) as u8;
-        let slot = ((loc >> 8) & 0xFF) as u8;
-        let func = (loc & 0x07) as u8;
-        crate::drivers::pci::read_config_u32(bus, slot, func, (offset & 0xFC) as u8)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // No PCIe ECAM backend is bound on ARM64 yet.
-        let _ = (loc, offset);
-        u32::MAX
-    }
+    let bus = ((loc >> 16) & 0xFF) as u8;
+    let slot = ((loc >> 8) & 0xFF) as u8;
+    let func = (loc & 0x07) as u8;
+    crate::drivers::pci::read_config_u32(bus, slot, func, (offset & 0xFC) as u8)
 }
 
 pub extern "C" fn driver_pci_write_config(loc: u32, offset: u32, value: u32) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let bus = ((loc >> 16) & 0xFF) as u8;
-        let slot = ((loc >> 8) & 0xFF) as u8;
-        let func = (loc & 0x07) as u8;
-        crate::drivers::pci::write_config_u32(bus, slot, func, (offset & 0xFC) as u8, value)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = (loc, offset, value);
-    }
+    let bus = ((loc >> 16) & 0xFF) as u8;
+    let slot = ((loc >> 8) & 0xFF) as u8;
+    let func = (loc & 0x07) as u8;
+    crate::drivers::pci::write_config_u32(bus, slot, func, (offset & 0xFC) as u8, value)
 }
 
 /// Driver ABI v3: map a physical DMA buffer for device access. Without an
@@ -147,72 +97,27 @@ pub extern "C" fn driver_dma_unmap(dma_addr: u64, len: u64, _direction: u32) -> 
 
 /// Driver ABI v2: x86 port I/O (for PIO NICs such as RTL8139).
 pub extern "C" fn driver_port_read_u8(port: u16) -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::arch::x86_64::io::inb(port) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = port;
-        0
-    }
+    unsafe { crate::arch::x86_64::io::inb(port) }
 }
 
 pub extern "C" fn driver_port_read_u16(port: u16) -> u16 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::arch::x86_64::io::inw(port) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = port;
-        0
-    }
+    unsafe { crate::arch::x86_64::io::inw(port) }
 }
 
 pub extern "C" fn driver_port_read_u32(port: u16) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::arch::x86_64::io::inl(port) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = port;
-        0
-    }
+    unsafe { crate::arch::x86_64::io::inl(port) }
 }
 
 pub extern "C" fn driver_port_write_u8(port: u16, value: u8) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::arch::x86_64::io::outb(port, value) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = (port, value);
-    }
+    unsafe { crate::arch::x86_64::io::outb(port, value) }
 }
 
 pub extern "C" fn driver_port_write_u16(port: u16, value: u16) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::arch::x86_64::io::outw(port, value) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = (port, value);
-    }
+    unsafe { crate::arch::x86_64::io::outw(port, value) }
 }
 
 pub extern "C" fn driver_port_write_u32(port: u16, value: u32) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { crate::arch::x86_64::io::outl(port, value) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = (port, value);
-    }
+    unsafe { crate::arch::x86_64::io::outl(port, value) }
 }
 
 /// Driver ABI v2: write a UTF-8 log string to the serial console.

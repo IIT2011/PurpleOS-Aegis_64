@@ -76,10 +76,7 @@ pub fn collect_report() -> SystemHealthReport {
     let heap = crate::mm::heap::diagnostics();
     let pmm_free_bytes = (crate::mm::pmm::free_frames_count() as u64) * 4096;
     let pmm_total_bytes = (crate::mm::pmm::total_frames_count() as u64) * 4096;
-    #[cfg(target_arch = "x86_64")]
     let net_stats = crate::net::get_stats();
-    #[cfg(target_arch = "aarch64")]
-    let net_stats = (0u64, 0u64);
     let (sec_audit_total, sec_denials) = crate::crypto::audit::stats();
     let active_tasks = crate::kernel::task::active_task_count() as u32;
     let overall_status = if heap.pressure >= 2 || pmm_free_bytes < 512 * 1024 {
@@ -99,36 +96,9 @@ pub fn collect_report() -> SystemHealthReport {
         pmm_free_bytes,
         pmm_total_bytes,
         active_tasks,
-        net_rx_packets: {
-            #[cfg(target_arch = "x86_64")]
-            {
-                net_stats.rx_packets
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                net_stats.0
-            }
-        },
-        net_tx_packets: {
-            #[cfg(target_arch = "x86_64")]
-            {
-                net_stats.tx_packets
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                net_stats.1
-            }
-        },
-        loopback_packets: {
-            #[cfg(target_arch = "x86_64")]
-            {
-                crate::net::loopback_packet_count()
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                0
-            }
-        },
+        net_rx_packets: net_stats.rx_packets,
+        net_tx_packets: net_stats.tx_packets,
+        loopback_packets: crate::net::loopback_packet_count(),
         sec_audit_total,
         sec_denials,
         event_seq: crate::kernel::events::latest_seq(),
@@ -153,10 +123,7 @@ pub struct ExtendedDiagnostics {
 
 pub fn extended_diagnostics() -> ExtendedDiagnostics {
     let (hits, misses, used, total) = crate::drivers::block_dev::cache_stats();
-    #[cfg(target_arch = "x86_64")]
     let (fw_enabled, fw_rules, fw_dropped_in, fw_dropped_out) = crate::kernel::sys_services::stats();
-    #[cfg(target_arch = "aarch64")]
-    let (fw_enabled, fw_rules, fw_dropped_in, fw_dropped_out) = (false, 0, 0, 0);
     ExtendedDiagnostics {
         block_cache_hits: hits,
         block_cache_misses: misses,
@@ -166,16 +133,7 @@ pub fn extended_diagnostics() -> ExtendedDiagnostics {
         fw_rules,
         fw_dropped_in,
         fw_dropped_out,
-        cpu_temp_c: {
-            #[cfg(target_arch = "x86_64")]
-            {
-                crate::kernel::power::cpu_thermal_celsius()
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                None
-            }
-        },
+        cpu_temp_c: crate::kernel::power::cpu_thermal_celsius(),
         aslr_enabled: true,
     }
 }

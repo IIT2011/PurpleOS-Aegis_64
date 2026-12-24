@@ -1163,9 +1163,10 @@ fn ensure_identity_domain() -> Option<u16> {
 }
 
 fn map_identity_window(domain: u16) -> bool {
+    let limit = (crate::mm::pmm::managed_limit() as u64).min(IDENTITY_DMA_LIMIT);
     let mut offset = 0u64;
-    while offset < IDENTITY_DMA_LIMIT {
-        let remaining = IDENTITY_DMA_LIMIT - offset;
+    while offset < limit {
+        let remaining = limit - offset;
         let chunk = remaining.min(IDENTITY_MAP_CHUNK);
         if !map_dma(domain, offset, offset, chunk, true) {
             return false;

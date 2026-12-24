@@ -64,6 +64,8 @@ pub const SYS_SPAWN_APP: u64 = 0x111c;
 pub const SYS_DNS_RESOLVE: u64 = 0x111d;
 pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
 pub const SYS_ZYRIX_DISPATCH: u64 = 0x111f;
+/// Read-only Glassy Engine query: request `{op, arg}`, response words.
+pub const SYS_GLASSY_QUERY: u64 = 0x1120;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
 /// Boot-scoped trust-policy epoch: 0 = no valid snapshot this boot,
@@ -521,6 +523,147 @@ fn signer(id: &str, key_id: &[u8; 32]) -> Option<([u8; 32], u32, u32)> {
     Some((first.1, first.2, first.3))
 }
 
+// ---- ZYRIX trust coordination surface (pub(crate) only) ----
+// These accessors expose *decisions* made from the canonical policy
+// snapshot. ZYRIX never re-parses policy and never verifies signatures
+// itself; `verify_application` remains the only bundle decision point.
+
+pub(crate) fn policy_epoch() -> crate::zyrix::PolicyEpoch {
+    crate::zyrix::PolicyEpoch(POLICY_EPOCH.load(core::sync::atomic::Ordering::SeqCst))
+}
+
+pub(crate) struct TrustSnapshotView {
+    pub epoch: crate::zyrix::PolicyEpoch,
+    pub present: bool,
+    pub signer_count: usize,
+}
+
+pub(crate) fn trust_snapshot_view() -> TrustSnapshotView {
+    let policy = POLICY.lock();
+    let present = policy.is_some();
+    let signer_count = match policy.as_deref() {
+        Some(bytes) => core::str::from_utf8(bytes)
+            .map(|text| {
+                text.lines()
+                    .skip(1)
+                    .filter(|line| policy_entry(line).is_some())
+                    .count()
+            })
+            .unwrap_or(0),
+        None => 0,
+    };
+    TrustSnapshotView {
+        epoch: policy_epoch(),
+        present,
+        signer_count,
+    }
+}
+
+/// Classification from policy + placement only. Never from claims
+/// inside the bundle.
+pub(crate) fn classify_package(
+    id: &str,
+    key_id: &[u8; 32],
+    user_placement: bool,
+) -> crate::zyrix::PackageClass {
+    use crate::zyrix::PackageClass;
+    if signer(id, key_id).is_some() {
+        if user_placement {
+            PackageClass::UserApp
+        } else {
+            PackageClass::SystemApp
+        }
+    } else if id == "vlc" && user_placement {
+        // Pinned non-trusted class (see TrustResult::UnsignedException).
+        PackageClass::UnsignedException
+    } else {
+        PackageClass::Unknown
+    }
+}
+
+fn map_bundle_error(error: apapplication::Error) -> crate::zyrix::TrustResult {
+    use crate::zyrix::TrustResult;
+    match error {
+        apapplication::Error::Trust => TrustResult::UnknownPublisher,
+        apapplication::Error::Signature => TrustResult::RejectedSignature,
+        apapplication::Error::Policy => TrustResult::PolicyDenied,
+        apapplication::Error::Format => TrustResult::Malformed,
+        apapplication::Error::Unsupported => TrustResult::Unsupported,
+        apapplication::Error::Memory => TrustResult::Unavailable,
+        apapplication::Error::Executable(_) => TrustResult::Malformed,
+    }
+}
+
+/// Digest-bound verification for ZYRIX. `bytes` is the exact snapshot
+/// the caller will stage; the digest is recomputed here over those
+/// same bytes before any trust decision is delegated.
+pub(crate) fn verify_bundle_for_zyrix(
+    bytes: &[u8],
+    expected_id: &str,
+    digest: &[u8; 32],
+    limits: (u32, u32),
+    user_placement: bool,
+) -> crate::zyrix::TrustResult {
+    use crate::zyrix::TrustResult;
+    if POLICY_EPOCH.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+        return TrustResult::Unavailable;
+    }
+    if crate::crypto::sha256::hash(bytes) != *digest {
+        return TrustResult::DigestMismatch;
+    }
+    let bundle = match apapplication::Bundle::parse(bytes, BUNDLE_LIMIT, limits) {
+        Ok(b) => b,
+        Err(e) => return map_bundle_error(e),
+    };
+    if bundle.id != expected_id {
+        return TrustResult::PolicyDenied;
+    }
+    let Some((key, mask, priority)) = signer(expected_id, bundle.key_id) else {
+        return TrustResult::UnknownPublisher;
+    };
+    // U-01: placement is real scope here too — user-placed bundles are
+    // verified as User (SYSADMIN rejected), and reserved identities
+    // are denied outright at user placement.
+    let scope = if user_placement {
+        apapplication::Scope::User
+    } else {
+        apapplication::Scope::System
+    };
+    if user_placement && apapplication::is_reserved_system_id(expected_id) {
+        return TrustResult::PolicyDenied;
+    }
+    let policy = [AppSigner {
+        public_key: &key,
+        app_id: expected_id,
+        scope,
+        capability_ceiling: mask,
+        priority_ceiling: priority,
+    }];
+    match aegis_detect::verify_application(
+        bytes,
+        expected_id,
+        scope,
+        &policy,
+        (ALLOWED_CAPABILITIES, MAX_PRIORITY),
+        BUNDLE_LIMIT,
+        limits,
+    ) {
+        Ok(app) => TrustResult::Verified {
+            key_id: *app.bundle.key_id,
+            caps_ceiling: mask,
+            priority_ceiling: priority,
+            policy_epoch: policy_epoch(),
+        },
+        Err(e) => map_bundle_error(e),
+    }
+}
+
+/// Rebuild the launcher/user-app catalog from on-disk state. Called by
+/// the ZYRIX coordinator after activation changes derived files.
+pub(crate) fn refresh_catalog() {
+    init();
+}
+
 /// Resolution with placement scope (U-01). Reserved privileged IDs
 /// never resolve to a per-user slot: scope is proven by where the
 /// bundle lives, so a user-store copy of a reserved identity cannot
@@ -543,6 +686,13 @@ fn application_path_scoped(
                     return Ok((path, apapplication::Scope::User));
                 }
             }
+        }
+    }
+    // ZYRIX system store (non-critical system apps): resolution only;
+    // launch still re-verifies the bundle through verify_application.
+    if let Some(path) = crate::zyrix::kernel::active_system_path(id) {
+        if crate::fs::vfs::file_size(&path).is_ok() {
+            return Ok((path, apapplication::Scope::System));
         }
     }
     let mut system_path = alloc::string::String::new();
@@ -671,12 +821,12 @@ fn load_user_applications() {
 /// Build the Linux x86-64 initial process stack (argc, argv, envp, auxv)
 /// for an ABI v2 image at the top of its mapped stack, returning the
 /// initial rsp. musl's `_start`/`__libc_start_main` parses this layout;
-/// DEV-OS ONLY: unsigned embedded bundles are ALLOWED without a
-/// runtime confirmation prompt. The old serial prompt busy-waited up
-/// to 60 s on a GUI launch (the user sees a frozen first app — the
-/// prompt lives on serial, invisible in the QEMU window). Dev builds
-/// are watermarked and never leave this copy; capability/priority
-/// ceilings still apply in the caller.
+pub fn launch(id: &str) -> Result<u32, &'static str> {
+    launch_with_parent(id, 0, None)
+}
+
+/// DEV-OS ONLY: unsigned embedded bundles are allowed without a blocking
+/// serial prompt. Capability/priority ceilings still apply in the caller.
 #[cfg(feature = "dev-os")]
 fn dev_confirm_unsigned(id: &str, bundle: &apapplication::Bundle<'_>) -> bool {
     use crate::drivers::serial;
@@ -698,7 +848,10 @@ fn merge_dev_launchers() {
             continue;
         }
         if let Some(slot) = catalog.iter_mut().find(|entry| entry.is_none()) {
-            let mut entry = AppId { bytes: [0; MAX_ID], len: id.len() };
+            let mut entry = AppId {
+                bytes: [0; MAX_ID],
+                len: id.len(),
+            };
             entry.bytes[..id.len()].copy_from_slice(id.as_bytes());
             *slot = Some(entry);
         }
@@ -715,15 +868,13 @@ pub fn dev_list() -> alloc::vec::Vec<(&'static str, bool)> {
 }
 
 /// DEV-OS ONLY: is this id in the launcher catalog (policy-installed
-/// or zyrix-registered)? Staged embedded bundles are NOT launchable
-/// until this is true.
+/// or zyrix-registered)?
 #[cfg(feature = "dev-os")]
 pub fn dev_is_registered(id: &str) -> bool {
     LAUNCHERS.lock().iter().flatten().any(|e| e.as_str() == id)
 }
 
-/// DEV-OS ONLY (offline zyrix helper): register ONE embedded app
-/// (the old code merged *all* embedded apps on any install).
+/// DEV-OS ONLY (offline zyrix helper): register ONE embedded app.
 #[cfg(feature = "dev-os")]
 pub fn dev_register(id: &str) -> bool {
     if crate::kernel::dev_apps::find(id).is_none() {
@@ -739,14 +890,13 @@ pub fn dev_register(id: &str) -> bool {
     if id.len() > MAX_ID {
         return false;
     }
-    let mut entry = AppId { bytes: [0; MAX_ID], len: id.len() };
+    let mut entry = AppId {
+        bytes: [0; MAX_ID],
+        len: id.len(),
+    };
     entry.bytes[..id.len()].copy_from_slice(id.as_bytes());
     *slot = Some(entry);
     true
-}
-
-pub fn launch(id: &str) -> Result<u32, &'static str> {
-    launch_with_parent(id, 0, None)
 }
 
 pub fn launch_with_parent(
@@ -754,15 +904,10 @@ pub fn launch_with_parent(
     parent_pid: u32,
     stdio: Option<[i32; 3]>,
 ) -> Result<u32, &'static str> {
-    // DEV-OS (SDK copy only): embedded dev bundles are a byte source when
-    // no installed file exists (or take precedence when present).
     #[cfg(feature = "dev-os")]
     let dev_embedded: Option<&'static [u8]> = crate::kernel::dev_apps::find(id);
     #[cfg(not(feature = "dev-os"))]
     let dev_embedded: Option<&'static [u8]> = None;
-    // DEV-OS staged mode: an embedded-but-unregistered bundle is NOT
-    // launchable — `zyrix install <id>` (shell, offline) registers it
-    // first. Policy-installed apps are in the catalog already.
     #[cfg(feature = "dev-os")]
     if dev_embedded.is_some() && !dev_is_registered(id) {
         return Err("dev app not installed - run `zyrix install <id>` first");
@@ -808,9 +953,6 @@ pub fn launch_with_parent(
         #[cfg(not(feature = "dev-os"))]
         let dev_unsigned_path = false;
         if dev_unsigned_path {
-            // DEV-OS ONLY (SDK copy): unsigned embedded bundle. The runtime
-            // confirmation prompt is the gate; capability/priority ceilings
-            // still apply. This path never compiles into production kernels.
             #[cfg(feature = "dev-os")]
             {
                 if !dev_confirm_unsigned(id, &bundle) {
@@ -887,15 +1029,11 @@ pub fn launch_with_parent(
     let (resources, resources_len) = map_section(bundle.resources)?;
     let (metadata, metadata_len) = map_section(bundle.metadata)?;
 
-    let is_csd = matches!(
-        bundle.id,
-        "purple.files" | "purple.settings" | "purple.monitor"
-    );
+    let is_csd = crate::compositor::app_catalog::is_csd(bundle.id);
     let mut compositor = COMPOSITOR.lock();
     let window = compositor
         .create_client_window(
             None,
-            bundle.id,
             bundle.name,
             bundle.width as usize,
             bundle.height as usize,
@@ -1051,6 +1189,9 @@ pub fn dispatch(
                 engine.close_window(id);
             }
             drop(engine);
+            // Reclaim Aegis3D contexts, buffers and DMA backing before the
+            // task disappears. The helper is a no-op without a context.
+            crate::drivers::aegis3d::release_process(owner);
             task::exit()
         }
         crate::kernel::syscall::SYS_SCHED_YIELD => {
@@ -1118,6 +1259,7 @@ pub fn dispatch(
             switch_account_profile(owner, a as usize)
         }
         SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
+        SYS_GLASSY_QUERY => glassy_query(a, b, c),
         // K-03: global RAM/heap/CPU snapshot is for proven System-scope
         // apps (Settings/Monitor), not every GUI-capable user app.
         SYS_MONITOR_SNAPSHOT if system_scope => monitor_snapshot(a, b),
@@ -1145,6 +1287,12 @@ pub fn dispatch(
             dns_resolve_sys(a, b, c)
         }
         SYS_HTTPS_ROOTS => https_roots_sys(a, b),
+        #[cfg(feature = "dev-os")]
+        SYS_ZYRIX_DISPATCH => Err(-posix::EPERM),
+        #[cfg(not(feature = "dev-os"))]
+        SYS_ZYRIX_DISPATCH if native.app_id.as_str() == "zyrix" && system_scope => {
+            crate::zyrix::kernel::dispatch(a, b, c)
+        }
         SYS_NOTIFICATION_SEND => notification_send(a, b, c),
         SYS_CLIPBOARD_PUSH => clipboard_push(a, b),
         SYS_CLIPBOARD_GET => clipboard_get(owner, a, b, c),
@@ -1638,6 +1786,32 @@ struct MonitorSnapshot {
     tasks: [MonitorTaskEntry; 32],
 }
 
+/// `0x1120`: read-only Glassy Engine query.
+///
+/// `request` points to `{ u32 op, u32 arg }`, `response` receives
+/// little-endian u32 words and `capacity` is its byte size. Returns the number
+/// of bytes written. No engine resource is exposed and nothing is mutated.
+fn glassy_query(request: u64, response: u64, capacity: u64) -> Result<i64, i64> {
+    let mut raw = [0u8; 8];
+    uaccess::copy_from_user(request, &mut raw)?;
+    let op = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let arg = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if capacity < 4 {
+        return Err(-posix::EINVAL);
+    }
+    let mut words = [0u32; crate::compositor::glassy_bridge::GLASSY_RESPONSE_WORDS];
+    let bytes =
+        crate::compositor::glassy_query(op, arg, &mut words).map_err(|_| -posix::EINVAL)?;
+    let mut out = [0u8; crate::compositor::glassy_bridge::GLASSY_RESPONSE_WORDS * 4];
+    let words_used = (bytes / 4).min(words.len());
+    for (index, word) in words[..words_used].iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let length = (capacity as usize).min(bytes).min(out.len());
+    uaccess::copy_to_user(&out[..length], response)?;
+    Ok(length as i64)
+}
+
 fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
     let needed = core::mem::size_of::<MonitorSnapshot>();
     if (capacity as usize) < needed {
@@ -1682,10 +1856,12 @@ fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
     }
 
     {
+        // Read caller uid BEFORE acquiring task::SCHED.lock() — posix_geteuid()
+        // locks SCHED internally, which would self-deadlock on the same CPU.
+        let caller_uid = crate::kernel::posix::posix_geteuid();
         let sched = task::SCHED.lock();
         // User separation: non-root callers only see their own tasks
         // (matches /proc/tasks filtering in VFS).
-        let caller_uid = crate::kernel::posix::posix_geteuid();
         let mut count = 0usize;
         for t in sched.tasks.iter() {
             if matches!(

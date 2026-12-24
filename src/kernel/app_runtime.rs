@@ -1712,10 +1712,12 @@ fn monitor_snapshot(destination: u64, capacity: u64) -> Result<i64, i64> {
     }
 
     {
+        // Read caller uid BEFORE acquiring task::SCHED.lock() — posix_geteuid()
+        // locks SCHED internally, which would self-deadlock on the same CPU.
+        let caller_uid = crate::kernel::posix::posix_geteuid();
         let sched = task::SCHED.lock();
         // User separation: non-root callers only see their own tasks
         // (matches /proc/tasks filtering in VFS).
-        let caller_uid = crate::kernel::posix::posix_geteuid();
         let mut count = 0usize;
         for t in sched.tasks.iter() {
             if matches!(

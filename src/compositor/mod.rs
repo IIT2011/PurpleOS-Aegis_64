@@ -259,13 +259,31 @@ impl CompositorEngine {
 
     /// Initialize the compositor engine and display resolution
     pub fn init(&mut self) {
-        let display = {
+        // Prefer the larger of VirtIO-GPU's reported mode and OVMF's GOP mode:
+        // e.g. `1918x1003` beats GOP's `1280x800`, while GOP's `1280x800` beats
+        // GTK's initial `640x480` window placeholder.
+        let virtio_display = crate::drivers::virtio_gpu::dimensions()
+            .filter(|&(w, h)| w >= 320 && h >= 200)
+            .map(|(w, h)| (w as usize, h as usize, w as usize));
+        let gop_display = {
             let v = VIDEO.lock();
             if v.available && v.width > 0 && v.height > 0 {
                 Some((v.width, v.height, v.pitch))
             } else {
                 None
             }
+        };
+        let display = match (virtio_display, gop_display) {
+            (Some(vt), Some(gop)) => {
+                if vt.0 * vt.1 >= gop.0 * gop.1 {
+                    Some(vt)
+                } else {
+                    Some(gop)
+                }
+            }
+            (Some(vt), None) => Some(vt),
+            (None, Some(gop)) => Some(gop),
+            (None, None) => None,
         };
 
         let Some((w, h, pitch)) = display else {
@@ -949,6 +967,21 @@ impl CompositorEngine {
         if crate::kernel::desktop_lock::is_locked() {
             let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
             self.last_mouse_buttons = buttons;
+            let mode = crate::kernel::desktop_lock::ui_snapshot().mode;
+            if mode == crate::kernel::desktop_lock::AuthMode::GlassySetup {
+                let on_r = lock_screen::glassy_on_button_rect(self.width, self.height);
+                let off_r = lock_screen::glassy_off_button_rect(self.width, self.height);
+                if left_clicked && on_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_glassy(true);
+                    self.mark_scene_dirty();
+                } else if left_clicked && off_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_glassy(false);
+                    self.mark_scene_dirty();
+                } else if on_r.contains(x, y) || off_r.contains(x, y) {
+                    self.mark_scene_dirty();
+                }
+                return;
+            }
             if left_clicked
                 && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y)
             {
@@ -1141,14 +1174,16 @@ impl CompositorEngine {
             } else {
                 let mut new_x = x - self.drag_offset_x;
                 let mut new_y = y - self.drag_offset_y;
-                if let Some(glassy) = self.glassy.as_mut() {
-                    let now_ms =
-                        crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
-                    if let Some((glassy_x, glassy_y)) =
-                        glassy.window_drag_update(drag_id, (x, y), now_ms)
-                    {
-                        new_x = glassy_x;
-                        new_y = glassy_y;
+                if crate::kernel::preferences::glassy_enabled() {
+                    if let Some(glassy) = self.glassy.as_mut() {
+                        let now_ms =
+                            crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
+                        if let Some((glassy_x, glassy_y)) =
+                            glassy.window_drag_update(drag_id, (x, y), now_ms)
+                        {
+                            new_x = glassy_x;
+                            new_y = glassy_y;
+                        }
                     }
                 }
                 let (ax, ay, aw, ah) = self.work_area();
@@ -1241,8 +1276,12 @@ impl CompositorEngine {
                             .iter()
                             .position(|&d| d == item)
                         {
-                            if let Some(glassy) = self.glassy.as_mut() {
-                                glassy.dock_launch(pos);
+                            if crate::kernel::preferences::glassy_enabled() {
+                                if let Some(glassy) = self.glassy.as_mut() {
+                                    glassy.dock_launch(pos);
+                                } else {
+                                    self.dock_bounce[pos] = 14;
+                                }
                             } else {
                                 self.dock_bounce[pos] = 14;
                             }
@@ -1404,14 +1443,16 @@ impl CompositorEngine {
                                 .find(|window| window.id == win_id)
                                 .map(|window| (window.total_w(), window.total_h()))
                                 .unwrap_or((1, 1));
-                            if let Some(glassy) = self.glassy.as_mut() {
-                                glassy.window_drag_begin(
-                                    win_id,
-                                    (x, y),
-                                    (win_x, win_y),
-                                    size,
-                                    crate::drivers::pit::ticks_to_millis(now),
-                                );
+                            if crate::kernel::preferences::glassy_enabled() {
+                                if let Some(glassy) = self.glassy.as_mut() {
+                                    glassy.window_drag_begin(
+                                        win_id,
+                                        (x, y),
+                                        (win_x, win_y),
+                                        size,
+                                        crate::drivers::pit::ticks_to_millis(now),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1461,13 +1502,15 @@ impl CompositorEngine {
         // A draw pass never re-enters itself: anything it triggers (window
         // reaping, focus restoration) only marks the scene dirty.
         let started_ns = crate::drivers::pit::monotonic_nanos();
+        let prev_frames = self.frame_count;
         let previous = self.defer_render;
         self.defer_render = true;
         self.draw_inner(desktop_only);
         self.defer_render = previous;
-        // Bounded profiling: one line every 10 draw passes.
-        let elapsed_us = crate::drivers::pit::monotonic_nanos().saturating_sub(started_ns) / 1_000;
-        if self.frame_count % 10 == 0 {
+        // Bounded profiling: one line every 10 actually-rendered draw passes.
+        if self.frame_count != prev_frames && self.frame_count % 10 == 0 {
+            let elapsed_us =
+                crate::drivers::pit::monotonic_nanos().saturating_sub(started_ns) / 1_000;
             crate::drivers::serial::print("[COMPOSITOR] frame=");
             crate::drivers::serial::print_u64(self.frame_count);
             crate::drivers::serial::print(" total_us=");
@@ -1532,37 +1575,53 @@ impl CompositorEngine {
                 .glassy
                 .as_ref()
                 .is_some_and(|glassy| glassy.dock_is_bouncing());
-        let glassy_needed = pointer_near_dock
-            || lift_settling
-            || self.dragging_window_id.is_some()
-            || dock_layout_changed
-            || accessibility_changed;
-        if let Some(glassy) = self.glassy.as_mut() {
-            if glassy_needed {
-                if let Some(lift) = glassy.frame(
-                    self.width,
-                    self.height,
-                    &self.cursor,
-                    &self.dock,
-                    &self.windows,
-                    &self.dock_pins[..self.dock_pin_count],
-                    self.focused_window_id,
-                    self.mouse_buttons,
-                    now_ms,
-                    reduce_motion,
-                    high_contrast,
-                ) {
-                    self.dock_lift.copy_from_slice(lift);
-                } else {
-                    desktop::update_dock_lift(
+        let glassy_enabled = crate::kernel::preferences::glassy_enabled();
+        if !glassy_enabled {
+            glassy_bridge::clear_dock_chrome();
+        }
+        let glassy_needed = glassy_enabled
+            && (pointer_near_dock
+                || lift_settling
+                || self.dragging_window_id.is_some()
+                || dock_layout_changed
+                || accessibility_changed);
+        if glassy_enabled {
+            if let Some(glassy) = self.glassy.as_mut() {
+                if glassy_needed {
+                    if let Some(lift) = glassy.frame(
                         self.width,
                         self.height,
                         &self.cursor,
                         &self.dock,
-                        &mut self.dock_lift,
-                        elapsed,
-                    );
+                        &self.windows,
+                        &self.dock_pins[..self.dock_pin_count],
+                        self.focused_window_id,
+                        self.mouse_buttons,
+                        now_ms,
+                        reduce_motion,
+                        high_contrast,
+                    ) {
+                        self.dock_lift.copy_from_slice(lift);
+                    } else {
+                        desktop::update_dock_lift(
+                            self.width,
+                            self.height,
+                            &self.cursor,
+                            &self.dock,
+                            &mut self.dock_lift,
+                            elapsed,
+                        );
+                    }
                 }
+            } else {
+                desktop::update_dock_lift(
+                    self.width,
+                    self.height,
+                    &self.cursor,
+                    &self.dock,
+                    &mut self.dock_lift,
+                    elapsed,
+                );
             }
         } else {
             desktop::update_dock_lift(
@@ -1624,9 +1683,11 @@ impl CompositorEngine {
         }
         let mut dock_bouncing = false;
         let mut effective_lift = self.dock_lift;
-        if let Some(glassy) = self.glassy.as_ref() {
-            // The launch bounce lives in the Glassy dock spring now.
-            dock_bouncing = glassy.dock_is_bouncing();
+        if glassy_enabled {
+            if let Some(glassy) = self.glassy.as_ref() {
+                // The launch bounce lives in the Glassy dock spring now.
+                dock_bouncing = glassy.dock_is_bouncing();
+            }
         } else {
             for i in 0..self.dock.len {
                 let b = self.dock_bounce[i];
@@ -2008,17 +2069,32 @@ impl CompositorEngine {
         self.animation_tick_with_hz(desktop::current_refresh_hz())
     }
 
-    /// Copy damaged rectangles from the back buffer to the linear framebuffer.
+    /// Copy damaged rectangles from the back buffer to the active display.
     fn present_frame(&self, regions: &[Rect]) {
         if !self.back_buffer.is_valid() {
             return;
         }
 
-        if regions
-            .iter()
-            .any(|r| r.w >= self.width / 2 || r.h >= self.height / 2)
-        {
-            crate::drivers::video::wait_for_vblank_bounded();
+        // Virtio-GPU owns the scanout once initialized; present only the
+        // damaged span and skip both VGA port-I/O vblank polling and redundant
+        // copies to the inactive Bochs/GOP framebuffer.
+        if crate::drivers::virtio_gpu::is_ready() {
+            let stride = self.back_buffer.stride;
+            let height = self.back_buffer.height;
+            if let Some(length) = stride.checked_mul(height) {
+                // SAFETY: the surface is valid and its allocation covers
+                // stride*height u32 pixels.
+                let pixels =
+                    unsafe { core::slice::from_raw_parts(self.back_buffer.pixels, length) };
+                if crate::drivers::virtio_gpu::present_regions(
+                    pixels,
+                    self.back_buffer.width as u32,
+                    self.back_buffer.height as u32,
+                    regions,
+                ) {
+                    return;
+                }
+            }
         }
 
         let copy = |fb: *mut u32, width: usize, height: usize, pitch: usize| {
@@ -2050,26 +2126,6 @@ impl CompositorEngine {
         let v = VIDEO.lock();
         if v.available && !v.fb_ptr.is_null() {
             copy(v.fb_ptr, v.width, v.height, v.pitch);
-        }
-        drop(v);
-
-        // Mirror the completed frame through the Virtio-GPU 2D backend when
-        // one has verified scanout. This is a real presentation path, not a
-        // capability claim: `present` re-checks dimensions and device state.
-        if crate::drivers::virtio_gpu::is_ready() {
-            let stride = self.back_buffer.stride;
-            let height = self.back_buffer.height;
-            if let Some(length) = stride.checked_mul(height) {
-                // SAFETY: the surface is valid and its allocation covers
-                // stride*height u32 pixels.
-                let pixels =
-                    unsafe { core::slice::from_raw_parts(self.back_buffer.pixels, length) };
-                let _ = crate::drivers::virtio_gpu::present(
-                    pixels,
-                    self.back_buffer.width as u32,
-                    self.back_buffer.height as u32,
-                );
-            }
         }
     }
 

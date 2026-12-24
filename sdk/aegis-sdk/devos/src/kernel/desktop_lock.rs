@@ -2,9 +2,6 @@
 use crate::sync::Spinlock;
 
 const MAGIC: &[u8; 8] = b"PLOCK001";
-/// PBKDF rounds. Dev builds use a token cost (100k HMAC rounds is
-/// seconds-to-minutes of derivation inside QEMU emulation — that's
-/// the "PIN registration takes forever" feel); production keeps 100k.
 const ROUNDS: u32 = if cfg!(feature = "dev-os") { 100 } else { 100_000 };
 const CREDENTIAL_SIZE: usize = 60;
 
@@ -190,10 +187,7 @@ pub fn init() {
         crate::security::aegis_detect::halt_boot("desktop lock credential storage unavailable");
     };
     if !exists {
-        // DEV-OS ONLY: no first-run PIN enrollment gate. Dev builds are
-        // watermarked, session-limited and unsigned-app-permissive by
-        // design; forcing PIN enrollment (twice-typed, slow KDF in
-        // emulation) before first use was pure friction. Manual lock
+        // DEV-OS ONLY: no first-run PIN enrollment gate. Manual lock
         // still works once a PIN is configured via Settings.
         #[cfg(feature = "dev-os")]
         {

@@ -149,6 +149,24 @@ fn send_dhcp_packet(
     }
     .write_to(&mut frame[eth_len..eth_len + ip_hdr_len]);
 
+    {
+        // Voidgate LOCAL_OUT for DHCP client traffic. The service tag is
+        // what the emergency posture and the lockdown profile recognise;
+        // no task owner is attached (kernel client).
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+            crate::kernel::sys_services::HOOK_LOCAL_OUT,
+        );
+        ctx.proto = ipv4::IP_PROTO_UDP;
+        ctx.src_ip = [0, 0, 0, 0];
+        ctx.dst_ip = [255, 255, 255, 255];
+        ctx.src_port = DHCP_CLIENT_PORT;
+        ctx.dst_port = DHCP_SERVER_PORT;
+        ctx.pkt_len = (ip_hdr_len + udp_len) as u32;
+        ctx.service = crate::kernel::sys_services::SVC_DHCP;
+        if !crate::kernel::sys_services::dispatch_local_out(&ctx) {
+            return Err("blocked by voidgate");
+        }
+    }
     super::send_raw(&frame[..eth_len + ip_hdr_len + udp_len])
 }
 
@@ -173,6 +191,25 @@ pub(super) fn receive(source_ip: [u8; 4], packet: &[u8]) {
     }
 
     let yiaddr = [payload[16], payload[17], payload[18], payload[19]];
+    // Voidgate BOOTSTRAP hook: pending-transaction validation above
+    // (xid + chaddr) is the kernel part; engine confirms (and counts).
+    // Pre-READY emergency posture allows exactly this validated shape.
+    {
+        let mut ctx = crate::kernel::sys_services::PacketCtx::new(
+            crate::kernel::sys_services::HOOK_BOOTSTRAP,
+        );
+        ctx.proto = 17;
+        ctx.src_ip = source_ip;
+        ctx.dst_ip = yiaddr;
+        ctx.src_port = 67;
+        ctx.dst_port = 68;
+        ctx.pkt_len = payload.len() as u32;
+        ctx.service = crate::kernel::sys_services::SVC_DHCP;
+        ctx.has_owner = 1;
+        if !crate::kernel::sys_services::dispatch_bootstrap(&ctx) {
+            return;
+        }
+    }
     let mut msg_type = 0u8;
     let mut subnet = [255, 255, 255, 0];
     let mut gateway = [0u8; 4];

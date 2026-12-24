@@ -283,38 +283,29 @@ pub extern "C" fn driver_dev_get_bar(handle: u32, idx: u32, out: *mut u64) -> i3
     if out.is_null() || idx > 5 {
         return -22;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let Some((bus, slot, func)) = pci_loc(handle) else {
-            return -19;
-        };
-        let offset = (0x10 + idx * 4) as u8;
-        let low = pci::read_config_u32(bus, slot, func, offset);
-        if low == 0 || low == 0xFFFF_FFFF {
-            return -19;
-        }
-        if (low & 1) != 0 {
-            // I/O port BAR.
-            unsafe { out.write((low & !3) as u64) };
-            return 1;
-        }
-        let kind = (low >> 1) & 3;
-        let addr = if kind == 2 && idx < 5 {
-            let high = pci::read_config_u32(bus, slot, func, offset + 4);
-            ((high as u64) << 32) | ((low & !0xF) as u64)
-        } else {
-            (low & !0xF) as u64
-        };
-        if addr == 0 {
-            return -19;
-        }
-        unsafe { out.write(addr) };
-        0
+    let Some((bus, slot, func)) = pci_loc(handle) else {
+        return -19;
+    };
+    let offset = (0x10 + idx * 4) as u8;
+    let low = pci::read_config_u32(bus, slot, func, offset);
+    if low == 0 || low == 0xFFFF_FFFF {
+        return -19;
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // No PCI host bridge driver is bound on ARM64 yet.
-        let _ = handle;
-        -19
+    if (low & 1) != 0 {
+        // I/O port BAR.
+        unsafe { out.write((low & !3) as u64) };
+        return 1;
     }
+    let kind = (low >> 1) & 3;
+    let addr = if kind == 2 && idx < 5 {
+        let high = pci::read_config_u32(bus, slot, func, offset + 4);
+        ((high as u64) << 32) | ((low & !0xF) as u64)
+    } else {
+        (low & !0xF) as u64
+    };
+    if addr == 0 {
+        return -19;
+    }
+    unsafe { out.write(addr) };
+    0
 }

@@ -2,20 +2,22 @@
 //!
 //! Features:
 //! - Multi-window desktop environment with dynamic Z-ordering and clipping
-//! - Hardware VBE double-buffering and linear framebuffer page-flipping
+//! - RAM back-buffer compositing with damage-region blits to the linear framebuffer
 //! - Flicker-free software mouse pointer with background save/restore
 //! - Soft Porter-Duff alpha blended drop shadows and modern vertical titlebar gradients
 //! - Real-time window dragging, focus management, and titlebar control buttons
 //! - Character device interface at `/dev/compositor` and `/dev/fb0`
-//! - Seeded desktop configuration at `/System/Configuration/desktop.cfg`
+//! - Seeded system desktop configuration at `/System/Configuration/desktop.cfg`
+//! - Per-user desktop preferences at `$HOME/desktop.prefs`
 //! - Pure Rust `#![no_std]` implementation with zero external crates
 
+pub mod aegis3d;
+pub mod app_catalog;
 pub mod blend;
 pub mod client;
 pub mod cursor;
-pub mod debugger;
 pub mod desktop;
-pub mod help;
+pub mod glassy_bridge;
 pub mod icons;
 pub mod lock_screen;
 pub mod motion;
@@ -27,11 +29,12 @@ pub mod window;
 pub use cursor::Cursor;
 pub use desktop::DesktopAction;
 pub use pipeline::CompositorPipeline;
-pub use surface::{DamageTracker, Rect, Surface};
+pub use surface::{DamageList, DamageTracker, Rect, Surface};
 pub use wallpaper::Wallpaper;
 pub use window::{ResizeEdge, Window, WindowHitArea, MAX_WINDOWS};
 
 use crate::drivers::video::{self, VIDEO};
+use crate::kernel::app_runtime::AppId;
 use crate::sync::Spinlock;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,6 +43,80 @@ pub static COMPOSITOR_RUNNING: AtomicBool = AtomicBool::new(false);
 // Retain button transitions while coalescing high-rate motion between frames.
 const POINTER_QUEUE_CAPACITY: usize = 32;
 type PointerEvent = (i32, i32, u32);
+
+/// Where the desktop information card is drawn, when enabled and the screen
+/// is large enough for it.
+fn desktop_card_region(width: usize, height: usize) -> Option<Rect> {
+    if !crate::kernel::preferences::desktop_widgets_enabled() || width < 240 || height < 150 {
+        return None;
+    }
+    Some(Rect::new(
+        18,
+        (desktop::BAR_HEIGHT + 16) as i32,
+        crate::ui::card::CARD_W,
+        crate::ui::card::CARD_H,
+    ))
+}
+
+/// Grow a rectangle by `margin` on every side (used for shadow regions).
+fn expand_rect(rect: Rect, margin: i32) -> Rect {
+    if rect.w == 0 || rect.h == 0 {
+        return rect;
+    }
+    let margin = margin.max(0) as usize;
+    Rect::new(
+        rect.x - margin as i32,
+        rect.y - margin as i32,
+        rect.w + margin * 2,
+        rect.h + margin * 2,
+    )
+}
+
+fn parse_pin_count(value: &[u8]) -> Option<usize> {
+    match value {
+        [digit] if digit.is_ascii_digit() => Some((digit - b'0') as usize),
+        [tens, ones] if tens.is_ascii_digit() && ones.is_ascii_digit() => {
+            Some(((tens - b'0') * 10 + (ones - b'0')) as usize)
+        }
+        _ => None,
+    }
+}
+
+/// Writes `desktop.dock.<index>` into `buffer` and returns the used slice.
+fn write_dock_pin_key(index: usize, buffer: &mut [u8; 16]) -> &[u8] {
+    const PREFIX: &[u8] = b"desktop.dock.";
+    buffer[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut len = PREFIX.len();
+    if index >= 10 {
+        buffer[len] = b'0' + (index / 10) as u8;
+        len += 1;
+    }
+    buffer[len] = b'0' + (index % 10) as u8;
+    len += 1;
+    &buffer[..len]
+}
+
+/// Persist the dock pins as one preference transaction.
+fn save_dock_pins(pins: &[Option<AppId>]) -> Result<bool, &'static str> {
+    let mut keys = [[0u8; 16]; desktop::MAX_DOCK_PINS];
+    let mut key_lengths = [0usize; desktop::MAX_DOCK_PINS];
+    for index in 0..pins.len().min(desktop::MAX_DOCK_PINS) {
+        key_lengths[index] = write_dock_pin_key(index, &mut keys[index]).len();
+    }
+    let written = pins.iter().flatten().count();
+    let count_value = [b'0' + written as u8];
+    let mut entries: [(&[u8], &[u8]); desktop::MAX_DOCK_PINS + 1] =
+        [(&[], &[]); desktop::MAX_DOCK_PINS + 1];
+    entries[0] = (b"desktop.dock.count", &count_value);
+    let mut len = 1;
+    let mut slot = 0usize;
+    for pin in pins.iter().flatten() {
+        entries[len] = (&keys[slot][..key_lengths[slot]], pin.as_str().as_bytes());
+        slot += 1;
+        len += 1;
+    }
+    crate::kernel::preferences::set_batch(&entries[..len])
+}
 
 #[derive(Copy, Clone)]
 struct ResizeGesture {
@@ -83,6 +160,9 @@ pub struct CompositorEngine {
     client_dirty_multi: bool,
     scene_dirty: bool,
     preference_generation: u64,
+    /// Accessibility flags seen by the last draw pass, so a change re-opens
+    /// the Glassy frame gate and refreshes reduced-motion/high-contrast styling.
+    last_accessibility: Option<(bool, bool)>,
     present_damage: Option<Rect>,
     last_cursor: (i32, i32, bool, bool),
     hovered_dock_icon: Option<usize>,
@@ -95,9 +175,24 @@ pub struct CompositorEngine {
     dock: desktop::Dock,
     dock_lift: [u8; desktop::DOCK_CAPACITY],
     dock_bounce: [u8; desktop::DOCK_CAPACITY],
+    /// Glassy Engine bridge: shared interaction/animation foundation.
+    glassy: Option<glassy_bridge::GlassyDesktop>,
+    /// User-configured dock pins, persisted as indexed preference keys.
+    dock_pins: [Option<crate::kernel::app_runtime::AppId>; desktop::MAX_DOCK_PINS],
+    dock_pin_count: usize,
+    pending_dock_save: bool,
     panel_anim_step: u8,
+    panel_closing: bool,
     last_titlebar_click: (usize, u64),
     pub(crate) alt_tab_until: u64,
+    /// Set while the shell services input: renders requested by event
+    /// handlers are coalesced into the one draw at the end of the service
+    /// pass instead of re-rendering the whole scene per event.
+    defer_render: bool,
+    /// Overlay visibility in the previous frame, so the regions they vacated
+    /// are still presented when they disappear.
+    alt_tab_shown: bool,
+    toast_shown: bool,
 }
 
 unsafe impl Send for CompositorEngine {}
@@ -135,6 +230,7 @@ impl CompositorEngine {
             client_dirty_multi: false,
             scene_dirty: true,
             preference_generation: 0,
+            last_accessibility: None,
             present_damage: None,
             last_cursor: (0, 0, false, false),
             hovered_dock_icon: None,
@@ -147,9 +243,17 @@ impl CompositorEngine {
             dock: desktop::Dock::EMPTY,
             dock_lift: [0; desktop::DOCK_CAPACITY],
             dock_bounce: [0; desktop::DOCK_CAPACITY],
+            glassy: None,
+            dock_pins: [None; desktop::MAX_DOCK_PINS],
+            dock_pin_count: 0,
+            pending_dock_save: false,
             panel_anim_step: 8,
+            panel_closing: false,
             last_titlebar_click: (0, 0),
             alt_tab_until: 0,
+            defer_render: false,
+            alt_tab_shown: false,
+            toast_shown: false,
         }
     }
 
@@ -199,6 +303,10 @@ impl CompositorEngine {
         crate::drivers::serial::println(
             "Compositor: Aegis64 Window Server & Framebuffer Engine Initialized",
         );
+        // Glassy Engine is initialized against the honest software
+        // compositor capabilities: no shader, distortion or dynamic lighting
+        // support is claimed until a GPU backend reports it.
+        self.glassy = Some(glassy_bridge::GlassyDesktop::new());
     }
 
     pub(crate) fn mark_client_dirty(&mut self, win_id: usize) {
@@ -242,6 +350,7 @@ impl CompositorEngine {
         self.pending_launch = None;
         self.dock_lift.fill(0);
         self.animation_start = crate::drivers::pit::get_ticks();
+        self.load_dock_pins();
         self.scene_dirty = true;
         self.running = true;
         COMPOSITOR_RUNNING.store(true, Ordering::SeqCst);
@@ -429,6 +538,9 @@ impl CompositorEngine {
             }
             if self.dragging_window_id == Some(id) {
                 self.dragging_window_id = None;
+                if let Some(glassy) = self.glassy.as_mut() {
+                    glassy.window_drag_end(id);
+                }
             }
             if self.resize_gesture.is_some_and(|g| g.id == id) {
                 self.resize_gesture = None;
@@ -447,6 +559,12 @@ impl CompositorEngine {
 
     /// Focus a window by ID and bring it to the top of the Z-stack
     pub fn focus_window(&mut self, id: usize) -> bool {
+        self.focus_window_inner(id, true)
+    }
+
+    /// `render` is false when the caller is already inside a draw pass or a
+    /// service pass that will present once at the end.
+    fn focus_window_inner(&mut self, id: usize, render: bool) -> bool {
         if !self
             .windows
             .iter()
@@ -476,7 +594,7 @@ impl CompositorEngine {
             }
         }
         self.focused_window_id = Some(id);
-        if self.running {
+        if render {
             self.render_frame();
         }
         true
@@ -521,6 +639,121 @@ impl CompositorEngine {
                 .saturating_sub(y as usize)
                 .saturating_sub(bottom),
         )
+    }
+
+    fn dock_pin_index(&self, item: desktop::DockItem) -> Option<usize> {
+        let id = item.app_id()?;
+        self.dock_pins[..self.dock_pin_count]
+            .iter()
+            .position(|pin| pin.is_some_and(|pin| pin.as_str() == id))
+    }
+
+    fn pin_app(&mut self, id: AppId) -> bool {
+        if self.dock_pin_count == desktop::MAX_DOCK_PINS
+            || self.dock_pins[..self.dock_pin_count]
+                .iter()
+                .flatten()
+                .any(|pin| pin.as_str() == id.as_str())
+        {
+            return false;
+        }
+        self.dock_pins[self.dock_pin_count] = Some(id);
+        self.dock_pin_count += 1;
+        self.pending_dock_save = true;
+        true
+    }
+
+    fn unpin_app(&mut self, item: desktop::DockItem) -> bool {
+        let Some(index) = self.dock_pin_index(item) else {
+            return false;
+        };
+        for slot in index..self.dock_pin_count - 1 {
+            self.dock_pins[slot] = self.dock_pins[slot + 1];
+        }
+        self.dock_pin_count -= 1;
+        self.dock_pins[self.dock_pin_count] = None;
+        self.pending_dock_save = true;
+        true
+    }
+
+    /// Load dock pins from `desktop.dock.count` + `desktop.dock.N`.
+    ///
+    /// With no stored count the defaults seed the dock, together with the
+    /// legacy comma-separated `desktop.dock` list. An explicit count of zero
+    /// is a real state: every pin was removed, so the defaults must not come
+    /// back on the next boot.
+    fn load_dock_pins(&mut self) {
+        use crate::kernel::app_runtime::launcher_for_id;
+        let mut value = [0u8; 64];
+        let stored = match crate::kernel::preferences::get(b"desktop.dock.count", &mut value) {
+            Ok(Some(length)) => parse_pin_count(&value[..length]),
+            _ => None,
+        };
+        let mut pins: [Option<AppId>; desktop::MAX_DOCK_PINS] =
+            [None; desktop::MAX_DOCK_PINS];
+        let mut count = 0usize;
+        match stored {
+            Some(total) => {
+                for index in 0..total.min(desktop::MAX_DOCK_PINS) {
+                    let mut key = [0u8; 16];
+                    let key = write_dock_pin_key(index, &mut key);
+                    let mut raw = [0u8; 64];
+                    let Ok(Some(length)) = crate::kernel::preferences::get(key, &mut raw) else {
+                        continue;
+                    };
+                    let Ok(id) = core::str::from_utf8(&raw[..length]) else {
+                        continue;
+                    };
+                    let Some(app) = launcher_for_id(id) else {
+                        continue;
+                    };
+                    if pins[..count]
+                        .iter()
+                        .flatten()
+                        .any(|pin| pin.as_str() == app.as_str())
+                    {
+                        continue;
+                    }
+                    pins[count] = Some(app);
+                    count += 1;
+                }
+            }
+            None => {
+                for id in desktop::DEFAULT_DOCK_PINS {
+                    let Some(app) = launcher_for_id(id) else {
+                        continue;
+                    };
+                    pins[count] = Some(app);
+                    count += 1;
+                }
+                let mut legacy = [0u8; 64];
+                if let Ok(Some(length)) =
+                    crate::kernel::preferences::get(b"desktop.dock", &mut legacy)
+                {
+                    if let Ok(saved) = core::str::from_utf8(&legacy[..length]) {
+                        for id in saved.split(',').filter(|id| !id.is_empty()) {
+                            if count == desktop::MAX_DOCK_PINS {
+                                break;
+                            }
+                            let Some(app) = launcher_for_id(id) else {
+                                continue;
+                            };
+                            if pins[..count]
+                                .iter()
+                                .flatten()
+                                .any(|pin| pin.as_str() == app.as_str())
+                            {
+                                continue;
+                            }
+                            pins[count] = Some(app);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.dock_pins = pins;
+        self.dock_pin_count = count;
     }
 
     fn toggle_maximize(&mut self, id: usize) {
@@ -676,7 +909,7 @@ impl CompositorEngine {
         }
 
         if let Some(id) = top_id {
-            self.focus_window(id);
+            self.focus_window_inner(id, false);
         } else {
             if let Some(id) = self.focused_window_id {
                 if let Some(w) = self.get_window_mut(id) {
@@ -707,46 +940,6 @@ impl CompositorEngine {
     }
 
     /// Process mouse coordinates, button flags, and optional scroll wheel delta (`detail >> 8`).
-    /// Debugger panel actions: kind 0=Kill, 1=Suspend, 2=Resume.
-    /// Results are reported back into the panel's status message and
-    /// on serial (where the harness/users can see them).
-    fn debugger_act(&mut self, id: u32, kind: u8) {
-        use debugger::DbgMsg;
-        let result = match kind {
-            0 => crate::kernel::task::kill(id),
-            1 => crate::kernel::task::suspend_task(id),
-            _ => crate::kernel::task::resume_task(id),
-        };
-        let msg = match (kind, result) {
-            (_, Ok(())) => match kind {
-                0 => DbgMsg::Killed,
-                1 => DbgMsg::Suspended,
-                _ => DbgMsg::Resumed,
-            },
-            _ => DbgMsg::Denied,
-        };
-        crate::drivers::serial::print("Debugger: ");
-        crate::drivers::serial::print(match kind {
-            0 => "kill",
-            1 => "suspend",
-            _ => "resume",
-        });
-        crate::drivers::serial::print(" pid=");
-        crate::drivers::serial::print_u64(u64::from(id));
-        crate::drivers::serial::print(" -> ");
-        crate::drivers::serial::println(match msg {
-            DbgMsg::Killed => "killed",
-            DbgMsg::Suspended => "suspended",
-            DbgMsg::Resumed => "resumed",
-            _ => "DENIED (see task guards)",
-        });
-        if let desktop::Panel::Debugger(mut dbg) = self.panel {
-            dbg.msg = msg;
-            self.panel = desktop::Panel::Debugger(dbg);
-        }
-        self.scene_dirty = true;
-    }
-
     pub fn handle_mouse_event(&mut self, x: i32, y: i32, detail: u32) {
         let buttons = (detail & 0xFF) as u8;
         self.mouse_x = x;
@@ -756,7 +949,9 @@ impl CompositorEngine {
         if crate::kernel::desktop_lock::is_locked() {
             let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
             self.last_mouse_buttons = buttons;
-            if left_clicked && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
+            if left_clicked
+                && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y)
+            {
                 self.pending_lock_enter = true;
                 self.mark_scene_dirty();
             } else if lock_screen::unlock_button_rect(self.width, self.height).contains(x, y) {
@@ -767,10 +962,14 @@ impl CompositorEngine {
 
         let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
         let left_released = (buttons & 0x01) == 0 && (self.last_mouse_buttons & 0x01) != 0;
+        let right_clicked = (buttons & 0x02) != 0 && (self.last_mouse_buttons & 0x02) == 0;
         self.last_mouse_buttons = buttons;
 
         if left_released {
             if let Some(id) = self.dragging_window_id.take() {
+                if let Some(glassy) = self.glassy.as_mut() {
+                    glassy.window_drag_end(id);
+                }
                 self.snap_window_at(id, x, y);
                 self.resize_gesture = None;
                 return;
@@ -790,7 +989,7 @@ impl CompositorEngine {
                     win.id == id
                         && win.owner.is_some()
                         && (!left_clicked
-                            && (win.client_rect().contains(x, y)
+                            && (win.animated_client_rect().contains(x, y)
                                 || left_released
                                 || holding_client))
                 }) {
@@ -802,6 +1001,56 @@ impl CompositorEngine {
         if (buttons & 0x01) == 0 {
             self.dragging_window_id = None;
             self.resize_gesture = None;
+        }
+
+        if right_clicked {
+            // Launcher rows: right click pins the app to the dock.
+            if let desktop::Panel::Applications(launcher) = self.panel {
+                let area = desktop::panel_region(self.width, self.height, self.panel);
+                if area.contains(x, y) {
+                    let action = desktop::panel_action(
+                        desktop::Panel::Applications(launcher),
+                        area,
+                        x,
+                        y,
+                        &self.windows,
+                        true,
+                    );
+                    if let DesktopAction::PinApp(id) = action {
+                        self.pin_app(id);
+                        self.scene_dirty = true;
+                    }
+                    return;
+                }
+            }
+            // Dock icons: open the context menu for pinned entries.
+            if let DesktopAction::DockIconClick(item) =
+                desktop::hit_test(x, y, self.width, self.height, &self.dock, &self.dock_lift)
+            {
+                if self.dock_pin_index(item).is_some() {
+                    if let Some(anchor) = desktop::dock_item_rect(
+                        self.width,
+                        self.height,
+                        &self.dock,
+                        &self.dock_lift,
+                        item,
+                    ) {
+                        self.panel = if matches!(self.panel, desktop::Panel::DockMenu(open, _) if open == item)
+                        {
+                            desktop::Panel::Closed
+                        } else {
+                            desktop::Panel::DockMenu(item, anchor)
+                        };
+                        self.scene_dirty = true;
+                        return;
+                    }
+                }
+            }
+            if self.panel != desktop::Panel::Closed {
+                self.panel = desktop::Panel::Closed;
+                self.scene_dirty = true;
+            }
+            return;
         }
 
         if let Some(g) = self.resize_gesture {
@@ -844,7 +1093,8 @@ impl CompositorEngine {
                     .find(|w| w.id == g.id)
                     .map_or(window::TITLEBAR_HEIGHT, Window::titlebar_height);
                 let maxw = (self.width as i32).max(minw);
-                let maxh = (self.height as i32 - desktop::BAR_HEIGHT as i32 - titlebar as i32).max(minh);
+                let maxh =
+                    (self.height as i32 - desktop::BAR_HEIGHT as i32 - titlebar as i32).max(minh);
                 if nw < minw {
                     if nx != g.wx {
                         nx = g.wx + g.ww as i32 - minw
@@ -885,9 +1135,22 @@ impl CompositorEngine {
         if let Some(drag_id) = self.dragging_window_id {
             if (buttons & 0x01) == 0 || !self.windows.iter().flatten().any(|w| w.id == drag_id) {
                 self.dragging_window_id = None;
+                if let Some(glassy) = self.glassy.as_mut() {
+                    glassy.window_drag_end(drag_id);
+                }
             } else {
-                let new_x = x - self.drag_offset_x;
-                let new_y = y - self.drag_offset_y;
+                let mut new_x = x - self.drag_offset_x;
+                let mut new_y = y - self.drag_offset_y;
+                if let Some(glassy) = self.glassy.as_mut() {
+                    let now_ms =
+                        crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
+                    if let Some((glassy_x, glassy_y)) =
+                        glassy.window_drag_update(drag_id, (x, y), now_ms)
+                    {
+                        new_x = glassy_x;
+                        new_y = glassy_y;
+                    }
+                }
                 let (ax, ay, aw, ah) = self.work_area();
                 let mut drag_damage: Option<Rect> = None;
                 for win in self.windows.iter_mut().flatten() {
@@ -922,23 +1185,20 @@ impl CompositorEngine {
                 return;
             }
             let panel_rect = desktop::panel_region(self.width, self.height, self.painted_panel);
-            let action = if panel_rect.w != 0 && panel_rect.contains(x, y) {
-                desktop::panel_action(self.painted_panel, panel_rect, x, y, &self.windows)
-            } else if self.painted_panel.is_power() {
-                DesktopAction::ShowPanel(Panel::QuickSettings)
-            } else {
-                desktop::hit_test(
+            let panel_live = self.panel != Panel::Closed;
+            let action = if panel_live && panel_rect.w != 0 && panel_rect.contains(x, y) {
+                desktop::panel_action(
+                    self.painted_panel,
+                    panel_rect,
                     x,
                     y,
-                    self.width,
-                    self.height,
-                    self.rendered_tick,
-                    self.focused_window_id
-                        .and_then(|id| self.windows.iter().flatten().find(|window| window.id == id))
-                        .map(Window::title_str),
-                    &self.dock,
-                    &self.dock_lift,
+                    &self.windows,
+                    false,
                 )
+            } else if panel_live && self.painted_panel.is_power() {
+                DesktopAction::ShowPanel(Panel::QuickSettings)
+            } else {
+                desktop::hit_test(x, y, self.width, self.height, &self.dock, &self.dock_lift)
             };
             let next = match action {
                 DesktopAction::PurpleLogoClick => {
@@ -961,35 +1221,7 @@ impl CompositorEngine {
                             windows.next().is_some(),
                         )
                     };
-                    if item == desktop::DockItem::Monitor {
-                        if let Some(id) =
-                            crate::kernel::app_runtime::launcher_for_id("purple.monitor")
-                        {
-                            if let Some(win_id) = self
-                                .windows
-                                .iter()
-                                .flatten()
-                                .find(|w| {
-                                    w.is_visible
-                                        && w.app_id.is_some_and(|a| a.as_str() == "purple.monitor")
-                                })
-                                .map(|w| w.id)
-                            {
-                                self.panel = Panel::Closed;
-                                self.focus_window(win_id);
-                                return;
-                            }
-                            if let Some(pos) =
-                                self.dock.items[..self.dock.len].iter().position(|&d| d == item)
-                            {
-                                self.dock_bounce[pos] = 14;
-                            }
-                            self.pending_launch = Some(id);
-                            Some(Panel::Closed)
-                        } else {
-                            Some(Panel::TaskManager)
-                        }
-                    } else if multiple || item == desktop::DockItem::Overflow {
+                    if multiple || item == desktop::DockItem::Overflow {
                         Some(
                             if matches!(self.panel, Panel::DockWindows(open, _) if open == item) {
                                 Panel::Closed
@@ -1005,44 +1237,21 @@ impl CompositorEngine {
                         .app_id()
                         .and_then(crate::kernel::app_runtime::launcher_for_id)
                     {
-                        if let Some(pos) = self.dock.items[..self.dock.len].iter().position(|&d| d == item) {
-                            self.dock_bounce[pos] = 14;
+                        if let Some(pos) = self.dock.items[..self.dock.len]
+                            .iter()
+                            .position(|&d| d == item)
+                        {
+                            if let Some(glassy) = self.glassy.as_mut() {
+                                glassy.dock_launch(pos);
+                            } else {
+                                self.dock_bounce[pos] = 14;
+                            }
                         }
                         self.pending_launch = Some(id);
                         Some(Panel::Closed)
                     } else {
                         Some(Panel::AppError("This application is not installed"))
                     }
-                }
-                DesktopAction::OpenHelpPage(page) => {
-                    self.panel = desktop::Panel::Help(help::HelpState { page: Some(page) });
-                    self.scene_dirty = true;
-                    return;
-                }
-                DesktopAction::HelpBack => {
-                    self.panel = desktop::Panel::Help(help::HelpState::NEW);
-                    self.scene_dirty = true;
-                    return;
-                }
-                DesktopAction::DebuggerSelect(id) => {
-                    if let desktop::Panel::Debugger(mut dbg) = self.panel {
-                        dbg.selected = id;
-                        self.panel = desktop::Panel::Debugger(dbg);
-                    }
-                    self.scene_dirty = true;
-                    return;
-                }
-                DesktopAction::DebuggerKill(id) => {
-                    self.debugger_act(id, 0);
-                    return;
-                }
-                DesktopAction::DebuggerSuspend(id) => {
-                    self.debugger_act(id, 1);
-                    return;
-                }
-                DesktopAction::DebuggerResume(id) => {
-                    self.debugger_act(id, 2);
-                    return;
                 }
                 DesktopAction::StopTask(id) => {
                     let focused_owner = self
@@ -1083,33 +1292,16 @@ impl CompositorEngine {
                     return;
                 }
                 DesktopAction::ShowPanel(panel) => Some(panel),
-                DesktopAction::SendActiveKey(ch) => {
-                    if let Some(win) = self
-                        .windows
-                        .iter_mut()
-                        .flatten()
-                        .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
-                    {
-                        win.events.push([client::EVENT_KEY, ch as u32, 0, 1]);
-                    }
-                    Some(Panel::Closed)
-                }
-                DesktopAction::CloseFocusedWindow => {
-                    if let Some(id) = self
-                        .windows
-                        .iter()
-                        .flatten()
-                        .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
-                        .map(|w| w.id)
-                    {
-                        self.panel = Panel::Closed;
-                        self.close_window(id);
-                        return;
-                    }
-                    Some(Panel::Closed)
-                }
                 DesktopAction::LaunchApp(id) => {
                     self.pending_launch = Some(id);
+                    Some(Panel::Closed)
+                }
+                DesktopAction::PinApp(id) => {
+                    self.pin_app(id);
+                    Some(self.panel)
+                }
+                DesktopAction::UnpinApp(item) => {
+                    self.unpin_app(item);
                     Some(Panel::Closed)
                 }
                 DesktopAction::Power(action) => {
@@ -1125,6 +1317,9 @@ impl CompositorEngine {
             };
             if let Some(panel) = next {
                 self.panel = panel;
+                // Panel content can change without the panel identity changing
+                // (volume meter, power profile); make sure it is repainted.
+                self.scene_dirty = true;
                 return;
             }
 
@@ -1134,7 +1329,8 @@ impl CompositorEngine {
 
             for (i, win_opt) in self.windows.iter().enumerate() {
                 if let Some(win) = win_opt {
-                    if win.is_visible && !win.is_minimized && win.total_rect().contains(x, y) {
+                    if win.is_visible && !win.is_minimized && win.animated_total_rect().contains(x, y)
+                    {
                         if win.z_order >= highest_z {
                             highest_z = win.z_order;
                             top_hit_idx = Some(i);
@@ -1146,7 +1342,8 @@ impl CompositorEngine {
             if let Some(idx) = top_hit_idx {
                 let (hit_area, win_id, win_x, win_y) = {
                     let win = self.windows[idx].as_ref().unwrap();
-                    (win.hit_test(x, y), win.id, win.x, win.y)
+                    let rect = win.animated_total_rect();
+                    (win.hit_test(x, y), win.id, rect.x, rect.y)
                 };
 
                 // Bring clicked window to front only if it is not already focused
@@ -1156,6 +1353,9 @@ impl CompositorEngine {
 
                 match hit_area {
                     WindowHitArea::CloseButton => {
+                        if let Some(glassy) = self.glassy.as_mut() {
+                            glassy.window_drag_end(win_id);
+                        }
                         self.dragging_window_id = None;
                         self.resize_gesture = None;
                         if let Some(owner_id) = self.get_window_mut(win_id).and_then(|w| w.owner) {
@@ -1197,6 +1397,22 @@ impl CompositorEngine {
                             self.dragging_window_id = Some(win_id);
                             self.drag_offset_x = x - win_x;
                             self.drag_offset_y = y - win_y;
+                            let size = self
+                                .windows
+                                .iter()
+                                .flatten()
+                                .find(|window| window.id == win_id)
+                                .map(|window| (window.total_w(), window.total_h()))
+                                .unwrap_or((1, 1));
+                            if let Some(glassy) = self.glassy.as_mut() {
+                                glassy.window_drag_begin(
+                                    win_id,
+                                    (x, y),
+                                    (win_x, win_y),
+                                    size,
+                                    crate::drivers::pit::ticks_to_millis(now),
+                                );
+                            }
                         }
                     }
                     WindowHitArea::ResizeBorder(edge) => {
@@ -1230,10 +1446,39 @@ impl CompositorEngine {
 
     /// Render the complete scene after a window or compositor state change.
     pub fn render_frame(&mut self) {
-        self.draw(false);
+        if self.defer_render {
+            // Event handlers run under the compositor lock during a service
+            // pass; the pass presents once at the end.
+            self.scene_dirty = true;
+            return;
+        }
+        if self.running {
+            self.draw(false);
+        }
     }
 
     fn draw(&mut self, desktop_only: bool) {
+        // A draw pass never re-enters itself: anything it triggers (window
+        // reaping, focus restoration) only marks the scene dirty.
+        let started_ns = crate::drivers::pit::monotonic_nanos();
+        let prev_frames = self.frame_count;
+        let previous = self.defer_render;
+        self.defer_render = true;
+        self.draw_inner(desktop_only);
+        self.defer_render = previous;
+        // Bounded profiling: one line every 10 actually-rendered draw passes.
+        if self.frame_count != prev_frames && self.frame_count % 10 == 0 {
+            let elapsed_us =
+                crate::drivers::pit::monotonic_nanos().saturating_sub(started_ns) / 1_000;
+            crate::drivers::serial::print("[COMPOSITOR] frame=");
+            crate::drivers::serial::print_u64(self.frame_count);
+            crate::drivers::serial::print(" total_us=");
+            crate::drivers::serial::print_u64(elapsed_us);
+            crate::drivers::serial::println("");
+        }
+    }
+
+    fn draw_inner(&mut self, desktop_only: bool) {
         if !self.running {
             return;
         }
@@ -1243,6 +1488,11 @@ impl CompositorEngine {
         if preference_generation != self.preference_generation {
             self.preference_generation = preference_generation;
             self.scene_dirty = true;
+            // Pick up dock changes made by other apps (the Settings app
+            // shares the same keys). Never overwrite an unsaved local edit.
+            if !self.pending_dock_save {
+                self.load_dock_pins();
+            }
         }
 
         let refresh_hz = desktop::current_refresh_hz();
@@ -1251,11 +1501,13 @@ impl CompositorEngine {
         let elapsed = tick
             .saturating_sub(prev_tick)
             .min(desktop::DOCK_LIFT as u64) as u8;
-        let next_dock = desktop::Dock::collect(self.width, &self.windows);
+        let next_dock =
+            desktop::Dock::collect(self.width, &self.windows, &self.dock_pins[..self.dock_pin_count]);
         let dock_layout_changed = next_dock != self.dock;
         if dock_layout_changed {
             self.dock = next_dock;
             self.dock_lift.fill(0);
+            self.dock_bounce.fill(0);
         }
         if let desktop::Panel::DockWindows(item, page) = self.panel {
             self.panel = desktop::window_panel(item, page, &self.windows);
@@ -1263,14 +1515,67 @@ impl CompositorEngine {
         let prev_lift = self.dock_lift;
         self.cursor.grabbing = self.dragging_window_id.is_some();
         self.cursor.monochrome = self.panel.is_power();
-        desktop::update_dock_lift(
-            self.width,
-            self.height,
-            &self.cursor,
-            &self.dock,
-            &mut self.dock_lift,
-            elapsed,
-        );
+        let now_pit = crate::drivers::pit::get_ticks();
+        let now_ms = crate::drivers::pit::ticks_to_millis(now_pit);
+        let (reduce_motion, high_contrast) = crate::kernel::preferences::accessibility_flags();
+        let accessibility = (reduce_motion, high_contrast);
+        let accessibility_changed = self.last_accessibility != Some(accessibility);
+        self.last_accessibility = Some(accessibility);
+        // Glassy only feeds the dock lift/bounce and dock chrome here, so do
+        // not run its full subengine frame for a pass that cannot affect
+        // them. The gate stays open while the pointer is in the dock's
+        // animated region, the lift/bounce is still settling, a window drag
+        // is active, the dock layout changed, or accessibility styling did.
+        let pointer_near_dock = desktop::animated_regions(self.width, self.height, &self.dock)[1]
+            .contains(self.cursor.x, self.cursor.y);
+        let lift_settling = self.dock_lift.iter().any(|&value| value != 0)
+            || self.dock_bounce.iter().any(|&value| value != 0)
+            || self
+                .glassy
+                .as_ref()
+                .is_some_and(|glassy| glassy.dock_is_bouncing());
+        let glassy_needed = pointer_near_dock
+            || lift_settling
+            || self.dragging_window_id.is_some()
+            || dock_layout_changed
+            || accessibility_changed;
+        if let Some(glassy) = self.glassy.as_mut() {
+            if glassy_needed {
+                if let Some(lift) = glassy.frame(
+                    self.width,
+                    self.height,
+                    &self.cursor,
+                    &self.dock,
+                    &self.windows,
+                    &self.dock_pins[..self.dock_pin_count],
+                    self.focused_window_id,
+                    self.mouse_buttons,
+                    now_ms,
+                    reduce_motion,
+                    high_contrast,
+                ) {
+                    self.dock_lift.copy_from_slice(lift);
+                } else {
+                    desktop::update_dock_lift(
+                        self.width,
+                        self.height,
+                        &self.cursor,
+                        &self.dock,
+                        &mut self.dock_lift,
+                        elapsed,
+                    );
+                }
+            }
+        } else {
+            desktop::update_dock_lift(
+                self.width,
+                self.height,
+                &self.cursor,
+                &self.dock,
+                &mut self.dock_lift,
+                elapsed,
+            );
+        }
         self.rendered_tick = tick;
 
         let cursor_state = (
@@ -1297,6 +1602,7 @@ impl CompositorEngine {
         let half_hz = (refresh_hz / 2).max(1);
         let blink_changed = (tick / half_hz) != (prev_tick / half_hz);
         let mut window_animating = false;
+        let mut panel_animating = false;
         let mut restore_focus = false;
         for win in self.windows.iter_mut().flatten() {
             if win.is_visible && !win.is_minimized {
@@ -1320,31 +1626,62 @@ impl CompositorEngine {
         }
         let mut dock_bouncing = false;
         let mut effective_lift = self.dock_lift;
-        for i in 0..self.dock.len {
-            let b = self.dock_bounce[i];
-            if b > 0 {
-                self.dock_bounce[i] = b - 1;
-                let wave = match b % 8 { 0 => 0, 1 | 7 => 4, 2 | 6 => 8, _ => 11 };
-                effective_lift[i] = effective_lift[i].saturating_add(wave).min(desktop::DOCK_LIFT + 6);
-                dock_bouncing = true;
+        if let Some(glassy) = self.glassy.as_ref() {
+            // The launch bounce lives in the Glassy dock spring now.
+            dock_bouncing = glassy.dock_is_bouncing();
+        } else {
+            for i in 0..self.dock.len {
+                let b = self.dock_bounce[i];
+                if b > 0 {
+                    self.dock_bounce[i] = b - 1;
+                    let wave = match b % 8 {
+                        0 => 0,
+                        1 | 7 => 4,
+                        2 | 6 => 8,
+                        _ => 11,
+                    };
+                    effective_lift[i] = effective_lift[i]
+                        .saturating_add(wave)
+                        .min(desktop::DOCK_LIFT + 6);
+                    dock_bouncing = true;
+                }
             }
         }
+        // Panel spring: opening slides up with a slight overshoot; closing
+        // slides back down before the panel is retired. Reopening mid-close
+        // reverses the same spring instead of restarting it.
         let panel_changed = self.panel != self.painted_panel;
-        // Glide restarts only on panel-KIND change (in-panel state
-        // edits like launcher search / debugger filter typing must
-        // not restart the slide animation every keystroke).
-        let panel_kind_changed =
-            desktop::panel_kind(self.panel) != desktop::panel_kind(self.painted_panel);
-        if panel_kind_changed && self.panel != desktop::Panel::Closed {
-            self.panel_anim_step = 0;
-        } else if self.panel_anim_step < 6 {
-            self.panel_anim_step += 1;
-            window_animating = true;
+        if panel_changed || self.panel_closing {
+            if self.panel == desktop::Panel::Closed {
+                if !self.panel_closing {
+                    self.panel_closing = true;
+                    self.panel_anim_step = 0;
+                }
+                if self.panel_anim_step < desktop::PANEL_CLOSE_STEPS {
+                    self.panel_anim_step += 1;
+                    panel_animating = true;
+                } else {
+                    self.panel_closing = false;
+                    self.painted_panel = desktop::Panel::Closed;
+                    self.panel_anim_step = desktop::PANEL_OPEN_STEPS;
+                }
+            } else {
+                if panel_changed && !self.panel_closing {
+                    self.panel_anim_step = 0;
+                }
+                self.panel_closing = false;
+                self.painted_panel = self.panel;
+                if self.panel_anim_step < desktop::PANEL_OPEN_STEPS {
+                    self.panel_anim_step += 1;
+                    panel_animating = true;
+                }
+            }
         }
-        desktop::set_panel_anim_step(self.panel_anim_step);
+        desktop::set_panel_anim(self.panel_anim_step, self.panel_closing);
         let force_scene = !desktop_only
             || self.scene_dirty
             || window_animating
+            || panel_animating
             || dock_bouncing
             || dock_layout_changed
             || self.client_frame_pending
@@ -1353,14 +1690,24 @@ impl CompositorEngine {
             || self.panel.is_power()
             || self.painted_panel.is_power();
 
-        let now_pit = crate::drivers::pit::get_ticks();
         let _dt_ms = motion::begin_frame_dt_ms(now_pit);
         let alt_tab_active = self.alt_tab_until > now_pit;
         let toast_active = !crate::kernel::desktop_lock::is_locked()
             && crate::kernel::desktop_services::latest_toast(now_pit).is_some();
+        // Remember where the overlays were so the frame that hides them
+        // repaints their pixels, even though nothing else changed.
+        let alt_tab_was_shown = self.alt_tab_shown;
+        let toast_was_shown = self.toast_shown;
+        self.alt_tab_shown = alt_tab_active;
+        self.toast_shown = toast_active;
         let lock_animating =
             crate::kernel::desktop_lock::is_locked() && lock_screen::needs_animation_frame();
-        let force_scene = force_scene || lock_animating || alt_tab_active || toast_active;
+        let force_scene = force_scene
+            || lock_animating
+            || alt_tab_active
+            || toast_active
+            || alt_tab_was_shown
+            || toast_was_shown;
 
         if !force_scene && !cursor_moved && !dock_changed && !blink_changed {
             return;
@@ -1392,7 +1739,11 @@ impl CompositorEngine {
             && !panel_changed
             && !dock_changed
             && !dock_layout_changed
+            && !window_animating
             && self.panel == desktop::Panel::Closed
+            && self.painted_panel == desktop::Panel::Closed
+            && !alt_tab_active
+            && !toast_active
         {
             if let Some((damage, id)) = self.present_damage.zip(self.dragging_window_id) {
                 let overlaps_other = self.windows.iter().flatten().any(|window| {
@@ -1401,13 +1752,24 @@ impl CompositorEngine {
                         && !window.is_minimized
                         && window.damage_rect().intersects(&damage)
                 });
-                if !overlaps_other && !bar.intersects(&damage) && !dock.intersects(&damage) {
+                let overlaps_card =
+                    desktop_card_region(self.width, self.height).is_some_and(|card| card.intersects(&damage));
+                if !overlaps_other
+                    && !overlaps_card
+                    && !bar.intersects(&damage)
+                    && !dock.intersects(&damage)
+                {
                     if let Some(window) =
                         self.windows.iter().flatten().find(|window| window.id == id)
                     {
                         let previous_pointer = self.cursor.saved_bounds();
                         self.cursor.restore(&mut self.back_buffer);
                         Wallpaper::restore_regions(&mut self.back_buffer, &[damage]);
+                        desktop::render_live_aurora_stars_region(
+                            &mut self.back_buffer,
+                            tick,
+                            &[damage],
+                        );
                         window.render_decorations(&mut self.back_buffer);
                         window.render_content(&mut self.back_buffer);
                         self.cursor.draw(&mut self.back_buffer);
@@ -1430,8 +1792,11 @@ impl CompositorEngine {
             && !dock_changed
             && !dock_layout_changed
             && !blink_changed
+            && !window_animating
             && self.panel == desktop::Panel::Closed
             && self.painted_panel == desktop::Panel::Closed
+            && !alt_tab_active
+            && !toast_active
         {
             if let Some(win_id) = dirty_win_id {
                 if let Some(target_idx) = self.windows.iter().position(|w| {
@@ -1449,19 +1814,27 @@ impl CompositorEngine {
                             && other.z_order > target_win.z_order
                             && other.damage_rect().intersects(&crect)
                     });
+                    let card_intersects = desktop_card_region(self.width, self.height)
+                        .is_some_and(|card| card.intersects(&crect));
                     let occluded_below = target_win.is_glass
-                        && self.windows.iter().flatten().any(|other| {
-                            other.id != win_id
-                                && other.is_visible
-                                && !other.is_minimized
-                                && other.z_order < target_win.z_order
-                                && other.damage_rect().intersects(&crect)
-                        });
+                        && (card_intersects
+                            || self.windows.iter().flatten().any(|other| {
+                                other.id != win_id
+                                    && other.is_visible
+                                    && !other.is_minimized
+                                    && other.z_order < target_win.z_order
+                                    && other.damage_rect().intersects(&crect)
+                            }));
                     if chrome_clear && !occluded_above && !occluded_below {
                         let previous_pointer = self.cursor.saved_bounds();
                         self.cursor.restore(&mut self.back_buffer);
                         if target_win.is_glass {
                             Wallpaper::restore_regions(&mut self.back_buffer, &[crect]);
+                            desktop::render_live_aurora_stars_region(
+                                &mut self.back_buffer,
+                                tick,
+                                &[crect],
+                            );
                         }
                         target_win.render_content(&mut self.back_buffer);
                         self.cursor.draw(&mut self.back_buffer);
@@ -1499,11 +1872,7 @@ impl CompositorEngine {
                 .flatten()
                 .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
                 .map(|w| w.title_str());
-            desktop::render_top_bar(
-                &mut self.back_buffer,
-                tick,
-                active_title,
-            );
+            desktop::render_top_bar(&mut self.back_buffer, tick, active_title);
             self.cursor.draw(&mut self.back_buffer);
             self.present_frame(&[bar, previous_pointer, self.cursor.bounds()]);
         } else if desktop_only
@@ -1515,6 +1884,11 @@ impl CompositorEngine {
             self.cursor.restore(&mut self.back_buffer);
             Wallpaper::restore_regions(
                 &mut self.back_buffer,
+                &[bar, dock, old_panel_area, panel_area],
+            );
+            desktop::render_live_aurora_stars_region(
+                &mut self.back_buffer,
+                tick,
                 &[bar, dock, old_panel_area, panel_area],
             );
             let active_title = self
@@ -1535,7 +1909,7 @@ impl CompositorEngine {
             );
             desktop::render_panel(
                 &mut self.back_buffer,
-                self.panel,
+                self.painted_panel,
                 &self.cursor,
                 &self.windows,
             );
@@ -1549,6 +1923,7 @@ impl CompositorEngine {
                 self.cursor.bounds(),
             ]);
         } else {
+            let previous_pointer = self.cursor.saved_bounds();
             CompositorPipeline::render_scene(
                 &mut self.back_buffer,
                 &self.windows,
@@ -1556,39 +1931,75 @@ impl CompositorEngine {
                 tick,
                 &self.dock,
                 &effective_lift,
-                self.panel,
+                self.painted_panel,
             );
             if crate::kernel::desktop_lock::is_locked() {
-                lock_screen::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
+                crate::ui::lock::render(&mut self.back_buffer, self.mouse_x, self.mouse_y);
                 #[cfg(feature = "dev-os")]
-                crate::compositor::pipeline::CompositorPipeline::render_dev_watermark(
-                    &mut self.back_buffer,
-                );
+                pipeline::CompositorPipeline::render_dev_watermark(&mut self.back_buffer);
                 self.cursor.draw(&mut self.back_buffer);
-            } else {
-                let now_pit = crate::drivers::pit::get_ticks();
-                let show_alt = self.alt_tab_until > now_pit;
-                let show_toast = crate::kernel::desktop_services::latest_toast(now_pit).is_some();
-                if show_alt || show_toast {
-                    self.cursor.restore(&mut self.back_buffer);
-                    if show_alt {
-                        desktop::render_alt_tab_strip(
-                            &mut self.back_buffer,
-                            &self.windows,
-                            self.focused_window_id,
-                        );
-                    }
-                    if show_toast {
-                        desktop::render_toast_overlay(&mut self.back_buffer, now_pit);
-                    }
-                    self.cursor.draw(&mut self.back_buffer);
+            } else if alt_tab_active || toast_active {
+                self.cursor.restore(&mut self.back_buffer);
+                if alt_tab_active {
+                    desktop::render_alt_tab_strip(
+                        &mut self.back_buffer,
+                        &self.windows,
+                        self.focused_window_id,
+                    );
                 }
+                if toast_active {
+                    desktop::render_toast_overlay(&mut self.back_buffer, now_pit);
+                }
+                self.cursor.draw(&mut self.back_buffer);
             }
-            self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
+            // Present only the regions this frame can have changed when the
+            // scene is stable. Window animations, client commits and scene
+            // changes still present the whole screen; chrome animations, the
+            // twinkling stars and overlays are covered by their own regions.
+            let partial = desktop_only
+                && !crate::kernel::desktop_lock::is_locked()
+                && !window_animating
+                && !self.scene_dirty
+                && !was_client_pending
+                && self.present_damage.is_none()
+                && !dock_layout_changed
+                && !self.panel.is_power()
+                && !self.painted_panel.is_power();
+            if partial {
+                let screen = Rect::new(0, 0, self.width, self.height);
+                let mut damage = DamageList::new();
+                desktop::star_damage(self.width, self.height, &mut damage);
+                damage.push(bar);
+                damage.push(dock);
+                damage.push_clipped(expand_rect(old_panel_area, 40), screen);
+                damage.push_clipped(expand_rect(panel_area, 40), screen);
+                damage.push_clipped(previous_pointer, screen);
+                damage.push_clipped(self.cursor.bounds(), screen);
+                if alt_tab_active || alt_tab_was_shown {
+                    if let Some(region) =
+                        desktop::alt_tab_region(self.width, self.height, &self.windows)
+                    {
+                        damage.push_clipped(region, screen);
+                    }
+                }
+                if toast_active || toast_was_shown {
+                    if let Some(region) = desktop::toast_region(self.width, self.height) {
+                        damage.push_clipped(region, screen);
+                    }
+                }
+                if let Some(card) = desktop_card_region(self.width, self.height) {
+                    damage.push(card);
+                }
+                self.present_frame(damage.as_slice());
+            } else {
+                self.present_frame(&[Rect::new(0, 0, self.width, self.height)]);
+            }
         }
         self.present_damage = None;
         self.scene_dirty = false;
-        self.painted_panel = self.panel;
+        if !self.panel_closing {
+            self.painted_panel = self.panel;
+        }
     }
 
     fn animation_tick_with_hz(&self, hz: u64) -> u64 {
@@ -1601,14 +2012,32 @@ impl CompositorEngine {
         self.animation_tick_with_hz(desktop::current_refresh_hz())
     }
 
-    /// Copy damaged rectangles from the back buffer to the linear framebuffer.
+    /// Copy damaged rectangles from the back buffer to the active display.
     fn present_frame(&self, regions: &[Rect]) {
         if !self.back_buffer.is_valid() {
             return;
         }
 
-        if regions.iter().any(|r| r.w >= self.width / 2 || r.h >= self.height / 2) {
-            crate::drivers::video::wait_for_vblank_bounded();
+        // Virtio-GPU owns the scanout once initialized; present only the
+        // damaged span and skip both VGA port-I/O vblank polling and redundant
+        // copies to the inactive Bochs/GOP framebuffer.
+        if crate::drivers::virtio_gpu::is_ready() {
+            let stride = self.back_buffer.stride;
+            let height = self.back_buffer.height;
+            if let Some(length) = stride.checked_mul(height) {
+                // SAFETY: the surface is valid and its allocation covers
+                // stride*height u32 pixels.
+                let pixels =
+                    unsafe { core::slice::from_raw_parts(self.back_buffer.pixels, length) };
+                if crate::drivers::virtio_gpu::present_regions(
+                    pixels,
+                    self.back_buffer.width as u32,
+                    self.back_buffer.height as u32,
+                    regions,
+                ) {
+                    return;
+                }
+            }
         }
 
         let copy = |fb: *mut u32, width: usize, height: usize, pitch: usize| {
@@ -1733,6 +2162,11 @@ impl CompositorEngine {
             &mut pos,
             "\nDoubleBuffer: RAM back buffer and linear framebuffer\n",
         );
+        append_str(&mut temp, &mut pos, "Graphics:     ");
+        append_str(&mut temp, &mut pos, aegis3d::backend_label());
+        append_str(&mut temp, &mut pos, " (");
+        append_str(&mut temp, &mut pos, aegis3d::acceleration_label());
+        append_str(&mut temp, &mut pos, ")\n");
         append_str(&mut temp, &mut pos, "Cursor:       Software overlay\n");
         append_str(
             &mut temp,
@@ -1752,6 +2186,12 @@ impl CompositorEngine {
 }
 
 pub static COMPOSITOR: Spinlock<CompositorEngine> = Spinlock::new(CompositorEngine::new());
+
+// Lock discipline: interrupt handlers never take `COMPOSITOR` (the mouse IRQ
+// only queues pointer events, and the keyboard path runs in the shell task).
+// All critical sections are therefore task context; event handling defers its
+// renders so a service pass composes and presents once instead of once per
+// event.
 
 /// Owner task id of the currently focused window, if any. Used to gate
 /// the raw global input syscalls to the focused window's owner (or a
@@ -1824,19 +2264,46 @@ pub fn service() {
         snapshot
     };
     compositor.reap_client_windows();
+    compositor.defer_render = true;
     for &(x, y, buttons) in &events[..count] {
         compositor.handle_mouse_event(x, y, buttons);
     }
+    compositor.defer_render = false;
     compositor.reap_client_windows();
     compositor.draw(true);
     let power = compositor.pending_power.take();
     let power_profile = compositor.pending_power_profile.take();
     let launch = compositor.pending_launch.take();
     let lock_enter = core::mem::take(&mut compositor.pending_lock_enter);
+    let dock_save = if compositor.pending_dock_save {
+        compositor.pending_dock_save = false;
+        Some((compositor.dock_pins, compositor.dock_pin_count))
+    } else {
+        None
+    };
     drop(compositor);
     if lock_enter {
         let _ = crate::kernel::desktop_lock::key(b'\r');
         COMPOSITOR.lock().mark_scene_dirty();
+    }
+    if let Some((pins, count)) = dock_save {
+        match save_dock_pins(&pins[..count]) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = crate::kernel::desktop_services::notify(
+                    "Dock changes are session-only",
+                    "The desktop preferences could not be written to disk right now.",
+                    crate::kernel::desktop_services::NotificationLevel::Warning,
+                );
+            }
+            Err(reason) => {
+                let _ = crate::kernel::desktop_services::notify(
+                    "Could not save dock",
+                    reason,
+                    crate::kernel::desktop_services::NotificationLevel::Error,
+                );
+            }
+        }
     }
     if let Some(profile) = power_profile {
         let value = [b'0' + profile.min(2)];
@@ -1913,6 +2380,23 @@ pub fn set_video_mode(width: usize, height: usize) -> Result<(), &'static str> {
 
 pub fn render_frame() {
     COMPOSITOR.lock().render_frame();
+}
+
+/// Read-only Glassy Engine query for the GUI ABI.
+///
+/// Exposes material samples, capability tiers and profile information to
+/// native applications without handing them engine resources. Returns the
+/// number of bytes written to `output`.
+pub fn glassy_query(
+    op: u32,
+    arg: u32,
+    output: &mut [u32; glassy_bridge::GLASSY_RESPONSE_WORDS],
+) -> Result<usize, &'static str> {
+    let compositor = COMPOSITOR.lock();
+    match compositor.glassy.as_ref() {
+        Some(glassy) => glassy_bridge::query(glassy.engine(), op, arg, output),
+        None => Err("Glassy Engine is not initialized"),
+    }
 }
 
 pub fn setup_demo_windows() {

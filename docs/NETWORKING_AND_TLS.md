@@ -1,6 +1,6 @@
 # Purple OS Networking and TLS — complete reference
 
-Status: current as of 2026-12-18. Code: `src/net/` (pure Rust, no_std),
+Status: current as of 2026-12-24. Code: `src/net/` (pure Rust, no_std),
 `src/crypto/` (RSA/SHA-256/SHA-512 primitives), `src/drivers/rtl8139.rs`
 (compiled-in NIC fallback), the genuine APDRV NIC modules
 (`drivers-modules/e1000/`, `drivers-modules/rtl8139/`,
@@ -28,7 +28,7 @@ Status: current as of 2026-12-18. Code: `src/net/` (pure Rust, no_std),
 | TLS 1.3 client | `src/net/tls.rs`, `src/net/tls_prim.rs`, `src/net/sha512.rs` | HTTPS client (§3) |
 | HTTPS roots | `src/net/https_roots.rs` | AegisDetect-authenticated root bundle accessor |
 | Internet time (SNTP) | `src/net/sntp.rs` | NTP client disciplining the wall clock (TLS validity); RTC fallback before first sync |
-| Voidgate dispatch | `src/kernel/sys_services.rs` | Hook dispatch into the signed engine module; emergency posture until READY (engine: `services-modules/voidgate/`) |
+| Voidgate dispatch | `src/kernel/sys_services.rs` | Hook dispatch into the signed engine module; emergency posture until READY (engine: `services-modules/voidgate/`). All IPv4 hooks (`mod.rs`, `dhcp.rs`, `dns.rs`, `sntp.rs`, `socket.rs`, `tcp.rs`) set `ctx.family = 4` consistently so conntrack pairs inbound replies with outbound flows. |
 | Firewall | signed `voidgate.core` service (`/System/Services/Voidgate/`) via `sys_services` dispatch | VOIDGATE engine (design: `docs/VOIDGATE_FIREWALL_DESIGN.md`); legacy compiled-in `firewall.rs` deleted 2026-12-16 |
 
 Configuration is static IPv4 plus optional DHCP lease (`set_config` /

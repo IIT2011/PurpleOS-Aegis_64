@@ -114,18 +114,9 @@ fn verify_component_manifest(path: &str) -> bool {
 pub(crate) fn halt_boot(reason: &str) -> ! {
     serial::print("AegisDetect: Boot blocked: ");
     serial::println(reason);
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::arch::x86_64::cpu::cli();
-        loop {
-            crate::arch::x86_64::cpu::hlt();
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        loop {
-            crate::arch::aarch64::halt_wait();
-        }
+    crate::arch::x86_64::cpu::cli();
+    loop {
+        crate::arch::x86_64::cpu::hlt();
     }
 }
 

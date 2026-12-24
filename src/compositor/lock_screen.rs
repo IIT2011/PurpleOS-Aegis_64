@@ -71,6 +71,24 @@ pub fn unlock_button_rect(width: usize, height: usize) -> Rect {
     )
 }
 
+/// Bounds for the "Enable Glassy (1)" button shown after first-run PIN enrollment.
+pub fn glassy_on_button_rect(width: usize, height: usize) -> Rect {
+    let card = card_rect(width, height, 0, 0);
+    let gap = 16usize;
+    let btn_w = 148usize.min((card.w.saturating_sub(48 + gap)) / 2);
+    let btn_h = 36usize;
+    let total_w = btn_w * 2 + gap;
+    let x = card.x + ((card.w.saturating_sub(total_w)) / 2) as i32;
+    Rect::new(x, card.bottom() - 56, btn_w, btn_h)
+}
+
+/// Bounds for the "Disable Glassy (2)" button shown after first-run PIN enrollment.
+pub fn glassy_off_button_rect(width: usize, height: usize) -> Rect {
+    let on = glassy_on_button_rect(width, height);
+    let gap = 16i32;
+    Rect::new(on.right() + gap, on.y, on.w, on.h)
+}
+
 pub(crate) fn card_rect(width: usize, height: usize, dx: i32, dy: i32) -> Rect {
     let w = CARD_BASE_W.min(width.saturating_sub(32));
     let h = CARD_BASE_H

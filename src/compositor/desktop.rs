@@ -170,32 +170,59 @@ fn logo_rect(_bar: Rect) -> Rect {
     Rect::new(0, 0, 36, BAR_HEIGHT)
 }
 
+/// Dynamic integer UI scale percentage based on active display height.
+/// Keeps icons, dock, and spacing sharp and proportionate from 720p to 4K.
+pub fn ui_scale_pct(height: usize) -> usize {
+    if height > 1600 {
+        200
+    } else if height >= 1200 {
+        150
+    } else if height >= 900 {
+        125
+    } else {
+        100
+    }
+}
+
+#[inline]
+fn scale_px(base: usize, height: usize) -> usize {
+    (base * ui_scale_pct(height) + 50) / 100
+}
+
 pub fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
     if count == 0 {
         return None;
     }
-    let dock_width = DOCK_PADDING_H * 2 + count * DOCK_ICON_SIZE + (count - 1) * DOCK_ICON_SPACING;
+    let icon_sz = scale_px(DOCK_ICON_SIZE, height);
+    let icon_sp = scale_px(DOCK_ICON_SPACING, height);
+    let pad_h = scale_px(DOCK_PADDING_H, height);
+    let dock_h = scale_px(DOCK_HEIGHT, height);
+    let refl_h = scale_px(REFLECTION_HEIGHT, height);
+    let dock_width = pad_h * 2 + count * icon_sz + (count - 1) * icon_sp;
     if width < dock_width + EDGE_MARGIN * 2
-        || height < BAR_HEIGHT + DOCK_HEIGHT + REFLECTION_HEIGHT + EDGE_MARGIN * 2
+        || height < BAR_HEIGHT + dock_h + refl_h + EDGE_MARGIN * 2
     {
         return None;
     }
     Some(Rect::new(
         ((width - dock_width) / 2) as i32,
-        (height - DOCK_HEIGHT - REFLECTION_HEIGHT) as i32,
+        (height - dock_h - refl_h) as i32,
         dock_width,
-        DOCK_HEIGHT,
+        dock_h,
     ))
 }
 
 fn dock_icon(dock: Rect, index: usize, lift: u8) -> Rect {
-    let x = DOCK_PADDING_H + index * (DOCK_ICON_SIZE + DOCK_ICON_SPACING);
-    let y = (dock.h - DOCK_ICON_SIZE) / 2;
+    let icon_sz = (dock.h * DOCK_ICON_SIZE + DOCK_HEIGHT / 2) / DOCK_HEIGHT;
+    let pad_h = (dock.h * DOCK_PADDING_H + DOCK_HEIGHT / 2) / DOCK_HEIGHT;
+    let icon_sp = (dock.h * DOCK_ICON_SPACING + DOCK_HEIGHT / 2) / DOCK_HEIGHT;
+    let x = pad_h + index * (icon_sz + icon_sp);
+    let y = (dock.h.saturating_sub(icon_sz)) / 2;
     Rect::new(
         dock.x + x as i32,
         dock.y + y as i32 - lift as i32,
-        DOCK_ICON_SIZE,
-        DOCK_ICON_SIZE,
+        icon_sz,
+        icon_sz,
     )
 }
 
@@ -326,6 +353,9 @@ pub fn render_rounded_glass_rect(
 
 /// Inverted alpha-decaying reflection of the dock onto the wallpaper floor (Looking Glass heritage)
 fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
+    if !crate::kernel::preferences::glassy_enabled() {
+        return;
+    }
     let dock_bottom = dock_rect.bottom();
     let reflection_h = REFLECTION_HEIGHT.min(target.height.saturating_sub(dock_bottom as usize));
     if reflection_h == 0 || dock_rect.w == 0 || dock_rect.h == 0 {
@@ -385,7 +415,8 @@ fn render_purple_dock(
     };
     let minimal = crate::kernel::preferences::desktop_minimal_theme();
     let light = crate::kernel::preferences::desktop_light_theme();
-    if !minimal {
+    let glassy_on = crate::kernel::preferences::glassy_enabled();
+    if !minimal && glassy_on {
         super::blend::render_drop_shadow(target, dock, 14);
         frost_backdrop(target, dock, 22);
     }
@@ -398,19 +429,22 @@ fn render_purple_dock(
         // as the pre-engine fallback for the very first frames.
         crate::compositor::glassy_bridge::dock_chrome().unwrap_or((0xD2150E22, 0x58B48CFF))
     };
+    let dock_radius = scale_px(22, target.height);
+    let icon_radius = scale_px(11, target.height);
+    let glyph_size = scale_px(24, target.height);
     render_rounded_glass_rect(
         target,
         dock.x,
         dock.y,
         dock.w,
         dock.h,
-        22,
+        dock_radius,
         dock_fill,
         dock_border,
     );
     if !minimal && dock.w > 48 {
         target.fill_rect(
-            Rect::new(dock.x + 22, dock.y + 1, dock.w - 44, 1),
+            Rect::new(dock.x + dock_radius as i32, dock.y + 1, dock.w - dock_radius * 2, 1),
             0x38FFFFFF,
         );
     }
@@ -425,7 +459,7 @@ fn render_purple_dock(
                 iy - 2,
                 icon.w + 4,
                 icon.h + 4,
-                12,
+                icon_radius + 1,
                 scale_alpha(glow, 64),
                 glow,
             );
@@ -440,12 +474,12 @@ fn render_purple_dock(
             iy,
             icon.w,
             icon.h,
-            11,
+            icon_radius,
             base,
             scale_alpha(accent, 120),
         );
-        let inset = (DOCK_ICON_SIZE as i32 - 24) / 2;
-        super::icons::tabler_app_icon(target, glyph, ix + inset, iy + inset, 24, accent);
+        let inset = (icon.w as i32 - glyph_size as i32) / 2;
+        super::icons::tabler_app_icon(target, glyph, ix + inset, iy + inset, glyph_size, accent);
         let mut open = false;
         let mut visible = false;
         let mut focused = false;
@@ -581,7 +615,8 @@ fn star_position(sx: u16, sy: u16, width: usize, height: usize) -> Option<(i32, 
 }
 
 fn stars_enabled() -> bool {
-    !crate::kernel::preferences::desktop_minimal_theme()
+    crate::kernel::preferences::glassy_enabled()
+        && !crate::kernel::preferences::desktop_minimal_theme()
         && !crate::kernel::preferences::desktop_light_theme()
 }
 
@@ -1410,7 +1445,8 @@ pub fn render_panel(
     let hovered = |rect: Rect| rect.contains(cursor.x, cursor.y);
     let profile = crate::kernel::preferences::power_profile();
     let saver = profile == 0;
-    if !saver {
+    let glassy_on = crate::kernel::preferences::glassy_enabled();
+    if !saver && glassy_on {
         super::blend::render_drop_shadow(target, area, 16);
         frost_backdrop(target, area, if profile == 2 { 26 } else { 18 });
     }

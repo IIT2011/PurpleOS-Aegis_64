@@ -396,6 +396,7 @@ pub fn process_packet(data: &[u8]) {
                     let mut ctx = crate::kernel::sys_services::PacketCtx::new(
                         crate::kernel::sys_services::HOOK_LOCAL_IN,
                     );
+                    ctx.family = 4;
                     ctx.proto = ip_hdr.protocol;
                     ctx.src_ip = ip_hdr.src_ip;
                     ctx.dst_ip = ip_hdr.dst_ip;
@@ -529,6 +530,7 @@ fn send_icmp_reply(dst_ip: [u8; 4], dst_mac: [u8; 6], id: u16, seq: u16, payload
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(
             crate::kernel::sys_services::HOOK_LOCAL_OUT,
         );
+        ctx.family = 4;
         ctx.proto = ipv4::IP_PROTO_ICMP;
         ctx.src_ip = my_ip;
         ctx.dst_ip = dst_ip;
@@ -696,6 +698,7 @@ pub fn ping(target_ip: [u8; 4]) -> Result<u64, &'static str> {
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(
             crate::kernel::sys_services::HOOK_LOCAL_OUT,
         );
+        ctx.family = 4;
         ctx.proto = ipv4::IP_PROTO_ICMP;
         ctx.src_ip = my_ip;
         ctx.dst_ip = target_ip;

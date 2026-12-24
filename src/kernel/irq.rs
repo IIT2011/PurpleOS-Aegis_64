@@ -156,12 +156,7 @@ pub extern "C" fn driver_irq_register(
         slot.handler = Some(handler);
         slot.ctx = ctx;
     }
-    #[cfg(target_arch = "x86_64")]
     idt::register_handler(vector as usize, irq_dispatch);
-    #[cfg(target_arch = "aarch64")]
-    crate::drivers::serial::println(
-        "IRQ/ARM64: handler registered; GIC interrupt routing for module vectors is not wired yet",
-    );
     IRQ_OK
 }
 
@@ -416,21 +411,12 @@ pub extern "C" fn driver_irq_alloc_msi(handle: u32, count: u32, out_vec: *mut u1
     if out_vec.is_null() {
         return IRQ_ERR_INVALID;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        match alloc_msi_vector(handle, count) {
-            Ok(vector) => {
-                unsafe { out_vec.write(vector as u16) };
-                IRQ_OK
-            }
-            Err(e) => e,
+    match alloc_msi_vector(handle, count) {
+        Ok(vector) => {
+            unsafe { out_vec.write(vector as u16) };
+            IRQ_OK
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // GICv2 has no MSI support (that requires a GICv3 ITS).
-        let _ = (handle, count);
-        IRQ_ERR_NOTSUP
+        Err(e) => e,
     }
 }
 
@@ -439,21 +425,12 @@ pub extern "C" fn driver_irq_alloc_msix(handle: u32, count: u32, out_vec: *mut u
     if out_vec.is_null() {
         return IRQ_ERR_INVALID;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        match alloc_msix_vector(handle, count) {
-            Ok(vector) => {
-                unsafe { out_vec.write(vector as u16) };
-                IRQ_OK
-            }
-            Err(e) => e,
+    match alloc_msix_vector(handle, count) {
+        Ok(vector) => {
+            unsafe { out_vec.write(vector as u16) };
+            IRQ_OK
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // GICv2 has no MSI-X support (that requires a GICv3 ITS).
-        let _ = (handle, count);
-        IRQ_ERR_NOTSUP
+        Err(e) => e,
     }
 }
 

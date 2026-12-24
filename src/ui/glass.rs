@@ -55,6 +55,82 @@ fn draw(ctx: &mut Context, radius: f32, fill: u32, border: u32) {
     }
 }
 
+/// Fast integer-only rounded rectangle for Glassy OFF mode: bypasses the
+/// `rust-glass` liquid-glass shader, float conversions, and rim caustics.
+fn flat_rounded_rect(
+    target: &mut Surface,
+    x0: usize,
+    y0: usize,
+    cw: usize,
+    ch: usize,
+    radius: usize,
+    fill_color: u32,
+    border_color: u32,
+) {
+    let stride = target.stride;
+    let fa = (fill_color >> 24) & 0xFF;
+    let ba = (border_color >> 24) & 0xFF;
+    let r = radius.min(cw / 2).min(ch / 2) as isize;
+    let r_outer_sq = r * r;
+    let r_inner_sq = if r > 1 { (r - 1) * (r - 1) } else { 0 };
+    let fr = (fill_color >> 16) & 0xFF;
+    let fg = (fill_color >> 8) & 0xFF;
+    let fb = fill_color & 0xFF;
+    let br = (border_color >> 16) & 0xFF;
+    let bg = (border_color >> 8) & 0xFF;
+    let bb = border_color & 0xFF;
+
+    for row in 0..ch {
+        let dy_corner = if row < r as usize {
+            r - 1 - row as isize
+        } else if row >= ch - r as usize {
+            (row - (ch - r as usize)) as isize
+        } else {
+            0
+        };
+        let row_edge = row == 0 || row + 1 == ch;
+        let ptr = unsafe { target.pixels.add((y0 + row) * stride + x0) };
+        for col in 0..cw {
+            let dx_corner = if col < r as usize {
+                r - 1 - col as isize
+            } else if col >= cw - r as usize {
+                (col - (cw - r as usize)) as isize
+            } else {
+                0
+            };
+            let is_border = if dx_corner != 0 && dy_corner != 0 {
+                let dsq = dx_corner * dx_corner + dy_corner * dy_corner;
+                if dsq > r_outer_sq {
+                    continue;
+                }
+                dsq >= r_inner_sq
+            } else {
+                row_edge || col == 0 || col + 1 == cw
+            };
+            let (ca, cr, cg, cb) = if is_border && ba != 0 {
+                (ba, br, bg, bb)
+            } else if fa != 0 {
+                (fa, fr, fg, fb)
+            } else {
+                continue;
+            };
+            unsafe {
+                let p = ptr.add(col);
+                if ca == 255 {
+                    *p = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                } else {
+                    let dst = *p;
+                    let inv = 255 - ca;
+                    let out_r = (cr * ca + ((dst >> 16) & 0xFF) * inv + 127) / 255;
+                    let out_g = (cg * ca + ((dst >> 8) & 0xFF) * inv + 127) / 255;
+                    let out_b = (cb * ca + (dst & 0xFF) * inv + 127) / 255;
+                    *p = 0xFF00_0000 | (out_r << 16) | (out_g << 8) | out_b;
+                }
+            }
+        }
+    }
+}
+
 /// Draws a rounded translucent glass rectangle at (`x`, `y`), clipped to the
 /// target, with the same signature as the kernel's original primitive.
 pub(crate) fn rounded_glass(
@@ -78,6 +154,10 @@ pub(crate) fn rounded_glass(
         return;
     }
     let (cw, ch) = (x1 - x0, y1 - y0);
+    if !crate::kernel::preferences::glassy_enabled() {
+        flat_rounded_rect(target, x0, y0, cw, ch, radius, fill_color, border_color);
+        return;
+    }
     let r = radius.min(cw / 2).min(ch / 2) as f32;
     let stride = target.stride;
     let time = crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks()) as f64 / 1000.0;

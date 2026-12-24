@@ -114,7 +114,12 @@ impl QuicClient {
         if let Some(s) = self.streams.get_mut(&sid) { s.send(data); Ok(()) } else { Err("Stream not found") }
     }
 
-    pub fn recv_stream(&mut self, sid: u64) -> Option<alloc::vec::Vec<u8>> { if let Some(s) = self.streams.get_mut(sid) { return s.recv(); } None }
+    pub fn recv_stream(&mut self, sid: u64) -> Option<alloc::vec::Vec<u8>> {
+        if let Some(s) = self.streams.get_mut(&sid) {
+            return s.recv();
+        }
+        None
+    }
 }
 
 // Server side

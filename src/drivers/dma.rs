@@ -6,7 +6,7 @@
 //! identity domain, so no per-buffer `map_dma` call is needed.
 
 use crate::drivers::iommu::{self, IDENTITY_DMA_LIMIT};
-use crate::mm::pmm::{alloc_frames, free_frames, PAGE_SIZE};
+use crate::mm::pmm::{alloc_frames_below, free_frames, PAGE_SIZE};
 
 pub unsafe fn alloc_coherent(bytes: usize) -> Option<(*mut u8, u64)> {
     if bytes == 0 {
@@ -14,7 +14,8 @@ pub unsafe fn alloc_coherent(bytes: usize) -> Option<(*mut u8, u64)> {
     }
     let pages = bytes.checked_add(PAGE_SIZE - 1)? / PAGE_SIZE;
     let span = pages.checked_mul(PAGE_SIZE)?;
-    let paddr = alloc_frames(pages)?;
+    // Keep coherent DMA allocations below 4 GiB for legacy 32-bit DMA devices.
+    let paddr = alloc_frames_below(pages, 1 << 32)?;
     // Fail closed: with VT-d translation enforced the whole buffer must lie
     // inside the identity window, otherwise the device would fault on it.
     if iommu::is_enforced() {

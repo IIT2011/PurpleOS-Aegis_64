@@ -6,50 +6,43 @@
 
 use super::blend::{frost_backdrop, interpolate_color, scale_alpha};
 use super::cursor::Cursor;
-use super::debugger::{
-    dbg_button_rects, render_debugger, snapshot_tasks, task_row_rect, DebuggerState,
-    MAX_VISIBLE_TASKS,
-};
-use super::help::{help_back_rect, help_row_rect, render_help, HelpState, HELP_PAGES};
 use super::icons::{shell_icon, ShellIcon};
 use super::surface::{Rect, Surface};
 use super::window::Window;
 use crate::drivers::font::{self, FontWeight, DESKTOP_HEIGHT};
 use crate::kernel::app_runtime::{self, AppId};
 
-pub const COLOR_GLASS_BASE: u32 = 0xA9120724; // Sleek frosted acrylic glass
-pub const COLOR_GLASS_BORDER: u32 = 0x568C67C8; // Translucent neon violet border
-pub const COLOR_GLASS_HIGHLIGHT: u32 = 0x34FFFFFF; // Top specular sheen line
 pub const COLOR_AMETHYST_ACCENT: u32 = 0xFFA855F7; // Primary vibrant amethyst
 pub const COLOR_NEON_VIOLET: u32 = 0xFFC084FC; // Highlight / active indicator
-pub const COLOR_CYAN_ACCENT: u32 = 0xFF38BDF8; // Electric cyan
 pub const COLOR_TEXT_PRIMARY: u32 = 0xFFF8FAFC;
 pub const COLOR_TEXT_MUTED: u32 = 0xFF94A3B8;
 
-const PINNED: [DockItem; 4] = [
-    DockItem::Pinned("terminal"),
-    DockItem::Pinned("purple.files"),
-    DockItem::Monitor,
-    DockItem::Pinned("purple.settings"),
+/// Maximum number of configurable dock pins. Each pin uses one preference
+/// entry and the preference store is bounded, so this stays finite.
+pub const MAX_DOCK_PINS: usize = 8;
+/// Pins shown on first boot. Every one of them can be removed afterwards.
+pub const DEFAULT_DOCK_PINS: [&str; 4] = [
+    "terminal",
+    "purple.files",
+    "purple.monitor",
+    "purple.settings",
 ];
-pub const DOCK_CAPACITY: usize = PINNED.len() + super::MAX_WINDOWS;
+pub const DOCK_CAPACITY: usize = MAX_DOCK_PINS + super::MAX_WINDOWS;
 const PANEL_ROWS: usize = 5;
+const DOCK_MENU_W: usize = 200;
+const DOCK_MENU_H: usize = 72;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockItem {
-    Pinned(&'static str),
     App(AppId),
-    Monitor,
     Overflow,
 }
 
 impl DockItem {
     pub fn app_id(&self) -> Option<&str> {
         match self {
-            Self::Pinned(id) => Some(id),
             Self::App(id) => Some(id.as_str()),
-            Self::Monitor => Some("purple.monitor"),
-            _ => None,
+            Self::Overflow => None,
         }
     }
 
@@ -64,17 +57,12 @@ impl DockItem {
 
     fn appearance(&self) -> (&str, super::icons::TablerAppIcon, u32) {
         match self {
-            Self::Monitor => (
-                "System Monitor",
-                super::icons::TablerAppIcon::Monitor,
-                0xFF83B8FF,
-            ),
             Self::Overflow => (
                 "Open Windows",
                 super::icons::TablerAppIcon::Code,
                 COLOR_NEON_VIOLET,
             ),
-            _ => app_appearance(self.app_id().unwrap_or("")),
+            Self::App(_) => app_appearance(self.app_id().unwrap_or("")),
         }
     }
 }
@@ -91,34 +79,29 @@ impl Dock {
         len: 0,
     };
 
-    pub fn collect(width: usize, windows: &[Option<Window>]) -> Self {
-        let capacity = (width.saturating_sub(DOCK_PADDING_H * 2 + EDGE_MARGIN * 2)
+    fn push(&mut self, id: AppId, capacity: usize) -> bool {
+        if self.len < capacity {
+            self.items[self.len] = DockItem::App(id);
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn collect(width: usize, windows: &[Option<Window>], pins: &[Option<AppId>]) -> Self {
+        let capacity = ((width.saturating_sub(DOCK_PADDING_H * 2 + EDGE_MARGIN * 2)
             + DOCK_ICON_SPACING)
-            / (DOCK_ICON_SIZE + DOCK_ICON_SPACING);
+            / (DOCK_ICON_SIZE + DOCK_ICON_SPACING))
+            .min(DOCK_CAPACITY);
         let mut dock = Self::EMPTY;
-        dock.items[..PINNED.len()].copy_from_slice(&PINNED);
-        dock.len = PINNED.len();
-        let mut saved_pins = [0u8; 64];
-        if let Some(length) = crate::kernel::preferences::get(b"desktop.dock", &mut saved_pins)
-            .ok()
-            .flatten()
-        {
-            if let Ok(saved) = core::str::from_utf8(&saved_pins[..length]) {
-                for value in saved.split(',').filter(|id| !id.is_empty()) {
-                    let Some(id) = app_runtime::launcher_for_id(value) else {
-                        continue;
-                    };
-                    if dock.items[..dock.len]
-                        .iter()
-                        .all(|item| item.app_id() != Some(id.as_str()))
-                        && dock.len < capacity.min(DOCK_CAPACITY)
-                    {
-                        dock.items[dock.len] = DockItem::App(id);
-                        dock.len += 1;
-                    }
-                }
+        let mut truncated = false;
+        for pin in pins.iter().flatten().copied() {
+            if !dock.push(pin, capacity) {
+                truncated = true;
             }
         }
+        let pinned_len = dock.len;
         for id in windows
             .iter()
             .flatten()
@@ -127,19 +110,17 @@ impl Dock {
         {
             if dock.items[..dock.len]
                 .iter()
-                .all(|item| item.app_id() != Some(id.as_str()))
-                && dock.len < DOCK_CAPACITY
+                .any(|item| item.app_id() == Some(id.as_str()))
             {
-                dock.items[dock.len] = DockItem::App(id);
-                dock.len += 1;
+                continue;
+            }
+            if !dock.push(id, capacity) {
+                truncated = true;
             }
         }
-        dock.items[PINNED.len()..dock.len].sort_unstable_by(|a, b| a.app_id().cmp(&b.app_id()));
-        if dock.len > capacity {
-            dock.len = capacity;
-            if capacity > 0 {
-                dock.items[capacity - 1] = DockItem::Overflow;
-            }
+        dock.items[pinned_len..dock.len].sort_unstable_by(|a, b| a.app_id().cmp(&b.app_id()));
+        if truncated && capacity > 0 {
+            dock.items[capacity - 1] = DockItem::Overflow;
         }
         dock.items[dock.len..].fill(DockItem::Overflow);
         dock
@@ -165,31 +146,31 @@ pub fn set_refresh_hz(hz: u64) {
     DISPLAY_REFRESH_HZ.store(hz.clamp(30, 240), core::sync::atomic::Ordering::Release);
 }
 pub const DOCK_LIFT: u8 = 8;
-const EDGE_MARGIN: usize = 20;
-const BAR_ENTRANCE_TICKS: u64 = ANIMATION_HZ / 3;
-const LOGO_SIZE: usize = 20;
-const TRAY_WIDTH: usize = 240;
-const REFLECTION_HEIGHT: usize = 18;
-fn bar_rect(width: usize, _tick: u64) -> Rect {
+/// Vertical extent a dock icon can be lifted above its resting position once
+/// Glassy drives the dock.
+///
+/// Glassy composes the lift from magnification, hover and the launch bounce
+/// (`glassy::subengines::dock`). With the shipped configuration this is at
+/// most:
+/// - magnification at `max_scale = 1.45`: `(1.45 - 1) * DOCK_ICON_SIZE / 2`
+///   = 9 px above the icon centre,
+/// - hover lift: 8 px,
+/// - launch bounce: clamped to one icon extent, `DOCK_ICON_SIZE` = 40 px.
+/// The 57 px sum is rounded up to 64 px so spring overshoot stays inside the
+/// damage region.
+const DOCK_MAX_LIFT: usize = 64;
+pub(crate) const EDGE_MARGIN: usize = 20;
+pub(crate) const REFLECTION_HEIGHT: usize = 18;
+fn bar_rect(width: usize) -> Rect {
     Rect::new(0, 0, width, BAR_HEIGHT)
 }
 
 fn logo_rect(_bar: Rect) -> Rect {
-    Rect::new(0, 0, 40, BAR_HEIGHT)
+    // The brand mark is drawn at x = 8..30, y = 3..25 by the bar renderer.
+    Rect::new(0, 0, 36, BAR_HEIGHT)
 }
 
-/// Top-bar Help button (fixed from the right edge, left of any
-/// clock-width variance — see render_desktop_shell layout).
-fn help_button_rect(bar: Rect) -> Rect {
-    Rect::new(bar.right() - 60, 2, 52, BAR_HEIGHT - 4)
-}
-
-/// Top-bar Debug button (immediately left of Help).
-fn debug_button_rect(bar: Rect) -> Rect {
-    Rect::new(bar.right() - 120, 2, 52, BAR_HEIGHT - 4)
-}
-
-fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
+pub fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
     if count == 0 {
         return None;
     }
@@ -218,54 +199,6 @@ fn dock_icon(dock: Rect, index: usize, lift: u8) -> Rect {
     )
 }
 
-fn global_app_menu_items(app_name: &str) -> &'static [&'static str] {
-    if app_name.starts_with("Terminal") {
-        &["Shell", "Edit", "View", "Window", "Help"]
-    } else if app_name.contains("Files") {
-        &["File", "Edit", "View", "Go", "Help"]
-    } else if app_name.contains("Settings") {
-        &["System", "Display", "Audio", "Network", "Help"]
-    } else {
-        &["File", "Edit", "View", "Go", "Window", "Help"]
-    }
-}
-
-fn global_menu_entries(idx: u8) -> &'static [(&'static str, &'static str, DesktopAction)] {
-    match idx {
-        0 => &[
-            ("Open /tmp Media...", "O", DesktopAction::SendActiveKey(b'o')),
-            ("Play / Pause", "Space", DesktopAction::SendActiveKey(b' ')),
-            ("Close Window", "Esc", DesktopAction::CloseFocusedWindow),
-        ],
-        1 => &[
-            ("Play / Pause", "Space", DesktopAction::SendActiveKey(b' ')),
-            ("Volume Up", "+", DesktopAction::SendActiveKey(b'+')),
-            ("Volume Down", "-", DesktopAction::SendActiveKey(b'-')),
-        ],
-        2 => &[
-            ("Mute Audio", "M", DesktopAction::SendActiveKey(b'm')),
-            ("Aegis3D Visualizer", "L", DesktopAction::SendActiveKey(b'l')),
-        ],
-        3 => &[
-            ("Toggle 3D Stage", "L", DesktopAction::SendActiveKey(b'l')),
-            ("Cycle 3D Mesh", "V", DesktopAction::SendActiveKey(b'v')),
-        ],
-        5 | 6 => &[
-            ("Play Queue", "P", DesktopAction::SendActiveKey(b'p')),
-            ("Control Center", "", DesktopAction::ShowPanel(Panel::QuickSettings)),
-            ("Applications", "", DesktopAction::ShowPanel(Panel::Applications(Launcher::NEW))),
-        ],
-        7 => &[
-            ("System Overview", "", DesktopAction::ShowPanel(Panel::Overview)),
-            ("Task Manager", "", DesktopAction::ShowPanel(Panel::TaskManager)),
-        ],
-        _ => &[
-            ("Control Center", "", DesktopAction::ShowPanel(Panel::QuickSettings)),
-            ("Notifications", "", DesktopAction::ShowPanel(Panel::Notifications)),
-        ],
-    }
-}
-
 pub fn hovered_dock_icon(
     width: usize,
     height: usize,
@@ -289,7 +222,7 @@ pub fn animated_regions(width: usize, height: usize, layout: &Dock) -> [Rect; 2]
     let bottom = dock_rect(width, height, layout.len).map_or(Rect::new(0, 0, 0, 0), |dock| {
         let margin = 2;
         let label_margin = 120;
-        let above = DESKTOP_HEIGHT + DOCK_LIFT as usize + 12;
+        let above = DESKTOP_HEIGHT + DOCK_MAX_LIFT + 12;
         Rect::new(
             dock.x - label_margin,
             dock.y - above as i32,
@@ -357,17 +290,13 @@ pub enum DesktopAction {
     StopTask(u32),
     FocusWindow(usize),
     ShowPanel(Panel),
-    SendActiveKey(u8),
-    CloseFocusedWindow,
     Power(crate::kernel::power::Action),
     SetPowerProfile(u8),
     LaunchApp(crate::kernel::app_runtime::AppId),
-    OpenHelpPage(u8),
-    HelpBack,
-    DebuggerSelect(u32),
-    DebuggerKill(u32),
-    DebuggerSuspend(u32),
-    DebuggerResume(u32),
+    /// Pin an app to the dock (from the launcher).
+    PinApp(crate::kernel::app_runtime::AppId),
+    /// Remove a dock entry's pin.
+    UnpinApp(DockItem),
 }
 
 #[inline(always)]
@@ -390,56 +319,9 @@ pub fn render_rounded_glass_rect(
     fill_color: u32,
     border_color: u32,
 ) {
-    if !target.is_valid() || w == 0 || h == 0 {
-        return;
-    }
-
-    let r = radius.min(w / 2).min(h / 2);
-    let r_sq = r * r;
-    let top_fill = interpolate_color(fill_color, 0xB8AD85D2, 1, 3);
-    let bottom_fill = interpolate_color(fill_color, 0xDC080413, 1, 3);
-    let cut_at = |edge_d: usize| -> usize {
-        if r == 0 || edge_d >= r {
-            0
-        } else {
-            let dy = r.saturating_sub(edge_d + 1);
-            r.saturating_sub(isqrt(r_sq - dy * dy))
-        }
-    };
-
-    for row in 0..h {
-        let py = y + row as i32;
-        if py < 0 || py as usize >= target.height {
-            continue;
-        }
-
-        let edge_distance = row.min(h - 1 - row);
-        let dy = r.saturating_sub(edge_distance + 1);
-        let cut = cut_at(edge_distance);
-        let prev_cut = if edge_distance == 0 {
-            w
-        } else {
-            cut_at(edge_distance - 1)
-        };
-        let fill = interpolate_color(top_fill, bottom_fill, row, h - 1);
-        let rim = interpolate_color(COLOR_GLASS_HIGHLIGHT, border_color, row, h - 1);
-        let start = cut.max(x.saturating_neg().max(0) as usize);
-        let end = (w - cut).min((target.width as i32 - x).max(0) as usize);
-        for col in start..end {
-            let px = (x + col as i32) as usize;
-            let on_side = col == cut || col + 1 == w - cut;
-            let on_rim = on_side || edge_distance == 0 || col < prev_cut || col >= w - prev_cut;
-            let body = if on_side && dy != 0 {
-                scale_alpha(fill, 156)
-            } else {
-                fill
-            };
-            target.blend_pixel(px, py as usize, body);
-            if on_rim {
-                target.blend_pixel(px, py as usize, rim);
-            }
-        }
-    }
+    // Every glass surface in the compositor runs through rust-glass, so the
+    // whole UI shares one glass shading and its liquid motion.
+    crate::ui::glass::rounded_glass(target, x, y, w, h, radius, fill_color, border_color);
 }
 
 /// Inverted alpha-decaying reflection of the dock onto the wallpaper floor (Looking Glass heritage)
@@ -486,279 +368,6 @@ fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
     }
 }
 
-/// Render the macOS-style Global Application Bar across the top of the display
-fn render_purple_bar(
-    target: &mut Surface,
-    anim_tick: u64,
-    active_app: Option<&str>,
-    cursor: Option<&Cursor>,
-) {
-    if !target.is_valid()
-        || target.width < LOGO_SIZE + EDGE_MARGIN * 2
-        || target.height < BAR_HEIGHT
-    {
-        return;
-    }
-
-    let bar = bar_rect(target.width, anim_tick);
-    let glass_color = crate::kernel::preferences::desktop_glass_color();
-
-    // 1. Frosted acrylic glass panel spanning x = 0..target.width, y = 0..BAR_HEIGHT
-    let light = crate::kernel::preferences::desktop_light_theme();
-    let minimal = crate::kernel::preferences::desktop_minimal_theme();
-    if !minimal {
-        frost_backdrop(target, bar, 8);
-    }
-    for py in 0..BAR_HEIGHT {
-        let border_tint = if py == 0 {
-            0x20FFFFFF // Subtle specular sheen line at top
-        } else if py == BAR_HEIGHT - 1 {
-            0x408C67C8 // Crisp bottom separator border
-        } else {
-            0
-        };
-        unsafe {
-            let row_ptr = target.pixels.add(py * target.stride);
-            for px in 0..target.width {
-                let p = row_ptr.add(px);
-                let base = if light { 0xE8F1ECFA } else { glass_color };
-                let mut c = super::blend::blend_pixels(base, *p);
-                if border_tint != 0 {
-                    c = super::blend::blend_pixels(border_tint, c);
-                }
-                *p = c;
-            }
-        }
-    }
-
-    // 2. Purple OS mark (macOS Apple logo equivalent) at x = 10, y = 3
-    super::icons::render_purple_mark(target, 10, 3);
-
-    // 3. Active Application Title in System Font (Inter) — native top bar without fake global menus
-    let app_name = active_app_label(active_app);
-    let text_y = (BAR_HEIGHT.saturating_sub(font::DESKTOP_HEIGHT)) / 2;
-
-    // 4. Right Side macOS Status Items (Clock, Control Center, Battery, Volume, WiFi)
-    // Debug + Help buttons at the far right (fixed rects, see hit_test);
-    // the tray items then lay out leftward from there.
-    let help_rect = help_button_rect(bar);
-    let dbg_rect = debug_button_rect(bar);
-    for (rect, label) in [(dbg_rect, "Debug"), (help_rect, "Help")] {
-        let hov = cursor.is_some_and(|c| rect.contains(c.x, c.y));
-        render_rounded_glass_rect(
-            target,
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            10,
-            if hov { 0xD6473364 } else { 0x289933EA },
-            0x409C60E8,
-        );
-        let tw = font::text_width(label, FontWeight::Bold) as i32;
-        target.draw_text_bold(
-            (rect.x + (rect.w as i32 - tw) / 2).max(0) as usize,
-            text_y,
-            label,
-            COLOR_TEXT_PRIMARY,
-            0,
-            true,
-        );
-    }
-    let mut right_x = dbg_rect.x - 8;
-
-    // 4a. Digital Clock: "Sat 21 Nov 13:10"
-    let time = crate::drivers::rtc::get_time();
-    let dow = day_of_week(time.year, time.month, time.day);
-    let mon = month_name(time.month);
-
-    let mut clock_buf = [0u8; 32];
-    let mut len = 0;
-    for b in dow.bytes() {
-        clock_buf[len] = b;
-        len += 1;
-    }
-    clock_buf[len] = b' ';
-    len += 1;
-    if time.day >= 10 {
-        clock_buf[len] = b'0' + (time.day / 10);
-        len += 1;
-    }
-    clock_buf[len] = b'0' + (time.day % 10);
-    len += 1;
-    clock_buf[len] = b' ';
-    len += 1;
-    for b in mon.bytes() {
-        clock_buf[len] = b;
-        len += 1;
-    }
-    clock_buf[len] = b' ';
-    len += 1;
-
-    clock_buf[len] = b'0' + (time.hour / 10) % 10;
-    len += 1;
-    clock_buf[len] = b'0' + (time.hour % 10);
-    len += 1;
-    clock_buf[len] = b':';
-    len += 1;
-    clock_buf[len] = b'0' + (time.minute / 10) % 10;
-    len += 1;
-    clock_buf[len] = b'0' + (time.minute % 10);
-    len += 1;
-
-    let full_text = core::str::from_utf8(&clock_buf[..len]).unwrap_or("");
-    let clock_w = font::text_width(full_text, FontWeight::Regular) as i32;
-    right_x -= clock_w;
-    let clock_x = right_x;
-    render_rounded_glass_rect(
-        target,
-        clock_x - 7,
-        2,
-        clock_w as usize + 14,
-        24,
-        10,
-        if light { 0x249944DD } else { 0x289933EA },
-        if light { 0x389944DD } else { 0x409C60E8 },
-    );
-
-    target.draw_text(
-        clock_x as usize,
-        text_y,
-        full_text,
-        if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY },
-        0,
-        true,
-    );
-
-    right_x -= 22;
-    shell_icon(target, ShellIcon::Chevron, right_x, 5, 18, COLOR_TEXT_MUTED);
-    right_x -= 30;
-    let bat_y = (BAR_HEIGHT as i32 - 10) / 2;
-    let power = crate::drivers::battery::status();
-    for by in 0..10 {
-        for bx in 0..20 {
-            let is_border = by == 0 || by == 9 || bx == 0 || bx == 19;
-            if is_border {
-                let border_col = if power.present { 0xA0E2E8F0 } else { 0x709CA3AF };
-                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, border_col);
-            } else if power.present && by >= 2 && by <= 7 && bx >= 2 {
-                let fill_cols = ((power.percent as i32).clamp(0, 100) * 15 / 100).max(1);
-                if bx < 2 + fill_cols {
-                    let fill_col = if power.charging {
-                        0xE038BDF8
-                    } else if power.percent <= 20 {
-                        0xE0F59E0B
-                    } else {
-                        0xE034D399
-                    };
-                    target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, fill_col);
-                }
-            } else if !power.present && by >= 3 && by <= 6 && (bx == 6 || bx == 12) {
-                // AC mains plug prongs when no battery is present
-                target.blend_pixel((right_x + bx) as usize, (bat_y + by) as usize, 0xD034D399);
-            }
-        }
-    }
-    for ny in 3..7 {
-        target.blend_pixel(
-            (right_x + 20) as usize,
-            (bat_y + ny) as usize,
-            if power.present { 0xA0E2E8F0 } else { 0x709CA3AF },
-        );
-    }
-    right_x -= 24;
-    let icon_y = (BAR_HEIGHT as i32 - 16) / 2;
-    let vol_col = if crate::drivers::audio::get_volume() == 0 {
-        COLOR_TEXT_MUTED
-    } else {
-        COLOR_TEXT_PRIMARY
-    };
-    super::icons::render_icon_mask(
-        target,
-        right_x,
-        icon_y,
-        &super::icons::ICON_VOLUME_FULL,
-        vol_col,
-    );
-    right_x -= 24;
-    let wifi_col = if network_ready() {
-        0xFF38BDF8
-    } else {
-        COLOR_TEXT_MUTED
-    };
-    super::icons::render_icon_mask(
-        target,
-        right_x,
-        icon_y,
-        &super::icons::ICON_WIFI_FULL,
-        wifi_col,
-    );
-
-    let top_text = if light { 0xFF21182B } else { COLOR_TEXT_PRIMARY };
-    target.draw_text_styled(
-        42,
-        text_y,
-        app_name,
-        top_text,
-        0,
-        true,
-        (right_x - 8).max(0) as usize,
-        FontWeight::Bold,
-    );
-    let menu_x = 56 + font::text_width(app_name, FontWeight::Bold) as i32;
-    if menu_x + 4 < right_x - 8 {
-        target.fill_rect(Rect::new(menu_x, 7, 1, 14), if light { 0x30000000 } else { 0x35FFFFFF });
-    }
-    let mut item_x = menu_x + 8;
-    if item_x < right_x - 8 {
-        for &label in global_app_menu_items(app_name) {
-            let item_w = font::text_width(label, FontWeight::Regular) + 12;
-            if item_x + item_w as i32 >= right_x - 8 {
-                break;
-            }
-            target.draw_text_styled(
-                item_x as usize + 6,
-                text_y,
-                label,
-                if light { 0xFF3A3046 } else { 0xFFE6DFF0 },
-                0,
-                true,
-                (right_x - 8).max(0) as usize,
-                FontWeight::Regular,
-            );
-            item_x += item_w as i32 + 2;
-        }
-        if crate::kernel::desktop_services::focus_mode_enabled() {
-            let focus_x = item_x + 4;
-            if focus_x + 44 < right_x - 8 {
-                target.draw_text_styled(
-                    focus_x as usize,
-                    text_y,
-                    "Focus",
-                    crate::kernel::preferences::desktop_accent(),
-                    0,
-                    true,
-                    (right_x - 8) as usize,
-                    FontWeight::Bold,
-                );
-            }
-        }
-    }
-}
-
-fn active_app_label(active_app: Option<&str>) -> &str {
-    match active_app {
-        Some(title) if title.contains("Terminal") => "Terminal",
-        Some(title) if title.contains("Files") => "Purple Files",
-        Some(title) if title.contains("Monitor") || title.contains("Resources") => {
-            "Activity Monitor"
-        }
-        Some(title) if title.contains("Settings") => "Purple Settings",
-        Some(title) if !title.is_empty() => title,
-        _ => "Purple OS",
-    }
-}
-
 /// Render the refined Purple Dock at the bottom of the screen
 fn render_purple_dock(
     target: &mut Surface,
@@ -780,6 +389,15 @@ fn render_purple_dock(
         super::blend::render_drop_shadow(target, dock, 14);
         frost_backdrop(target, dock, 22);
     }
+    let (dock_fill, dock_border) = if light {
+        (0xEAF5F0FC, 0x806D51A2)
+    } else if minimal {
+        (0xF0111117, 0x685A36A8)
+    } else {
+        // Glassy owns the dock chrome material now; the literal remains only
+        // as the pre-engine fallback for the very first frames.
+        crate::compositor::glassy_bridge::dock_chrome().unwrap_or((0xD2150E22, 0x58B48CFF))
+    };
     render_rounded_glass_rect(
         target,
         dock.x,
@@ -787,11 +405,14 @@ fn render_purple_dock(
         dock.w,
         dock.h,
         22,
-        if light { 0xEAF5F0FC } else if minimal { 0xF0111117 } else { 0xD2150E22 },
-        if light { 0x806D51A2 } else if minimal { 0x685A36A8 } else { 0x58B48CFF },
+        dock_fill,
+        dock_border,
     );
     if !minimal && dock.w > 48 {
-        target.fill_rect(Rect::new(dock.x + 22, dock.y + 1, dock.w - 44, 1), 0x38FFFFFF);
+        target.fill_rect(
+            Rect::new(dock.x + 22, dock.y + 1, dock.w - 44, 1),
+            0x38FFFFFF,
+        );
     }
     for (i, offset) in lift[..layout.len].iter().copied().enumerate() {
         let icon = dock_icon(dock, i, offset);
@@ -886,17 +507,14 @@ fn render_purple_dock(
     }
 }
 
-pub fn render_top_bar(
-    target: &mut Surface,
-    tick: u64,
-    active_app: Option<&str>,
-) {
-    render_purple_bar(target, tick, active_app, None);
+pub fn render_top_bar(target: &mut Surface, _tick: u64, active_app: Option<&str>) {
+    // The top bar is drawn by the rust-glass UI toolkit (src/ui/bar.rs).
+    crate::ui::bar::render(target, active_app, false);
 }
 
 pub fn render_desktop_shell(
     target: &mut Surface,
-    tick: u64,
+    _tick: u64,
     layout: &Dock,
     lift: &[u8; DOCK_CAPACITY],
     windows: &[Option<Window>],
@@ -904,7 +522,8 @@ pub fn render_desktop_shell(
     active_app: Option<&str>,
     panel: Panel,
 ) {
-    render_purple_bar(target, tick, active_app, Some(cursor));
+    // The top bar is drawn by the rust-glass UI toolkit (src/ui/bar.rs).
+    crate::ui::bar::render(target, active_app, matches!(panel, Panel::QuickSettings));
     render_purple_dock(
         target,
         layout,
@@ -916,63 +535,158 @@ pub fn render_desktop_shell(
 }
 
 /// Render a crisp live twinkling starfield over the nebula wallpaper.
-pub fn render_live_aurora_stars(target: &mut Surface, anim_tick: u64) {
-    if !target.is_valid()
-        || crate::kernel::preferences::desktop_minimal_theme()
-        || crate::kernel::preferences::desktop_light_theme()
-    {
+const STARS: [(u16, u16, u8, u32); 28] = [
+    (84, 62, 0, 0xFFE8DDFF),
+    (164, 118, 3, 0xFFD0B8FF),
+    (242, 48, 7, 0xFFFFFFFF),
+    (318, 174, 2, 0xFFB8E6FF),
+    (412, 82, 5, 0xFFF3D9FF),
+    (496, 134, 9, 0xFFFFFFFF),
+    (588, 54, 1, 0xFFD9C2FF),
+    (674, 108, 6, 0xFFC8E4FF),
+    (768, 66, 4, 0xFFFFFFFF),
+    (852, 146, 8, 0xFFEAD4FF),
+    (944, 72, 11, 0xFFFFFFFF),
+    (1038, 128, 2, 0xFFC5DCFF),
+    (1126, 68, 5, 0xFFF0D0FF),
+    (1214, 142, 10, 0xFFFFFFFF),
+    (92, 310, 4, 0xFFD7C6FF),
+    (148, 490, 8, 0xFFFFFFFF),
+    (78, 628, 1, 0xFFC6DFFF),
+    (188, 684, 6, 0xFFEBD2FF),
+    (1112, 340, 3, 0xFFFFFFFF),
+    (1188, 464, 7, 0xFFDCC8FF),
+    (1142, 592, 9, 0xFFC6E2FF),
+    (1224, 664, 2, 0xFFFFFFFF),
+    (320, 690, 5, 0xFFE6D4FF),
+    (960, 680, 11, 0xFFFFFFFF),
+    (54, 198, 7, 0xFFE2C9FF),
+    (1232, 240, 4, 0xFFD2E8FF),
+    (268, 560, 10, 0xFFFFFFFF),
+    (1042, 512, 6, 0xFFF0D4FF),
+];
+
+/// Scale a star's reference coordinate to the display, or `None` when it
+/// would fall outside the drawable desktop area.
+fn star_position(sx: u16, sy: u16, width: usize, height: usize) -> Option<(i32, i32)> {
+    let w = width as i32;
+    let h = height as i32;
+    let px = ((sx as i32) * w) / 1280;
+    let py = ((sy as i32) * h) / 800;
+    if px < 2 || py < BAR_HEIGHT as i32 + 4 || px + 2 >= w || py + 2 >= h {
+        None
+    } else {
+        Some((px, py))
+    }
+}
+
+fn stars_enabled() -> bool {
+    !crate::kernel::preferences::desktop_minimal_theme()
+        && !crate::kernel::preferences::desktop_light_theme()
+}
+
+/// Regions the twinkling starfield can change this frame. The star centers
+/// are fixed, so each entry is the center pixel plus its glow arms.
+pub fn star_damage(width: usize, height: usize, damage: &mut super::surface::DamageList) {
+    if !stars_enabled() {
         return;
     }
-    const STARS: [(u16, u16, u8, u32); 28] = [
-        (84, 62, 0, 0xFFE8DDFF), (164, 118, 3, 0xFFD0B8FF), (242, 48, 7, 0xFFFFFFFF),
-        (318, 174, 2, 0xFFB8E6FF), (412, 82, 5, 0xFFF3D9FF), (496, 134, 9, 0xFFFFFFFF),
-        (588, 54, 1, 0xFFD9C2FF), (674, 108, 6, 0xFFC8E4FF), (768, 66, 4, 0xFFFFFFFF),
-        (852, 146, 8, 0xFFEAD4FF), (944, 72, 11, 0xFFFFFFFF), (1038, 128, 2, 0xFFC5DCFF),
-        (1126, 68, 5, 0xFFF0D0FF), (1214, 142, 10, 0xFFFFFFFF), (92, 310, 4, 0xFFD7C6FF),
-        (148, 490, 8, 0xFFFFFFFF), (78, 628, 1, 0xFFC6DFFF), (188, 684, 6, 0xFFEBD2FF),
-        (1112, 340, 3, 0xFFFFFFFF), (1188, 464, 7, 0xFFDCC8FF), (1142, 592, 9, 0xFFC6E2FF),
-        (1224, 664, 2, 0xFFFFFFFF), (320, 690, 5, 0xFFE6D4FF), (960, 680, 11, 0xFFFFFFFF),
-        (54, 198, 7, 0xFFE2C9FF), (1232, 240, 4, 0xFFD2E8FF), (268, 560, 10, 0xFFFFFFFF),
-        (1042, 512, 6, 0xFFF0D4FF),
-    ];
-    let w = target.width as i32;
-    let h = target.height as i32;
-    for &(sx, sy, phase, col) in &STARS {
-        let px = ((sx as i32) * w) / 1280;
-        let py = ((sy as i32) * h) / 800;
-        if px < 2 || py < BAR_HEIGHT as i32 + 4 || px + 2 >= w || py + 2 >= h {
-            continue;
-        }
-        let cycle = ((anim_tick as usize / 2 + phase as usize) % 16) as i32;
-        let tri = if cycle < 8 { cycle } else { 15 - cycle };
-        let alpha = (60 + tri * 26).min(255) as u8;
-        target.blend_pixel(px as usize, py as usize, scale_alpha(col, alpha));
-        if tri >= 5 {
-            let arm_a = ((tri - 4) * 52).min(170) as u8;
-            let arm = scale_alpha(col, arm_a);
-            target.blend_pixel((px - 1) as usize, py as usize, arm);
-            target.blend_pixel((px + 1) as usize, py as usize, arm);
-            target.blend_pixel(px as usize, (py - 1) as usize, arm);
-            target.blend_pixel(px as usize, (py + 1) as usize, arm);
+    for &(sx, sy, _, _) in &STARS {
+        if let Some((px, py)) = star_position(sx, sy, width, height) {
+            damage.push(star_rect(px, py));
         }
     }
+}
+
+fn star_rect(px: i32, py: i32) -> Rect {
+    // Center pixel plus the four glow arms.
+    Rect::new(px - 1, py - 1, 3, 3)
+}
+
+fn draw_star(
+    target: &mut Surface,
+    px: i32,
+    py: i32,
+    phase: u8,
+    col: u32,
+    anim_tick: u64,
+    clip: &[Rect],
+) {
+    let inside = |x: i32, y: i32| clip.iter().any(|region| region.contains(x, y));
+    let mut put = |x: i32, y: i32, color: u32| {
+        if inside(x, y) {
+            target.blend_pixel(x as usize, y as usize, color);
+        }
+    };
+    let cycle = ((anim_tick as usize / 2 + phase as usize) % 16) as i32;
+    let tri = if cycle < 8 { cycle } else { 15 - cycle };
+    let alpha = (60 + tri * 26).min(255) as u8;
+    put(px, py, scale_alpha(col, alpha));
+    if tri >= 5 {
+        let arm_a = ((tri - 4) * 52).min(170) as u8;
+        let arm = scale_alpha(col, arm_a);
+        put(px - 1, py, arm);
+        put(px + 1, py, arm);
+        put(px, py - 1, arm);
+        put(px, py + 1, arm);
+    }
+}
+
+/// Render the stars that intersect any of `regions`. Used when only part of
+/// the desktop was restored from the wallpaper cache, so untouched stars are
+/// not blended twice.
+pub fn render_live_aurora_stars_region(target: &mut Surface, anim_tick: u64, regions: &[Rect]) {
+    if !target.is_valid() || !stars_enabled() {
+        return;
+    }
+    for &(sx, sy, phase, col) in &STARS {
+        let Some((px, py)) = star_position(sx, sy, target.width, target.height) else {
+            continue;
+        };
+        let rect = star_rect(px, py);
+        if regions.iter().any(|region| rect.intersects(region)) {
+            draw_star(target, px, py, phase, col, anim_tick, regions);
+        }
+    }
+}
+
+/// Render a crisp live twinkling starfield over the nebula wallpaper.
+pub fn render_live_aurora_stars(target: &mut Surface, anim_tick: u64) {
+    let screen = Rect::new(0, 0, target.width, target.height);
+    render_live_aurora_stars_region(target, anim_tick, &[screen]);
 }
 
 /// Optional compact desktop information card, drawn under windows so it never
 /// steals focus or obscures application content.
 pub fn render_desktop_widgets(target: &mut Surface) {
-    if !crate::kernel::preferences::desktop_widgets_enabled() || target.width < 240 || target.height < 150 {
+    // The card is drawn by the rust-glass UI toolkit (src/ui/card.rs).
+    if crate::ui::card::render(target) {
+        return;
+    }
+    if !crate::kernel::preferences::desktop_widgets_enabled()
+        || target.width < 240
+        || target.height < 150
+    {
         return;
     }
     let rect = Rect::new(18, BAR_HEIGHT as i32 + 16, 224, 92);
     frost_backdrop(target, rect, 14);
     let light = crate::kernel::preferences::desktop_light_theme();
     render_rounded_glass_rect(
-        target, rect.x, rect.y, rect.w, rect.h, 14,
+        target,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        14,
         if light { 0xDDF7F2FF } else { 0xC9191127 },
         if light { 0x806D51A2 } else { 0x568C67C8 },
     );
-    let primary = if light { 0xFF231A31 } else { COLOR_TEXT_PRIMARY };
+    let primary = if light {
+        0xFF231A31
+    } else {
+        COLOR_TEXT_PRIMARY
+    };
     let secondary = if light { 0xFF645A70 } else { COLOR_TEXT_MUTED };
     text(target, rect.x + 12, rect.y + 8, "PurpleOS", secondary, true);
     let time = crate::drivers::rtc::get_time();
@@ -1018,7 +732,14 @@ pub fn render_desktop_widgets(target: &mut Surface) {
     gpu_line[glen..glen + gcopy].copy_from_slice(&gsuffix[..gcopy]);
     glen += gcopy;
     if let Ok(gtext) = core::str::from_utf8(&gpu_line[..glen]) {
-        text(target, rect.x + 12, rect.y + 71, gtext, COLOR_NEON_VIOLET, false);
+        text(
+            target,
+            rect.x + 12,
+            rect.y + 71,
+            gtext,
+            COLOR_NEON_VIOLET,
+            false,
+        );
     }
 }
 
@@ -1028,33 +749,15 @@ pub fn hit_test(
     y: i32,
     width: usize,
     height: usize,
-    tick: u64,
-    active_app: Option<&str>,
     layout: &Dock,
     lift: &[u8; DOCK_CAPACITY],
 ) -> DesktopAction {
-    let bar = bar_rect(width, tick);
+    let bar = bar_rect(width);
     if logo_rect(bar).contains(x, y) {
         return DesktopAction::PurpleLogoClick;
     }
-    if debug_button_rect(bar).contains(x, y) {
-        return DesktopAction::ShowPanel(Panel::Debugger(DebuggerState::NEW));
-    }
-    if help_button_rect(bar).contains(x, y) {
-        return DesktopAction::ShowPanel(Panel::Help(HelpState::NEW));
-    }
     if tray_rect(bar).contains(x, y) {
         return DesktopAction::TrayClick;
-    }
-    let app_name = active_app_label(active_app);
-    let menu_x = 56 + font::text_width(app_name, FontWeight::Bold) as i32;
-    let mut item_x = menu_x + 8;
-    for (idx, &label) in global_app_menu_items(app_name).iter().enumerate() {
-        let item_w = font::text_width(label, FontWeight::Regular) + 12;
-        if Rect::new(item_x, 2, item_w, BAR_HEIGHT - 4).contains(x, y) {
-            return DesktopAction::ShowPanel(Panel::GlobalMenu(idx as u8, item_x));
-        }
-        item_x += item_w as i32 + 2;
     }
     if let Some(dock) = dock_rect(width, height, layout.len) {
         for (index, offset) in lift[..layout.len].iter().copied().enumerate() {
@@ -1065,51 +768,6 @@ pub fn hit_test(
     }
 
     DesktopAction::None
-}
-
-/// Compute 3-letter day of week for Gregorian date (Sakamoto algorithm)
-fn day_of_week(year: u16, month: u8, day: u8) -> &'static str {
-    let m = month as i32;
-    let mut y = year as i32;
-    let d = day as i32;
-    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    if m < 3 {
-        y -= 1;
-    }
-    let idx = if m >= 1 && m <= 12 {
-        (m - 1) as usize
-    } else {
-        0
-    };
-    let dow = ((y + y / 4 - y / 100 + y / 400 + t[idx] + d) % 7 + 7) % 7;
-    match dow {
-        0 => "Sun",
-        1 => "Mon",
-        2 => "Tue",
-        3 => "Wed",
-        4 => "Thu",
-        5 => "Fri",
-        _ => "Sat",
-    }
-}
-
-/// Convert 1-based month integer to 3-letter month abbreviation
-fn month_name(month: u8) -> &'static str {
-    match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "---",
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1127,9 +785,8 @@ pub enum Panel {
     TaskManager,
     Notifications,
     Clipboard,
-    GlobalMenu(u8, i32),
-    Help(HelpState),
-    Debugger(DebuggerState),
+    /// Right-click context menu for a dock icon: the item and its anchor rect.
+    DockMenu(DockItem, Rect),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1144,34 +801,8 @@ pub enum QuickItem {
 }
 
 fn app_appearance(id: &str) -> (&str, super::icons::TablerAppIcon, u32) {
-    match id {
-        "terminal" => (
-            "Purple Terminal",
-            super::icons::TablerAppIcon::Terminal,
-            0xFF63DFC9,
-        ),
-        "purple.files" => (
-            "Purple Files",
-            super::icons::TablerAppIcon::Files,
-            0xFFFFC078,
-        ),
-        "purple.settings" => (
-            "Purple Settings",
-            super::icons::TablerAppIcon::Settings,
-            COLOR_NEON_VIOLET,
-        ),
-        "purple.monitor" => (
-            "System Monitor",
-            super::icons::TablerAppIcon::Monitor,
-            0xFF38BDF8,
-        ),
-        "purple.gecko" => (
-            "Purple Gecko",
-            super::icons::TablerAppIcon::Code,
-            0xFFB87BFF,
-        ),
-        _ => (id, super::icons::TablerAppIcon::Code, COLOR_NEON_VIOLET),
-    }
+    let profile = super::app_catalog::profile(id);
+    (super::app_catalog::label(id), profile.icon, profile.accent)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1287,51 +918,54 @@ fn network_ready() -> bool {
 }
 
 fn tray_rect(bar: Rect) -> Rect {
-    Rect::new(bar.right() - TRAY_WIDTH as i32, 0, TRAY_WIDTH, BAR_HEIGHT)
+    // Matches the Wi-Fi / volume / gear chip cluster drawn by the top bar,
+    // without covering the clock chip to its left.
+    Rect::new(bar.right() - 90, 0, 90, BAR_HEIGHT)
 }
 
-static PANEL_ANIM_STEP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(6);
+static PANEL_ANIM_STEP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(12);
+static PANEL_ANIM_CLOSING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
-pub fn set_panel_anim_step(step: u8) {
-    PANEL_ANIM_STEP.store(step.min(6), core::sync::atomic::Ordering::Relaxed);
+/// Frames the panel spring takes to settle after opening.
+pub const PANEL_OPEN_STEPS: u8 = 12;
+/// Frames the panel takes to slide away after closing.
+pub const PANEL_CLOSE_STEPS: u8 = 6;
+
+pub fn set_panel_anim(step: u8, closing: bool) {
+    PANEL_ANIM_STEP.store(step, core::sync::atomic::Ordering::Relaxed);
+    PANEL_ANIM_CLOSING.store(closing, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
 fn panel_glide_offset() -> i32 {
-    // Springy 44px settle via the shared motion engine (EaseOutBack
-    // overshoots slightly, then rests). Reduced-motion/minimal tier
-    // snaps instantly via duration_scale 0.
-    if super::motion::duration_scale_pct() == 0 {
-        return 0;
+    // A damped spring sampled at frame rate: the panel starts 14 px below
+    // its place, overshoots a pixel past it, and settles. Closing is a
+    // short accelerating slide away.
+    const OPEN: [i32; 13] = [14, 10, 6, 3, 1, 0, -1, -1, 0, 0, 0, 0, 0];
+    const CLOSE: [i32; 7] = [0, 2, 5, 8, 12, 16, 20];
+    let step = PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    if PANEL_ANIM_CLOSING.load(core::sync::atomic::Ordering::Relaxed) {
+        CLOSE[step.min(CLOSE.len() - 1)]
+    } else {
+        OPEN[step.min(OPEN.len() - 1)]
     }
-    let step = PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed).min(6) as i32;
-    let eased = super::motion::EaseCurve::EaseOutBack.evaluate_permille(step * 1000 / 6);
-    ((44 * (1000 - eased)) / 1000).clamp(-6, 44)
 }
 
-/// Coarse panel identity for animation resets: restarts the glide
-/// only when the panel *kind* changes, not on in-panel state edits
-/// (launcher search / debugger filter typing used to restart the
-/// glide every keystroke).
-pub fn panel_kind(panel: Panel) -> u8 {
-    match panel {
-        Panel::Closed => 0,
-        Panel::Applications(_) => 1,
-        Panel::DockWindows(..) => 2,
-        Panel::AppError(_) => 3,
-        Panel::QuickSettings => 4,
-        Panel::Detail(_) => 5,
-        Panel::Power => 6,
-        Panel::PowerBusy => 7,
-        Panel::PowerError(_) => 8,
-        Panel::Overview => 9,
-        Panel::TaskManager => 10,
-        Panel::Notifications => 11,
-        Panel::Clipboard => 12,
-        Panel::GlobalMenu(..) => 13,
-        Panel::Help(_) => 14,
-        Panel::Debugger(_) => 15,
+/// Screen area the notification toast can touch while sliding in.
+pub fn toast_region(width: usize, height: usize) -> Option<Rect> {
+    let w = 312usize.min(width.saturating_sub(32));
+    let h = 66usize;
+    if w < 180 || height < BAR_HEIGHT + h + 24 {
+        return None;
     }
+    // The toast slides in from the right edge, so cover the whole travel.
+    Some(Rect::new(
+        (width.saturating_sub(w + 16)) as i32,
+        (BAR_HEIGHT + 12) as i32,
+        w + 16,
+        h,
+    ))
 }
 
 pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
@@ -1343,7 +977,8 @@ pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
     if w < 180 || target.height < BAR_HEIGHT + h + 24 {
         return;
     }
-    let elapsed_ms = crate::drivers::pit::ticks_to_millis(now_ticks.saturating_sub(toast.tick)) as i32;
+    let elapsed_ms =
+        crate::drivers::pit::ticks_to_millis(now_ticks.saturating_sub(toast.tick)) as i32;
     let progress = ((elapsed_ms * 1000) / 220).clamp(0, 1000);
     let eased = super::motion::EaseCurve::EaseOutCubic.evaluate_permille(progress);
     let slide = if super::motion::duration_scale_pct() == 0 {
@@ -1364,11 +999,57 @@ pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
         crate::kernel::desktop_services::NotificationLevel::Info => COLOR_AMETHYST_ACCENT,
     };
     render_rounded_glass_rect(target, x, y, w, h, 14, 0xDB19102A, accent);
-    text(target, x + 14, y + 12, toast.title(), COLOR_TEXT_PRIMARY, true);
-    text(target, x + 14, y + 36, toast.body(), COLOR_TEXT_MUTED, false);
+    text(
+        target,
+        x + 14,
+        y + 12,
+        toast.title(),
+        COLOR_TEXT_PRIMARY,
+        true,
+    );
+    text(
+        target,
+        x + 14,
+        y + 36,
+        toast.body(),
+        COLOR_TEXT_MUTED,
+        false,
+    );
 }
 
-pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], focused_id: Option<usize>) {
+/// Screen area the Alt+Tab window strip covers, if it would be shown.
+pub fn alt_tab_region(width: usize, height: usize, windows: &[Option<Window>]) -> Option<Rect> {
+    let count = windows
+        .iter()
+        .flatten()
+        .filter(|window| window.is_visible)
+        .count()
+        .min(6);
+    if count == 0 {
+        return None;
+    }
+    let card_w = 148usize;
+    let card_h = 74usize;
+    let gap = 12usize;
+    let total_w =
+        (count * card_w + count.saturating_sub(1) * gap + 28).min(width.saturating_sub(32));
+    let total_h = card_h + 44;
+    if height < total_h + 32 || total_w < 160 {
+        return None;
+    }
+    Some(Rect::new(
+        ((width - total_w) / 2) as i32,
+        ((height - total_h) / 2) as i32,
+        total_w,
+        total_h,
+    ))
+}
+
+pub fn render_alt_tab_strip(
+    target: &mut Surface,
+    windows: &[Option<Window>],
+    focused_id: Option<usize>,
+) {
     let mut visible_ids = [0usize; 6];
     let mut count = 0usize;
     for w in windows.iter().flatten() {
@@ -1377,25 +1058,27 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
             count += 1;
         }
     }
-    if count == 0 {
+    let Some(strip) = alt_tab_region(target.width, target.height, windows) else {
         return;
-    }
+    };
     let card_w = 148usize;
     let card_h = 74usize;
     let gap = 12usize;
-    let total_w = (count * card_w + count.saturating_sub(1) * gap + 28).min(target.width.saturating_sub(32));
-    let total_h = card_h + 44;
-    if target.height < total_h + 32 || total_w < 160 {
-        return;
-    }
-    let sx = ((target.width - total_w) / 2) as i32;
-    let sy = ((target.height - total_h) / 2) as i32;
-    let strip = Rect::new(sx, sy, total_w, total_h);
+    let total_w = strip.w;
+    let sx = strip.x;
+    let sy = strip.y;
     if super::motion::blur_enabled() {
         frost_backdrop(target, strip, 18);
     }
-    render_rounded_glass_rect(target, sx, sy, total_w, total_h, 18, 0xDF180E29, 0xB89B6CFF);
-    text(target, sx + 16, sy + 10, "Window Switcher (Alt+Tab)", COLOR_TEXT_MUTED, false);
+    render_rounded_glass_rect(target, sx, sy, total_w, strip.h, 18, 0xDF180E29, 0xB89B6CFF);
+    text(
+        target,
+        sx + 16,
+        sy + 10,
+        "Window Switcher (Alt+Tab)",
+        COLOR_TEXT_MUTED,
+        false,
+    );
     let mut cx = sx + 14;
     let cy = sy + 32;
     for &wid in &visible_ids[..count] {
@@ -1405,7 +1088,11 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
         if let Some(win) = windows.iter().flatten().find(|w| w.id == wid) {
             let is_active = Some(wid) == focused_id;
             let fill = if is_active { 0xFF39235C } else { 0xCC221636 };
-            let border = if is_active { COLOR_NEON_VIOLET } else { 0x667C5AA8 };
+            let border = if is_active {
+                COLOR_NEON_VIOLET
+            } else {
+                0x667C5AA8
+            };
             render_rounded_glass_rect(target, cx, cy, card_w, card_h, 12, fill, border);
             let label = win.title_str();
             target.draw_text_styled(
@@ -1422,7 +1109,13 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
                     crate::drivers::font::FontWeight::Regular
                 },
             );
-            let sub = if win.is_minimized { "Minimized" } else if is_active { "Focused" } else { "Open" };
+            let sub = if win.is_minimized {
+                "Minimized"
+            } else if is_active {
+                "Focused"
+            } else {
+                "Open"
+            };
             text(target, cx + 10, cy + 42, sub, COLOR_TEXT_MUTED, false);
         }
         cx += (card_w + gap) as i32;
@@ -1430,7 +1123,7 @@ pub fn render_alt_tab_strip(target: &mut Surface, windows: &[Option<Window>], fo
 }
 
 pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
-    let bar = bar_rect(width, BAR_ENTRANCE_TICKS);
+    let bar = bar_rect(width);
     let glide = panel_glide_offset();
     let y = bar.bottom() + 4 - glide;
     let (w, h) = match panel {
@@ -1444,14 +1137,19 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         Panel::QuickSettings => (342, 284),
         Panel::Overview => (360, 326),
         Panel::TaskManager => (360, 326),
-        Panel::Help(_) => (392, 430),
-        Panel::Debugger(_) => (470, 486),
         Panel::Notifications | Panel::Clipboard => (360, 326),
-        Panel::GlobalMenu(idx, _) => {
-            let count = global_menu_entries(idx).len().max(1);
-            (238, 16 + count * 34)
-        }
         Panel::Detail(_) => (376, 200),
+        Panel::DockMenu(_, anchor) => {
+            let w = DOCK_MENU_W;
+            let h = DOCK_MENU_H;
+            if width < w + 8 || anchor.w == 0 {
+                return Rect::new(0, 0, 0, 0);
+            }
+            let x = (anchor.x + (anchor.w as i32 - w as i32) / 2)
+                .clamp(4, width.saturating_sub(w + 4) as i32);
+            let y = (anchor.y - h as i32 - 8 + glide).max(bar.bottom() + 4);
+            return Rect::new(x, y, w, h);
+        }
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {
             let w = 340;
             let h = 212;
@@ -1467,22 +1165,23 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
     }
     match panel {
         Panel::Applications(_) | Panel::AppError(_) => Rect::new(4, y, w, h),
-        Panel::GlobalMenu(_, anchor_x) => {
-            let clamped_x = anchor_x.clamp(4, width.saturating_sub(w + 4) as i32);
-            Rect::new(clamped_x, y, w, h)
-        }
         Panel::DockWindows(_, _) => {
             let bottom = DOCK_HEIGHT + REFLECTION_HEIGHT + h + 14;
             if height < y as usize + bottom {
                 return Rect::new(0, 0, 0, 0);
             }
-            Rect::new(((width - w) / 2) as i32, (height - bottom) as i32 + glide, w, h)
+            Rect::new(
+                ((width - w) / 2) as i32,
+                (height - bottom) as i32 + glide,
+                w,
+                h,
+            )
         }
         _ => Rect::new(bar.right() - w as i32 - 4, y, w, h),
     }
 }
 
-pub(super) fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
+fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
     let high_contrast = crate::kernel::preferences::accessibility_flags().1;
     render_rounded_glass_rect(
         target,
@@ -1506,7 +1205,7 @@ pub(super) fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
     );
 }
 
-pub(super) fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
+fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
     let color = if crate::kernel::preferences::accessibility_flags().1 && color == COLOR_TEXT_MUTED
     {
         COLOR_TEXT_PRIMARY
@@ -1547,6 +1246,27 @@ fn quick_tile(panel: Rect, index: usize) -> Rect {
 
 fn detail_back(panel: Rect) -> Rect {
     Rect::new(panel.x + 16, panel.bottom() - 48, 92, 32)
+}
+
+fn dock_menu_row(panel: Rect) -> Rect {
+    Rect::new(panel.x + 8, panel.y + 32, panel.w - 16, 30)
+}
+
+/// Icon rectangle of a dock entry in the last laid-out dock.
+pub fn dock_item_rect(
+    width: usize,
+    height: usize,
+    layout: &Dock,
+    lift: &[u8; DOCK_CAPACITY],
+    item: DockItem,
+) -> Option<Rect> {
+    let dock = dock_rect(width, height, layout.len)?;
+    for (index, offset) in lift[..layout.len].iter().copied().enumerate() {
+        if layout.items[index] == item {
+            return Some(dock_icon(dock, index, offset));
+        }
+    }
+    None
 }
 
 impl Panel {
@@ -1705,7 +1425,10 @@ pub fn render_panel(
         0xA88264AA,
     );
     if area.w > 44 {
-        target.fill_rect(Rect::new(area.x + 20, area.y + 1, area.w - 40, 1), 0x34FFFFFF);
+        target.fill_rect(
+            Rect::new(area.x + 20, area.y + 1, area.w - 40, 1),
+            0x34FFFFFF,
+        );
     }
     let x = area.x + 16;
     let y = area.y + 14;
@@ -1744,7 +1467,14 @@ pub fn render_panel(
                 };
                 text(target, x, y + 92, message, COLOR_TEXT_MUTED, false);
             }
-            text(target, x, y + 62, "System & productivity", COLOR_TEXT_MUTED, true);
+            text(
+                target,
+                x,
+                y + 62,
+                "System & productivity",
+                COLOR_TEXT_MUTED,
+                true,
+            );
             text(target, x + 218, y + 62, "Media", 0xFF9E88C5, true);
             for (index, entry) in entries.iter().enumerate() {
                 if let Some(entry) = entry {
@@ -1890,11 +1620,23 @@ pub fn render_panel(
             }
         }
         Panel::Detail(item) => {
+            // Total lookup: QuickItem::Resources is a valid detail page but
+            // is not one of the Quick Settings tiles, so it has no entry in
+            // QUICK_ITEMS. Never unwrap here.
             let (_, title, icon, _, accent) = QUICK_ITEMS
                 .iter()
                 .copied()
                 .find(|entry| entry.0 == item)
-                .unwrap();
+                .unwrap_or_else(|| match item {
+                    QuickItem::Resources => (
+                        QuickItem::Resources,
+                        "Resources",
+                        ShellIcon::Resources,
+                        "System",
+                        0xFFCBB0FF,
+                    ),
+                    _ => (item, "Details", ShellIcon::Settings, "", 0xFFCBB0FF),
+                });
             text(target, x, y, title, COLOR_TEXT_PRIMARY, true);
             shell_icon(target, icon, area.right() - 41, y, 24, accent);
             match item {
@@ -2003,12 +1745,28 @@ pub fn render_panel(
                     );
                 }
                 QuickItem::PowerProfile => {
-                    text(target, x, y + 34, if crate::kernel::cpu_power::available() { "CPU energy/performance policy" } else { "CPU power policy unavailable" }, COLOR_TEXT_MUTED, false);
+                    text(
+                        target,
+                        x,
+                        y + 34,
+                        if crate::kernel::cpu_power::available() {
+                            "CPU energy/performance policy"
+                        } else {
+                            "CPU power policy unavailable"
+                        },
+                        COLOR_TEXT_MUTED,
+                        false,
+                    );
                     let labels = ["Saver", "Balanced", "Performance"];
                     for (index, label) in labels.iter().enumerate() {
                         let button = power_profile_button(area, index);
                         let active = crate::kernel::preferences::power_profile() as usize == index;
-                        tile(target, button, hovered(button), if active { accent } else { 0xFF312342 });
+                        tile(
+                            target,
+                            button,
+                            hovered(button),
+                            if active { accent } else { 0xFF312342 },
+                        );
                         let weight = if active {
                             crate::drivers::font::FontWeight::Bold
                         } else {
@@ -2084,12 +1842,6 @@ pub fn render_panel(
                     false,
                 );
             }
-        }
-        Panel::Help(state) => {
-            render_help(target, area, state, cursor);
-        }
-        Panel::Debugger(state) => {
-            render_debugger(target, area, state, cursor);
         }
         Panel::TaskManager => {
             text(
@@ -2269,31 +2021,25 @@ pub fn render_panel(
                 );
             }
         }
-        Panel::GlobalMenu(idx, _) => {
-            let entries = global_menu_entries(idx);
-            for (row_idx, (label, shortcut, _)) in entries.iter().enumerate() {
-                let row = Rect::new(area.x + 8, area.y + 8 + row_idx as i32 * 34, area.w - 16, 30);
-                tile(target, row, hovered(row), 0xFF281C38);
-                clipped_text(
-                    target,
-                    row.x + 10,
-                    row.y + 5,
-                    row.w.saturating_sub(56) as usize,
-                    label,
-                    FontWeight::Regular,
-                );
-                if !shortcut.is_empty() {
-                    let sw = font::text_width(shortcut, FontWeight::Regular) as i32;
-                    text(
-                        target,
-                        row.right() - 10 - sw,
-                        row.y + 5,
-                        shortcut,
-                        COLOR_TEXT_MUTED,
-                        false,
-                    );
-                }
-            }
+        Panel::DockMenu(item, _) => {
+            clipped_text(
+                target,
+                x,
+                y,
+                area.w - 32,
+                item.appearance().0,
+                FontWeight::Bold,
+            );
+            let row = dock_menu_row(area);
+            tile(target, row, hovered(row), 0xFF261B36);
+            text(
+                target,
+                row.x + 10,
+                row.y + 5,
+                "Remove from Dock",
+                COLOR_TEXT_PRIMARY,
+                false,
+            );
         }
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {}
     }
@@ -2330,14 +2076,7 @@ pub fn render_power_transition(
     );
     frost_backdrop(target, area, 20);
     render_rounded_glass_rect(
-        target,
-        area.x,
-        area.y,
-        area.w,
-        area.h,
-        20,
-        0xEA1B1028,
-        0xC09366DC,
+        target, area.x, area.y, area.w, area.h, 20, 0xEA1B1028, 0xC09366DC,
     );
 
     let (title, subtitle, icon, icon_col) = match action {
@@ -2425,7 +2164,7 @@ pub fn render_power_transition(
     render_rounded_glass_rect(target, bar_x, bar_y, fill_w, 8, 4, icon_col, icon_col);
 }
 
-pub(super) fn clipped_text(
+fn clipped_text(
     target: &mut Surface,
     x: i32,
     y: i32,
@@ -2506,13 +2245,18 @@ pub fn panel_action(
     x: i32,
     y: i32,
     windows: &[Option<Window>],
+    secondary: bool,
 ) -> DesktopAction {
     match panel {
         Panel::Applications(mut launcher) => {
             let (entries, more) = launcher.results();
             for (index, entry) in entries.into_iter().enumerate() {
                 if let Some(entry) = entry.filter(|_| list_row(area, index, 104).contains(x, y)) {
-                    return DesktopAction::LaunchApp(entry);
+                    return if secondary {
+                        DesktopAction::PinApp(entry)
+                    } else {
+                        DesktopAction::LaunchApp(entry)
+                    };
                 }
             }
             if let Some(page) = clicked_page(area, launcher.page, more, x, y) {
@@ -2520,6 +2264,12 @@ pub fn panel_action(
                 launcher.selection = 0;
                 return DesktopAction::ShowPanel(Panel::Applications(launcher));
             }
+        }
+        Panel::DockMenu(item, _) => {
+            if dock_menu_row(area).contains(x, y) {
+                return DesktopAction::UnpinApp(item);
+            }
+            return DesktopAction::ShowPanel(Panel::Closed);
         }
         Panel::DockWindows(item, page) => {
             let mut list = item.windows(windows).skip(page * PANEL_ROWS);
@@ -2549,7 +2299,7 @@ pub fn panel_action(
                 return DesktopAction::ShowPanel(Panel::QuickSettings);
             }
             if item == QuickItem::Volume {
-                let track = Rect::new(area.x + 16, area.y + 82, area.w - 32, 12);
+                let track = Rect::new(area.x + 16, area.y + 82, area.w - 32, 8);
                 if track.contains(x, y) {
                     let volume = ((x - track.x) as usize * 100 / track.w.max(1)).min(100) as u8;
                     crate::drivers::audio::set_volume(volume);
@@ -2571,39 +2321,6 @@ pub fn panel_action(
             {
                 if index < PANEL_ROWS && list_row(area, index, 42).contains(x, y) {
                     return DesktopAction::FocusWindow(window.id);
-                }
-            }
-        }
-        Panel::Help(state) => {
-            if state.page.is_some() {
-                if help_back_rect(area).contains(x, y) {
-                    return DesktopAction::HelpBack;
-                }
-            } else {
-                for (i, _) in HELP_PAGES.iter().enumerate() {
-                    if help_row_rect(area, i).contains(x, y) {
-                        return DesktopAction::OpenHelpPage(i as u8);
-                    }
-                }
-            }
-        }
-        Panel::Debugger(state) => {
-            let (tasks, count) = snapshot_tasks();
-            for (i, row) in tasks[..count.min(MAX_VISIBLE_TASKS)].iter().enumerate() {
-                if task_row_rect(area, i).contains(x, y) {
-                    return DesktopAction::DebuggerSelect(row.id);
-                }
-            }
-            if state.selected != 0 {
-                let buttons = dbg_button_rects(area);
-                if buttons[0].contains(x, y) {
-                    return DesktopAction::DebuggerKill(state.selected);
-                }
-                if buttons[1].contains(x, y) {
-                    return DesktopAction::DebuggerSuspend(state.selected);
-                }
-                if buttons[2].contains(x, y) {
-                    return DesktopAction::DebuggerResume(state.selected);
                 }
             }
         }
@@ -2636,16 +2353,6 @@ pub fn panel_action(
             }
         }
         Panel::Clipboard => {}
-        Panel::GlobalMenu(idx, _) => {
-            let entries = global_menu_entries(idx);
-            for (row_idx, (_, _, action)) in entries.iter().enumerate() {
-                let row = Rect::new(area.x + 8, area.y + 8 + row_idx as i32 * 34, area.w - 16, 30);
-                if row.contains(x, y) {
-                    return *action;
-                }
-            }
-            return DesktopAction::ShowPanel(Panel::Closed);
-        }
         Panel::Power | Panel::PowerError(_) => {
             use crate::kernel::power::Action;
             if power_cancel(area).contains(x, y) {

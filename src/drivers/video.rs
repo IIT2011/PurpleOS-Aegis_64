@@ -164,7 +164,7 @@ pub fn is_available() -> bool {
 pub fn wait_for_vblank_bounded() {
     let mut spins = 0usize;
     unsafe {
-        while (crate::arch::x86_64::io::inb(0x3DA) & 0x08) == 0 && spins < 1500 {
+        while (crate::arch::x86_64::io::inb(0x3DA) & 0x08) == 0 && spins < 64 {
             core::hint::spin_loop();
             spins += 1;
         }

@@ -270,16 +270,32 @@ pub extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) {
         }
     }
 
+    // Timer and reschedule interrupts may switch tasks inside their handler
+    // without returning here, so acknowledge the interrupt controller before
+    // running the handler (while IF=0 inside the interrupt gate).
+    let pre_eoi = int_no == 32
+        || int_no == 48
+        || int_no == crate::kernel::smp::LAPIC_IPI_RESCHED as usize;
+    if pre_eoi {
+        if int_no < 48 {
+            crate::arch::x86_64::pic::send_eoi((int_no - 32) as u8);
+        } else {
+            crate::drivers::apic::send_eoi();
+        }
+    }
+
     // Call registered driver / kernel handler if present
     if let Some(handler) = unsafe { HANDLERS[int_no] } {
         handler(frame);
     }
 
     // Acknowledge hardware PIC / APIC
-    if int_no >= 32 && int_no < 48 {
-        crate::arch::x86_64::pic::send_eoi((int_no - 32) as u8);
-    }
-    if int_no >= 48 && int_no < 255 {
-        crate::drivers::apic::send_eoi();
+    if !pre_eoi {
+        if int_no >= 32 && int_no < 48 {
+            crate::arch::x86_64::pic::send_eoi((int_no - 32) as u8);
+        }
+        if int_no >= 48 && int_no < 255 {
+            crate::drivers::apic::send_eoi();
+        }
     }
 }

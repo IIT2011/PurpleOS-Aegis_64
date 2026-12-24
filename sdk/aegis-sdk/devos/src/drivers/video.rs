@@ -121,6 +121,38 @@ pub fn init(mbi: Option<&MultibootInfo>) {
         return;
     }
 
+    // Native display controllers (32-bpp linear surfaces only).
+    for (name, fb) in [
+        ("QXL", crate::drivers::qxl::framebuffer()),
+        (
+            "VMware SVGA",
+            crate::drivers::vmware_svga::framebuffer(),
+        ),
+        ("ramfb", crate::drivers::ramfb::framebuffer()),
+    ] {
+        if let Some((fb_ptr, width, height, pitch_bytes)) = fb {
+            v.fb_ptr = fb_ptr as *mut u32;
+            v.width = width as usize;
+            v.height = height as usize;
+            v.pitch = (pitch_bytes / 4) as usize;
+            v.bpp = 32;
+            v.cursor_col = 0;
+            v.cursor_row = 0;
+            v.fg_color = COLOR_WHITE;
+            v.bg_color = COLOR_PURPLE_BG;
+            v.available = true;
+
+            crate::drivers::serial::print("Video: native display framebuffer initialized: ");
+            crate::drivers::serial::print(name);
+            crate::drivers::serial::print(" ");
+            crate::drivers::serial::print_u64(v.width as u64);
+            crate::drivers::serial::print("x");
+            crate::drivers::serial::print_u64(v.height as u64);
+            crate::drivers::serial::println("@32bpp");
+            return;
+        }
+    }
+
     crate::drivers::serial::println("Video: No linear framebuffer discovered in boot info.");
 }
 
@@ -132,7 +164,7 @@ pub fn is_available() -> bool {
 pub fn wait_for_vblank_bounded() {
     let mut spins = 0usize;
     unsafe {
-        while (crate::arch::x86_64::io::inb(0x3DA) & 0x08) == 0 && spins < 1500 {
+        while (crate::arch::x86_64::io::inb(0x3DA) & 0x08) == 0 && spins < 64 {
             core::hint::spin_loop();
             spins += 1;
         }

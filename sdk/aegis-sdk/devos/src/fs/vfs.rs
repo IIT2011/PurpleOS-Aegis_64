@@ -626,7 +626,9 @@ pub fn file_size(path: &str) -> Result<usize, &'static str> {
                 Ok(crate::drivers::serial::kmsg_len())
             } else if sub == "rtc0" {
                 Ok(24)
-            } else if sub == "compositor" || sub == "storage" {
+            } else if sub == "compositor" {
+                Ok(256)
+            } else if sub == "storage" {
                 Ok(256)
             } else if sub == "fb0" {
                 let v = crate::drivers::video::VIDEO.lock();
@@ -1068,26 +1070,29 @@ fn read_devfs(name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
         }
         "kmsg" => Ok(crate::drivers::serial::read_kmsg(0, buf)),
         "rtc0" => {
-            let t = crate::drivers::rtc::get_time();
-            let mut tmp = [0u8; 32];
-            let mut pos = 0usize;
-            let mut push = |s: &[u8]| {
-                let n = s.len().min(tmp.len() - pos);
-                tmp[pos..pos + n].copy_from_slice(&s[..n]);
-                pos += n;
-            };
-            let mut num = [0u8; 8];
-            let n = format_u64(t.year as u64, &mut num);
-            push(&num[..n]);
-            push(b"-");
-            push(&[b'0' + (t.month / 10) % 10, b'0' + t.month % 10, b'-']);
-            push(&[b'0' + (t.day / 10) % 10, b'0' + t.day % 10, b' ']);
-            push(&[b'0' + (t.hour / 10) % 10, b'0' + t.hour % 10, b':']);
-            push(&[b'0' + (t.minute / 10) % 10, b'0' + t.minute % 10, b':']);
-            push(&[b'0' + (t.second / 10) % 10, b'0' + t.second % 10, b'\n']);
-            let len = pos.min(buf.len());
-            buf[..len].copy_from_slice(&tmp[..len]);
-            Ok(len)
+            #[cfg(target_arch = "x86_64")]
+            {
+                let t = crate::drivers::rtc::get_time();
+                let mut tmp = [0u8; 32];
+                let mut pos = 0usize;
+                let mut push = |s: &[u8]| {
+                    let n = s.len().min(tmp.len() - pos);
+                    tmp[pos..pos + n].copy_from_slice(&s[..n]);
+                    pos += n;
+                };
+                let mut num = [0u8; 8];
+                let n = format_u64(t.year as u64, &mut num);
+                push(&num[..n]);
+                push(b"-");
+                push(&[b'0' + (t.month / 10) % 10, b'0' + t.month % 10, b'-']);
+                push(&[b'0' + (t.day / 10) % 10, b'0' + t.day % 10, b' ']);
+                push(&[b'0' + (t.hour / 10) % 10, b'0' + t.hour % 10, b':']);
+                push(&[b'0' + (t.minute / 10) % 10, b'0' + t.minute % 10, b':']);
+                push(&[b'0' + (t.second / 10) % 10, b'0' + t.second % 10, b'\n']);
+                let len = pos.min(buf.len());
+                buf[..len].copy_from_slice(&tmp[..len]);
+                Ok(len)
+            }
         }
         "console" => Ok(0),
         "compositor" => {
@@ -1614,15 +1619,18 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
             cb("random", 0, false);
             cb("console", 0, false);
             cb("kmsg", crate::drivers::serial::kmsg_len(), false);
-            cb("rtc0", 24, false);
-            cb("compositor", 256, false);
-            if let Some((_width, height, pitch, bits_per_pixel, _address)) =
-                crate::drivers::video::get_fb_info()
+            #[cfg(target_arch = "x86_64")]
             {
-                let bytes = pitch
-                    .saturating_mul(height)
-                    .saturating_mul(bits_per_pixel / 8);
-                cb("fb0", bytes, false);
+                cb("rtc0", 24, false);
+                cb("compositor", 256, false);
+                if let Some((_width, height, pitch, bits_per_pixel, _address)) =
+                    crate::drivers::video::get_fb_info()
+                {
+                    let bytes = pitch
+                        .saturating_mul(height)
+                        .saturating_mul(bits_per_pixel / 8);
+                    cb("fb0", bytes, false);
+                }
             }
             crate::drivers::block_dev::for_each_dev(|_idx, canon, dev| {
                 let name = canon.trim_start_matches('/');

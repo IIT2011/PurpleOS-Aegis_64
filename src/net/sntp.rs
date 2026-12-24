@@ -237,6 +237,7 @@ fn exchange(_cfg_ip: [u8; 4], server: [u8; 4]) -> Result<(), &'static str> {
     // system traffic; tagged System so lockdown DNS-style rules can pin it).
     {
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.family = 4;
         ctx.proto = super::ipv4::IP_PROTO_UDP;
         ctx.src_ip = config.ip;
         ctx.dst_ip = server;

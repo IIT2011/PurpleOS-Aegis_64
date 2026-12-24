@@ -335,6 +335,10 @@ pub fn load_matching_drivers() -> (usize, usize) {
 
     crate::drivers::serial::println("APDRV: selecting boot driver packages");
 
+    // Ensure the device model has enumerated PCI devices before bundle
+    // loading filters members against present hardware.
+    crate::kernel::driver_model::init();
+
     // Data-driven discovery: every staged *.apdrvb bundle and legacy
     // standalone *.apdrv member in /System/Drivers, in name order.
     // New categories/drivers need no kernel boot-table edit.
@@ -370,9 +374,7 @@ pub fn load_matching_drivers() -> (usize, usize) {
         }
     }
 
-    // Hardware Auto-Binding: ensure the device model has enumerated PCI
-    // devices, then probe every unbound device against running modules.
-    crate::kernel::driver_model::init();
+    // Hardware Auto-Binding: probe every unbound device against running modules.
     probe_all_devices();
 
     crate::kprintln!(
@@ -553,22 +555,117 @@ fn load_bundle(image: &[u8], source: Option<&str>) -> Result<usize, &'static str
         }
         entries.push(e);
     }
-    // Verified members enter the existing APDRV pipeline one by one.
+    // Filter members against discovered hardware before calling load_binary(),
+    // then run the existing APDRV load pipeline on matching members only.
     let mut loaded = 0usize;
+    let mut skipped_hw = 0usize;
+    let mut rejected = 0usize;
     for e in &entries {
         let off = e.offset as usize;
         let size = e.size as usize;
         let member = &image[off..off + size];
         let mname = core::str::from_utf8(&e.name[..e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len())])
             .unwrap_or("?");
+        if !member_matches_present_hardware(member, e) {
+            skipped_hw += 1;
+            continue;
+        }
         match load_binary(member, source) {
             Ok(_) => loaded += 1,
             Err(reason) => {
+                rejected += 1;
                 crate::kprintln!("APDRV: bundle member {} rejected ({})", mname, reason);
             }
         }
     }
+    crate::kprintln!(
+        "APDRV: bundle {}: {} loaded, {} skipped (no matching hardware), {} rejected",
+        source.unwrap_or("?"),
+        loaded,
+        skipped_hw,
+        rejected
+    );
     Ok(loaded)
+}
+
+/// Check whether a bundle member matches at least one discovered device in
+/// `driver_model` without allocating PMM frames or mapping W^X pages.
+///
+/// Non-PCI/virtual/software members (legacy `0000:0000` or ABI v3 with
+/// `match_count == 0`) are never skipped. Malformed headers/metadata return
+/// `true` so `load_binary()` still executes and reports the validation error.
+fn member_matches_present_hardware(member: &[u8], entry: &ApdrvbEntry) -> bool {
+    let abi_major = entry.abi_major;
+    if abi_major >= 3 {
+        let hdr_size = core::mem::size_of::<ApdrvHeader>();
+        if member.len() < hdr_size {
+            return true;
+        }
+        let payload_len = member
+            .len()
+            .saturating_sub(crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE);
+        let hdr = unsafe { core::ptr::read_unaligned(member.as_ptr() as *const ApdrvHeader) };
+        if &hdr.magic != APDRV_MAGIC
+            || hdr.version != APDRV_VERSION
+            || hdr.header_size as usize != hdr_size
+        {
+            return true;
+        }
+        let ro_off = hdr.rodata_offset as usize;
+        let ro_size = hdr.rodata_size as usize;
+        let Some(ro_end) = ro_off.checked_add(ro_size) else {
+            return true;
+        };
+        if ro_end > payload_len || ro_size < APDRV_META_SIZE {
+            return true;
+        }
+        let rodata = &member[ro_off..ro_end];
+        let meta = unsafe { core::ptr::read_unaligned(rodata.as_ptr() as *const ApdrvMetaV3) };
+        if meta.magic != APDRV_META_MAGIC
+            || meta.version != APDRV_META_VERSION
+            || meta.size as usize != APDRV_META_SIZE
+        {
+            return true;
+        }
+        let match_count = meta.match_count as usize;
+        if match_count == 0 {
+            // No PCI match descriptors (e.g. USB/ISA/software/virtual driver).
+            return true;
+        }
+        let match_off = meta.match_off as usize;
+        let Some(match_bytes) = match_count.checked_mul(APDRV_MATCH_SIZE) else {
+            return true;
+        };
+        let Some(match_end) = match_off.checked_add(match_bytes) else {
+            return true;
+        };
+        if match_off < APDRV_META_SIZE || match_count > 64 || match_end > ro_size {
+            return true;
+        }
+        let mut matched = false;
+        crate::kernel::driver_model::for_each(|_id, dev| {
+            if !matched && v3_match_score_from_rodata(rodata, match_off, match_count, &dev).is_some()
+            {
+                matched = true;
+            }
+        });
+        return matched;
+    }
+
+    // Legacy member (< ABI v3): inspect packed (vendor << 16) | device.
+    let vendor = (entry.packed_vendor_device >> 16) as u16;
+    let device = (entry.packed_vendor_device & 0xFFFF) as u16;
+    if vendor == 0 && device == 0 {
+        // Non-PCI / virtual / filesystem / CPU / RAM / unconverted legacy member.
+        return true;
+    }
+    let mut matched = false;
+    crate::kernel::driver_model::for_each(|_id, dev| {
+        if !matched && header_vendor_device_matches(vendor, device, &dev) {
+            matched = true;
+        }
+    });
+    matched
 }
 
 /// Dispatch by magic: APDRVB01 bundle, legacy APDRVGPU (retired), or
@@ -1398,25 +1495,27 @@ pub fn probe_pci_device(vendor: u16, device: u16) -> bool {
 }
 
 
-/// Compute the match specificity of a v3 module against a device record.
-/// Returns `None` when no match-table entry matches. Higher is more
-/// specific; an exact vendor+device match beats class matches, which beat
-/// wildcard (`any`) entries.
-fn v3_match_score(slot: &LoadedModule, dev: &crate::kernel::driver_model::DeviceRecord) -> Option<u8> {
-    if slot.meta_addr == 0 || slot.match_count == 0 {
+/// Compute the match specificity of a v3 match table in `rodata` against a
+/// device record without requiring the module to be loaded into PMM frames.
+fn v3_match_score_from_rodata(
+    rodata: &[u8],
+    match_off: usize,
+    match_count: usize,
+    dev: &crate::kernel::driver_model::DeviceRecord,
+) -> Option<u8> {
+    if match_count == 0 || dev.bus != crate::kernel::driver_model::BUS_PCI {
         return None;
     }
-    if dev.bus != crate::kernel::driver_model::BUS_PCI {
+    let match_bytes = match_count.checked_mul(APDRV_MATCH_SIZE)?;
+    let match_end = match_off.checked_add(match_bytes)?;
+    if match_end > rodata.len() {
         return None;
     }
-    let rodata = slot.meta_addr as *const u8;
-    let meta = unsafe { core::ptr::read_unaligned(rodata as *const ApdrvMetaV3) };
-    let match_off = meta.match_off as usize;
     let mut best = 0u8;
-    for i in 0..slot.match_count as usize {
+    for i in 0..match_count {
         let entry = unsafe {
             core::ptr::read_unaligned(
-                rodata.add(match_off + i * APDRV_MATCH_SIZE) as *const ApdrvMatchV3,
+                rodata.as_ptr().add(match_off + i * APDRV_MATCH_SIZE) as *const ApdrvMatchV3,
             )
         };
         if entry.bus != APDRV_MATCH_BUS_PCI {
@@ -1479,6 +1578,37 @@ fn v3_match_score(slot: &LoadedModule, dev: &crate::kernel::driver_model::Device
     } else {
         None
     }
+}
+
+/// Compute the match specificity of a v3 module against a device record.
+/// Returns `None` when no match-table entry matches. Higher is more
+/// specific; an exact vendor+device match beats class matches, which beat
+/// wildcard (`any`) entries.
+fn v3_match_score(slot: &LoadedModule, dev: &crate::kernel::driver_model::DeviceRecord) -> Option<u8> {
+    if slot.meta_addr == 0 || slot.match_count == 0 {
+        return None;
+    }
+    let meta = unsafe { core::ptr::read_unaligned(slot.meta_addr as *const ApdrvMetaV3) };
+    let match_off = meta.match_off as usize;
+    let match_count = slot.match_count as usize;
+    let rodata_len = match_off.checked_add(match_count.checked_mul(APDRV_MATCH_SIZE)?)?;
+    // SAFETY: `slot.meta_addr` points to the mapped `.rodata` section whose
+    // match table bounds were validated when the module was loaded.
+    let rodata = unsafe { core::slice::from_raw_parts(slot.meta_addr as *const u8, rodata_len) };
+    v3_match_score_from_rodata(rodata, match_off, match_count, dev)
+}
+
+fn header_vendor_device_matches(
+    vendor: u16,
+    device: u16,
+    dev: &crate::kernel::driver_model::DeviceRecord,
+) -> bool {
+    if dev.bus != crate::kernel::driver_model::BUS_PCI {
+        return false;
+    }
+    let v_ok = vendor == 0xFFFF || vendor == dev.vendor;
+    let d_ok = device == 0xFFFF || device == dev.device;
+    v_ok && d_ok
 }
 
 /// Legacy ABI (<3) matching by vendor/device header fields.

@@ -17,6 +17,7 @@ use boot::{MultibootInfo, MultibootMmapEntry};
 
 const PAGE: usize = 4096;
 const LIMIT: u64 = 1 << 32;
+const MAX_PHYS_LIMIT: u64 = 192 * 1024 * 1024 * 1024; // 192 GiB
 const BUFFER_PAGES: usize = 32;
 const MAP_OFFSET: usize = PAGE * 16;
 const EFI_ERROR: usize = 1 << (usize::BITS - 1);
@@ -299,12 +300,12 @@ unsafe fn handoff(
             let address = u64_at(descriptor, 8);
             let Some(size) = u64_at(descriptor, 24).checked_mul(PAGE as u64) else { return EFI_LOAD_ERROR };
             if address.checked_add(size).is_none() { return EFI_LOAD_ERROR; }
-            if address >= LIMIT || size == 0 { continue; }
+            if address >= MAX_PHYS_LIMIT || size == 0 { continue; }
             if count >= (MAP_OFFSET - PAGE) / size_of::<MultibootMmapEntry>() {
                 return EFI_LOAD_ERROR;
             }
             entries.add(count).write(MultibootMmapEntry {
-                size: 20, addr: address, len: size.min(LIMIT - address),
+                size: 20, addr: address, len: size.min(MAX_PHYS_LIMIT - address),
                 entry_type: match kind { 3 | 4 | 7 => 1, 9 => 3, 10 => 4, 8 => 5, _ => 2 },
             });
             count += 1;

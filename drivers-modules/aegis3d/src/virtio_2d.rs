@@ -399,6 +399,7 @@ impl<Q: ControlQueue> VirtioGpu2d<Q> {
         let mut enc = Encoder::new(&mut request);
         enc.header(cmd::RESOURCE_UNREF, 0, fence, 0);
         enc.u32(resource_id);
+        enc.u32(0);
         let request_len = enc.finish()?;
         let mut response = [0u8; CONTROL_RESPONSE_MAX];
         self.submit(

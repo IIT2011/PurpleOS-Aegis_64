@@ -5,21 +5,6 @@ handoff for any AI/human session touching AegisFS. Gecko/Firefox
 handoff lives in the applications repo (`applications/firefox/AI_RESUME.md`);
 repository separation policy in `docs/APP_REPOSITORY_SEPARATION.md`.
 
-
-The kernel now builds for both `x86_64-unknown-none` and the custom
-(RAM/UART/GICv2/CPUs/PSCI), GICv2 + 100 Hz generic timer, PSCI SMP (4 cores),
-bitmap PMM + bump heap with `#[global_allocator]`, stage-1 MMU identity map,
-fairness (A:B ~ 1:50), VMM/user mode, and the ARM ports of AegisDetect,
-PurpleDetect, the APDRV loader, AegisFS v4 and the storage modules (delegated
-subagent work, not yet integrated). Naming: `Aegisx64`/`AegisSchedx64` for
-`PurpleOS-Aegis_64`. QEMU dev boot needs a DTB loaded at 0x44000000
-(QEMU does not pass x0 to ELF kernels).
-
-module builds was cancelled before completion; no partial agent edits were
-kept. Resume by re-delegating those subsystems (kernel side owns `src/`,
-module builds own `drivers-modules/`), keeping both targets green. Checkpoint
-pushed: `8292d5a7` on `Aegis_Purple`.
-
 ## Status in one paragraph
 
 AegisFS v4 is **Locked In** (architecture/format finalized after
