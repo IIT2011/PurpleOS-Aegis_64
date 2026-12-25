@@ -104,7 +104,6 @@ fn current(entry: ArpEntry, now: u64) -> bool {
     crate::drivers::pit::ticks_to_millis(now.saturating_sub(entry.seen)) < ARP_CACHE_LIFETIME_MS
 }
 
-#[cfg(feature = "development-sudo")]
 pub(crate) fn print_cache() {
     use crate::drivers::serial;
     let entries = *ARP_CACHE.lock();

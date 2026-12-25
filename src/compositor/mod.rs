@@ -968,6 +968,24 @@ impl CompositorEngine {
             let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
             self.last_mouse_buttons = buttons;
             let mode = crate::kernel::desktop_lock::ui_snapshot().mode;
+            if mode == crate::kernel::desktop_lock::AuthMode::ChooseType {
+                let on_r = lock_screen::glassy_on_button_rect(self.width, self.height);
+                let off_r = lock_screen::glassy_off_button_rect(self.width, self.height);
+                if left_clicked && on_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_secret_kind(
+                        crate::kernel::desktop_lock::SecretKind::Pin,
+                    );
+                    self.mark_scene_dirty();
+                } else if left_clicked && off_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_secret_kind(
+                        crate::kernel::desktop_lock::SecretKind::Password,
+                    );
+                    self.mark_scene_dirty();
+                } else if on_r.contains(x, y) || off_r.contains(x, y) {
+                    self.mark_scene_dirty();
+                }
+                return;
+            }
             if mode == crate::kernel::desktop_lock::AuthMode::GlassySetup {
                 let on_r = lock_screen::glassy_on_button_rect(self.width, self.height);
                 let off_r = lock_screen::glassy_off_button_rect(self.width, self.height);

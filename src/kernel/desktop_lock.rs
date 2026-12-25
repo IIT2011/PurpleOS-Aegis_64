@@ -1,12 +1,38 @@
-//! Persistent per-profile session-lock verifier. The PIN itself is never stored.
+//! Persistent per-profile session-lock verifier. The PIN or password itself is never stored.
 use crate::sync::Spinlock;
 
 const MAGIC: &[u8; 8] = b"PLOCK001";
 const ROUNDS: u32 = 100_000;
 const CREDENTIAL_SIZE: usize = 60;
+pub const MAX_PIN_LEN: usize = 12;
+pub const MAX_PASSWORD_LEN: usize = 32;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SecretKind {
+    Pin = 1,
+    Password = 2,
+}
+
+impl SecretKind {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Pin),
+            2 => Some(Self::Password),
+            _ => None,
+        }
+    }
+
+    pub fn max_len(self) -> usize {
+        match self {
+            Self::Pin => MAX_PIN_LEN,
+            Self::Password => MAX_PASSWORD_LEN,
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AuthMode {
+    ChooseType,
     EnrollingNew,
     EnrollingConfirm,
     GlassySetup,
@@ -16,12 +42,13 @@ pub enum AuthMode {
 
 struct LockState {
     mode: AuthMode,
+    secret_kind: SecretKind,
     digest: [u8; 32],
     salt: [u8; 16],
     pin_len: usize,
-    input: [u8; 12],
+    input: [u8; MAX_PASSWORD_LEN],
     input_len: usize,
-    enroll_pin: [u8; 12],
+    enroll_pin: [u8; MAX_PASSWORD_LEN],
     enroll_len: usize,
     locked: bool,
     failures: u8,
@@ -32,14 +59,29 @@ struct LockState {
 }
 
 impl LockState {
-    const EMPTY: Self = Self { mode: AuthMode::StorageRecovery, digest: [0; 32], salt: [0; 16], pin_len: 0,
-        input: [0; 12], input_len: 0, enroll_pin: [0; 12], enroll_len: 0, locked: true, failures: 0, blocked_until: 0,
-        lock_tick: 0, error_tick: 0, unlock_tick: 0 };
+    const EMPTY: Self = Self {
+        mode: AuthMode::StorageRecovery,
+        secret_kind: SecretKind::Pin,
+        digest: [0; 32],
+        salt: [0; 16],
+        pin_len: 0,
+        input: [0; MAX_PASSWORD_LEN],
+        input_len: 0,
+        enroll_pin: [0; MAX_PASSWORD_LEN],
+        enroll_len: 0,
+        locked: true,
+        failures: 0,
+        blocked_until: 0,
+        lock_tick: 0,
+        error_tick: 0,
+        unlock_tick: 0,
+    };
 }
 
 #[derive(Copy, Clone, Debug)]
 pub struct LockUiSnapshot {
     pub mode: AuthMode,
+    pub secret_kind: SecretKind,
     pub locked: bool,
     pub input_len: usize,
     pub failures: u8,
@@ -50,6 +92,17 @@ pub struct LockUiSnapshot {
 }
 
 static STATE: Spinlock<LockState> = Spinlock::new(LockState::EMPTY);
+
+fn is_valid_secret(secret: &[u8], kind: SecretKind) -> bool {
+    let max = kind.max_len();
+    if !(4..=max).contains(&secret.len()) {
+        return false;
+    }
+    match kind {
+        SecretKind::Pin => secret.iter().all(u8::is_ascii_digit),
+        SecretKind::Password => secret.iter().all(|&b| (0x20..=0x7E).contains(&b)),
+    }
+}
 
 fn path(uid: u16, out: &mut [u8; 64]) -> &str {
     const PREFIX: &[u8] = b"System/Configuration/desktop-lock-";
@@ -115,25 +168,31 @@ fn random_salt(salt: &mut [u8; 16]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn derive(pin: &[u8], salt: &[u8; 16]) -> [u8; 32] {
+fn derive(secret: &[u8], salt: &[u8; 16]) -> [u8; 32] {
     let mut block = [0u8; 20];
     block[..16].copy_from_slice(salt);
     block[19] = 1;
-    let mut u = crate::crypto::sha256::hmac(pin, &block);
+    let mut u = crate::crypto::sha256::hmac(secret, &block);
     let mut result = u;
     for _ in 1..ROUNDS {
-        u = crate::crypto::sha256::hmac(pin, &u);
+        u = crate::crypto::sha256::hmac(secret, &u);
         for (dst, byte) in result.iter_mut().zip(u) { *dst ^= byte; }
     }
     result
 }
 
-fn persist(uid: u16, pin_len: usize, salt: &[u8; 16], digest: &[u8; 32]) -> Result<(), &'static str> {
+fn persist(
+    uid: u16,
+    secret_len: usize,
+    kind: SecretKind,
+    salt: &[u8; 16],
+    digest: &[u8; 32],
+) -> Result<(), &'static str> {
     let mut bytes = [0u8; CREDENTIAL_SIZE];
     bytes[..8].copy_from_slice(MAGIC);
     bytes[8..10].copy_from_slice(&uid.to_le_bytes());
-    bytes[10] = pin_len as u8;
-    bytes[11] = 1;
+    bytes[10] = secret_len as u8;
+    bytes[11] = kind as u8;
     bytes[12..28].copy_from_slice(salt);
     bytes[28..].copy_from_slice(digest);
     let mut path_buf = [0; 64];
@@ -156,20 +215,25 @@ fn persist(uid: u16, pin_len: usize, salt: &[u8; 16], digest: &[u8; 32]) -> Resu
 pub fn validate_credential_record(
     bytes: &[u8],
     expected_uid: u16,
-) -> Result<(usize, [u8; 16], [u8; 32]), &'static str> {
+) -> Result<(usize, SecretKind, [u8; 16], [u8; 32]), &'static str> {
     if bytes.len() != CREDENTIAL_SIZE
         || &bytes[..8] != MAGIC
         || u16::from_le_bytes([bytes[8], bytes[9]]) != expected_uid
-        || !(4..=12).contains(&(bytes[10] as usize))
-        || bytes[11] != 1
     {
-        return Err("desktop lock credential is invalid; refusing to reset its PIN");
+        return Err("desktop lock credential is invalid; refusing to reset its credential");
+    }
+    let Some(kind) = SecretKind::from_byte(bytes[11]) else {
+        return Err("desktop lock credential is invalid; refusing to reset its credential");
+    };
+    let len = bytes[10] as usize;
+    if !(4..=kind.max_len()).contains(&len) {
+        return Err("desktop lock credential is invalid; refusing to reset its credential");
     }
     let mut salt = [0u8; 16];
     let mut digest = [0u8; 32];
     salt.copy_from_slice(&bytes[12..28]);
     digest.copy_from_slice(&bytes[28..60]);
-    Ok((bytes[10] as usize, salt, digest))
+    Ok((len, kind, salt, digest))
 }
 
 pub fn init() {
@@ -192,24 +256,26 @@ pub fn init() {
         state.locked = true;
         state.lock_tick = crate::drivers::pit::get_ticks();
         if crate::kernel::storage::is_read_write() {
-            state.mode = AuthMode::EnrollingNew;
+            state.mode = AuthMode::ChooseType;
+            state.secret_kind = SecretKind::Pin;
             crate::drivers::serial::println(
-                "Desktop login requires first-run PIN enrollment (4-12 digits)",
+                "Desktop login requires first-run setup: choose PIN (1) or Text password (2)",
             );
         } else {
             state.mode = AuthMode::StorageRecovery;
             crate::drivers::serial::println(
-                "Desktop login requires writable storage for first-run PIN enrollment",
+                "Desktop login requires writable storage for first-run credential enrollment",
             );
         }
         return;
     }
-    let (pin_len, salt, digest) = match validate_credential_record(&bytes[..length], account.uid) {
+    let (pin_len, kind, salt, digest) = match validate_credential_record(&bytes[..length], account.uid) {
         Ok(parsed) => parsed,
         Err(msg) => crate::security::aegis_detect::halt_boot(msg),
     };
     let mut state = STATE.lock();
     state.mode = AuthMode::Enrolled;
+    state.secret_kind = kind;
     state.salt = salt;
     state.digest = digest;
     state.pin_len = pin_len;
@@ -217,20 +283,24 @@ pub fn init() {
     state.lock_tick = crate::drivers::pit::get_ticks();
 }
 
-pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
-    if !(4..=12).contains(&pin.len()) || !pin.iter().all(u8::is_ascii_digit) {
-        return Err("PIN must contain 4 to 12 digits");
+pub fn configure_with_kind(secret: &[u8], kind: SecretKind) -> Result<(), &'static str> {
+    if !is_valid_secret(secret, kind) {
+        return Err(match kind {
+            SecretKind::Pin => "PIN must contain 4 to 12 digits",
+            SecretKind::Password => "Password must contain 4 to 32 printable ASCII characters",
+        });
     }
     let account = crate::kernel::accounts::local();
     let mut salt = [0; 16];
     random_salt(&mut salt)?;
-    let digest = derive(pin, &salt);
-    persist(account.uid, pin.len(), &salt, &digest)?;
+    let digest = derive(secret, &salt);
+    persist(account.uid, secret.len(), kind, &salt, &digest)?;
     let mut state = STATE.lock();
     state.mode = AuthMode::Enrolled;
+    state.secret_kind = kind;
     state.digest = digest;
     state.salt = salt;
-    state.pin_len = pin.len();
+    state.pin_len = secret.len();
     state.input.fill(0);
     state.input_len = 0;
     state.enroll_pin.fill(0);
@@ -238,6 +308,29 @@ pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
     state.failures = 0;
     state.blocked_until = 0;
     Ok(())
+}
+
+pub fn configure(pin: &[u8]) -> Result<(), &'static str> {
+    configure_with_kind(pin, SecretKind::Pin)
+}
+
+pub fn choose_secret_kind(kind: SecretKind) -> bool {
+    let mut state = STATE.lock();
+    if !state.locked || state.mode != AuthMode::ChooseType {
+        return false;
+    }
+    state.secret_kind = kind;
+    state.input.fill(0);
+    state.input_len = 0;
+    state.enroll_pin.fill(0);
+    state.enroll_len = 0;
+    state.error_tick = 0;
+    state.mode = AuthMode::EnrollingNew;
+    crate::drivers::serial::println(match kind {
+        SecretKind::Pin => "First-run setup: selected numeric PIN (4-12 digits)",
+        SecretKind::Password => "First-run setup: selected text password (4-32 characters)",
+    });
+    true
 }
 
 pub fn lock() -> bool {
@@ -252,21 +345,39 @@ pub fn lock() -> bool {
 }
 pub fn is_locked() -> bool { STATE.lock().locked }
 
-/// Verify a PIN against the active profile's enrolled credential
-/// without changing lock state. Used for sudo elevation in the GUI
-/// terminal; shares the unlock lockout policy (3 failures → backoff).
-pub fn verify_pin(pin: &[u8]) -> bool {
-    if pin.is_empty() || pin.len() > 12 {
-        return false;
-    }
-    let (salt, expected, expected_len) = {
+/// Result of verifying a desktop credential without changing lock state.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PinCheck {
+    Valid,
+    Incorrect,
+    LockedOut,
+    NotEnrolled,
+}
+
+/// Returns whether the active profile has an enrolled desktop PIN or password.
+pub fn has_enrolled_pin() -> bool {
+    let state = STATE.lock();
+    state.mode == AuthMode::Enrolled && state.pin_len > 0
+}
+
+/// Verify a PIN or text password against the active profile's enrolled credential
+/// without changing lock state, distinguishing not-enrolled and lockout
+/// states from a wrong credential. Shares the unlock lockout policy (3 failures → backoff).
+pub fn verify_pin_status(pin: &[u8]) -> PinCheck {
+    let (salt, expected, expected_len, kind) = {
         let state = STATE.lock();
-        let now = crate::drivers::pit::get_ticks();
-        if state.mode != AuthMode::Enrolled || state.pin_len == 0 || now < state.blocked_until {
-            return false;
+        if state.mode != AuthMode::Enrolled || state.pin_len == 0 {
+            return PinCheck::NotEnrolled;
         }
-        (state.salt, state.digest, state.pin_len)
+        let now = crate::drivers::pit::get_ticks();
+        if now < state.blocked_until {
+            return PinCheck::LockedOut;
+        }
+        (state.salt, state.digest, state.pin_len, state.secret_kind)
     };
+    if pin.is_empty() || pin.len() > kind.max_len() {
+        return PinCheck::Incorrect;
+    }
     let digest = derive(pin, &salt);
     let mut difference = 0u8;
     for (l, r) in digest.iter().zip(expected.iter()) {
@@ -276,12 +387,12 @@ pub fn verify_pin(pin: &[u8]) -> bool {
     let mut state = STATE.lock();
     // Re-check identity of the credential hasn't changed mid-derive.
     if state.mode != AuthMode::Enrolled || state.salt != salt || state.digest != expected {
-        return false;
+        return PinCheck::NotEnrolled;
     }
     if valid {
         state.failures = 0;
         state.blocked_until = 0;
-        true
+        PinCheck::Valid
     } else {
         state.failures = state.failures.saturating_add(1);
         if state.failures >= 3 {
@@ -289,8 +400,15 @@ pub fn verify_pin(pin: &[u8]) -> bool {
             state.blocked_until =
                 crate::drivers::pit::get_ticks().saturating_add(seconds * 100);
         }
-        false
+        PinCheck::Incorrect
     }
+}
+
+/// Verify a PIN or password against the active profile's enrolled credential
+/// without changing lock state.
+#[allow(dead_code)]
+pub fn verify_pin(pin: &[u8]) -> bool {
+    matches!(verify_pin_status(pin), PinCheck::Valid)
 }
 pub fn input_len() -> usize { STATE.lock().input_len }
 pub fn ui_snapshot() -> LockUiSnapshot {
@@ -303,6 +421,7 @@ pub fn ui_snapshot() -> LockUiSnapshot {
     };
     LockUiSnapshot {
         mode: state.mode,
+        secret_kind: state.secret_kind,
         locked: state.locked,
         input_len: state.input_len,
         failures: state.failures,
@@ -348,6 +467,14 @@ pub fn choose_glassy(enabled: bool) -> bool {
 pub fn key(byte: u8) -> bool {
     let mut state = STATE.lock();
     if !state.locked || state.mode == AuthMode::StorageRecovery { return false; }
+    if state.mode == AuthMode::ChooseType {
+        drop(state);
+        return match byte {
+            b'1' | b'p' | b'P' | b'\r' | b'\n' => choose_secret_kind(SecretKind::Pin),
+            b'2' | b't' | b'T' => choose_secret_kind(SecretKind::Password),
+            _ => false,
+        };
+    }
     if state.mode == AuthMode::GlassySetup {
         drop(state);
         return match byte {
@@ -356,11 +483,25 @@ pub fn key(byte: u8) -> bool {
             _ => false,
         };
     }
+    let active_kind = state.secret_kind;
+    let max_len = active_kind.max_len();
+    let accepts_char = match active_kind {
+        SecretKind::Pin => byte.is_ascii_digit(),
+        SecretKind::Password => (0x20..=0x7E).contains(&byte),
+    };
     match byte {
-        b'0'..=b'9' if state.input_len < state.input.len() => {
-            let i = state.input_len; state.input[i] = byte; state.input_len += 1;
+        _ if accepts_char && state.input_len < max_len => {
+            let i = state.input_len;
+            state.input[i] = byte;
+            state.input_len += 1;
         }
-        8 | 127 => if state.input_len > 0 { state.input_len -= 1; let i = state.input_len; state.input[i] = 0; },
+        8 | 127 => {
+            if state.input_len > 0 {
+                state.input_len -= 1;
+                let i = state.input_len;
+                state.input[i] = 0;
+            }
+        }
         27 if state.mode == AuthMode::EnrollingConfirm => {
             state.input.fill(0);
             state.input_len = 0;
@@ -368,13 +509,25 @@ pub fn key(byte: u8) -> bool {
             state.enroll_len = 0;
             state.mode = AuthMode::EnrollingNew;
         }
+        27 if state.mode == AuthMode::EnrollingNew => {
+            state.input.fill(0);
+            state.input_len = 0;
+            state.enroll_pin.fill(0);
+            state.enroll_len = 0;
+            state.error_tick = 0;
+            state.mode = AuthMode::ChooseType;
+        }
         b'\r' | b'\n' => {
             let now = crate::drivers::pit::get_ticks();
-            if now < state.blocked_until { state.input.fill(0); state.input_len = 0; return false; }
+            if now < state.blocked_until {
+                state.input.fill(0);
+                state.input_len = 0;
+                return false;
+            }
             match state.mode {
                 AuthMode::EnrollingNew => {
                     let len = state.input_len;
-                    if !(4..=12).contains(&len) {
+                    if !is_valid_secret(&state.input[..len], active_kind) {
                         state.input.fill(0);
                         state.input_len = 0;
                         state.error_tick = now.max(1);
@@ -394,17 +547,17 @@ pub fn key(byte: u8) -> bool {
                 AuthMode::EnrollingConfirm => {
                     let len = state.input_len;
                     let expected_len = state.enroll_len;
-                    let mut candidate = [0u8; 12];
+                    let mut candidate = [0u8; MAX_PASSWORD_LEN];
                     candidate[..len].copy_from_slice(&state.input[..len]);
                     let mut diff = if len == expected_len { 0u8 } else { 1u8 };
-                    for i in 0..12 {
+                    for i in 0..MAX_PASSWORD_LEN {
                         diff |= candidate[i] ^ state.enroll_pin[i];
                     }
                     state.input.fill(0);
                     state.input_len = 0;
                     state.enroll_pin.fill(0);
                     state.enroll_len = 0;
-                    if diff != 0 || !(4..=12).contains(&len) {
+                    if diff != 0 || !is_valid_secret(&candidate[..len], active_kind) {
                         candidate.fill(0);
                         state.mode = AuthMode::EnrollingNew;
                         state.failures = state.failures.saturating_add(1);
@@ -412,7 +565,7 @@ pub fn key(byte: u8) -> bool {
                         return false;
                     }
                     drop(state);
-                    let saved = configure(&candidate[..len]);
+                    let saved = configure_with_kind(&candidate[..len], active_kind);
                     candidate.fill(0);
                     let mut state = STATE.lock();
                     if saved.is_ok() {
@@ -433,19 +586,21 @@ pub fn key(byte: u8) -> bool {
                     state.error_tick = crate::drivers::pit::get_ticks().max(1);
                     return false;
                 }
-                AuthMode::StorageRecovery | AuthMode::GlassySetup => return false,
+                AuthMode::StorageRecovery | AuthMode::ChooseType | AuthMode::GlassySetup => {
+                    return false;
+                }
                 AuthMode::Enrolled => {
-                    let mut candidate_pin = [0u8; 12];
+                    let mut candidate = [0u8; MAX_PASSWORD_LEN];
                     let input_len = state.input_len;
-                    candidate_pin[..input_len].copy_from_slice(&state.input[..input_len]);
+                    candidate[..input_len].copy_from_slice(&state.input[..input_len]);
                     let salt = state.salt;
                     let expected = state.digest;
                     let expected_len = state.pin_len;
                     state.input.fill(0);
                     state.input_len = 0;
                     drop(state);
-                    let digest = derive(&candidate_pin[..input_len], &salt);
-                    candidate_pin.fill(0);
+                    let digest = derive(&candidate[..input_len], &salt);
+                    candidate.fill(0);
                     let mut state = STATE.lock();
                     let now_after = crate::drivers::pit::get_ticks();
                     if !state.locked
@@ -489,6 +644,7 @@ pub fn run_auth_self_test() -> bool {
         let s = STATE.lock();
         LockState {
             mode: s.mode,
+            secret_kind: s.secret_kind,
             digest: s.digest,
             salt: s.salt,
             pin_len: s.pin_len,
@@ -511,27 +667,38 @@ pub fn run_auth_self_test() -> bool {
     let mut bad_cred = [0u8; CREDENTIAL_SIZE];
     if validate_credential_record(&bad_cred, 0).is_ok() { ok = false; }
     bad_cred[..8].copy_from_slice(MAGIC);
-    bad_cred[10] = 2; // invalid short pin_len
+    bad_cred[10] = 2; // invalid short len
     bad_cred[11] = 1;
     if validate_credential_record(&bad_cred, 0).is_ok() { ok = false; }
     bad_cred[10] = 6;
     if validate_credential_record(&bad_cred, 1).is_ok() { ok = false; } // wrong uid
+    bad_cred[11] = 9; // unknown secret kind
+    if validate_credential_record(&bad_cred, 0).is_ok() { ok = false; }
+    bad_cred[11] = 2; // password kind allows up to 32
+    bad_cred[10] = 20;
+    if validate_credential_record(&bad_cred, 0).is_err() { ok = false; }
+    bad_cred[10] = 33; // > 32 rejected
+    if validate_credential_record(&bad_cred, 0).is_ok() { ok = false; }
     if validate_credential_record(&bad_cred[..10], 0).is_err() { /* expected */ } else { ok = false; }
 
     // 2. Read-only storage recovery state blocks all input & lock bypasses.
     *STATE.lock() = LockState::EMPTY;
-    if lock() { ok = false; } // cannot lock while unenrolled/recovery
+    if lock() { ok = false; }
     for &b in b"1234\r" {
         if key(b) { ok = false; }
     }
     if !is_locked() { ok = false; }
 
-    // 3. Fresh install enrollment: short PIN rejected, mismatch resets, Esc cancels.
+    // 3. ChooseType -> PIN enrollment: short PIN rejected, mismatch resets, Esc returns.
     {
         let mut s = STATE.lock();
         *s = LockState::EMPTY;
-        s.mode = AuthMode::EnrollingNew;
+        s.mode = AuthMode::ChooseType;
         s.locked = true;
+    }
+    let _ = key(b'1');
+    if ui_snapshot().mode != AuthMode::EnrollingNew || ui_snapshot().secret_kind != SecretKind::Pin {
+        ok = false;
     }
     for &b in b"12\r" {
         if key(b) { ok = false; }
@@ -541,19 +708,34 @@ pub fn run_auth_self_test() -> bool {
         if key(b) { ok = false; }
     }
     if ui_snapshot().mode != AuthMode::EnrollingConfirm { ok = false; }
-    // Mismatch in confirmation must return to EnrollingNew and stay locked.
     for &b in b"9999\r" {
         if key(b) { ok = false; }
     }
     if ui_snapshot().mode != AuthMode::EnrollingNew || !is_locked() { ok = false; }
+    // Esc from EnrollingNew goes back to ChooseType.
+    let _ = key(27);
+    if ui_snapshot().mode != AuthMode::ChooseType { ok = false; }
 
-    // 4. Enrolled state: default "1234" rejected, rate-limiting kicks in after 3 failures.
+    // 4. ChooseType -> Text password enrollment accepts letters & symbols.
+    let _ = key(b'2');
+    if ui_snapshot().mode != AuthMode::EnrollingNew
+        || ui_snapshot().secret_kind != SecretKind::Password
+    {
+        ok = false;
+    }
+    for &b in b"Ab1!\r" {
+        if key(b) { ok = false; }
+    }
+    if ui_snapshot().mode != AuthMode::EnrollingConfirm { ok = false; }
+
+    // 5. Enrolled state: default "1234" rejected, rate-limiting kicks in after 3 failures.
     let salt = [0xA5u8; 16];
     let digest = derive(b"7391", &salt);
     {
         let mut s = STATE.lock();
         *s = LockState::EMPTY;
         s.mode = AuthMode::Enrolled;
+        s.secret_kind = SecretKind::Pin;
         s.salt = salt;
         s.digest = digest;
         s.pin_len = 4;
@@ -568,13 +750,11 @@ pub fn run_auth_self_test() -> bool {
     if !snap.locked || snap.failures < 3 || snap.blocked_secs == 0 {
         ok = false;
     }
-    // Even valid PIN is blocked during lockout window.
     for &b in b"7391\r" {
         if key(b) { ok = false; }
     }
     if !is_locked() { ok = false; }
 
-    // Clear lockout and verify valid PIN unlocks.
     STATE.lock().blocked_until = 0;
     for &b in b"7391\r" {
         let _ = key(b);
