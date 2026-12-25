@@ -21,7 +21,7 @@ use rust_glass::text::{TextStyle, Weight};
 
 use crate::compositor::lock_screen;
 use crate::compositor::surface::Surface;
-use crate::kernel::desktop_lock::{ui_snapshot, AuthMode};
+use crate::kernel::desktop_lock::{ui_snapshot, AuthMode, SecretKind};
 use crate::sync::Spinlock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +32,7 @@ struct LockCacheKey {
     hour: u8,
     input_len: usize,
     mode: u8,
+    secret_kind: u8,
     failures: u8,
     blocked_secs: u64,
     error_active: bool,
@@ -119,6 +120,7 @@ fn draw_lock(
     ctx: &mut Context,
     input_len: usize,
     mode: AuthMode,
+    secret_kind: SecretKind,
     failures: u8,
     blocked_secs: u64,
     error_tick: u64,
@@ -151,19 +153,30 @@ fn draw_lock(
     let initial_l = ctx.text.layout(&initial_s, &TextStyle::new(18.0).weight(Weight::Bold));
     let user_l = ctx.text.layout(uname, &TextStyle::new(14.0).weight(Weight::Bold));
     let subtitle = match mode {
+        AuthMode::ChooseType => "First-Run Setup - Choose Lock Method",
+        AuthMode::EnrollingNew if secret_kind == SecretKind::Password => {
+            "First-Run Setup - Create Text Password"
+        }
         AuthMode::EnrollingNew => "First-Run Setup - Create Session PIN",
+        AuthMode::EnrollingConfirm if secret_kind == SecretKind::Password => {
+            "First-Run Setup - Confirm Text Password"
+        }
         AuthMode::EnrollingConfirm => "First-Run Setup - Confirm Session PIN",
         AuthMode::GlassySetup => "First-Run Setup - Glassy Engine",
         AuthMode::StorageRecovery => "Storage Read-Only - Enrollment Blocked",
+        AuthMode::Enrolled if secret_kind == SecretKind::Password => {
+            "Local Session - Password Required"
+        }
         AuthMode::Enrolled => "Local Session - PIN Required",
     };
     let subtitle_l = ctx.text.layout(subtitle, &TextStyle::new(11.0));
-    let (status, status_color, status_bold) = status_line(mode, failures, blocked_secs, error_tick, muted_fg);
+    let (status, status_color, status_bold) = status_line(mode, secret_kind, failures, blocked_secs, error_tick, muted_fg);
     let status_l = ctx.text.layout(
         &status,
         &TextStyle::new(11.0).weight(if status_bold { Weight::Bold } else { Weight::Regular }),
     );
     let btn_label = match mode {
+        AuthMode::ChooseType => "PIN (1)",
         AuthMode::EnrollingNew => "Next",
         AuthMode::EnrollingConfirm => "Save",
         AuthMode::GlassySetup => "Enable",
@@ -177,6 +190,12 @@ fn draw_lock(
     );
     let glassy_on_l = ctx.text.layout("Enable (1)", &TextStyle::new(12.0).weight(Weight::Bold));
     let glassy_off_l = ctx.text.layout("Disable (2)", &TextStyle::new(12.0).weight(Weight::Bold));
+    let type_prompt_l = ctx.text.layout(
+        "Choose a PIN or text password",
+        &TextStyle::new(13.0).weight(Weight::Bold),
+    );
+    let type_pin_l = ctx.text.layout("PIN (1)", &TextStyle::new(12.0).weight(Weight::Bold));
+    let type_pw_l = ctx.text.layout("Password (2)", &TextStyle::new(12.0).weight(Weight::Bold));
 
     let layer = ctx.layer(Id::new("lock screen"), Order::Content);
     let mut p = ctx.painter(layer, screen);
@@ -275,10 +294,14 @@ fn draw_lock(
         1.0,
     );
 
-    if mode == AuthMode::GlassySetup {
+    if mode == AuthMode::ChooseType || mode == AuthMode::GlassySetup {
+        let is_choose = mode == AuthMode::ChooseType;
+        let prompt_l = if is_choose { &type_prompt_l } else { &glassy_prompt_l };
+        let left_l = if is_choose { &type_pin_l } else { &glassy_on_l };
+        let right_l = if is_choose { &type_pw_l } else { &glassy_off_l };
         p.text_centered(
             GRect::from_min_size(vec2(card.x as f32, card.y as f32 + 128.0), vec2(card.w as f32, 24.0)),
-            &glassy_prompt_l,
+            prompt_l,
             primary,
             1.0,
         );
@@ -305,13 +328,13 @@ fn draw_lock(
         on_mat.tint = Some(on_fill);
         p.glass(&Glass::new(on_g, Corner::Radius(18.0), on_mat));
         p.stroke(on_g, Corner::Radius(18.0), 1.0, argb(0xFFB894FF));
-        p.text_centered(on_g, &glassy_on_l, Color::WHITE, 1.0);
+        p.text_centered(on_g, left_l, Color::WHITE, 1.0);
 
         let mut off_mat = Material::blur(0.0);
         off_mat.tint = Some(off_fill);
         p.glass(&Glass::new(off_g, Corner::Radius(18.0), off_mat));
         p.stroke(off_g, Corner::Radius(18.0), 1.0, argb(0x888B68CC));
-        p.text_centered(off_g, &glassy_off_l, primary, 1.0);
+        p.text_centered(off_g, right_l, primary, 1.0);
         return;
     }
 
@@ -325,8 +348,13 @@ fn draw_lock(
     p.glass(&Glass::new(pill, Corner::Radius(19.0), pill_mat));
     p.stroke(pill, Corner::Radius(19.0), 1.0, argb(0x9CB48CFF));
 
-    let slots = input_len.max(4).min(12);
-    let spacing = 18.0;
+    let max_slots = secret_kind.max_len();
+    let slots = input_len.max(4).min(max_slots);
+    let spacing = if slots > 12 {
+        ((pill_w - 28.0) / (slots as f32 - 1.0)).clamp(6.5, 18.0)
+    } else {
+        18.0
+    };
     let start = card_cx - (slots as f32 - 1.0) * spacing / 2.0;
     let dot_y = pill_y + pill_h / 2.0;
     for i in 0..slots {
@@ -371,6 +399,7 @@ fn draw_lock(
 
 fn status_line(
     mode: AuthMode,
+    secret_kind: SecretKind,
     failures: u8,
     blocked_secs: u64,
     error_tick: u64,
@@ -383,18 +412,36 @@ fn status_line(
         return (format!("Too many attempts - wait {blocked_secs}s"), argb(0xFFFF9DB2), true);
     }
     if failures > 0 && error_tick != 0 {
-        let msg = match mode {
-            AuthMode::EnrollingNew => "PINs did not match or invalid (4-12 digits)",
-            _ => "Incorrect PIN - try again",
+        let msg = match (mode, secret_kind) {
+            (AuthMode::EnrollingNew, SecretKind::Password) => {
+                "Passwords did not match or invalid (4-32 chars)"
+            }
+            (AuthMode::EnrollingNew, SecretKind::Pin) => {
+                "PINs did not match or invalid (4-12 digits)"
+            }
+            (_, SecretKind::Password) => "Incorrect password - try again",
+            (_, SecretKind::Pin) => "Incorrect PIN - try again",
         };
         return (alloc::string::String::from(msg), argb(0xFFFF9DB2), true);
     }
-    let msg = match mode {
-        AuthMode::EnrollingNew => "Choose 4-12 digits, then press Enter",
-        AuthMode::EnrollingConfirm => "Re-enter PIN and press Enter (Esc to reset)",
-        AuthMode::GlassySetup => "Change anytime in Purple Settings -> Appearance",
-        AuthMode::StorageRecovery => "Writable storage required",
-        AuthMode::Enrolled => "Type PIN and press Enter",
+    let msg = match (mode, secret_kind) {
+        (AuthMode::ChooseType, _) => "Choose how you'll unlock and run sudo",
+        (AuthMode::EnrollingNew, SecretKind::Password) => {
+            "Choose 4-32 characters, Enter (Esc: change type)"
+        }
+        (AuthMode::EnrollingNew, SecretKind::Pin) => {
+            "Choose 4-12 digits, Enter (Esc: change type)"
+        }
+        (AuthMode::EnrollingConfirm, SecretKind::Password) => {
+            "Re-enter password and press Enter (Esc to reset)"
+        }
+        (AuthMode::EnrollingConfirm, SecretKind::Pin) => {
+            "Re-enter PIN and press Enter (Esc to reset)"
+        }
+        (AuthMode::GlassySetup, _) => "Change anytime in Purple Settings -> Appearance",
+        (AuthMode::StorageRecovery, _) => "Writable storage required",
+        (AuthMode::Enrolled, SecretKind::Password) => "Type password and press Enter",
+        (AuthMode::Enrolled, SecretKind::Pin) => "Type PIN and press Enter",
     };
     (alloc::string::String::from(msg), muted, false)
 }
@@ -457,6 +504,7 @@ fn render_compact(
 
     let (status, status_color, status_bold) = status_line(
         snap.mode,
+        snap.secret_kind,
         snap.failures,
         snap.blocked_secs,
         snap.error_tick,
@@ -555,7 +603,7 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
     if btn_r.contains(mouse_x, mouse_y) {
         hover_mask |= 1;
     }
-    if snap.mode == AuthMode::GlassySetup {
+    if snap.mode == AuthMode::ChooseType || snap.mode == AuthMode::GlassySetup {
         if lock_screen::glassy_on_button_rect(width, height).contains(mouse_x, mouse_y) {
             hover_mask |= 2;
         }
@@ -570,6 +618,7 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
         hour: rtc.hour,
         input_len: snap.input_len,
         mode: snap.mode as u8,
+        secret_kind: snap.secret_kind as u8,
         failures: snap.failures as u8,
         blocked_secs: snap.blocked_secs,
         error_active,
@@ -617,6 +666,7 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
             ctx,
             snap.input_len,
             snap.mode,
+            snap.secret_kind,
             snap.failures,
             snap.blocked_secs,
             snap.error_tick,
