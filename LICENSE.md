@@ -1,13 +1,13 @@
 # Aegis64 / Purple OS License (APPL) v3.0
 
 > [!NOTE]
-> **Proprietary Software License with Open-Source Component Exceptions**  
+> **Source-Available Software License with Open-Source Component Exceptions**  
 > **Copyright © 2026 Saptanshu Ganguly.** All rights reserved, subject to the permissions expressly granted in this License.
 
 | Attribute | Specification |
 | :--- | :--- |
 | **License Version** | 3.0 |
-| **License Type** | Custom Proprietary License with Third-Party Open-Source Component Exceptions |
+| **License Type** | Custom Source-Available License with Third-Party Open-Source Component Exceptions |
 | **Covered Projects** | Aegis64 Kernel & Purple OS |
 | **Project Owner** | Saptanshu Ganguly |
 | **Contact** | [saptanshuganguly01@gmail.com](mailto:saptanshuganguly01@gmail.com) |
