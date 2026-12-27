@@ -1,4 +1,7 @@
-#!/bin/sh
-# Legacy compatibility shim: the AegisFS image builder is now mkaegisfs_disk.
-# Kept so the CI workflow (which needs a workflow-scoped token to update) works.
-exec "$(dirname "$0")/mkaegisfs_disk" "$@"
+#!/usr/bin/env python3
+"""Legacy compatibility shim: delegates to mkaegisfs_disk."""
+import os
+import sys
+
+target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mkaegisfs_disk")
+os.execv(sys.executable, [sys.executable, target, *sys.argv[1:]])
