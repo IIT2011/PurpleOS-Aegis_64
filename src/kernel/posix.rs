@@ -6086,10 +6086,9 @@ pub fn run_posix_self_test() {
     }
 
     // Test 5: POSIX Virtual Memory Management (sys_mmap / sys_munmap / sys_mprotect)
-    crate::drivers::serial::print(
-        "[POSIX TEST 5/12] Virtual Memory Management (mmap / munmap / mprotect)... ",
-    );
-    match posix_mmap(
+    // Run the probe before printing the result line so a one-time RNG warning
+    // emitted during ASLR mmap allocation does not interleave mid-line.
+    let test5_status = match posix_mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -6111,13 +6110,17 @@ pub fn run_posix_self_test() {
             if val == 0xAE64_BEEF_CAFE_0001 {
                 let _ = posix_mprotect(vaddr, 4096, PROT_READ);
                 let _ = posix_munmap(vaddr, 4096);
-                crate::drivers::serial::println("[PASSED]");
+                "[PASSED]"
             } else {
-                crate::drivers::serial::println("[FAILED: memory read error]");
+                "[FAILED: memory read error]"
             }
         },
-        Err(_) => crate::drivers::serial::println("[FAILED: mmap error]"),
-    }
+        Err(_) => "[FAILED: mmap error]",
+    };
+    crate::drivers::serial::print(
+        "[POSIX TEST 5/12] Virtual Memory Management (mmap / munmap / mprotect)... ",
+    );
+    crate::drivers::serial::println(test5_status);
 
     // Test 6: POSIX Dynamic Heap Expansion (sys_brk)
     crate::drivers::serial::print(
