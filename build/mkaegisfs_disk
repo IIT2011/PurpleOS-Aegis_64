@@ -477,7 +477,14 @@ Library = libcompositor.a
         "System/Zyrix/sources.dtbase": (
             b"# ZYRIX source repositories (git; https only, grants no trust)\n"
             b"SysApps|https://github.com/IIT2011/PurpleOS-Aegis64-SysApps.git|10\n"
-            b"AegisApps|https://github.com/IIT2011/Aegis_Purple-Applications.git|20\n"
+            b"# Category repos (uncomment once made public with .apapplication releases):\n"
+            b"# Office|https://github.com/IIT2011/PurpleOS-Aegis64-Office.git|20\n"
+            b"# Browsers|https://github.com/IIT2011/PurpleOS-Aegis64-Browsers.git|30\n"
+            b"# Media|https://github.com/IIT2011/PurpleOS-Aegis64-Media.git|40\n"
+            b"# Development|https://github.com/IIT2011/PurpleOS-Aegis64-Development.git|50\n"
+            b"# Graphics|https://github.com/IIT2011/PurpleOS-Aegis64-Graphics.git|60\n"
+            b"# Internet|https://github.com/IIT2011/PurpleOS-Aegis64-Internet.git|70\n"
+            b"# Games|https://github.com/IIT2011/PurpleOS-Aegis64-Games.git|80\n"
         ),
     }
 

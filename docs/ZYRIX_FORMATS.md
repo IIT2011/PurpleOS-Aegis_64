@@ -146,7 +146,7 @@ policy + placement only — never from bundle claims), and digest-bound
 
 ## In-Bundle Configuration, Vault Preservation & Launcher Sync
 
-- `System/Zyrix/sources.dtbase` seeds both `SysApps` (`PurpleOS-Aegis64-SysApps`) and `AegisApps` (`Aegis_Purple-Applications`).
+- `System/Zyrix/sources.dtbase` seeds `SysApps` (`PurpleOS-Aegis64-SysApps`) as the active public source, with commented entries for the category repos (`Office`, `Browsers`, `Media`, `Development`, `Graphics`, `Internet`, `Games`) to enable once published with signed `.apapplication` releases.
 - `zyrix source install` downloads `.apapplication` release assets up to 32 MiB over HTTPS (following redirects).
 - On user-scope install/upgrade commit, `execute_plan`:
   1. Extracts any existing `APDATA01` vault from the superseded activation file and carries forward all user keys.

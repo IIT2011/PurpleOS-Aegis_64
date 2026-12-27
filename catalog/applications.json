@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "generated": "2026-12-14",
-  "source_repository": "https://github.com/IIT2011/Aegis_Purple-Applications",
+  "source_repository": "https://github.com/IIT2011/PurpleOS-Aegis64-SysApps",
   "source_head": "fd4a4d4e189df6ccc3da22dda1e564dfd36ea3a4",
   "note": "Discovery data only. Authenticity always comes from APAPP200 signature verification against the Creator-signed trust policy in-kernel (AegisDetect); this catalog is NOT a trust substitute. Migration: 2026-12-14 history-preserving path splits from the source repository (see each category repo's docs/MIGRATION.md). Source repository remains intact as the recovery archive.",
   "applications": [

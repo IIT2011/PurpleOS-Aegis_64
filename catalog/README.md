@@ -6,7 +6,7 @@ It references the category repositories
 (`IIT2011/PurpleOS-Aegis64-{Browsers,Office,Media,Development,Graphics,Internet,Games,Utilities}`)
 without duplicating application sources. The source-of-truth catalog
 data (ids, versions, capabilities, release status) is derived from
-`manifests/applications/catalog.toml` in `IIT2011/Aegis_Purple-Applications`
+`manifests/applications/catalog.toml` in `IIT2011/PurpleOS-Aegis64-SysApps`
 at `fd4a4d4e18`; that repository remains intact as the recovery archive.
 
 Status vocabulary (`port_status`):
