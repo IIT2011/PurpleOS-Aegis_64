@@ -62,7 +62,7 @@ fn field(bytes: &[u8]) -> Result<&str, Error> {
 /// never from a per-user app store, regardless of signer provisioning.
 /// Enforced in the kernel verification/launch path, not by convention.
 pub fn is_reserved_system_id(id: &str) -> bool {
-    matches!(id, "purple.settings" | "purple.files" | "purple.monitor" | "zyrix")
+    matches!(id, "purple.settings" | "purple.files" | "purple.monitor" | "purple.edit" | "purple.viewer" | "zyrix")
 }
 
 pub fn valid_id(id: &str) -> bool {

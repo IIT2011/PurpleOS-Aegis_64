@@ -5967,6 +5967,8 @@ pub fn run_user_separation_tests() {
         let reserved_ok = crate::kernel::apapplication::is_reserved_system_id("purple.settings")
             && crate::kernel::apapplication::is_reserved_system_id("purple.files")
             && crate::kernel::apapplication::is_reserved_system_id("purple.monitor")
+            && crate::kernel::apapplication::is_reserved_system_id("purple.edit")
+            && crate::kernel::apapplication::is_reserved_system_id("purple.viewer")
             && crate::kernel::apapplication::is_reserved_system_id("zyrix")
             && !crate::kernel::apapplication::is_reserved_system_id("purple.example")
             && !crate::kernel::apapplication::is_reserved_system_id("com.example");
