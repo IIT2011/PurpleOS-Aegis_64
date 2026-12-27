@@ -1183,6 +1183,263 @@ fn write_user_activation(
     Ok(path)
 }
 
+/// Extract any existing `APDATA01` user data vault from an installed user
+/// activation bundle. Missing or unreadable files return an empty vault.
+fn extract_existing_user_vault(home: &str, slot: u32) -> crate::kernel::apdata::Vault {
+    if slot == 0 {
+        return crate::kernel::apdata::Vault::new();
+    }
+    let path = format!("/{}/A/{slot:08}.apapplication", home.trim_matches('/'));
+    let Ok(bytes) = snapshot_path(&path, MAX_BUNDLE) else {
+        return crate::kernel::apdata::Vault::new();
+    };
+    let limits = compositor_limits();
+    let Ok(bundle) = crate::kernel::apapplication::Bundle::parse(
+        &bytes,
+        crate::kernel::apapplication::MAX_BUNDLE_BYTES,
+        limits,
+    ) else {
+        return crate::kernel::apdata::Vault::new();
+    };
+    crate::kernel::apdata::Vault::decode(bundle.vault, bundle.core_end)
+        .unwrap_or_else(|_| crate::kernel::apdata::Vault::new())
+}
+
+/// Build the activated `.apapplication` bytes by preserving any existing
+/// `APDATA01` user data vault across upgrades and seeding ZYRIX configuration
+/// keys strictly outside the immutable Ed25519-signed `APAPP200` core.
+fn configure_activation_bundle(
+    raw_bundle: &[u8],
+    pkg_id: PackageId,
+    version: Version,
+    gen: u64,
+    scope_label: &str,
+    previous_vault: Option<&crate::kernel::apdata::Vault>,
+) -> Result<Vec<u8>, String> {
+    let limits = compositor_limits();
+    let parsed = crate::kernel::apapplication::Bundle::parse(
+        raw_bundle,
+        crate::kernel::apapplication::MAX_BUNDLE_BYTES,
+        limits,
+    )
+    .map_err(|e| format!("activation bundle parse failed: {e:?}"))?;
+    let mut vault = crate::kernel::apdata::Vault::decode(parsed.vault, parsed.core_end)
+        .unwrap_or_else(|_| crate::kernel::apdata::Vault::new());
+    if let Some(prev) = previous_vault {
+        vault
+            .merge_missing_from(prev)
+            .map_err(|e| format!("vault merge failed: {e:?}"))?;
+    }
+    let ver_str = version.to_string();
+    let gen_str = gen.to_string();
+    vault
+        .set("zyrix.pkg_id", pkg_id.as_str().as_bytes())
+        .map_err(|e| format!("vault config failed: {e:?}"))?;
+    vault
+        .set("zyrix.installed_version", ver_str.as_bytes())
+        .map_err(|e| format!("vault config failed: {e:?}"))?;
+    vault
+        .set("zyrix.installed_gen", gen_str.as_bytes())
+        .map_err(|e| format!("vault config failed: {e:?}"))?;
+    vault
+        .set("zyrix.scope", scope_label.as_bytes())
+        .map_err(|e| format!("vault config failed: {e:?}"))?;
+    vault
+        .set("zyrix.configured", b"1")
+        .map_err(|e| format!("vault config failed: {e:?}"))?;
+    vault
+        .apply_to_bundle(raw_bundle, parsed.core_end)
+        .map_err(|e| format!("vault attach failed: {e:?}"))
+}
+
+/// Overwrite an existing user activation `.apapplication` atomically (replace
+/// in place for `zyrix data` mutations).
+fn replace_activation_at(
+    path: &str,
+    bytes: &[u8],
+    uid: u16,
+    gid: u16,
+) -> Result<(), &'static str> {
+    let clean = path.trim_start_matches('/').to_owned();
+    let dir = clean.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    crate::kernel::storage::with_fs_writable(|fs| -> Result<(), &'static str> {
+        if !dir.is_empty() && fs.lookup(dir).is_none() {
+            fs.mkdir_owned_mode(dir, uid, gid, 0o700)?;
+        }
+        if fs.lookup(&clean).is_some() {
+            fs.delete_file(&clean)?;
+        }
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let take = (bytes.len() - off).min(4096);
+            let w = fs.write_file_at_owned(&clean, off, &bytes[off..off + take], uid, gid)?;
+            if w != take {
+                return Err("incomplete activation write");
+            }
+            off += take;
+        }
+        fs.set_mode(&clean, 0o600)?;
+        fs.sync()
+    })
+    .ok_or("filesystem unavailable")?
+}
+
+/// Synchronize `<home>/A/index` (`id=slot\n`) with the committed ZYRIX
+/// generation database so `app_runtime::refresh_catalog()` immediately exposes
+/// newly installed or upgraded user apps to the launcher.
+fn sync_user_app_index(
+    home: &str,
+    uid: u16,
+    gid: u16,
+    db: &DbGen,
+) -> Result<(), &'static str> {
+    let home_rel = home.trim_matches('/');
+    let dir = format!("{home_rel}/A");
+    let index_path = format!("{home_rel}/A/index");
+    let mut text = String::new();
+    for row in &db.rows {
+        if row.state == STATE_INSTALLED && row.activation_slot != 0 && row.owner_uid == uid {
+            text.push_str(row.id.as_str());
+            text.push('=');
+            text.push_str(&row.activation_slot.to_string());
+            text.push('\n');
+        }
+    }
+    let bytes = text.as_bytes();
+    crate::kernel::storage::with_fs_writable(|fs| -> Result<(), &'static str> {
+        if fs.lookup(&dir).is_none() {
+            fs.mkdir_owned_mode(&dir, uid, gid, 0o700)?;
+        }
+        if fs.lookup(&index_path).is_some() {
+            fs.delete_file(&index_path)?;
+        }
+        if !bytes.is_empty() {
+            let w = fs.write_file_at_owned(&index_path, 0, bytes, uid, gid)?;
+            if w != bytes.len() {
+                return Err("incomplete user app index write");
+            }
+        } else {
+            let _ = fs.write_file_at_owned(&index_path, 0, &[], uid, gid)?;
+        }
+        fs.set_mode(&index_path, 0o600)?;
+        fs.sync()
+    })
+    .ok_or("filesystem unavailable")?
+}
+
+/// Inspect or mutate the in-bundle `APDATA01` user data vault inside a single
+/// installed `.apapplication` file (`zyrix data <pkg-id> [get|set|del ...]`).
+fn op_data(args: &[&str], caller: &Caller) -> Result<String, String> {
+    require_operational().map_err(|e| e.to_string())?;
+    let pkg_str = args
+        .first()
+        .copied()
+        .ok_or_else(|| "usage: zyrix data <pkg-id> [get <key> | set <key> <value> | del <key>]".to_string())?;
+    let pkg_id = PackageId::new(pkg_str).map_err(|_| "bad package id".to_string())?;
+    let row = {
+        let st = STATE.lock();
+        let db = st.active.as_ref().ok_or("no active database")?;
+        db.rows
+            .iter()
+            .find(|r| r.id == pkg_id && r.state == STATE_INSTALLED)
+            .cloned()
+            .ok_or_else(|| format!("package '{pkg_id}' is not installed"))?
+    };
+    if row.activation_slot == 0 {
+        return Err(format!(
+            "package '{pkg_id}' is system-scoped (no per-user .apapplication vault)"
+        ));
+    }
+    if row.owner_uid != caller.uid && !caller.is_privileged() {
+        return Err("permission denied for another user's app vault".to_string());
+    }
+    let rel_path = format!(
+        "{}/A/{:08}.apapplication",
+        caller.home.trim_matches('/'),
+        row.activation_slot
+    );
+    let abs_path = format!("/{rel_path}");
+    let bytes = snapshot_path(&abs_path, MAX_BUNDLE)
+        .map_err(|e| format!("failed to read {abs_path}: {e}"))?;
+    let limits = compositor_limits();
+    let bundle = crate::kernel::apapplication::Bundle::parse(
+        &bytes,
+        crate::kernel::apapplication::MAX_BUNDLE_BYTES,
+        limits,
+    )
+    .map_err(|e| format!("bundle parse failed: {e:?}"))?;
+    let mut vault = crate::kernel::apdata::Vault::decode(bundle.vault, bundle.core_end)
+        .map_err(|e| format!("vault decode failed: {e:?}"))?;
+    let sub = args.get(1).copied().unwrap_or("list");
+    match sub {
+        "list" => {
+            if vault.is_empty() {
+                return Ok(format!("{pkg_id}: vault empty ({abs_path})
+"));
+            }
+            let mut out = format!("{pkg_id}: {} key(s) in {abs_path}
+", vault.len());
+            for (k, n) in vault.keys() {
+                out.push_str(&format!("  {k} ({n} B)
+"));
+            }
+            Ok(out)
+        }
+        "get" => {
+            let key = args
+                .get(2)
+                .copied()
+                .ok_or_else(|| "usage: zyrix data <pkg-id> get <key>".to_string())?;
+            match vault.get(key) {
+                Some(val) => match core::str::from_utf8(val) {
+                    Ok(s) => Ok(format!("{s}
+")),
+                    Err(_) => Ok(format!("<{} binary bytes>
+", val.len())),
+                },
+                None => Err(format!("key '{key}' not found in {pkg_id} vault")),
+            }
+        }
+        "set" => {
+            let key = args
+                .get(2)
+                .copied()
+                .ok_or_else(|| "usage: zyrix data <pkg-id> set <key> <value>".to_string())?;
+            if args.len() < 4 {
+                return Err("usage: zyrix data <pkg-id> set <key> <value>".to_string());
+            }
+            let val = args[3..].join(" ");
+            vault
+                .set(key, val.as_bytes())
+                .map_err(|e| format!("vault set failed: {e:?}"))?;
+            let updated = vault
+                .apply_to_bundle(&bytes, bundle.core_end)
+                .map_err(|e| format!("vault encode failed: {e:?}"))?;
+            replace_activation_at(&rel_path, &updated, row.owner_uid, row.owner_gid)
+                .map_err(|e| e.to_string())?;
+            Ok(format!("updated '{key}' inside {abs_path}
+"))
+        }
+        "del" | "delete" | "rm" => {
+            let key = args
+                .get(2)
+                .copied()
+                .ok_or_else(|| "usage: zyrix data <pkg-id> del <key>".to_string())?;
+            if !vault.delete(key) {
+                return Err(format!("key '{key}' not found in {pkg_id} vault"));
+            }
+            let updated = vault
+                .apply_to_bundle(&bytes, bundle.core_end)
+                .map_err(|e| format!("vault encode failed: {e:?}"))?;
+            replace_activation_at(&rel_path, &updated, row.owner_uid, row.owner_gid)
+                .map_err(|e| e.to_string())?;
+            Ok(format!("deleted '{key}' from {abs_path}
+"))
+        }
+        other => Err(format!("unknown data subcommand: {other}")),
+    }
+}
+
 fn execute_plan(
     target_id: PackageId,
     target_constraint: VersionConstraint,
@@ -1293,7 +1550,21 @@ fn execute_plan(
         (active.clone(), active.gen)
     };
     let _ = base_gen;
+    let next_gen = {
+        let gens = scan_gen_numbers();
+        gens.iter().max().copied().unwrap_or(0) + 1
+    };
     let superseded: Vec<PackageId> = staged.iter().map(|s| s.inspected.meta.pkg_id).collect();
+    let prev_user_slots: Vec<(PackageId, u32)> = new_db
+        .rows
+        .iter()
+        .filter(|r| {
+            superseded.contains(&r.id)
+                && r.activation_slot != 0
+                && r.owner_uid == caller.uid
+        })
+        .map(|r| (r.id, r.activation_slot))
+        .collect();
     new_db.rows.retain(|r| !superseded.contains(&r.id));
     new_db
         .ownership
@@ -1327,10 +1598,22 @@ fn execute_plan(
         if scope == ScopeIntent::User {
             row.activation_slot = user_activation_slot(&caller.home, caller.uid, caller.gid)
                 .map_err(|e| e.to_string())?;
+            let prev_vault = prev_user_slots
+                .iter()
+                .find(|(id, _)| *id == row.id)
+                .map(|(_, slot)| extract_existing_user_vault(&caller.home, *slot));
+            let configured_bytes = configure_activation_bundle(
+                &s.bytes,
+                row.id,
+                row.version,
+                next_gen,
+                "user",
+                prev_vault.as_ref(),
+            )?;
             let path = write_user_activation(
                 &caller.home,
                 row.activation_slot,
-                &s.bytes,
+                &configured_bytes,
                 caller.uid,
                 caller.gid,
             )
@@ -1351,10 +1634,7 @@ fn execute_plan(
         let _ = step;
         new_db.rows.push(row);
     }
-    new_db.gen = {
-        let gens = scan_gen_numbers();
-        gens.iter().max().copied().unwrap_or(0) + 1
-    };
+    new_db.gen = next_gen;
     new_db.prev_gen = new_db.gen.wrapping_sub(1);
     // prev_gen must name the previously active generation for retention.
     new_db.prev_gen = STATE.lock().active.as_ref().map(|a| a.gen).unwrap_or(0);
@@ -1410,9 +1690,11 @@ fn execute_plan(
 
     // On failure the guard removes the staging artifacts; on success the
     // generation is the durable authority and they are kept.
+    let committed_db_snapshot = new_db.clone();
     let committed = commit_generation(new_db).map_err(|e| e.to_string())?;
     artifacts.disarm();
     if scope == ScopeIntent::User {
+        let _ = sync_user_app_index(&caller.home, caller.uid, caller.gid, &committed_db_snapshot);
         crate::kernel::app_runtime::refresh_catalog();
     }
     let _ = &mut ctx;
@@ -1788,7 +2070,7 @@ fn op_source_install(
     let mut chosen: Option<(String, Vec<u8>)> = None;
     for url in &urls {
         let (host, port, path) = parse_https_url(url).map_err(|e| e.to_string())?;
-        let bytes = crate::net::tls::https_get_vec(&host, port, &path, 16 * 1024 * 1024, 60_000)
+        let bytes = crate::net::tls::https_get_vec(&host, port, &path, 32 * 1024 * 1024, 60_000)
             .map_err(|e| format!("asset download failed: {e}"))?;
         let Some(bid) = bundle_id_of(&bytes) else {
             continue;
@@ -3375,6 +3657,7 @@ pub fn shell_command_as(args: &str, caller: &Caller) -> String {
                 req.op = abi::OP_HISTORY;
                 run_op(&req, &caller)
             }
+            "data" => op_data(&rest, &caller),
             "policy" => {
                 let view = crate::kernel::app_runtime::trust_snapshot_view();
                 Ok(format!(

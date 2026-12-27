@@ -142,3 +142,14 @@ policy + placement only — never from bundle claims), and digest-bound
 - The Package Center GUI (`zyrix.apapplication`) is future work in the
   applications repo; the kernel dispatch + shell verbs are the live
   surface today.
+
+
+## In-Bundle Configuration, Vault Preservation & Launcher Sync
+
+- `System/Zyrix/sources.dtbase` seeds both `SysApps` (`PurpleOS-Aegis64-SysApps`) and `AegisApps` (`Aegis_Purple-Applications`).
+- `zyrix source install` downloads `.apapplication` release assets up to 32 MiB over HTTPS (following redirects).
+- On user-scope install/upgrade commit, `execute_plan`:
+  1. Extracts any existing `APDATA01` vault from the superseded activation file and carries forward all user keys.
+  2. Seeds `zyrix.pkg_id`, `zyrix.installed_version`, `zyrix.installed_gen`, `zyrix.scope`, and `zyrix.configured=1` inside the installed `.apapplication`'s `APDATA01` vault.
+  3. Synchronizes `<home>/A/index` (`id=slot\n`) with the committed `ZPYDB1` generation database and calls `app_runtime::refresh_catalog()`.
+- Shell command `zyrix data <pkg-id> [list | get <key> | set <key> <value> | del <key>]` inspects and mutates the app's `APDATA01` vault directly inside its single `.apapplication` file.

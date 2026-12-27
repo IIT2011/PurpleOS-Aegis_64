@@ -86,3 +86,16 @@ Core applications reside in `/System/Applications/`. User-installed applications
 5. Report distinct errors for malformed packages, unsupported formats, signature or trust failures, capability denial, invalid executables, and runtime resource failures.
 
 See the [GUI runtime ABI](PURPLE_GUI_ABI.md) for the startup record, syscall numbers, events, pixel buffers, and implemented capability limits.
+
+
+## Self-Contained User Data Vault (`APDATA01`)
+
+To keep an entire application—executable, resources, metadata, configuration, and mutable user data—inside a single `.apapplication` file without invalidating the publisher's Ed25519 signature, an optional `APDATA01` vault may be appended strictly **after** `core_end`:
+
+- **Signed core (`[0..core_end)`)**: `AegisDetect` verifies Ed25519 strictly over `PurpleOS/APAPPLICATION/v2\0 || bundle[0..0x110) || bundle[0x150..core_end)`.
+- **Header (32 B)**: `APDATA01` magic (8 B), version `1` (u32 LE), `entry_count` (`<= 128`, u32 LE), `flags` (`0`, u32 LE), `data_bytes` (`<= 16 MiB`, u32 LE), IEEE CRC-32 over entries (u32 LE), `reserved` (`0`, u32 LE).
+- **Entries**: Sequential `[key_len: u16 LE][val_len: u32 LE][key: UTF-8][val: bytes]`. Keys are 1..=128 bytes with no NUL/control bytes, leading `/`, or `..` segments.
+- **Footer (16 B)**: `core_end` (u32 LE), `vault_total_len` (u32 LE), `ENDDATA1` magic (8 B).
+- **Fail-closed parsing**: Any trailing bytes after `core_end` that do not pass full `APDATA01` validation are rejected with `Error::Format`.
+
+Implementation: `src/kernel/apdata.rs`.

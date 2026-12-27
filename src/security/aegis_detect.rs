@@ -489,12 +489,15 @@ pub fn verify_application<'a>(
         return Err(Error::Trust);
     }
     let key = VerifyingKey::from_bytes(signer.public_key).map_err(|_| Error::Trust)?;
-    let capacity = DOMAIN.len().checked_add(bytes.len()).ok_or(Error::Memory)?;
+    // Verify Ed25519 strictly over the immutable APAPP200 core; any appended
+    // mutable APDATA01 user data vault lives outside the signed range.
+    let core_len = bundle.core_end;
+    let capacity = DOMAIN.len().checked_add(core_len).ok_or(Error::Memory)?;
     let mut message = crate::mm::pmm::PageBuffer::new(capacity).ok_or(Error::Memory)?;
     let (domain, manifest) = message.split_at_mut(DOMAIN.len());
     domain.copy_from_slice(DOMAIN);
     manifest[..0x110].copy_from_slice(&bytes[..0x110]);
-    manifest[0x150..].copy_from_slice(&bytes[0x150..]);
+    manifest[0x150..].copy_from_slice(&bytes[0x150..core_len]);
     key.verify_strict(&message, &Signature::from_bytes(bundle.signature))
         .map_err(|_| Error::Signature)?;
     drop(message);

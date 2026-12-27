@@ -37,6 +37,11 @@ pub struct Bundle<'a> {
     pub metadata: &'a [u8],
     pub key_id: &'a [u8; 32],
     pub signature: &'a [u8; 64],
+    /// Exact byte length of the immutable signed `APAPP200` core.
+    /// Any bytes after `core_end` are a validated `APDATA01` user data vault.
+    pub core_end: usize,
+    /// Optional raw `APDATA01` user data vault slice (`&bytes[core_end..]`).
+    pub vault: &'a [u8],
 }
 
 fn field(bytes: &[u8]) -> Result<&str, Error> {
@@ -136,9 +141,11 @@ impl<'a> Bundle<'a> {
         let executable = section(0xd0)?;
         let resources = section(0xd8)?;
         let metadata = section(0xe8)?;
-        if executable.is_empty() || cursor != bytes.len() {
+        if executable.is_empty() {
             return Err(Error::Format);
         }
+        let (_core, vault_opt) =
+            super::apdata::split_signed_core(bytes, cursor).map_err(|_| Error::Format)?;
         Ok(Self {
             id,
             name,
@@ -151,6 +158,8 @@ impl<'a> Bundle<'a> {
             metadata,
             key_id: header[0xf0..0x110].try_into().unwrap(),
             signature: header[0x110..0x150].try_into().unwrap(),
+            core_end: cursor,
+            vault: vault_opt.unwrap_or(&bytes[..0]),
         })
     }
 }

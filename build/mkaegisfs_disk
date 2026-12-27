@@ -477,6 +477,7 @@ Library = libcompositor.a
         "System/Zyrix/sources.dtbase": (
             b"# ZYRIX source repositories (git; https only, grants no trust)\n"
             b"SysApps|https://github.com/IIT2011/PurpleOS-Aegis64-SysApps.git|10\n"
+            b"AegisApps|https://github.com/IIT2011/Aegis_Purple-Applications.git|20\n"
         ),
     }
 

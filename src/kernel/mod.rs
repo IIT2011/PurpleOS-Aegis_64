@@ -4,6 +4,7 @@ pub(crate) mod accounts;
 #[cfg(target_arch = "x86_64")]
 pub mod acpi;
 pub mod apapplication;
+pub mod apdata;
 pub mod apdrv;
 pub mod apexec;
 #[cfg(target_arch = "x86_64")]
