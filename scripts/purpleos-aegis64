@@ -198,7 +198,7 @@ def main():
     # Application sources live in the dedicated applications repository
     # (sibling checkout by default; override with PURPLE_APPS_DIR).
     apps_root = Path(os.environ.get(
-        "PURPLE_APPS_DIR", ROOT.parent / "Aegis_Purple-Applications" / "applications"))
+        "PURPLE_APPS_DIR", ROOT.parent / "PurpleOS-Aegis64-SysApps" / "applications"))
     app_specs = [
         ("purple-terminal", "terminal.apapplication", "terminal", ["terminal_publisher.pem"], "6 2"),
         ("purple-files", "purple.files.apapplication", "purple.files", ["purple_files_publisher.pem"], "6 2"),

@@ -14,7 +14,7 @@ between the two repositories:
   infrastructure, core services, the application ABI and loader, and
   the build/packaging infrastructure that consumes application
   packages.
-- **Applications repository** (`Aegis_Purple-Applications`): canonical
+- **Applications repository** (`PurpleOS-Aegis64-SysApps`): canonical
   source for every non-essential application, regardless of size,
   language, dependencies, or resources. There is no size exception
   and no vendoring/submodule loophole.
@@ -84,7 +84,7 @@ Removing any one does not affect kernel boot (verified: kernel
 
 Application sources are consumed from the sibling applications
 checkout by default (`$PURPLE_APPS_DIR`, default
-`../Aegis_Purple-Applications/applications`):
+`../PurpleOS-Aegis64-SysApps/applications`):
 
 - `scripts/purpleos-aegis64` builds each catalog app from
   `$PURPLE_APPS_DIR/<app>/build.sh` with `PURPLE_OS_ROOT` pointing at
@@ -101,12 +101,12 @@ prebuilt artifacts in `build/applications/` remain usable.
 ```
 <workspace>/
   PurpleOS-Aegis_64/                 # this repository (OS)
-  Aegis_Purple-Applications/         # applications repository (sibling)
+  PurpleOS-Aegis64-SysApps/         # applications repository (sibling)
     applications/<app>/              # canonical application sources
 ```
 
 `PURPLE_APPS_DIR` overrides the applications location (default:
-sibling `../Aegis_Purple-Applications/applications` relative to this
+sibling `../PurpleOS-Aegis64-SysApps/applications` relative to this
 repo). If the applications checkout is absent, the OS build driver
 skips application builds (no `build.sh` found) and the signing/staging
 script will fail on its `cp` steps — the kernel itself builds and

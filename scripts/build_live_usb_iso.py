@@ -28,7 +28,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_APPS_DIR = ROOT.parent / "Aegis_Purple-Applications" / "applications"
+DEFAULT_APPS_DIR = ROOT.parent / "PurpleOS-Aegis64-SysApps" / "applications"
 
 APP_SPECS = [
     ("terminal", "Purple Terminal", "purple-terminal", "780", "480", "6", True, "terminal_publisher.pem"),
@@ -218,7 +218,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Build Purple OS Aegis64 Live USB ISO + AegisFS v4 .img")
     ap.add_argument("--creator-key", required=True, help="Path to Creator RSA-2048 private key PEM")
     ap.add_argument("--publisher-key", help="Optional single Ed25519 publisher key PEM (fallback for all apps)")
-    ap.add_argument("--apps-dir", default=str(DEFAULT_APPS_DIR), help="Path to Aegis_Purple-Applications/applications")
+    ap.add_argument("--apps-dir", default=str(DEFAULT_APPS_DIR), help="Path to PurpleOS-Aegis64-SysApps/applications")
     ap.add_argument("--skip-app-build", action="store_true", help="Skip cargo build of Ring-3 ELFs")
     ap.add_argument("--out-iso", default=str(ROOT / "build/PurpleOS-Aegis64-UEFI.iso"))
     ap.add_argument("--out-usb", default=str(ROOT / "build/PurpleOS-Aegis64-USB.img"))

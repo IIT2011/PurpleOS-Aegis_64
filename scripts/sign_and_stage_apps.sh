@@ -58,7 +58,7 @@ MONITOR_PUB="$(openssl pkey -in "$MONITOR_KEY" -pubout -outform DER | tail -c 32
 EDIT_PUB="$(openssl pkey -in "$EDIT_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 # Application sources live in the dedicated applications repository
 # (sibling checkout by default; override with PURPLE_APPS_DIR).
-PURPLE_APPS_DIR="${PURPLE_APPS_DIR:-../Aegis_Purple-Applications/applications}"
+PURPLE_APPS_DIR="${PURPLE_APPS_DIR:-../PurpleOS-Aegis64-SysApps/applications}"
 cp "$PURPLE_APPS_DIR/purple-terminal/build/terminal.apapplication" "build/applications/terminal.apapplication"
 cp "$PURPLE_APPS_DIR/purple-files/build/purple.files.apapplication" "build/applications/purple.files.apapplication"
 cp "$PURPLE_APPS_DIR/purple-settings/build/purple.settings.apapplication" "build/applications/purple.settings.apapplication"

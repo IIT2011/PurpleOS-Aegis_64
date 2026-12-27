@@ -32,7 +32,7 @@ are all in-tree Rust (`src/`, ~93k lines) plus a small UEFI bootloader
 This repository holds the OS, its interfaces (GUI ABI, driver ABI,
 SDK), and packaged artifacts. Application *sources* (Files, Terminal,
 Settings, Monitor, VLC, Firefox/Gecko port) live in the sibling
-**Aegis_Purple-Applications** repository — see
+**PurpleOS-Aegis64-SysApps** repository — see
 `docs/APP_REPOSITORY_SEPARATION.md`. Nothing in this repo needs an
 application source tree to build the kernel.
 
