@@ -163,6 +163,5 @@ impl<'a> Bundle<'a> {
         })
     }
 }
-// AegisFS v4 supports up to 64 TiB; cap single `.apapplication` bundles at 1 GiB
-// (legacy AegisFS v2 partitions are still bounded by their own 128 MiB capacity).
+// AegisFS v4 supports up to 64 TiB; cap single `.apapplication` bundles at 1 GiB.
 pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024 * 1024;

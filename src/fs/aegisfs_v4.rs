@@ -440,6 +440,11 @@ impl<'a> AegisFsV4<'a> {
         }
         let version = u32::from_le_bytes(sb_buf[16..20].try_into().unwrap());
         let block_size = u32::from_le_bytes(sb_buf[20..24].try_into().unwrap());
+        #[cfg(not(feature = "fs-selftest"))]
+        if version != 4 || block_size as usize != AFS2_BLOCK_SIZE {
+            return Err("Unsupported AegisFS version or block size (AegisFS v4 only)");
+        }
+        #[cfg(feature = "fs-selftest")]
         if !(version == 2 || version == 3 || version == 4) || block_size as usize != AFS2_BLOCK_SIZE {
             return Err("Unsupported AegisFS version or block size");
         }
@@ -8552,6 +8557,16 @@ impl<'a> AegisFsV4<'a> {
         if self.version == 4 {
             return self.check_integrity_v4();
         }
+        #[cfg(not(feature = "fs-selftest"))]
+        return FsckReport {
+            ok: false,
+            errors: 1,
+            checked_inodes: 0,
+            allocated_blocks: 0,
+            referenced_blocks: 0,
+            orphan_blocks: 0,
+            first_error: "unsupported AegisFS version (AegisFS v4 only)",
+        };
         let mut rep = FsckReport {
             ok: true,
             errors: 0,
