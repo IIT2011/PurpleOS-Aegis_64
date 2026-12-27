@@ -20,7 +20,7 @@ pub const HEADER_SIZE: usize = 32;
 pub const FOOTER_SIZE: usize = 16;
 pub const MAX_ENTRIES: usize = 128;
 pub const MAX_KEY_LEN: usize = 128;
-pub const MAX_DATA_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DATA_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

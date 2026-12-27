@@ -15,7 +15,7 @@ pub const MAX_TASKS_PER_UID: usize = 16;
 
 /// U-02 per-user charged user-memory quota (mmap + brk + native heap
 /// + fork copies, summed over the uid's live tasks).
-pub const PER_UID_MEM_LIMIT: u64 = 256 * 1024 * 1024;
+pub const PER_UID_MEM_LIMIT: u64 = 1024 * 1024 * 1024;
 
 fn uid_live_count_locked(s: &SchedState, uid: u16) -> usize {
     if uid == 0 {

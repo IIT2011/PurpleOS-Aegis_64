@@ -163,6 +163,6 @@ impl<'a> Bundle<'a> {
         })
     }
 }
-// Legacy AegisFS v2 bitmaps address 128 MiB (v4 supports up to 64 TiB). Bundle sizes are
-// bounded by that storage capacity rather than a separate small package cap.
-pub const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+// AegisFS v4 supports up to 64 TiB; cap single `.apapplication` bundles at 1 GiB
+// (legacy AegisFS v2 partitions are still bounded by their own 128 MiB capacity).
+pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024 * 1024;

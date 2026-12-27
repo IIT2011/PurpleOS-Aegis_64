@@ -2070,7 +2070,7 @@ fn op_source_install(
     let mut chosen: Option<(String, Vec<u8>)> = None;
     for url in &urls {
         let (host, port, path) = parse_https_url(url).map_err(|e| e.to_string())?;
-        let bytes = crate::net::tls::https_get_vec(&host, port, &path, 32 * 1024 * 1024, 60_000)
+        let bytes = crate::net::tls::https_get_vec(&host, port, &path, MAX_BUNDLE, 60_000)
             .map_err(|e| format!("asset download failed: {e}"))?;
         let Some(bid) = bundle_id_of(&bytes) else {
             continue;
