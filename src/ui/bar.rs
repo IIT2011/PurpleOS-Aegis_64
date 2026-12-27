@@ -12,7 +12,7 @@ use crate::drivers::font::{text_width, FontWeight, DESKTOP_HEIGHT};
 use crate::compositor::surface::{Rect, Surface};
 
 const GLOBAL_BAR_H: usize = 32;
-const MAX_MENUS_PER_WINDOW: usize = 8;
+const MAX_MENUS_PER_WINDOW: usize = 16;
 const MAX_ITEMS_PER_MENU: usize = 16;
 const MAX_REGISTERED_WINDOWS: usize = 16;
 
