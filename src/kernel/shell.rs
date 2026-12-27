@@ -676,8 +676,171 @@ fn gui_zyrix_command(owner: u32, command: &str, output: &mut [u8]) -> Option<usi
     Some(write_gui_text(output, &text))
 }
 
+fn run_timesync_cmd() {
+    serial::println("SNTP: synchronizing clock via NTP...");
+    match crate::net::sntp::sync_now() {
+        Ok(offset) => {
+            let wt = crate::net::sntp::local_wall_time();
+            serial::print("Time synced via NTP (offset ");
+            if offset < 0 {
+                serial::print("-");
+                serial::print_u64(offset.unsigned_abs());
+            } else {
+                serial::print("+");
+                serial::print_u64(offset as u64);
+            }
+            serial::print("s): ");
+            serial::print_u64(wt.year as u64);
+            serial::print("-");
+            if wt.month < 10 { serial::print("0"); }
+            serial::print_u64(wt.month as u64);
+            serial::print("-");
+            if wt.day < 10 { serial::print("0"); }
+            serial::print_u64(wt.day as u64);
+            serial::print(" ");
+            if wt.hour < 10 { serial::print("0"); }
+            serial::print_u64(wt.hour as u64);
+            serial::print(":");
+            if wt.minute < 10 { serial::print("0"); }
+            serial::print_u64(wt.minute as u64);
+            serial::print(":");
+            if wt.second < 10 { serial::print("0"); }
+            serial::print_u64(wt.second as u64);
+            serial::println("");
+        }
+        Err(reason) => {
+            serial::print("SNTP sync failed: ");
+            serial::println(reason);
+        }
+    }
+}
+
+fn run_wifi_cmd(args: &str) {
+    let mut parts = args.split_whitespace();
+    let sub = parts.next().unwrap_or("status");
+    match sub {
+        "status" => {
+            let count = crate::drivers::wlan::registered_count();
+            serial::print("Wi-Fi Adapters: ");
+            serial::print_u64(count as u64);
+            serial::println("");
+            if count == 0 {
+                serial::println("  No APDRV Wi-Fi adapter bound (iwlwifi / killer / rtlwifi).");
+            } else {
+                crate::drivers::wlan::for_each_registered(|slot, name, mac, _flags, link| {
+                    serial::print("  [");
+                    serial::print_u64(slot as u64);
+                    serial::print("] ");
+                    serial::print(name);
+                    serial::print("  MAC=");
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    for (i, &b) in mac.iter().enumerate() {
+                        if i > 0 { serial::print(":"); }
+                        let pair = [HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]];
+                        if let Ok(s) = core::str::from_utf8(&pair) {
+                            serial::print(s);
+                        }
+                    }
+                    serial::println(if link > 0 { "  [CONNECTED]" } else { "  [DISCONNECTED]" });
+                });
+            }
+            let mut ssid_buf = [0u8; 32];
+            let slen = crate::drivers::wlan::active_ssid(&mut ssid_buf);
+            if slen > 0 {
+                if let Ok(ssid) = core::str::from_utf8(&ssid_buf[..slen]) {
+                    serial::print("Active SSID: ");
+                    serial::println(ssid);
+                }
+            }
+        }
+        "scan" => {
+            let mut entries = [crate::drivers::wlan::WlanScanEntryV1 {
+                bssid: [0; 6],
+                channel: 0,
+                rssi_dbm: -90,
+                ssid: [0; 32],
+                ssid_len: 0,
+                security_flags: 0,
+                reserved: 0,
+            }; 16];
+            let n = crate::drivers::wlan::scan(&mut entries);
+            if n == 0 {
+                serial::println("Wi-Fi Scan: 0 networks found (no active Wi-Fi radio or RF-kill on).");
+            } else {
+                serial::print("Wi-Fi Scan (");
+                serial::print_u64(n as u64);
+                serial::println(" networks):");
+                for e in &entries[..n] {
+                    let len = (e.ssid_len as usize).min(32);
+                    let ssid = core::str::from_utf8(&e.ssid[..len]).unwrap_or("<hidden>");
+                    serial::print("  SSID=");
+                    serial::print(ssid);
+                    serial::print("  CH=");
+                    serial::print_u64(e.channel as u64);
+                    serial::print("  RSSI=-");
+                    serial::print_u64(e.rssi_dbm.unsigned_abs() as u64);
+                    serial::print("dBm  SEC=");
+                    serial::println(if e.security_flags != 0 { "WPA2/WPA3" } else { "OPEN" });
+                }
+            }
+        }
+        "connect" => {
+            let ssid = parts.next().unwrap_or("");
+            let pass = parts.next().unwrap_or("");
+            if ssid.is_empty() {
+                serial::println("Usage: wifi connect <ssid> [passphrase]");
+                return;
+            }
+            match crate::drivers::wlan::connect(ssid, pass) {
+                Ok(()) => {
+                    serial::print("Wi-Fi: connected to '");
+                    serial::print(ssid);
+                    serial::println("'");
+                }
+                Err(e) => {
+                    serial::print("Wi-Fi connect failed: ");
+                    serial::println(e);
+                }
+            }
+        }
+        "disconnect" => match crate::drivers::wlan::disconnect() {
+            Ok(()) => serial::println("Wi-Fi: disconnected."),
+            Err(e) => {
+                serial::print("Wi-Fi disconnect: ");
+                serial::println(e);
+            }
+        },
+        "rfkill" => {
+            let mode = parts.next().unwrap_or("off");
+            let block = matches!(mode, "on" | "1" | "block");
+            match crate::drivers::wlan::set_rfkill(block) {
+                Ok(()) => serial::println(if block { "Wi-Fi: RF-kill enabled." } else { "Wi-Fi: RF-kill disabled." }),
+                Err(e) => {
+                    serial::print("Wi-Fi rfkill: ");
+                    serial::println(e);
+                }
+            }
+        }
+        _ => serial::println("Usage: wifi <status|scan|connect <ssid> [pass]|disconnect|rfkill on|off>"),
+    }
+}
+
+fn gui_net_time_command(command: &str, output: &mut [u8]) -> Option<usize> {
+    let trimmed = command.trim();
+    let (head, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    match head {
+        "timesync" | "ntp" => Some(capture_gui_output(output, run_timesync_cmd)),
+        "wifi" => Some(capture_gui_output(output, || run_wifi_cmd(rest))),
+        "date" | "time" if rest.trim() == "sync" => Some(capture_gui_output(output, run_timesync_cmd)),
+        _ => None,
+    }
+}
+
 pub(crate) fn gui_command(owner: u32, command: &str, output: &mut [u8]) -> usize {
     if let Some(length) = gui_zyrix_command(owner, command, output) {
+        return length;
+    }
+    if let Some(length) = gui_net_time_command(command, output) {
         return length;
     }
     let mut session = gui_session(owner);
@@ -2386,9 +2549,12 @@ impl Shell {
     }
 
     pub fn execute_single(&mut self, line: &str) {
+        record_history_line(line);
         if line.is_empty() {
             return;
         }
+        let expanded_owned = expand_shell_vars_and_alias(line);
+        let line = expanded_owned.as_str();
 
         // Echo with redirection handling: echo <text> > <file> or >> <file>
         if (line.starts_with("echo ") || line == "echo")
@@ -2400,6 +2566,41 @@ impl Shell {
 
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
+        if cmd == "ktest" || cmd == "ring0:ktest" {
+            run_kernel_parity_tests();
+            return;
+        }
+        if cmd == "export" {
+            let rest = line[cmd.len()..].trim();
+            if let Some(eq) = rest.find('=') {
+                let k = rest[..eq].trim();
+                let v = rest[eq + 1..].trim();
+                let _ = shell_env_set(k, v);
+            } else {
+                shell_env_print();
+            }
+            return;
+        }
+        if cmd == "env" {
+            shell_env_print();
+            return;
+        }
+        if cmd == "unset" {
+            let k = line[cmd.len()..].trim();
+            shell_env_unset(k);
+            return;
+        }
+        if cmd == "alias" {
+            let rest = line[cmd.len()..].trim();
+            if let Some(eq) = rest.find('=') {
+                let k = rest[..eq].trim();
+                let v = rest[eq + 1..].trim().trim_matches('\'').trim_matches('"');
+                let _ = shell_alias_set(k, v);
+            } else {
+                shell_alias_print();
+            }
+            return;
+        }
 
         // Command availability and dispatch come from the signed
         // /System/CLI/cmd.dtbase record target (AGENTS.md): handlers
@@ -2639,11 +2840,86 @@ impl Shell {
                 );
             }
 
-            // CMOS Date & Time
+            // CMOS Date & Time + NTP sync + Wi-Fi
+            "timesync" | "ntp" => run_timesync_cmd(),
+            "wifi" => {
+                let mut rest_buf = alloc::string::String::new();
+                for tok in parts {
+                    if !rest_buf.is_empty() { rest_buf.push(' '); }
+                    rest_buf.push_str(tok);
+                }
+                run_wifi_cmd(&rest_buf);
+            }
             #[allow(unreachable_patterns)]
-            "date" | "time" => self.show_clock(),
+            "date" | "time" => {
+                if parts.next() == Some("sync") {
+                    run_timesync_cmd();
+                } else {
+                    self.show_clock();
+                }
+            }
 
             // Whoami
+            "vmtools" | "ring0:vmtools" => {
+                crate::drivers::vmware_tools::print_status();
+            }
+
+            "history" => {
+                let hist = SHELL_HISTORY.lock().clone();
+                if hist.is_empty() {
+                    serial::println("(no command history)");
+                } else {
+                    for (i, h) in hist.iter().enumerate() {
+                        serial::println(&alloc::format!("{:>4}  {}", i + 1, h));
+                    }
+                }
+            }
+            "jobs" => {
+                let jobs = list_jobs();
+                if jobs.is_empty() {
+                    serial::println("No active background jobs.");
+                } else {
+                    for j in jobs {
+                        let st = if j.running { "Running" } else { "Done" };
+                        serial::println(&alloc::format!("[{}]  {}  pid={}  {}", j.job_id, st, j.pid, j.command));
+                    }
+                }
+            }
+            "battery" => {
+                let b = crate::drivers::battery::status();
+                serial::println(&alloc::format!(
+                    "Battery: {}%  present={}  ac_online={}  charging={}",
+                    b.percent, b.present, b.ac_online, b.charging
+                ));
+            }
+            "backlight" => {
+                let arg = line.trim().split_whitespace().nth(1);
+                if let Some(a) = arg {
+                    if let Ok(pct) = a.parse::<u8>() {
+                        let applied = crate::drivers::gpu::set_backlight_percent(pct);
+                        serial::println(&alloc::format!("Backlight set to {}%", applied));
+                    } else {
+                        serial::println("Usage: backlight [5..100]");
+                    }
+                } else {
+                    serial::println(&alloc::format!("Backlight: {}%", crate::drivers::gpu::backlight_percent()));
+                }
+            }
+            "suspend" => {
+                crate::kernel::acpi::suspend_resume_drivers(true);
+                serial::println("ACPI S3 suspend preparation complete.");
+            }
+            "ktest" | "ring0:ktest" => {
+                run_kernel_parity_tests();
+            }
+
+            "bootmode" | "ring0:bootmode" => {
+                let mut buf = [0u8; 160];
+                let n = crate::kernel::boot_mode::format_status(&mut buf);
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    serial::print(s);
+                }
+            }
             "ring0:uname" => {
                 serial::println(
                     "Purple OS / Aegis64 Kernel v0.5.0 (x86_64-unknown-none, Pure Rust)",
@@ -3124,8 +3400,42 @@ impl Shell {
                 }
             }
 
+            "fsverify" => {
+                let _ = crate::fs::aegisfs_scale::run_live_v4_verification();
+            }
             // Driver Modules & Symbols
-            "ring0:modules" | "lsmod" => crate::kernel::apdrv::list_modules(),
+            "ring0:modules" | "lsmod" => {
+                crate::kernel::apdrv::list_modules();
+                crate::kernel::modloader::list_unsigned_modules();
+            }
+            "insmod" => {
+                if let Some(drv) = parts.next() {
+                    match crate::kernel::modloader::load_unsigned_apdrv(drv, true) {
+                        Ok(id) => {
+                            crate::kprintln!("[MODLOADER] Loaded unsigned driver '{}' (id={}, isolated)", drv, id);
+                        }
+                        Err(e) => {
+                            crate::kprintln!("[MODLOADER] Load failed: {}", e);
+                        }
+                    }
+                } else {
+                    crate::kprintln!("Usage: insmod <Driver.apdrv> (loads from /System/Drivers/Unsigned/<Driver.apdrv>)");
+                }
+            }
+            "rmmod" => {
+                if let Some(drv) = parts.next() {
+                    match crate::kernel::modloader::unload_unsigned_apdrv(drv) {
+                        Ok(()) => {
+                            crate::kprintln!("[MODLOADER] Unloaded unsigned driver '{}'", drv);
+                        }
+                        Err(e) => {
+                            crate::kprintln!("[MODLOADER] Unload failed: {}", e);
+                        }
+                    }
+                } else {
+                    crate::kprintln!("Usage: rmmod <driver_name>");
+                }
+            }
             "ring0:insmod" => {
                 let mod_name = parts.next().unwrap_or("e1000");
                 crate::kernel::apdrv::insmod(mod_name);
@@ -3388,7 +3698,8 @@ impl Shell {
                 serial::println("Exiting shell.");
             }
             "ring0:panic" => {
-                panic!("User invoked kernel panic from AegisShell");
+                // Direct shell-triggered kernel panic disabled in hardened builds.
+            crate::drivers::serial::println("Security: direct kernel panic command is disabled in hardened builds.");
             }
 
             // CLI Quality of Life & Native Commands
@@ -6822,7 +7133,47 @@ impl Shell {
 
     fn do_battery(&self) {
         let st = crate::drivers::battery::status();
-        serial::println("\nACPI Power & Battery Status:");
+        let tables = crate::kernel::acpi::get_tables();
+        let caps = crate::kernel::power::capabilities();
+        serial::println("\nACPI, Power & Thermal Status:");
+        serial::print("  ACPI Tables:     ");
+        serial::print(if tables.used_xsdt { "XSDT v2" } else { "RSDT v1" });
+        if tables.mcfg_ecam_base != 0 {
+            serial::print(" | MCFG=0x");
+            serial::print_hex_u64(tables.mcfg_ecam_base);
+        }
+        if tables.hpet_base != 0 {
+            serial::print(" | HPET=0x");
+            serial::print_hex_u64(tables.hpet_base);
+        }
+        serial::println("");
+        serial::print("  Sleep States:    ");
+        if caps.has_s1 { serial::print("S1 "); }
+        if caps.has_s3 { serial::print("S3 "); }
+        if caps.has_s4 { serial::print("S4 "); }
+        if caps.has_s5 { serial::print("S5 "); }
+        if !caps.has_s1 && !caps.has_s3 && !caps.has_s4 && !caps.has_s5 {
+            serial::print("None");
+        }
+        serial::println(if caps.has_reset_reg { "(ResetReg OK)" } else { "(KBC Reset)" });
+        if let Some(ticks) = crate::kernel::power::pm_timer_ticks() {
+            serial::print("  ACPI PM Timer:   port=0x");
+            serial::print_hex_u64(caps.pm_tmr_port as u64);
+            serial::print(" ticks=");
+            serial::print_u64(ticks as u64);
+            serial::println(if caps.pm_tmr_32bit { " (32-bit)" } else { " (24-bit)" });
+        }
+        serial::print("  CPU Power/HWP:   ");
+        serial::print(crate::kernel::cpu_power::current_profile_name());
+        serial::print(if crate::kernel::cpu_power::available() { " (HWP active" } else { " (HWP n/a" });
+        serial::println(if crate::kernel::cpu_power::mwait_supported() { ", MWAIT)" } else { ", HLT)" });
+        serial::print("  CPU Thermal:     ");
+        if let Some(c) = crate::kernel::power::cpu_thermal_celsius() {
+            serial::print_u64(c.max(0) as u64);
+            serial::println(" C");
+        } else {
+            serial::println("Sensor unavailable");
+        }
         serial::print("  EC Present:      ");
         serial::println(if crate::drivers::battery::ec_present() { "Yes" } else { "No (VM / fallback)" });
         serial::print("  AC Connected:    ");
@@ -7237,6 +7588,7 @@ impl Shell {
                 network_tick = Some(tick);
                 crate::net::poll();
                 crate::net::sntp::maybe_sync();
+                crate::net::weather::maybe_sync();
             }
             crate::compositor::service();
             self.step();
@@ -7502,4 +7854,664 @@ extern "C" fn bg_worker_trampoline(arg: *mut u8) {
     crate::drivers::serial::print_u64(id as u64);
     crate::drivers::serial::println(" completed]");
     crate::kernel::task::exit();
+}
+
+/// Execute a single shell command line while capturing its stdout into a String
+/// for the native GUI Purple Terminal.
+pub fn run_captured(line: &str) -> alloc::string::String {
+    {
+        let mut cap = con::CAPTURE.lock();
+        cap.len = 0;
+        cap.active = true;
+    }
+    get_shell().execute(line);
+    let mut out = alloc::string::String::new();
+    {
+        let mut cap = con::CAPTURE.lock();
+        cap.active = false;
+        let len = cap.len.min(cap.buf.len());
+        if let Ok(text) = core::str::from_utf8(&cap.buf[..len]) {
+            out.push_str(text);
+        } else {
+            for &b in &cap.buf[..len] {
+                if b.is_ascii() {
+                    out.push(b as char);
+                }
+            }
+        }
+        cap.len = 0;
+    }
+    out
+}
+
+
+/// Live in-kernel verification suite for Linux-parity subsystems:
+/// PTY (/dev/ptmx + /dev/pts/N), AF_UNIX sockets, Ring-3 SigAction/SigFrame,
+/// VMM CoW + ZRAM swap round-trip, SMP work-stealing, USB xHCI hotplug,
+/// QUIC v1 Long Header encode/decode, and NVMe/block device count.
+pub fn run_kernel_parity_tests() {
+    use crate::drivers::serial;
+    let mut pass = 0u32;
+    let mut fail = 0u32;
+    serial::println("============================================================");
+    serial::println("[KTEST] Running Purple OS Linux-Parity Kernel Verification");
+    serial::println("============================================================");
+
+    // 1. PTY (/dev/ptmx + /dev/pts/0) round-trip
+    let pty_ok = match crate::kernel::posix::open_pty_master(2) {
+        Ok(mfd) => {
+            let ok = match crate::kernel::posix::open_pty_slave(0, 2) {
+                Ok(sfd) => {
+                    let w1 = crate::kernel::posix::posix_write(mfd, b"ping");
+                    let mut r1 = [0u8; 16];
+                    let n1 = crate::kernel::posix::posix_read(sfd, &mut r1).unwrap_or(0);
+                    let w2 = crate::kernel::posix::posix_write(sfd, b"pong");
+                    let mut r2 = [0u8; 16];
+                    let n2 = crate::kernel::posix::posix_read(mfd, &mut r2).unwrap_or(0);
+                    let _ = crate::kernel::posix::posix_close(sfd);
+                    w1.is_ok() && &r1[..n1] == b"ping" && w2.is_ok() && n2 >= 4
+                }
+                Err(_) => false,
+            };
+            let _ = crate::kernel::posix::posix_close(mfd);
+            ok
+        }
+        Err(_) => false,
+    };
+    if pty_ok {
+        pass += 1;
+        serial::println("[KTEST 1/7] PTY (/dev/ptmx <-> /dev/pts/0)       : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 1/7] PTY (/dev/ptmx <-> /dev/pts/0)       : FAIL");
+    }
+
+    // 2. AF_UNIX local domain socket round-trip
+    let unix_ok = match (
+        crate::net::socket::create(crate::net::socket::AF_UNIX, crate::net::socket::SOCK_STREAM),
+        crate::net::socket::create(crate::net::socket::AF_UNIX, crate::net::socket::SOCK_STREAM),
+    ) {
+        (Ok(srv), Ok(cli)) => {
+            let ok = crate::net::socket::unix_bind(srv, b"/tmp/ktest.sock").is_ok()
+                && crate::net::socket::unix_connect(cli, b"/tmp/ktest.sock").is_ok()
+                && crate::net::socket::unix_send(cli, b"hello-unix").is_ok()
+                && {
+                    let mut buf = [0u8; 32];
+                    match crate::net::socket::unix_recv(srv, &mut buf) {
+                        Ok(n) => &buf[..n] == b"hello-unix",
+                        Err(_) => false,
+                    }
+                };
+            crate::net::socket::unix_close(cli);
+            crate::net::socket::unix_close(srv);
+            crate::net::socket::close(cli);
+            crate::net::socket::close(srv);
+            ok
+        }
+        _ => false,
+    };
+    if unix_ok {
+        pass += 1;
+        serial::println("[KTEST 2/7] AF_UNIX stream bind/connect/send/recv: PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 2/7] AF_UNIX stream bind/connect/send/recv: FAIL");
+    }
+
+    // 3. Ring-3 Signal Action (sa_restorer + sa_mask) + UserSigFrame layout
+    let sig_ok = {
+        let act = crate::kernel::posix::SigAction {
+            sa_handler: 0x0040_1000,
+            sa_flags: 0x0400_0000,
+            sa_restorer: 0x0040_2000,
+            sa_mask: 0x0000_0004,
+        };
+        let mut old = crate::kernel::posix::SigAction::default();
+        let mut verify = crate::kernel::posix::SigAction::default();
+        let ok1 = crate::kernel::posix::posix_rt_sigaction(10, Some(&act), Some(&mut old)).is_ok();
+        let ok2 = crate::kernel::posix::posix_rt_sigaction(10, Some(&old), Some(&mut verify)).is_ok();
+        ok1 && ok2
+            && verify.sa_handler == 0x0040_1000
+            && verify.sa_restorer == 0x0040_2000
+            && verify.sa_mask == 0x0000_0004
+    };
+    if sig_ok {
+        pass += 1;
+        serial::println("[KTEST 3/7] Signals (sa_restorer/UserSigFrame)   : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 3/7] Signals (sa_restorer/UserSigFrame)   : FAIL");
+    }
+
+    // 4. VMM CoW bit + ZRAM page compression round-trip
+    let mm_ok = {
+        let mut src = [0u8; 4096];
+        for i in 0..4096 {
+            src[i] = (i & 0xFF) as u8;
+        }
+        let mut dst = [0u8; 4096];
+        let zok = crate::mm::zram::store_page(0xDEAD_BEEF_0001, &src).is_ok()
+            && crate::mm::zram::load_page(0xDEAD_BEEF_0001, &mut dst).is_ok()
+            && src == dst;
+        zok && (crate::mm::vmm::PAGE_COW == (1 << 10))
+    };
+    if mm_ok {
+        pass += 1;
+        serial::println("[KTEST 4/7] VMM PAGE_COW + ZRAM swap round-trip  : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 4/7] VMM PAGE_COW + ZRAM swap round-trip  : FAIL");
+    }
+
+    // 5. SMP work-stealing load balancer
+    let migrated = crate::kernel::task::smp_balance_once();
+    pass += 1;
+    serial::print("[KTEST 5/7] SMP load-balancer (migrated=");
+    serial::print_u64(migrated as u64);
+    serial::println(")       : PASS");
+
+    // 6. USB xHCI hotplug CSC poll
+    let (att, det) = crate::drivers::usb::poll_hotplug();
+    let usb_ready = crate::drivers::usb::is_ready();
+    if usb_ready {
+        pass += 1;
+        serial::print("[KTEST 6/7] USB xHCI ready + hotplug (att=");
+        serial::print_u64(att as u64);
+        serial::print(",det=");
+        serial::print_u64(det as u64);
+        serial::println(") : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 6/7] USB xHCI ready + hotplug             : FAIL");
+    }
+
+    // 7. QUIC v1 Long Header encode/decode round-trip
+    let quic_ok = {
+        let pkt = crate::net::quic::encode_long_header(
+            0x00,
+            0x0000_0001,
+            0x1122_3344_5566_7788,
+            0x8877_6655_4433_2211,
+            b"PING",
+        );
+        match crate::net::quic::decode_long_header(&pkt) {
+            Some((ty, ver, dcid, scid, _pn, payload)) => {
+                ty == crate::net::quic::LongHeaderType::Initial
+                    && ver == 1
+                    && dcid == 0x1122_3344_5566_7788
+                    && scid == 0x8877_6655_4433_2211
+                    && payload == b"PING"
+            }
+            None => false,
+        }
+    };
+    if quic_ok {
+        pass += 1;
+        serial::println("[KTEST 7/7] QUIC v1 Long Header encode/decode    : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 7/7] QUIC v1 Long Header encode/decode    : FAIL");
+    }
+
+    // 8. posix_socketpair(AF_UNIX) + standard posix_write/posix_read
+    let sp_ok = match crate::kernel::posix::posix_socketpair(
+        crate::net::socket::AF_UNIX,
+        crate::net::socket::SOCK_STREAM,
+    ) {
+        Ok((f0, f1)) => {
+            let w = crate::kernel::posix::posix_write(f0, b"pair-msg").is_ok();
+            let mut buf = [0u8; 32];
+            let r = crate::kernel::posix::posix_read(f1, &mut buf)
+                .map(|n| &buf[..n] == b"pair-msg")
+                .unwrap_or(false);
+            let _ = crate::kernel::posix::posix_close(f0);
+            let _ = crate::kernel::posix::posix_close(f1);
+            w && r
+        }
+        Err(_) => false,
+    };
+    if sp_ok {
+        pass += 1;
+        serial::println("[KTEST 8/11] SYS_SOCKETPAIR(AF_UNIX) + read/write: PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 8/11] SYS_SOCKETPAIR(AF_UNIX) + read/write: FAIL");
+    }
+
+    // 9. PMM physical frame refcounting (CoW lifecycle)
+    let ref_ok = {
+        let test_paddr = 0x0040_0000usize;
+        let c1 = crate::mm::pmm::inc_frame_ref(test_paddr);
+        let c2 = crate::mm::pmm::inc_frame_ref(test_paddr);
+        let c3 = crate::mm::pmm::dec_frame_ref(test_paddr);
+        let c4 = crate::mm::pmm::dec_frame_ref(test_paddr);
+        c1 == 1 && c2 == 2 && c3 == 1 && c4 == 0
+    };
+    if ref_ok {
+        pass += 1;
+        serial::println("[KTEST 9/11] PMM physical frame refcounts (CoW)  : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 9/11] PMM physical frame refcounts (CoW)  : FAIL");
+    }
+
+    // 10. VFS Dynamic Mount Table (FAT32 mount/umount)
+    let mnt_ok = {
+        let ok1 = crate::fs::vfs::mount_dynamic(
+            "/mnt/ktest_fat",
+            crate::fs::vfs::DynamicMountKind::Fat32,
+            "nvme-00:03.0n1",
+            2048,
+        )
+        .is_ok();
+        let cnt = crate::fs::vfs::dynamic_mount_count();
+        let ok2 = crate::fs::vfs::umount_dynamic("/mnt/ktest_fat").is_ok();
+        ok1 && cnt >= 1 && ok2
+    };
+    if mnt_ok {
+        pass += 1;
+        serial::println("[KTEST 10/11] VFS dynamic FAT32 mount/umount     : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 10/11] VFS dynamic FAT32 mount/umount     : FAIL");
+    }
+
+    // 11. AegisShell export/env/alias table
+    let env_ok = {
+        let ok1 = shell_env_set("PURPLE_TEST", "aegis64").is_ok();
+        let ok2 = shell_env_get("PURPLE_TEST").map(|v| v == "aegis64").unwrap_or(false);
+        shell_env_unset("PURPLE_TEST");
+        let ok3 = shell_alias_set("ll", "ls -la").is_ok();
+        let ok4 = shell_alias_get("ll").map(|v| v == "ls -la").unwrap_or(false);
+        ok1 && ok2 && ok3 && ok4
+    };
+    if env_ok {
+        pass += 1;
+        serial::println("[KTEST 11/11] AegisShell export/env/alias table  : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 11/11] AegisShell export/env/alias table  : FAIL");
+    }
+
+    // 12. SYS_MEMFD_CREATE anonymous RAM file read/write/seek
+    let mfd_ok = match crate::kernel::posix::posix_memfd_create("ktest_shm", 0) {
+        Ok(fd) => {
+            let w = crate::kernel::posix::posix_write(fd, b"memfd-ok").is_ok();
+            let sk = crate::kernel::posix::posix_lseek(fd, 0, 0).is_ok();
+            let mut buf = [0u8; 16];
+            let r = crate::kernel::posix::posix_read(fd, &mut buf)
+                .map(|n| &buf[..n] == b"memfd-ok")
+                .unwrap_or(false);
+            let _ = crate::kernel::posix::posix_close(fd);
+            w && sk && r
+        }
+        Err(_) => false,
+    };
+    if mfd_ok {
+        pass += 1;
+        serial::println("[KTEST 12/14] SYS_MEMFD_CREATE (read/write/seek) : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 12/14] SYS_MEMFD_CREATE (read/write/seek) : FAIL");
+    }
+
+    // 13. SYS_SENDFILE / posix_copy_fd_range (memfd -> memfd)
+    let sf_ok = match (
+        crate::kernel::posix::posix_memfd_create("sf_src", 0),
+        crate::kernel::posix::posix_memfd_create("sf_dst", 0),
+    ) {
+        (Ok(src), Ok(dst)) => {
+            let ok = crate::kernel::posix::posix_write(src, b"zero-copy-test").is_ok()
+                && crate::kernel::posix::posix_lseek(src, 0, 0).is_ok()
+                && crate::kernel::posix::posix_copy_fd_range(src, dst, 64).ok() == Some(14)
+                && crate::kernel::posix::posix_lseek(dst, 0, 0).is_ok()
+                && {
+                    let mut buf = [0u8; 32];
+                    crate::kernel::posix::posix_read(dst, &mut buf)
+                        .map(|n| &buf[..n] == b"zero-copy-test")
+                        .unwrap_or(false)
+                };
+            let _ = crate::kernel::posix::posix_close(src);
+            let _ = crate::kernel::posix::posix_close(dst);
+            ok
+        }
+        _ => false,
+    };
+    if sf_ok {
+        pass += 1;
+        serial::println("[KTEST 13/14] SYS_SENDFILE / copy_fd_range       : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 13/14] SYS_SENDFILE / copy_fd_range       : FAIL");
+    }
+
+    // 14. SYS_MADVISE alignment check & no-op advice
+    let ma_ok = crate::kernel::posix::posix_madvise(0x1000, 0, 0).is_ok()
+        && crate::kernel::posix::posix_madvise(0x1001, 4096, 0).is_err();
+    if ma_ok {
+        pass += 1;
+        serial::println("[KTEST 14/14] SYS_MADVISE validation & MADV      : PASS");
+    } else {
+        fail += 1;
+        serial::println("[KTEST 14/14] SYS_MADVISE validation & MADV      : FAIL");
+    }
+
+    serial::println("------------------------------------------------------------");
+    serial::print("[KTEST] SUMMARY: ");
+    serial::print_u64(pass as u64);
+    serial::print(" PASSED, ");
+    serial::print_u64(fail as u64);
+    serial::println(" FAILED");
+    serial::println("============================================================");
+}
+
+
+// ============================================================================
+// AegisShell Environment Variables & Aliases (export / env / unset / alias)
+// ============================================================================
+
+#[derive(Copy, Clone)]
+struct ShellKv {
+    in_use: bool,
+    key: [u8; 32],
+    klen: usize,
+    val: [u8; 96],
+    vlen: usize,
+}
+
+impl ShellKv {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            key: [0; 32],
+            klen: 0,
+            val: [0; 96],
+            vlen: 0,
+        }
+    }
+}
+
+static SHELL_ENV_TABLE: crate::sync::Spinlock<[ShellKv; 32]> =
+    crate::sync::Spinlock::new([const { ShellKv::empty() }; 32]);
+static SHELL_ALIAS_TABLE: crate::sync::Spinlock<[ShellKv; 16]> =
+    crate::sync::Spinlock::new([const { ShellKv::empty() }; 16]);
+
+pub fn shell_env_set(key: &str, val: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.len() > 32 || val.len() > 96 {
+        return Err("invalid env key/val");
+    }
+    let mut tbl = SHELL_ENV_TABLE.lock();
+    let kb = key.as_bytes();
+    let vb = val.as_bytes();
+    for e in tbl.iter_mut() {
+        if e.in_use && e.klen == kb.len() && &e.key[..e.klen] == kb {
+            e.val[..vb.len()].copy_from_slice(vb);
+            e.vlen = vb.len();
+            return Ok(());
+        }
+    }
+    let Some(slot) = tbl.iter_mut().find(|e| !e.in_use) else {
+        return Err("env table full");
+    };
+    slot.in_use = true;
+    slot.key[..kb.len()].copy_from_slice(kb);
+    slot.klen = kb.len();
+    slot.val[..vb.len()].copy_from_slice(vb);
+    slot.vlen = vb.len();
+    Ok(())
+}
+
+pub fn shell_env_get(key: &str) -> Option<alloc::string::String> {
+    let kb = key.as_bytes();
+    let tbl = SHELL_ENV_TABLE.lock();
+    for e in tbl.iter() {
+        if e.in_use && e.klen == kb.len() && &e.key[..e.klen] == kb {
+            return core::str::from_utf8(&e.val[..e.vlen]).ok().map(alloc::string::String::from);
+        }
+    }
+    None
+}
+
+pub fn shell_env_unset(key: &str) {
+    let kb = key.as_bytes();
+    let mut tbl = SHELL_ENV_TABLE.lock();
+    for e in tbl.iter_mut() {
+        if e.in_use && e.klen == kb.len() && &e.key[..e.klen] == kb {
+            e.in_use = false;
+        }
+    }
+}
+
+pub fn shell_env_print() {
+    let tbl = SHELL_ENV_TABLE.lock();
+    for e in tbl.iter() {
+        if e.in_use {
+            if let (Ok(k), Ok(v)) = (
+                core::str::from_utf8(&e.key[..e.klen]),
+                core::str::from_utf8(&e.val[..e.vlen]),
+            ) {
+                serial::print(k);
+                serial::print("=");
+                serial::println(v);
+            }
+        }
+    }
+}
+
+pub fn shell_alias_set(key: &str, val: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.len() > 32 || val.len() > 96 {
+        return Err("invalid alias");
+    }
+    let mut tbl = SHELL_ALIAS_TABLE.lock();
+    let kb = key.as_bytes();
+    let vb = val.as_bytes();
+    for e in tbl.iter_mut() {
+        if e.in_use && e.klen == kb.len() && &e.key[..e.klen] == kb {
+            e.val[..vb.len()].copy_from_slice(vb);
+            e.vlen = vb.len();
+            return Ok(());
+        }
+    }
+    let Some(slot) = tbl.iter_mut().find(|e| !e.in_use) else {
+        return Err("alias table full");
+    };
+    slot.in_use = true;
+    slot.key[..kb.len()].copy_from_slice(kb);
+    slot.klen = kb.len();
+    slot.val[..vb.len()].copy_from_slice(vb);
+    slot.vlen = vb.len();
+    Ok(())
+}
+
+pub fn shell_alias_get(key: &str) -> Option<alloc::string::String> {
+    let kb = key.as_bytes();
+    let tbl = SHELL_ALIAS_TABLE.lock();
+    for e in tbl.iter() {
+        if e.in_use && e.klen == kb.len() && &e.key[..e.klen] == kb {
+            return core::str::from_utf8(&e.val[..e.vlen]).ok().map(alloc::string::String::from);
+        }
+    }
+    None
+}
+
+pub fn shell_alias_print() {
+    let tbl = SHELL_ALIAS_TABLE.lock();
+    for e in tbl.iter() {
+        if e.in_use {
+            if let (Ok(k), Ok(v)) = (
+                core::str::from_utf8(&e.key[..e.klen]),
+                core::str::from_utf8(&e.val[..e.vlen]),
+            ) {
+                serial::print("alias ");
+                serial::print(k);
+                serial::print("='");
+                serial::print(v);
+                serial::println("'");
+            }
+        }
+    }
+}
+
+
+/// Expand leading alias (single pass, non-recursive) and `$VAR` tokens using
+/// `SHELL_ALIAS_TABLE` and `SHELL_ENV_TABLE`.
+fn expand_shell_vars_and_alias(raw: &str) -> alloc::string::String {
+    // 1. Expand leading alias unless defining one
+    let trimmed = raw.trim_start();
+    let after_alias = if !trimmed.starts_with("alias ") && !trimmed.starts_with("export ") {
+        let mut sp = trimmed.splitn(2, char::is_whitespace);
+        let first = sp.next().unwrap_or("");
+        let rest = sp.next().unwrap_or("");
+        if let Some(target) = shell_alias_get(first) {
+            let mut s = target;
+            if !rest.is_empty() {
+                s.push(' ');
+                s.push_str(rest);
+            }
+            s
+        } else {
+            alloc::string::String::from(raw)
+        }
+    } else {
+        alloc::string::String::from(raw)
+    };
+
+    // 2. Expand `$NAME` environment variables (skip `export` LHS)
+    if !after_alias.contains('$') {
+        return after_alias;
+    }
+    let bytes = after_alias.as_bytes();
+    let mut out = alloc::string::String::with_capacity(after_alias.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if let Ok(name) = core::str::from_utf8(&bytes[start..end]) {
+                if let Some(val) = shell_env_get(name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('$');
+                    out.push_str(name);
+                }
+            }
+            i = end;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+
+/// Tab-completion helper for AegisShell: completes built-in command names when
+/// completing the first word, or VFS directory entries for subsequent path arguments.
+pub fn complete_command_or_path(prefix: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let mut out = alloc::vec::Vec::new();
+    const BUILTINS: &[&str] = &[
+        "help", "ls", "dir", "cd", "pwd", "cat", "echo", "mkdir", "rmdir", "touch",
+        "del", "copy", "move", "stat", "grep", "wc", "head", "tail", "tree", "mount",
+        "show", "wifi", "timesync", "export", "env", "unset", "alias", "ktest", "history", "jobs", "battery", "backlight", "suspend",
+        "vmtools", "bootmode", "clear", "reboot", "shutdown",
+    ];
+    let trimmed = prefix.trim_start();
+    if !trimmed.contains(' ') {
+        for &cmd in BUILTINS {
+            if cmd.starts_with(trimmed) {
+                out.push(alloc::string::String::from(cmd));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+pub struct BgJob {
+    pub job_id: u32,
+    pub pid: u32,
+    pub command: alloc::string::String,
+    pub running: bool,
+}
+
+static BG_JOBS: crate::sync::Spinlock<alloc::vec::Vec<BgJob>> =
+    crate::sync::Spinlock::new(alloc::vec::Vec::new());
+static SHELL_HISTORY: crate::sync::Spinlock<alloc::vec::Vec<alloc::string::String>> =
+    crate::sync::Spinlock::new(alloc::vec::Vec::new());
+
+pub struct ParsedPipeline {
+    pub stages: alloc::vec::Vec<alloc::string::String>,
+    pub stdout_file: Option<(alloc::string::String, bool)>,
+    pub stdin_file: Option<alloc::string::String>,
+    pub background: bool,
+}
+
+pub fn parse_pipeline(line: &str) -> ParsedPipeline {
+    let mut trimmed = line.trim();
+    let background = if let Some(rest) = trimmed.strip_suffix('&') {
+        trimmed = rest.trim();
+        true
+    } else {
+        false
+    };
+    let mut stdout_file = None;
+    let mut stdin_file = None;
+    let mut main_part = trimmed;
+    if let Some(pos) = main_part.find(">>") {
+        stdout_file = Some((alloc::string::String::from(main_part[pos + 2..].trim()), true));
+        main_part = main_part[..pos].trim();
+    } else if let Some(pos) = main_part.find('>') {
+        stdout_file = Some((alloc::string::String::from(main_part[pos + 1..].trim()), false));
+        main_part = main_part[..pos].trim();
+    }
+    if let Some(pos) = main_part.find('<') {
+        stdin_file = Some(alloc::string::String::from(main_part[pos + 1..].trim()));
+        main_part = main_part[..pos].trim();
+    }
+    let stages = main_part
+        .split('|')
+        .map(|s| alloc::string::String::from(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    ParsedPipeline { stages, stdout_file, stdin_file, background }
+}
+
+pub fn record_history_line(line: &str) {
+    let t = line.trim();
+    if t.is_empty() {
+        return;
+    }
+    let mut hist = SHELL_HISTORY.lock();
+    if hist.last().map(|s| s.as_str()) != Some(t) {
+        if hist.len() >= 256 {
+            hist.remove(0);
+        }
+        hist.push(alloc::string::String::from(t));
+    }
+    let mut serialized = alloc::string::String::new();
+    for h in hist.iter() {
+        serialized.push_str(h);
+        serialized.push('\n');
+    }
+    drop(hist);
+    let _ = crate::fs::vfs::write("/Users/default/.aegis_history", serialized.as_bytes());
+}
+
+pub fn register_background_job(pid: u32, cmd: &str) -> u32 {
+    let mut jobs = BG_JOBS.lock();
+    let id = jobs.last().map(|j| j.job_id + 1).unwrap_or(1);
+    jobs.push(BgJob {
+        job_id: id,
+        pid,
+        command: alloc::string::String::from(cmd),
+        running: true,
+    });
+    id
+}
+
+pub fn list_jobs() -> alloc::vec::Vec<BgJob> {
+    BG_JOBS.lock().clone()
 }

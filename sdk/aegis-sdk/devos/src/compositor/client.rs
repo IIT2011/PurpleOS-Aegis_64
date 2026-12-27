@@ -7,6 +7,7 @@ pub const EVENT_FOCUS: u32 = 3;
 pub const EVENT_CLOSE: u32 = 4;
 pub const EVENT_RESIZE: u32 = 5;
 pub const EVENT_OVERFLOW: u32 = 6;
+pub const EVENT_MENU_ACTION: u32 = 7;
 const EVENTS: usize = 32;
 const WINDOWS_PER_TASK: usize = 4;
 
@@ -305,6 +306,52 @@ pub fn keyboard(byte: u8, modifiers: u8) -> bool {
             compositor.mark_scene_dirty();
             return true;
         }
+        Some(crate::kernel::desktop_services::DesktopAction::TileWindows) => {
+            let n = compositor.tile_all_windows();
+            drop(compositor);
+            if n > 0 {
+                let _ = crate::kernel::desktop_services::notify(
+                    "Windows tiled",
+                    "Grid layout applied (Ctrl+Alt+T)",
+                    crate::kernel::desktop_services::NotificationLevel::Info,
+                );
+            }
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::CascadeWindows) => {
+            let n = compositor.cascade_windows();
+            drop(compositor);
+            if n > 0 {
+                let _ = crate::kernel::desktop_services::notify(
+                    "Windows cascaded",
+                    "Windows stacked (Ctrl+Alt+C)",
+                    crate::kernel::desktop_services::NotificationLevel::Info,
+                );
+            }
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ShowDesktop) => {
+            let hidden = compositor.toggle_show_desktop();
+            drop(compositor);
+            let _ = crate::kernel::desktop_services::notify(
+                if hidden { "Desktop shown" } else { "Windows restored" },
+                "Press Ctrl+Alt+D to toggle",
+                crate::kernel::desktop_services::NotificationLevel::Info,
+            );
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::SnapLeft) => {
+            let _ = compositor.snap_focused_half(true);
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::SnapRight) => {
+            let _ = compositor.snap_focused_half(false);
+            return true;
+        }
+        Some(crate::kernel::desktop_services::DesktopAction::ToggleMaximize) => {
+            let _ = compositor.toggle_maximize_focused();
+            return true;
+        }
         Some(crate::kernel::desktop_services::DesktopAction::ToggleFocusMode) => {
             // Toggling and queueing the notification touch their own state,
             // not the compositor's: do them with COMPOSITOR released.
@@ -562,32 +609,42 @@ pub fn present(owner: u32, handle: u64, source: u64, length: u64) -> Result<i64,
         count
     };
     uaccess::validate_user_range(source, count, false)?;
-    let mut frame: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    frame
-        .try_reserve_exact(count)
+    // Copy in 64 KiB chunks so large tiled/fullscreen windows (4-8 MiB) never
+    // fail with -ENOMEM on the kernel heap during present().
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut chunk: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    chunk
+        .try_reserve_exact(CHUNK_BYTES.min(count))
         .map_err(|_| -posix::ENOMEM)?;
-    frame.resize(count, 0);
-    uaccess::copy_from_user(source, &mut frame)?;
-    // Re-resolve the window: it may have been closed or resized while the
-    // copy ran without the lock. Only touch it again if it is unchanged.
+    chunk.resize(CHUNK_BYTES.min(count), 0);
+
+    let mut offset = 0usize;
+    let mut win_id = 0usize;
+    while offset < count {
+        let len = (count - offset).min(chunk.len());
+        uaccess::copy_from_user(source + offset as u64, &mut chunk[..len])?;
+        let mut engine = super::COMPOSITOR.lock();
+        let window = owned_window(&mut engine, owner, handle)?;
+        let surface = &mut window.surface;
+        if !surface.is_valid() || surface.stride != surface.width {
+            return Err(-posix::EFAULT);
+        }
+        let current = surface
+            .width
+            .checked_mul(surface.height)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(-posix::EINVAL)?;
+        if current != count {
+            return Err(-posix::EINVAL);
+        }
+        let destination =
+            unsafe { core::slice::from_raw_parts_mut(surface.pixels.cast::<u8>(), count) };
+        destination[offset..offset + len].copy_from_slice(&chunk[..len]);
+        win_id = window.id;
+        offset += len;
+    }
     let mut engine = super::COMPOSITOR.lock();
-    let window = owned_window(&mut engine, owner, handle)?;
-    let surface = &mut window.surface;
-    if !surface.is_valid() || surface.stride != surface.width {
-        return Err(-posix::EFAULT);
-    }
-    let current = surface
-        .width
-        .checked_mul(surface.height)
-        .and_then(|p| p.checked_mul(4))
-        .ok_or(-posix::EINVAL)?;
-    if current != count {
-        return Err(-posix::EINVAL);
-    }
-    let destination =
-        unsafe { core::slice::from_raw_parts_mut(surface.pixels.cast::<u8>(), count) };
-    destination.copy_from_slice(&frame);
-    let win_id = window.id;
+    let _ = owned_window(&mut engine, owner, handle)?;
     engine.mark_client_dirty(win_id);
     Ok(0)
 }
@@ -612,5 +669,34 @@ pub fn set_glass(owner: u32, handle: u64, enabled: u64) -> Result<i64, i64> {
     }
     let win_id = window.id;
     engine.mark_client_dirty(win_id);
+    Ok(0)
+}
+
+pub fn export_menus(owner: u32, window: u64, spec_ptr: u64, spec_len: u64) -> Result<i64, i64> {
+    let wid = window as usize;
+    {
+        let engine = super::COMPOSITOR.lock();
+        let owns = engine
+            .windows
+            .iter()
+            .flatten()
+            .any(|w| w.id == wid && w.owner == Some(owner));
+        if !owns {
+            return Err(-posix::EPERM);
+        }
+    }
+    if spec_len == 0 {
+        crate::ui::bar::clear_window_menus(wid);
+        super::COMPOSITOR.lock().scene_dirty = true;
+        return Ok(0);
+    }
+    if spec_len > 4096 {
+        return Err(-posix::EINVAL);
+    }
+    let mut buf = alloc::vec![0u8; spec_len as usize];
+    uaccess::copy_from_user(spec_ptr, &mut buf)?;
+    let spec = core::str::from_utf8(&buf).map_err(|_| -posix::EINVAL)?;
+    crate::ui::bar::export_window_menus_spec(wid, spec);
+    super::COMPOSITOR.lock().scene_dirty = true;
     Ok(0)
 }

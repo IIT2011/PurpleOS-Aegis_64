@@ -274,3 +274,69 @@ fn execute_verified(insns: &[BpfInsn], ctx: &[u32; 16]) -> u64 {
     }
     regs[0]
 }
+
+// ---- Shared Kernel eBPF Maps & Hook Attach Points ----
+
+pub const MAX_BPF_MAPS: usize = 8;
+pub const BPF_MAP_ENTRIES: usize = 64;
+pub const EBPF_HOOK_NONE: u8 = 0;
+pub const EBPF_HOOK_SYSCALL: u8 = 1;
+pub const EBPF_HOOK_NET_INGRESS: u8 = 2;
+
+#[derive(Copy, Clone)]
+pub struct BpfMap {
+    pub active: bool,
+    pub keys: [u64; BPF_MAP_ENTRIES],
+    pub vals: [u64; BPF_MAP_ENTRIES],
+    pub used: [bool; BPF_MAP_ENTRIES],
+}
+
+impl BpfMap {
+    const EMPTY: Self = Self {
+        active: false,
+        keys: [0; BPF_MAP_ENTRIES],
+        vals: [0; BPF_MAP_ENTRIES],
+        used: [false; BPF_MAP_ENTRIES],
+    };
+}
+
+static BPF_MAPS: crate::sync::Spinlock<[BpfMap; MAX_BPF_MAPS]> =
+    crate::sync::Spinlock::new([BpfMap::EMPTY; MAX_BPF_MAPS]);
+
+pub fn map_create() -> Result<usize, &'static str> {
+    let mut maps = BPF_MAPS.lock();
+    let idx = maps.iter().position(|m| !m.active).ok_or("eBPF map table full")?;
+    maps[idx] = BpfMap::EMPTY;
+    maps[idx].active = true;
+    Ok(idx)
+}
+
+pub fn map_update(map_id: usize, key: u64, val: u64) -> Result<(), &'static str> {
+    let mut maps = BPF_MAPS.lock();
+    if map_id >= MAX_BPF_MAPS || !maps[map_id].active {
+        return Err("Invalid eBPF map ID");
+    }
+    let m = &mut maps[map_id];
+    if let Some(i) = (0..BPF_MAP_ENTRIES).find(|&i| m.used[i] && m.keys[i] == key) {
+        m.vals[i] = val;
+        return Ok(());
+    }
+    let slot = (0..BPF_MAP_ENTRIES)
+        .find(|&i| !m.used[i])
+        .ok_or("eBPF map full")?;
+    m.used[slot] = true;
+    m.keys[slot] = key;
+    m.vals[slot] = val;
+    Ok(())
+}
+
+pub fn map_lookup(map_id: usize, key: u64) -> Option<u64> {
+    let maps = BPF_MAPS.lock();
+    if map_id >= MAX_BPF_MAPS || !maps[map_id].active {
+        return None;
+    }
+    let m = &maps[map_id];
+    (0..BPF_MAP_ENTRIES)
+        .find(|&i| m.used[i] && m.keys[i] == key)
+        .map(|i| m.vals[i])
+}

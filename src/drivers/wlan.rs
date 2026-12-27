@@ -224,3 +224,97 @@ pub fn tx_frame_checked(slot: usize, frame: &[u8]) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+static ACTIVE_SSID: Spinlock<([u8; 32], usize)> = Spinlock::new(([0u8; 32], 0));
+
+pub fn active_ssid(out: &mut [u8; 32]) -> usize {
+    let guard = ACTIVE_SSID.lock();
+    out[..guard.1].copy_from_slice(&guard.0[..guard.1]);
+    guard.1
+}
+
+pub fn scan(out: &mut [WlanScanEntryV1]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let snapshot = *MODULE_WLAN.lock();
+    let mut total = 0usize;
+    for entry in snapshot.iter().flatten() {
+        if total >= out.len() {
+            break;
+        }
+        if let Some(cb) = entry.scan {
+            let rem = (out.len() - total) as u32;
+            let n = unsafe { cb(out.as_mut_ptr().add(total), rem) };
+            if n > 0 {
+                total = (total + n as usize).min(out.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn connect(ssid: &str, passphrase: &str) -> Result<(), &'static str> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("Invalid SSID length (must be 1..=32 bytes)");
+    }
+    let snapshot = *MODULE_WLAN.lock();
+    let mut found_adapter = false;
+    for entry in snapshot.iter().flatten() {
+        found_adapter = true;
+        if let Some(cb) = entry.connect {
+            let rc = unsafe {
+                cb(
+                    ssid.as_ptr(),
+                    ssid.len() as u32,
+                    passphrase.as_ptr(),
+                    passphrase.len() as u32,
+                )
+            };
+            if rc == 0 {
+                let mut g = ACTIVE_SSID.lock();
+                let n = ssid.len().min(32);
+                g.0[..n].copy_from_slice(&ssid.as_bytes()[..n]);
+                g.1 = n;
+                return Ok(());
+            }
+            if rc == -13 {
+                return Err("Wi-Fi RF-kill switch is active");
+            }
+            return Err("Wi-Fi adapter rejected connection (check passphrase/firmware)");
+        }
+    }
+    if !found_adapter {
+        return Err("No active Wi-Fi APDRV adapter loaded (iwlwifi/rtlwifi)");
+    }
+    Err("Wi-Fi adapter does not implement connect")
+}
+
+pub fn disconnect() -> Result<(), &'static str> {
+    let snapshot = *MODULE_WLAN.lock();
+    let mut found = false;
+    for entry in snapshot.iter().flatten() {
+        found = true;
+        if let Some(cb) = entry.disconnect {
+            let _ = unsafe { cb() };
+        }
+    }
+    ACTIVE_SSID.lock().1 = 0;
+    if found { Ok(()) } else { Err("No active Wi-Fi adapter loaded") }
+}
+
+pub fn set_rfkill(blocked: bool) -> Result<(), &'static str> {
+    let snapshot = *MODULE_WLAN.lock();
+    for entry in snapshot.iter().flatten() {
+        if let Some(cb) = entry.set_rfkill {
+            let rc = unsafe { cb(if blocked { 1 } else { 0 }) };
+            if rc == 0 {
+                if blocked {
+                    ACTIVE_SSID.lock().1 = 0;
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err("No active Wi-Fi adapter supports RF-kill control")
+}

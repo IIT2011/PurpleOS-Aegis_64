@@ -131,7 +131,7 @@ pub const DOCK_ICON_SIZE: usize = 40;
 pub const DOCK_ICON_SPACING: usize = 12;
 pub const DOCK_PADDING_H: usize = 18;
 pub const DOCK_HEIGHT: usize = 62;
-pub const BAR_HEIGHT: usize = 28;
+pub const BAR_HEIGHT: usize = 32;
 pub const ANIMATION_HZ: u64 = 60;
 static DISPLAY_REFRESH_HZ: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(ANIMATION_HZ);
@@ -158,6 +158,7 @@ pub const DOCK_LIFT: u8 = 8;
 /// - launch bounce: clamped to one icon extent, `DOCK_ICON_SIZE` = 40 px.
 /// The 57 px sum is rounded up to 64 px so spring overshoot stays inside the
 /// damage region.
+#[allow(dead_code)]
 const DOCK_MAX_LIFT: usize = 64;
 pub(crate) const EDGE_MARGIN: usize = 20;
 pub(crate) const REFLECTION_HEIGHT: usize = 18;
@@ -166,8 +167,8 @@ fn bar_rect(width: usize) -> Rect {
 }
 
 fn logo_rect(_bar: Rect) -> Rect {
-    // The brand mark is drawn at x = 8..30, y = 3..25 by the bar renderer.
-    Rect::new(0, 0, 36, BAR_HEIGHT)
+    // Matches the left floating brand + workspace island drawn by src/ui/bar.rs.
+    Rect::new(12, 10, 260, 34)
 }
 
 /// Dynamic integer UI scale percentage based on active display height.
@@ -185,45 +186,172 @@ pub fn ui_scale_pct(height: usize) -> usize {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn scale_px(base: usize, height: usize) -> usize {
     (base * ui_scale_pct(height) + 50) / 100
 }
 
+const RAIL_W: usize = 50;
+const RAIL_ICON_SZ: usize = 34;
+const RAIL_ICON_STEP: usize = 46;
+const RAIL_APPS_TOP: usize = 16;
+
+static ACTIVE_WORKSPACE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn active_workspace() -> u8 {
+    ACTIVE_WORKSPACE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_active_workspace(ws: u8) {
+    ACTIVE_WORKSPACE.store(ws.min(2), core::sync::atomic::Ordering::Release);
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SquishMode {
+    Idle,
+    /// Right-click: compress cleanly while options menu is open, rebound on close.
+    RightClickHold,
+    /// Left-click: compress sharply for `frames_left`, then spring-reexpand with liquid overshoot.
+    LeftClickCompress(u8),
+}
+
+#[derive(Copy, Clone)]
+struct DockSquish {
+    scale_w: i32, // fixed-point * 100 (10000 = 100%)
+    scale_h: i32,
+    vel_w: i32,
+    vel_h: i32,
+    mode: SquishMode,
+}
+
+impl DockSquish {
+    const NEUTRAL: Self = Self {
+        scale_w: 10000,
+        scale_h: 10000,
+        vel_w: 0,
+        vel_h: 0,
+        mode: SquishMode::Idle,
+    };
+}
+
+static DOCK_SQUISH: crate::sync::Spinlock<[DockSquish; DOCK_CAPACITY]> =
+    crate::sync::Spinlock::new([DockSquish::NEUTRAL; DOCK_CAPACITY]);
+
+/// Left-click: compress sharply into a liquid droplet, then elastically re-expand & overshoot.
+pub fn trigger_dock_left_click_pulse(index: usize) {
+    if index >= DOCK_CAPACITY {
+        return;
+    }
+    let mut arr = DOCK_SQUISH.lock();
+    let s = &mut arr[index];
+    s.mode = SquishMode::LeftClickCompress(4);
+    s.vel_w = -950;
+    s.vel_h = -750;
+}
+
+/// Right-click: compress smoothly and hold compressed while the dock options menu is visible.
+pub fn trigger_dock_right_click_compress(index: usize) {
+    if index >= DOCK_CAPACITY {
+        return;
+    }
+    let mut arr = DOCK_SQUISH.lock();
+    for (i, s) in arr.iter_mut().enumerate() {
+        if i == index {
+            s.mode = SquishMode::RightClickHold;
+            s.vel_w = -680;
+            s.vel_h = -520;
+        } else if s.mode == SquishMode::RightClickHold {
+            s.mode = SquishMode::Idle;
+        }
+    }
+}
+
+/// Release any right-click compression so the icon rebounds elastically to 100%.
+pub fn release_dock_compress() {
+    let mut arr = DOCK_SQUISH.lock();
+    for s in arr.iter_mut() {
+        if s.mode == SquishMode::RightClickHold {
+            s.mode = SquishMode::Idle;
+            s.vel_w = 520;
+            s.vel_h = 460;
+        }
+    }
+}
+
+/// Advance all dock icon liquid springs by one frame. Returns `true` while any icon is animating.
+pub fn step_dock_squish(menu_open: bool) -> bool {
+    let mut arr = DOCK_SQUISH.lock();
+    let mut active = false;
+    for s in arr.iter_mut() {
+        if !menu_open && s.mode == SquishMode::RightClickHold {
+            s.mode = SquishMode::Idle;
+            s.vel_w = 520;
+            s.vel_h = 460;
+        }
+        let (target_w, target_h) = match s.mode {
+            SquishMode::RightClickHold => (7600, 8200),
+            SquishMode::LeftClickCompress(rem) => {
+                if rem > 1 {
+                    s.mode = SquishMode::LeftClickCompress(rem - 1);
+                    (7100, 7800)
+                } else {
+                    // Transition from compression to elastic liquid re-expansion overshoot
+                    s.mode = SquishMode::Idle;
+                    s.vel_w = 1350;
+                    s.vel_h = 1150;
+                    (10000, 10000)
+                }
+            }
+            SquishMode::Idle => (10000, 10000),
+        };
+
+        // Underdamped liquid spring (k=0.34, damping=0.68)
+        let force_w = ((target_w - s.scale_w) * 34) / 100;
+        let force_h = ((target_h - s.scale_h) * 34) / 100;
+        s.vel_w = ((s.vel_w + force_w) * 68) / 100;
+        s.vel_h = ((s.vel_h + force_h) * 68) / 100;
+        s.scale_w = (s.scale_w + s.vel_w).clamp(6400, 12400);
+        s.scale_h = (s.scale_h + s.vel_h).clamp(6800, 12000);
+
+        if s.mode != SquishMode::Idle
+            || (s.scale_w - target_w).abs() > 35
+            || (s.scale_h - target_h).abs() > 35
+            || s.vel_w.abs() > 20
+            || s.vel_h.abs() > 20
+        {
+            active = true;
+        } else {
+            s.scale_w = target_w;
+            s.scale_h = target_h;
+            s.vel_w = 0;
+            s.vel_h = 0;
+        }
+    }
+    active
+}
+
+fn dock_squish_pct(index: usize) -> (i32, i32) {
+    if index >= DOCK_CAPACITY {
+        return (100, 100);
+    }
+    let arr = DOCK_SQUISH.lock();
+    (arr[index].scale_w / 100, arr[index].scale_h / 100)
+}
+
 pub fn dock_rect(width: usize, height: usize, count: usize) -> Option<Rect> {
-    if count == 0 {
+    let _ = count;
+    if width < RAIL_W + 64 || height < BAR_HEIGHT + 240 {
         return None;
     }
-    let icon_sz = scale_px(DOCK_ICON_SIZE, height);
-    let icon_sp = scale_px(DOCK_ICON_SPACING, height);
-    let pad_h = scale_px(DOCK_PADDING_H, height);
-    let dock_h = scale_px(DOCK_HEIGHT, height);
-    let refl_h = scale_px(REFLECTION_HEIGHT, height);
-    let dock_width = pad_h * 2 + count * icon_sz + (count - 1) * icon_sp;
-    if width < dock_width + EDGE_MARGIN * 2
-        || height < BAR_HEIGHT + dock_h + refl_h + EDGE_MARGIN * 2
-    {
-        return None;
-    }
-    Some(Rect::new(
-        ((width - dock_width) / 2) as i32,
-        (height - dock_h - refl_h) as i32,
-        dock_width,
-        dock_h,
-    ))
+    let top = BAR_HEIGHT + 12;
+    let rail_h = height.saturating_sub(top + 16);
+    Some(Rect::new(12, top as i32, RAIL_W, rail_h))
 }
 
 fn dock_icon(dock: Rect, index: usize, lift: u8) -> Rect {
-    let icon_sz = (dock.h * DOCK_ICON_SIZE + DOCK_HEIGHT / 2) / DOCK_HEIGHT;
-    let pad_h = (dock.h * DOCK_PADDING_H + DOCK_HEIGHT / 2) / DOCK_HEIGHT;
-    let icon_sp = (dock.h * DOCK_ICON_SPACING + DOCK_HEIGHT / 2) / DOCK_HEIGHT;
-    let x = pad_h + index * (icon_sz + icon_sp);
-    let y = (dock.h.saturating_sub(icon_sz)) / 2;
-    Rect::new(
-        dock.x + x as i32,
-        dock.y + y as i32 - lift as i32,
-        icon_sz,
-        icon_sz,
-    )
+    let x = dock.x + ((dock.w.saturating_sub(RAIL_ICON_SZ)) / 2) as i32 + (lift as i32 / 3);
+    let y = dock.y + RAIL_APPS_TOP as i32 + (index * RAIL_ICON_STEP) as i32;
+    Rect::new(x, y, RAIL_ICON_SZ, RAIL_ICON_SZ)
 }
 
 pub fn hovered_dock_icon(
@@ -246,18 +374,15 @@ pub fn hovered_dock_icon(
 /// Areas that can change when only desktop chrome is visible.
 pub fn animated_regions(width: usize, height: usize, layout: &Dock) -> [Rect; 2] {
     let top = Rect::new(0, 0, width, BAR_HEIGHT);
-    let bottom = dock_rect(width, height, layout.len).map_or(Rect::new(0, 0, 0, 0), |dock| {
-        let margin = 2;
-        let label_margin = 120;
-        let above = DESKTOP_HEIGHT + DOCK_MAX_LIFT + 12;
+    let rail = dock_rect(width, height, layout.len).map_or(Rect::new(0, 0, 0, 0), |dock| {
         Rect::new(
-            dock.x - label_margin,
-            dock.y - above as i32,
-            dock.w + label_margin as usize * 2,
-            dock.h + REFLECTION_HEIGHT + above + margin,
+            (dock.x - 4).max(0),
+            (dock.y - 4).max(0),
+            (dock.w + 180).min(width),
+            (dock.h + 8).min(height),
         )
     });
-    [top, bottom]
+    [top, rail]
 }
 
 pub fn update_dock_lift(
@@ -300,10 +425,15 @@ pub fn update_dock_lift(
                 _ => 0,
             }
         };
+        // Liquid spring-like ease: faster proportional rise, silky exponential settle.
         if *offset < target {
-            *offset = (*offset).saturating_add(step).min(target);
+            let delta = (target - *offset).max(1);
+            let inc = ((delta as u16 * 3 + 3) / 4).max(step as u16).min(delta as u16) as u8;
+            *offset = (*offset).saturating_add(inc).min(target);
         } else if *offset > target {
-            *offset = (*offset).saturating_sub(step).max(target);
+            let delta = (*offset - target).max(1);
+            let dec = ((delta as u16 + 2) / 3).max(step as u16).min(delta as u16) as u8;
+            *offset = (*offset).saturating_sub(dec).max(target);
         }
     }
 }
@@ -314,6 +444,9 @@ pub enum DesktopAction {
     PurpleLogoClick,
     TrayClick,
     DockIconClick(DockItem),
+    DockTileWindows,
+    DockOverview,
+    DockAppMenu,
     StopTask(u32),
     FocusWindow(usize),
     ShowPanel(Panel),
@@ -352,6 +485,7 @@ pub fn render_rounded_glass_rect(
 }
 
 /// Inverted alpha-decaying reflection of the dock onto the wallpaper floor (Looking Glass heritage)
+#[allow(dead_code)]
 fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
     if !crate::kernel::preferences::glassy_enabled() {
         return;
@@ -398,7 +532,7 @@ fn render_dock_reflection(target: &mut Surface, dock_rect: Rect) {
     }
 }
 
-/// Render the refined Purple Dock at the bottom of the screen
+/// Render the sleek Left Vertical Floating Glass Rail (workspaces + apps + utilities).
 fn render_purple_dock(
     target: &mut Surface,
     layout: &Dock,
@@ -414,73 +548,84 @@ fn render_purple_dock(
         return;
     };
     let minimal = crate::kernel::preferences::desktop_minimal_theme();
-    let light = crate::kernel::preferences::desktop_light_theme();
     let glassy_on = crate::kernel::preferences::glassy_enabled();
     if !minimal && glassy_on {
-        super::blend::render_drop_shadow(target, dock, 18);
-        frost_backdrop(target, dock, 22);
+        super::blend::render_drop_shadow(target, dock, 14);
+        frost_backdrop(target, dock, 20);
     }
-    let (dock_fill, dock_border) = if light {
-        (0xEAF5F0FC, 0x806D51A2)
-    } else if minimal {
-        (0xF0111117, 0x685A36A8)
-    } else {
-        // Glassy owns the dock chrome material now; the literal remains only
-        // as the pre-engine fallback for the very first frames.
-        crate::compositor::glassy_bridge::dock_chrome().unwrap_or((0x6E160E28, 0xB8D8B8FF))
-    };
-    let dock_radius = scale_px(22, target.height);
-    let icon_radius = scale_px(11, target.height);
-    let glyph_size = scale_px(24, target.height);
+    let dock_fill = if minimal { 0xF0111117 } else if glassy_on { 0x94151022 } else { 0xEA151022 };
+    let dock_border = 0x3CFFFFFF;
+    let rail_r = 16usize;
     render_rounded_glass_rect(
         target,
         dock.x,
         dock.y,
         dock.w,
         dock.h,
-        dock_radius,
+        rail_r,
         dock_fill,
         dock_border,
     );
-    if !minimal && dock.w > 48 {
-        // Pre-blended luminous glass highlight (Surface::fill_rect overwrites pixels).
-        target.fill_rect(
-            Rect::new(dock.x + dock_radius as i32, dock.y + 1, dock.w - dock_radius * 2, 1),
-            if light { 0xFFFFFFFF } else { 0xFF9A7ED0 },
-        );
+    // Top specular glass highlight
+    if dock.w > 24 && dock.y + 1 >= 0 && ((dock.y + 1) as usize) < target.height {
+        let y = (dock.y + 1) as usize;
+        let x0 = (dock.x + 12).max(0) as usize;
+        let x1 = (dock.right() - 12).min(target.width as i32).max(0) as usize;
+        for px in x0..x1 {
+            target.blend_pixel(px, y, 0x26FFFFFF);
+        }
     }
+
+    // ── Middle Section: Vertical Pinned & Running App Icons ──
+    let icon_radius = 10usize;
+    let glyph_size = 20usize;
     for (i, offset) in lift[..layout.len].iter().copied().enumerate() {
         let icon = dock_icon(dock, i, offset);
-        let (ix, iy) = (icon.x, icon.y);
-        if offset != 0 {
-            let glow = scale_alpha(COLOR_NEON_VIOLET, offset * 12);
+        if icon.bottom() > dock.bottom() - 124 {
+            break;
+        }
+        let (sw_pct, sh_pct) = dock_squish_pct(i);
+        let dw = ((icon.w as i32 * sw_pct) / 100).clamp(22, 44) as usize;
+        let dh = ((icon.h as i32 * sh_pct) / 100).clamp(22, 44) as usize;
+        let ix = icon.x + (icon.w as i32 - dw as i32) / 2;
+        let iy = icon.y + (icon.h as i32 - dh as i32) / 2;
+        let deform = ((100 - sw_pct).abs() + (100 - sh_pct).abs()) as u8;
+        let rad = ((icon_radius as i32 * sw_pct.min(sh_pct)) / 100).clamp(7, 14) as usize;
+
+        let item = layout.items[i];
+        let (_, glyph, accent) = item.appearance();
+
+        if offset != 0 || deform > 2 {
+            let glow_alpha = offset.saturating_mul(12).max(deform.saturating_mul(6).min(210));
+            let glow = scale_alpha(if deform > 2 { accent } else { COLOR_NEON_VIOLET }, glow_alpha);
             render_rounded_glass_rect(
                 target,
                 ix - 2,
                 iy - 2,
-                icon.w + 4,
-                icon.h + 4,
-                icon_radius + 1,
-                scale_alpha(glow, 64),
+                dw + 4,
+                dh + 4,
+                rad + 1,
+                scale_alpha(glow, 72),
                 glow,
             );
         }
 
-        let item = layout.items[i];
-        let (_, glyph, accent) = item.appearance();
-        let base = interpolate_color(0xC8140E26, accent, 1, 4);
+        let base = interpolate_color(0xC2171128, accent, 1 + (deform as usize / 18).min(2), 5);
         render_rounded_glass_rect(
             target,
             ix,
             iy,
-            icon.w,
-            icon.h,
-            icon_radius,
+            dw,
+            dh,
+            rad,
             base,
-            scale_alpha(accent, 120),
+            scale_alpha(accent, 115u8.saturating_add(deform.saturating_mul(3))),
         );
-        let inset = (icon.w as i32 - glyph_size as i32) / 2;
-        super::icons::tabler_app_icon(target, glyph, ix + inset, iy + inset, glyph_size, accent);
+        let gsz = ((glyph_size as i32 * sw_pct.min(sh_pct)) / 100).clamp(14, 24) as usize;
+        let gx = ix + (dw as i32 - gsz as i32) / 2;
+        let gy = iy + (dh as i32 - gsz as i32) / 2;
+        super::icons::tabler_app_icon(target, glyph, gx, gy, gsz, accent);
+
         let mut open = false;
         let mut visible = false;
         let mut focused = false;
@@ -490,32 +635,78 @@ fn render_purple_dock(
             focused |= window.is_focused && !window.is_minimized;
         }
         if open {
-            let width = if focused {
-                18
-            } else if visible {
-                6
-            } else {
-                12
-            };
-            let x = ix + (icon.w - width) as i32 / 2;
-            let y = dock.bottom() - 7;
-            let color = if focused { COLOR_TEXT_PRIMARY } else { accent };
+            let ind_h = if focused { 16 } else if visible { 8 } else { 6 };
+            let ind_y = iy + (icon.h as i32 - ind_h as i32) / 2;
+            let color = if focused { COLOR_NEON_VIOLET } else { accent };
             render_rounded_glass_rect(
                 target,
-                x,
-                y,
-                width,
-                4,
-                2,
-                if visible { color } else { 0xFF21152E },
+                dock.x + 2,
+                ind_y,
+                3,
+                ind_h,
+                1,
                 color,
+                0xFFE9D5FF,
             );
         }
     }
 
-    // 4. Inverted mirror reflection pass below dock (Looking Glass heritage)
-    if !minimal && !crate::kernel::preferences::accessibility_flags().0 {
-        render_dock_reflection(target, dock);
+    // ── Bottom Section: Divider + 3 Interactive Utility Buttons (Tile, Overview, Apps) ──
+    let bot_top = dock.bottom() - 116;
+    let mut hovered_util: Option<(Rect, &'static str)> = None;
+    if bot_top > dock.y + 180 {
+        target.fill_rect(Rect::new(dock.x + 12, bot_top, dock.w - 24, 1), 0x28FFFFFF);
+        let cx = dock.x + (dock.w as i32 / 2);
+        let btn_rects = [
+            (Rect::new(dock.x + 8, bot_top + 9, dock.w - 16, 28), "Tile Windows"),
+            (Rect::new(dock.x + 8, bot_top + 41, dock.w - 16, 28), "Overview"),
+            (Rect::new(dock.x + 8, bot_top + 73, dock.w - 16, 28), "Applications"),
+        ];
+        for (idx, (rect, label)) in btn_rects.iter().enumerate() {
+            let is_hov = rect.contains(cursor.x, cursor.y);
+            if is_hov {
+                render_rounded_glass_rect(target, rect.x, rect.y, rect.w, rect.h, 8, 0x38A855F7, 0x70C084FC);
+                hovered_util = Some((*rect, *label));
+            }
+            let col = if is_hov { 0xFFFFFFFF } else { 0xFFB8AED0 };
+            match idx {
+                0 => {
+                    // 1. 2x2 Window Grid -> Tile Windows
+                    let gy = bot_top + 16;
+                    target.fill_rect(Rect::new(cx - 7, gy, 5, 5), col);
+                    target.fill_rect(Rect::new(cx + 2, gy, 5, 5), col);
+                    target.fill_rect(Rect::new(cx - 7, gy + 8, 5, 5), col);
+                    target.fill_rect(Rect::new(cx + 2, gy + 8, 5, 5), col);
+                }
+                1 => {
+                    // 2. Viewfinder -> Overview / Mission Control
+                    let cy = bot_top + 48;
+                    render_rounded_glass_rect(target, cx - 7, cy, 14, 14, 4, 0x00000000, col);
+                    render_rounded_glass_rect(target, cx - 2, cy + 5, 4, 4, 2, col, col);
+                }
+                _ => {
+                    // 3. Hamburger -> Applications Launcher
+                    let my = bot_top + 80;
+                    target.fill_rect(Rect::new(cx - 7, my, 14, 2), col);
+                    target.fill_rect(Rect::new(cx - 7, my + 5, 14, 2), col);
+                    target.fill_rect(Rect::new(cx - 7, my + 10, 14, 2), col);
+                }
+            }
+        }
+    }
+
+    if show_tooltip {
+        if let Some((urect, label)) = hovered_util {
+            let label_width = font::text_width(label, FontWeight::Regular);
+            let width = (label_width + 20).min(200);
+            let height = DESKTOP_HEIGHT + 8;
+            let x = (dock.right() + 10).min(target.width.saturating_sub(width) as i32);
+            let y = urect.y + (urect.h as i32 - height as i32) / 2;
+            let tip_rect = Rect::new(x, y, width, height);
+            frost_backdrop(target, tip_rect, 10);
+            render_rounded_glass_rect(target, x, y, width, height, 10, 0xCC161024, 0x48FFFFFF);
+            clipped_text(target, x + 10, y + 4, width - 20, label, FontWeight::Regular);
+        }
     }
 
     if !show_tooltip {
@@ -525,16 +716,17 @@ fn render_purple_dock(
         let icon = dock_icon(dock, index, lift[index]);
         let (label, _, _) = layout.items[index].appearance();
         let label_width = font::text_width(label, FontWeight::Regular);
-        let width = (label_width + 20).min(224);
-        let height = DESKTOP_HEIGHT + 6;
-        let x = (icon.x + (icon.w as i32 - width as i32) / 2)
-            .clamp(0, target.width.saturating_sub(width) as i32);
-        let y = icon.y - height as i32 - 5;
-        tile(target, Rect::new(x, y, width, height), false, 0xF51D142B);
+        let width = (label_width + 20).min(200);
+        let height = DESKTOP_HEIGHT + 8;
+        let x = (dock.right() + 10).min(target.width.saturating_sub(width) as i32);
+        let y = icon.y + (icon.h as i32 - height as i32) / 2;
+        let tip_rect = Rect::new(x, y, width, height);
+        frost_backdrop(target, tip_rect, 10);
+        render_rounded_glass_rect(target, x, y, width, height, 10, 0xCC161024, 0x48FFFFFF);
         clipped_text(
             target,
             x + 10,
-            y + 3,
+            y + 4,
             width - 20,
             label,
             FontWeight::Regular,
@@ -542,9 +734,9 @@ fn render_purple_dock(
     }
 }
 
-pub fn render_top_bar(target: &mut Surface, _tick: u64, active_app: Option<&str>) {
+pub fn render_top_bar(target: &mut Surface, _tick: u64, active_window_id: Option<usize>, active_app: Option<&str>) {
     // The top bar is drawn by the rust-glass UI toolkit (src/ui/bar.rs).
-    crate::ui::bar::render(target, active_app, false);
+    crate::ui::bar::render(target, active_window_id, active_app, false);
 }
 
 pub fn render_desktop_shell(
@@ -554,11 +746,13 @@ pub fn render_desktop_shell(
     lift: &[u8; DOCK_CAPACITY],
     windows: &[Option<Window>],
     cursor: &Cursor,
+    active_window_id: Option<usize>,
     active_app: Option<&str>,
     panel: Panel,
 ) {
     // The top bar is drawn by the rust-glass UI toolkit (src/ui/bar.rs).
-    crate::ui::bar::render(target, active_app, matches!(panel, Panel::QuickSettings));
+    crate::ui::bar::render_with_cursor(target, active_window_id, active_app, matches!(panel, Panel::QuickSettings), cursor.x, cursor.y);
+    crate::ui::bar::render_dropdown(target, active_window_id, cursor.x, cursor.y);
     render_purple_dock(
         target,
         layout,
@@ -801,6 +995,18 @@ pub fn hit_test(
                 return DesktopAction::DockIconClick(layout.items[index]);
             }
         }
+        let bot_top = dock.bottom() - 116;
+        if bot_top > dock.y + 180 {
+            if Rect::new(dock.x + 8, bot_top + 9, dock.w - 16, 28).contains(x, y) {
+                return DesktopAction::DockTileWindows;
+            }
+            if Rect::new(dock.x + 8, bot_top + 41, dock.w - 16, 28).contains(x, y) {
+                return DesktopAction::DockOverview;
+            }
+            if Rect::new(dock.x + 8, bot_top + 73, dock.w - 16, 28).contains(x, y) {
+                return DesktopAction::DockAppMenu;
+            }
+        }
     }
 
     DesktopAction::None
@@ -964,9 +1170,8 @@ fn network_ready() -> bool {
 }
 
 fn tray_rect(bar: Rect) -> Rect {
-    // Matches the Wi-Fi / volume / gear chip cluster drawn by the top bar,
-    // without covering the clock chip to its left.
-    Rect::new(bar.right() - 90, 0, 90, BAR_HEIGHT)
+    // Matches the right floating telemetry + tray island drawn by src/ui/bar.rs.
+    Rect::new(bar.right() - 128, 10, 116, 34)
 }
 
 static PANEL_ANIM_STEP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(12);
@@ -985,11 +1190,23 @@ pub fn set_panel_anim(step: u8, closing: bool) {
 
 #[inline]
 fn panel_glide_offset() -> i32 {
-    // A damped spring sampled at frame rate: the panel starts 14 px below
-    // its place, overshoots a pixel past it, and settles. Closing is a
-    // short accelerating slide away.
-    const OPEN: [i32; 13] = [14, 10, 6, 3, 1, 0, -1, -1, 0, 0, 0, 0, 0];
-    const CLOSE: [i32; 7] = [0, 2, 5, 8, 12, 16, 20];
+    // Full-liquid underdamped spring: glides in 26 px with crisp 5 px overshoot
+    // and elastic settle; closing anticipates slightly then slides away cleanly.
+    const OPEN: [i32; 13] = [26, 16, 8, 1, -4, -5, -3, -1, 1, 1, 0, 0, 0];
+    const CLOSE: [i32; 7] = [0, -3, 4, 12, 20, 28, 34];
+    let step = PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    if PANEL_ANIM_CLOSING.load(core::sync::atomic::Ordering::Relaxed) {
+        CLOSE[step.min(CLOSE.len() - 1)]
+    } else {
+        OPEN[step.min(OPEN.len() - 1)]
+    }
+}
+
+#[inline]
+fn panel_liquid_inset() -> i32 {
+    // Subtle liquid compression -> elastic bloom on panel open/close.
+    const OPEN: [i32; 13] = [10, 6, 2, -1, -2, -2, -1, 0, 0, 0, 0, 0, 0];
+    const CLOSE: [i32; 7] = [0, -1, 2, 5, 8, 11, 14];
     let step = PANEL_ANIM_STEP.load(core::sync::atomic::Ordering::Relaxed) as usize;
     if PANEL_ANIM_CLOSING.load(core::sync::atomic::Ordering::Relaxed) {
         CLOSE[step.min(CLOSE.len() - 1)]
@@ -1000,7 +1217,7 @@ fn panel_glide_offset() -> i32 {
 
 /// Screen area the notification toast can touch while sliding in.
 pub fn toast_region(width: usize, height: usize) -> Option<Rect> {
-    let w = 312usize.min(width.saturating_sub(32));
+    let w = 376usize.min(width.saturating_sub(32));
     let h = 66usize;
     if w < 180 || height < BAR_HEIGHT + h + 24 {
         return None;
@@ -1018,7 +1235,7 @@ pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
     let Some(toast) = crate::kernel::desktop_services::latest_toast(now_ticks) else {
         return;
     };
-    let w = 312usize.min(target.width.saturating_sub(32));
+    let w = 376usize.min(target.width.saturating_sub(32));
     let h = 66usize;
     if w < 180 || target.height < BAR_HEIGHT + h + 24 {
         return;
@@ -1038,28 +1255,60 @@ pub fn render_toast_overlay(target: &mut Surface, now_ticks: u64) {
     if super::motion::blur_enabled() {
         frost_backdrop(target, area, 14);
     }
-    let accent = match toast.level {
-        crate::kernel::desktop_services::NotificationLevel::Warning => 0xFFF59E0B,
-        crate::kernel::desktop_services::NotificationLevel::Error => 0xFFF43F5E,
-        crate::kernel::desktop_services::NotificationLevel::Success => 0xFF34D399,
-        crate::kernel::desktop_services::NotificationLevel::Info => COLOR_AMETHYST_ACCENT,
+    let (accent, badge_fill, badge_border, icon) = match toast.level {
+        crate::kernel::desktop_services::NotificationLevel::Warning => (
+            0xFFF59E0B,
+            0x2CF59E0B,
+            0x66F59E0B,
+            super::icons::ToastIcon::Warning,
+        ),
+        crate::kernel::desktop_services::NotificationLevel::Error => (
+            0xFFF43F5E,
+            0x2CF43F5E,
+            0x66F43F5E,
+            super::icons::ToastIcon::Error,
+        ),
+        crate::kernel::desktop_services::NotificationLevel::Success => (
+            0xFF34D399,
+            0x2C34D399,
+            0x6634D399,
+            super::icons::ToastIcon::Success,
+        ),
+        crate::kernel::desktop_services::NotificationLevel::Info => (
+            COLOR_AMETHYST_ACCENT,
+            0x2CA855F7,
+            0x66A855F7,
+            super::icons::ToastIcon::Info,
+        ),
     };
-    render_rounded_glass_rect(target, x, y, w, h, 14, 0xDB19102A, accent);
-    text(
-        target,
-        x + 14,
-        y + 12,
+    super::blend::render_drop_shadow(target, area, 14);
+    render_rounded_glass_rect(target, x, y, w, h, 16, 0xC4140E22, 0x42FFFFFF);
+    // Frosted tinted icon badge with Lucide (ISC) notification glyph
+    let badge_x = x + 13;
+    let badge_y = y + 15;
+    render_rounded_glass_rect(target, badge_x, badge_y, 36, 36, 11, badge_fill, badge_border);
+    super::icons::toast_icon(target, icon, badge_x + 7, badge_y + 7, 22, accent);
+    let max_x = (x + w as i32 - 14).max(0) as usize;
+    let text_x = (x + 60).max(0) as usize;
+    target.draw_text_styled(
+        text_x,
+        (y + 12).max(0) as usize,
         toast.title(),
         COLOR_TEXT_PRIMARY,
+        0,
         true,
+        max_x,
+        FontWeight::Bold,
     );
-    text(
-        target,
-        x + 14,
-        y + 36,
+    target.draw_text_styled(
+        text_x,
+        (y + 36).max(0) as usize,
         toast.body(),
         COLOR_TEXT_MUTED,
-        false,
+        0,
+        true,
+        max_x,
+        FontWeight::Regular,
     );
 }
 
@@ -1113,10 +1362,11 @@ pub fn render_alt_tab_strip(
     let total_w = strip.w;
     let sx = strip.x;
     let sy = strip.y;
+    super::blend::render_drop_shadow(target, strip, 20);
     if super::motion::blur_enabled() {
-        frost_backdrop(target, strip, 18);
+        frost_backdrop(target, strip, 20);
     }
-    render_rounded_glass_rect(target, sx, sy, total_w, strip.h, 18, 0xDF180E29, 0xB89B6CFF);
+    render_rounded_glass_rect(target, sx, sy, total_w, strip.h, 20, 0xC4140D22, 0x44FFFFFF);
     text(
         target,
         sx + 16,
@@ -1133,13 +1383,25 @@ pub fn render_alt_tab_strip(
         }
         if let Some(win) = windows.iter().flatten().find(|w| w.id == wid) {
             let is_active = Some(wid) == focused_id;
-            let fill = if is_active { 0xFF39235C } else { 0xCC221636 };
+            let fill = if is_active { 0xD8482C73 } else { 0x991C142B };
             let border = if is_active {
-                COLOR_NEON_VIOLET
+                0xCCDFC4FF
             } else {
-                0x667C5AA8
+                0x2EFFFFFF
             };
-            render_rounded_glass_rect(target, cx, cy, card_w, card_h, 12, fill, border);
+            render_rounded_glass_rect(target, cx, cy, card_w, card_h, 14, fill, border);
+            if is_active {
+                render_rounded_glass_rect(
+                    target,
+                    cx + 16,
+                    cy + card_h as i32 - 5,
+                    card_w - 32,
+                    3,
+                    1,
+                    COLOR_NEON_VIOLET,
+                    COLOR_NEON_VIOLET,
+                );
+            }
             let label = win.title_str();
             target.draw_text_styled(
                 (cx + 10) as usize,
@@ -1174,14 +1436,11 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
     let y = bar.bottom() + 4 - glide;
     let (w, h) = match panel {
         Panel::Closed => return Rect::new(0, 0, 0, 0),
-        Panel::Applications(launcher) => {
-            let rows = launcher.results().0.iter().flatten().count().max(1);
-            (420, 174 + 54 * rows)
-        }
+        Panel::Applications(_) => (744, 444),
         Panel::DockWindows(_, _) => (330, 326),
         Panel::AppError(_) => (376, 88),
         Panel::QuickSettings => (342, 284),
-        Panel::Overview => (360, 326),
+        Panel::Overview => (360, 366),
         Panel::TaskManager => (360, 326),
         Panel::Notifications | Panel::Clipboard => (360, 326),
         Panel::Detail(_) => (376, 200),
@@ -1193,8 +1452,11 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
             }
             let x = (anchor.x + (anchor.w as i32 - w as i32) / 2)
                 .clamp(4, width.saturating_sub(w + 4) as i32);
-            let y = (anchor.y - h as i32 - 8 + glide).max(bar.bottom() + 4);
-            return Rect::new(x, y, w, h);
+            let inset = panel_liquid_inset();
+            let rw = (w as i32 - inset * 2).max(120) as usize;
+            let rh = (h as i32 - inset).max(48) as usize;
+            let y = (anchor.y - rh as i32 - 8 + glide).max(bar.bottom() + 4);
+            return Rect::new(x + inset, y, rw, rh);
         }
         Panel::Power | Panel::PowerBusy | Panel::PowerError(_) => {
             let w = 340;
@@ -1210,7 +1472,11 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
         return Rect::new(0, 0, 0, 0);
     }
     match panel {
-        Panel::Applications(_) | Panel::AppError(_) => Rect::new(10, y + 4, w, h),
+        Panel::Applications(_) => {
+            let ay = height.saturating_sub(h + 28) as i32 - glide;
+            Rect::new(76, ay.max(y + 8), w, h)
+        }
+        Panel::AppError(_) => Rect::new(76, y + 8, w, h),
         Panel::DockWindows(_, _) => {
             let bottom = DOCK_HEIGHT + REFLECTION_HEIGHT + h + 14;
             if height < y as usize + bottom {
@@ -1229,26 +1495,33 @@ pub fn panel_region(width: usize, height: usize, panel: Panel) -> Rect {
 
 fn tile(target: &mut Surface, rect: Rect, hover: bool, fill: u32) {
     let high_contrast = crate::kernel::preferences::accessibility_flags().1;
-    render_rounded_glass_rect(
-        target,
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        13,
-        if high_contrast {
-            0xF0181024
-        } else if hover {
-            0xD6473364
-        } else {
-            fill
-        },
-        if high_contrast {
-            0xFFFFFFFF
-        } else {
-            0x705E4B79
-        },
-    );
+    let glassy = crate::kernel::preferences::glassy_enabled();
+    let base_fill = if high_contrast {
+        0xF0181024
+    } else if hover {
+        if glassy { 0xCC4B346E } else { 0xE63D2A59 }
+    } else if glassy && (fill >> 24) > 0xC4 {
+        (0xBAu32 << 24) | (fill & 0x00FF_FFFF)
+    } else {
+        fill
+    };
+    let border = if high_contrast {
+        0xFFFFFFFF
+    } else if hover {
+        0x88D8B8FF
+    } else {
+        0x34FFFFFF
+    };
+    render_rounded_glass_rect(target, rect.x, rect.y, rect.w, rect.h, 12, base_fill, border);
+    if !high_contrast && rect.w > 24 && rect.y + 1 >= 0 && ((rect.y + 1) as usize) < target.height {
+        let sheen = if hover { 0x44FFFFFF } else { 0x1EFFFFFF };
+        let x0 = (rect.x + 10).max(0) as usize;
+        let x1 = (rect.right() - 10).min(target.width as i32).max(0) as usize;
+        let y = (rect.y + 1) as usize;
+        for px in x0..x1 {
+            target.blend_pixel(px, y, sheen);
+        }
+    }
 }
 
 fn text(target: &mut Surface, x: i32, y: i32, label: &str, color: u32, bold: bool) {
@@ -1439,9 +1712,11 @@ fn render_power(target: &mut Surface, panel: Panel, area: Rect, cursor: &Cursor)
     }
 }
 
+#[allow(dead_code)]
 const BRAND_MARK_24: &[u8; 24 * 24 * 4] =
     include_bytes!("../../assets/branding/purple-os-mark-24.rgba");
 
+#[allow(dead_code)]
 fn blit_brand_mark(target: &mut Surface, x: i32, y: i32) {
     if let Some((_, _, swell, p_int, _)) = crate::compositor::motion::liquid_press_sample(x - 4, y - 4, 32, 32) {
         let s = (swell / 2).clamp(0, 4);
@@ -1500,173 +1775,223 @@ pub fn render_panel(
         area.y,
         area.w,
         area.h,
-        18,
-        if saver { 0xF51A1126 } else { 0x7E180E2C },
-        0xB8C4A0FF,
+        20,
+        if saver { 0xF51A1126 } else { 0x92161124 },
+        0x3EFFFFFF,
     );
-    if area.w > 44 {
-        target.fill_rect(
-            Rect::new(area.x + 20, area.y + 1, area.w - 40, 1),
-            0xFF7D66A8,
-        );
+    if area.w > 48 && area.y + 1 >= 0 && ((area.y + 1) as usize) < target.height {
+        let sy = (area.y + 1) as usize;
+        let x0 = (area.x + 20).max(0) as usize;
+        let x1 = (area.right() - 20).min(target.width as i32).max(0) as usize;
+        for px in x0..x1 {
+            target.blend_pixel(px, sy, 0x2AFFFFFF);
+        }
     }
     let x = area.x + 16;
     let y = area.y + 14;
     match panel {
         Panel::Closed => {}
         Panel::Applications(launcher) => {
-            let pad = 20i32;
+            let pad = 22i32;
             let px = area.x + pad;
             let py = area.y + 18;
             let inner_w = area.w.saturating_sub((pad * 2) as usize);
 
-            // Header: new crystalline Purple OS brand mark + title + live app count pill
-            blit_brand_mark(target, px, py - 4);
-            text(target, px + 30, py, "Purple OS", COLOR_TEXT_PRIMARY, true);
-            let brand_w = font::text_width("Purple OS", FontWeight::Bold) as i32;
-            text(target, px + 38 + brand_w, py + 1, "Apps", COLOR_TEXT_MUTED, false);
-
-            let (entries, more) = launcher.results();
-            let app_count = entries.iter().flatten().count();
-            let count_label = match app_count {
-                0 => "0 apps",
-                1 => "1 app",
-                2 => "2 apps",
-                3 => "3 apps",
-                4 => "4 apps",
-                _ => "5+ apps",
-            };
-            let count_tw = font::text_width(count_label, FontWeight::Regular);
-            let cw = count_tw + 20;
-            let cx = area.right() - pad - cw as i32;
-            render_rounded_glass_rect(target, cx, py - 3, cw, 22, 11, 0x36A855F7, 0x80C084FC);
-            text(target, cx + 10, py + 0, count_label, COLOR_NEON_VIOLET, false);
-
-            // Spotlight search capsule
-            let search = Rect::new(px, py + 28, inner_w, 36);
-            render_rounded_glass_rect(target, search.x, search.y, search.w, search.h, 18, 0x42140D24, 0xA8C8A8FF);
+            // ── Top Universal Search Bar ──
+            let search = Rect::new(px, py, inner_w, 40);
+            render_rounded_glass_rect(target, search.x, search.y, search.w, search.h, 12, 0x52120C20, 0x3AFFFFFF);
+            // Magnifier glyph
+            render_rounded_glass_rect(target, search.x + 14, search.y + 13, 11, 11, 5, 0x00000000, COLOR_TEXT_MUTED);
+            target.fill_rect(Rect::new(search.x + 24, search.y + 23, 4, 2), COLOR_TEXT_MUTED);
             let query = core::str::from_utf8(&launcher.query[..launcher.len]).unwrap_or("");
-            // Subtle magnifier glyph
-            render_rounded_glass_rect(target, search.x + 13, search.y + 11, 10, 10, 5, 0x00000000, COLOR_TEXT_MUTED);
-            target.fill_rect(Rect::new(search.x + 22, search.y + 20, 4, 2), COLOR_TEXT_MUTED);
             if query.is_empty() {
-                text(
-                    target,
-                    search.x + 34,
-                    search.y + 9,
-                    "Search apps & tools...",
-                    COLOR_TEXT_MUTED,
-                    false,
-                );
+                text(target, search.x + 38, search.y + 12, "Search apps, files, commands...", COLOR_TEXT_MUTED, false);
             } else {
-                clipped_text(
-                    target,
-                    search.x + 34,
-                    search.y + 9,
-                    search.w.saturating_sub(48),
-                    query,
+                clipped_text(target, search.x + 38, search.y + 12, search.w.saturating_sub(110), query, FontWeight::Regular);
+            }
+            // Right-aligned Ctrl+K keycap badge
+            let kbd = "Ctrl+K";
+            let kbd_w = font::text_width(kbd, FontWeight::Regular) + 16;
+            let kbd_x = search.right() - kbd_w as i32 - 8;
+            render_rounded_glass_rect(target, kbd_x, search.y + 9, kbd_w, 22, 6, 0x26FFFFFF, 0x3CFFFFFF);
+            text(target, kbd_x + 8, search.y + 12, kbd, 0xFFD4CAE8, false);
+
+            // Horizontal divider under search bar
+            target.fill_rect(Rect::new(area.x + 1, py + 52, area.w - 2, 1), 0x22FFFFFF);
+
+            // ── Left Pane: Category Pills + Spacious Rounded Glass App Icon Grid ──
+            let body_top = py + 66;
+            let div_x = area.x + 448;
+            let chip_y = body_top;
+            let mut chip_x = px;
+            for (cat_idx, label) in [(0u8, "Pinned"), (1u8, "System"), (2u8, "Tools")] {
+                let active = launcher.category == cat_idx;
+                let weight = if active { FontWeight::Bold } else { FontWeight::Regular };
+                let tw = font::text_width(label, weight);
+                let pill_w = tw + 26;
+                let (bg, border, fg) = if active {
+                    (0xCC9333EA, 0xE8E9D5FF, 0xFFFFFFFF)
+                } else {
+                    (0x20FFFFFF, 0x34FFFFFF, 0xFFD2C8E6)
+                };
+                render_rounded_glass_rect(target, chip_x, chip_y, pill_w, 26, 13, bg, border);
+                text(target, chip_x + 13, chip_y + 5, label, fg, active);
+                chip_x += pill_w as i32 + 10;
+            }
+
+            let (entries, _more) = launcher.results();
+            if entries[0].is_none() {
+                let msg = if query.is_empty() { "No installed applications" } else { "No matching applications" };
+                text(target, px + 6, chip_y + 46, msg, COLOR_TEXT_MUTED, false);
+            }
+
+            // 4-column App Icon Grid
+            let grid_top = chip_y + 44;
+            let col_w = 104i32;
+            let row_h = 104i32;
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(entry) = entry {
+                    let col = (index % 4) as i32;
+                    let row = (index / 4) as i32;
+                    let cell = Rect::new(px + col * col_w, grid_top + row * row_h, 96, 94);
+                    let is_sel = index == launcher.selection;
+                    let is_hov = hovered(cell);
+                    let (label, icon, accent) = app_appearance(entry.as_str());
+
+                    let sq_x = cell.x + 18;
+                    let sq_y = cell.y + 4;
+                    let sq_sz = 60usize;
+                    if is_sel || is_hov {
+                        render_rounded_glass_rect(
+                            target,
+                            sq_x - 3,
+                            sq_y - 3,
+                            sq_sz + 6,
+                            sq_sz + 6,
+                            18,
+                            0x38A855F7,
+                            0xC8D8B4FE,
+                        );
+                    }
+                    let icon_bg = interpolate_color(0xCC221938, accent, 1, 5);
+                    let icon_border = if is_sel { 0xE0E9D5FF } else { 0x48FFFFFF };
+                    render_rounded_glass_rect(target, sq_x, sq_y, sq_sz, sq_sz, 16, icon_bg, icon_border);
+                    super::icons::tabler_app_icon(target, icon, sq_x + 14, sq_y + 14, 32, accent);
+
+                    // Centered app label under squircle
+                    let short_label = match entry.as_str() {
+                        "terminal" => "Terminal",
+                        "purple.files" => "Purple Files",
+                        "purple.monitor" => "Monitor",
+                        "purple.settings" => "Settings",
+                        _ => label,
+                    };
+                    let lw = font::text_width(short_label, FontWeight::Regular) as i32;
+                    let lx = cell.x + (cell.w as i32 - lw).max(0) / 2;
+                    target.draw_text_styled(
+                        lx.max(0) as usize,
+                        (sq_y + sq_sz as i32 + 10) as usize,
+                        short_label,
+                        if is_sel { 0xFFFFFFFF } else { 0xFFE2DAF4 },
+                        0,
+                        true,
+                        cell.right().max(0) as usize,
+                        FontWeight::Regular,
+                    );
+                }
+            }
+
+            // ── Vertical Divider ──
+            let footer_y = area.bottom() - 54;
+            target.fill_rect(Rect::new(div_x, py + 58, 1, (footer_y - (py + 64)).max(1) as usize), 0x22FFFFFF);
+
+            // ── Right Pane: Recent Files + Quick System Actions ──
+            let rx = div_x + 18;
+            let rw = (area.right() - rx - 18).max(160) as usize;
+            text(target, rx, body_top + 2, "Recent Files", COLOR_TEXT_PRIMARY, true);
+            let mut real_files: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+            let _ = crate::fs::vfs::list_directory("/Users/default", |name, _sz, is_dir| {
+                if !is_dir && real_files.len() < 3 {
+                    real_files.push(alloc::string::String::from(name));
+                }
+            });
+            if real_files.is_empty() {
+                real_files.push(alloc::string::String::from("No files in /Users/default"));
+            }
+            for (fi, fname) in real_files.iter().enumerate() {
+                let fy = body_top + 30 + (fi as i32) * 28;
+                // Tiny document glyph
+                render_rounded_glass_rect(target, rx, fy + 1, 13, 15, 3, 0x30C084FC, 0x60D8B4FE);
+                target.fill_rect(Rect::new(rx + 3, fy + 5, 7, 1), 0xFFE9D5FF);
+                target.fill_rect(Rect::new(rx + 3, fy + 9, 5, 1), 0xFFE9D5FF);
+                target.draw_text_styled(
+                    (rx + 21) as usize,
+                    fy as usize,
+                    fname.as_str(),
+                    0xFFD4CAE8,
+                    0,
+                    true,
+                    (rx + rw as i32) as usize,
                     FontWeight::Regular,
                 );
             }
 
-            // Category chip pills with measured text widths
-            let chip_y = py + 74;
-            let mut chip_x = px;
-            for (cat_idx, label) in [(0u8, "All"), (1u8, "System"), (2u8, "Tools")] {
-                let active = launcher.category == cat_idx;
-                let weight = if active { FontWeight::Bold } else { FontWeight::Regular };
-                let tw = font::text_width(label, weight);
-                let pill_w = tw + 24;
-                let (bg, border, fg) = if active {
-                    (0x66A855F7, 0xB8C084FC, COLOR_TEXT_PRIMARY)
-                } else {
-                    (0x26FFFFFF, 0x489E78F0, COLOR_TEXT_MUTED)
-                };
-                render_rounded_glass_rect(target, chip_x, chip_y, pill_w, 22, 11, bg, border);
-                text(target, chip_x + 12, chip_y + 2, label, fg, active);
-                chip_x += pill_w as i32 + 8;
+            let qa_top = body_top + 132;
+            text(target, rx, qa_top, "Quick System Actions", COLOR_TEXT_PRIMARY, true);
+            let btn_w = (rw.saturating_sub(10)) / 2;
+            let btn_h = 34usize;
+            for (qi, qlabel) in ["Tile Windows", "Cascade", "Focus Mode", "Dark Glass"].iter().enumerate() {
+                let bx = rx + ((qi % 2) * (btn_w + 10)) as i32;
+                let by = qa_top + 28 + ((qi / 2) * (btn_h + 10)) as i32;
+                let brect = Rect::new(bx, by, btn_w, btn_h);
+                let bhov = hovered(brect);
+                let fill = if bhov { 0x48A855F7 } else { 0x24FFFFFF };
+                let border = if bhov { 0xB8D8B4FE } else { 0x34FFFFFF };
+                render_rounded_glass_rect(target, bx, by, btn_w, btn_h, 10, fill, border);
+                let tw = font::text_width(qlabel, FontWeight::Regular) as i32;
+                text(target, bx + (btn_w as i32 - tw).max(6) / 2, by + 9, qlabel, 0xFFEAE2FA, false);
             }
 
-            // Empty state
-            if entries[0].is_none() {
-                let message = if query.is_empty() {
-                    "No installed applications"
-                } else {
-                    "No matching applications"
-                };
-                text(target, px + 8, chip_y + 42, message, COLOR_TEXT_MUTED, false);
-            }
+            // ── Bottom Footer: User Avatar + Uptime + Lock / Restart / Power Pills ──
+            target.fill_rect(Rect::new(area.x + 1, footer_y, area.w - 2, 1), 0x22FFFFFF);
+            let fy_center = footer_y + 12;
+            // Circular user avatar badge
+            render_rounded_glass_rect(target, px, fy_center, 28, 28, 14, 0xCC7E22CE, 0xE0E9D5FF);
+            text(target, px + 9, fy_center + 6, "U", 0xFFFFFFFF, true);
 
-            // App cards
-            let list_top = area.y + 126;
-            for (index, entry) in entries.iter().enumerate() {
-                if let Some(entry) = entry {
-                    let row = Rect::new(px, list_top + index as i32 * 54, inner_w, 48);
-                    let is_sel = index == launcher.selection;
-                    let is_hov = hovered(row);
-                    let (label, icon, accent) = app_appearance(entry.as_str());
-                    let subtitle = match entry.as_str() {
-                        "terminal" => "AegisShell command line",
-                        "purple.files" => "Browse AegisFS v4 storage",
-                        "purple.monitor" => "CPU, memory & task metrics",
-                        "purple.settings" => "System & glass preferences",
-                        _ => "Native Purple OS application",
-                    };
-
-                    if is_sel {
-                        render_rounded_glass_rect(target, row.x, row.y, row.w, row.h, 13, 0x48A855F7, 0xD0D8B4FE);
-                        target.fill_rect(Rect::new(row.x + 4, row.y + 12, 3, row.h - 24), COLOR_NEON_VIOLET);
-                    } else if is_hov {
-                        render_rounded_glass_rect(target, row.x, row.y, row.w, row.h, 13, 0x2EFFFFFF, 0x80B898FF);
-                    } else {
-                        render_rounded_glass_rect(target, row.x, row.y, row.w, row.h, 13, 0x1EFFFFFF, 0x46B898FF);
-                    }
-
-                    // Tinted icon squircle
-                    let icon_bg = interpolate_color(0xCC160F26, accent, 1, 4);
-                    render_rounded_glass_rect(target, row.x + 12, row.y + 7, 34, 34, 10, icon_bg, scale_alpha(accent, 145));
-                    super::icons::tabler_app_icon(target, icon, row.x + 17, row.y + 12, 24, accent);
-
-                    // Title + subtitle
-                    clipped_text(target, row.x + 56, row.y + 7, row.w.saturating_sub(128), label, FontWeight::Bold);
-                    target.draw_text_styled(
-                        (row.x + 56).max(0) as usize,
-                        (row.y + 25).max(0) as usize,
-                        subtitle,
-                        COLOR_TEXT_MUTED,
-                        0,
-                        true,
-                        (row.right() - 74).max(0) as usize,
-                        FontWeight::Regular,
-                    );
-
-                    // Centered right action pill on selected row
-                    if is_sel {
-                        let open_tw = font::text_width("Open", FontWeight::Regular);
-                        let open_w = open_tw + 20;
-                        let open_x = row.right() - open_w as i32 - 10;
-                        render_rounded_glass_rect(target, open_x, row.y + 13, open_w, 22, 11, 0x55A855F7, 0xB8C084FC);
-                        text(target, open_x + 10, row.y + 15, "Open", COLOR_TEXT_PRIMARY, false);
+            let up_mins = crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks()) / 60_000;
+            let mut up_buf = [0u8; 32];
+            let up_str = {
+                use core::fmt::Write;
+                let mut cur = 0usize;
+                struct SliceWriter<'a>(&'a mut [u8], &'a mut usize);
+                impl<'a> Write for SliceWriter<'a> {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        let b = s.as_bytes();
+                        let n = b.len().min(self.0.len() - *self.1);
+                        self.0[*self.1..*self.1 + n].copy_from_slice(&b[..n]);
+                        *self.1 += n;
+                        Ok(())
                     }
                 }
-            }
+                let _ = write!(SliceWriter(&mut up_buf, &mut cur), "User  |  Uptime {}m", up_mins);
+                core::str::from_utf8(&up_buf[..cur]).unwrap_or("User")
+            };
+            text(target, px + 38, fy_center + 6, up_str, 0xFFD4CAE8, false);
 
-            // Footer divider + dynamically measured keycap badges
-            let footer_y = area.bottom() - 34;
-            target.fill_rect(Rect::new(px, footer_y - 8, inner_w, 1), 0xFF3E3056);
-            if launcher.page == 0 && !more && entries[0].is_some() {
-                let mut kx = px;
-                for (key, desc) in [("Tab", "Select"), ("Enter", "Open"), ("Esc", "Close")] {
-                    let key_tw = font::text_width(key, FontWeight::Regular);
-                    let cap_w = key_tw + 14;
-                    render_rounded_glass_rect(target, kx, footer_y, cap_w, 20, 5, 0x2EFFFFFF, 0x589E78F0);
-                    text(target, kx + 7, footer_y + 1, key, COLOR_TEXT_PRIMARY, false);
-                    kx += cap_w as i32 + 7;
-                    text(target, kx, footer_y + 1, desc, COLOR_TEXT_MUTED, false);
-                    kx += font::text_width(desc, FontWeight::Regular) as i32 + 18;
-                }
-            } else {
-                render_page_buttons(target, area, launcher.page, more, cursor);
+            // Footer Power Action Pills (Lock, Restart, Power)
+            let pill_w = 78usize;
+            let pill_h = 30usize;
+            let mut fx = area.right() - pad - (pill_w as i32 * 3 + 16);
+            for plabel in ["Lock", "Restart", "Power"] {
+                let prect = Rect::new(fx, fy_center - 1, pill_w, pill_h);
+                let phov = hovered(prect);
+                let fill = if phov { 0x52A855F7 } else { 0x24FFFFFF };
+                let border = if phov { 0xC8D8B4FE } else { 0x38FFFFFF };
+                render_rounded_glass_rect(target, prect.x, prect.y, prect.w, prect.h, 10, fill, border);
+                let tw = font::text_width(plabel, FontWeight::Regular) as i32;
+                text(target, prect.x + (prect.w as i32 - tw) / 2, prect.y + 7, plabel, 0xFFF2ECFC, false);
+                fx += pill_w as i32 + 8;
             }
         }
         Panel::DockWindows(item, page) => {
@@ -1956,7 +2281,25 @@ pub fn render_panel(
             );
         }
         Panel::Overview => {
-            text(target, x, y, "Window overview", COLOR_TEXT_PRIMARY, true);
+            text(target, x, y, "Workspaces & Overview", COLOR_TEXT_PRIMARY, true);
+            let cur_ws = active_workspace();
+            let pill_w = (area.w.saturating_sub(48)) / 3;
+            for (ws_idx, label) in [(0u8, "Workspace 1"), (1u8, "Workspace 2"), (2u8, "Workspace 3")] {
+                let px = area.x + 16 + (ws_idx as i32) * (pill_w as i32 + 8);
+                let py = area.y + 42;
+                let pill = Rect::new(px, py, pill_w, 30);
+                let active = ws_idx == cur_ws;
+                let (bg, border, fg) = if active {
+                    (0xDD9333EA, 0xE8E9D5FF, 0xFFFFFFFF)
+                } else if hovered(pill) {
+                    (0x40A855F7, 0x80C084FC, 0xFFFFFFFF)
+                } else {
+                    (0x28261B36, 0x40FFFFFF, 0xFFC8BEE0)
+                };
+                render_rounded_glass_rect(target, pill.x, pill.y, pill.w, pill.h, 8, bg, border);
+                let tw = font::text_width(label, FontWeight::Regular) as i32;
+                text(target, pill.x + ((pill.w as i32 - tw) / 2).max(4), pill.y + 7, label, fg, active);
+            }
             let mut row = 0;
             for window in windows
                 .iter()
@@ -1966,7 +2309,7 @@ pub fn render_panel(
                 if row == PANEL_ROWS {
                     break;
                 }
-                let item = list_row(area, row, 42);
+                let item = list_row(area, row, 82);
                 tile(target, item, hovered(item), 0xFF261B36);
                 clipped_text(
                     target,
@@ -2238,6 +2581,12 @@ pub fn render_power_transition(
             ShellIcon::Restart,
             0xFF7CF0A8,
         ),
+        crate::kernel::power::Action::Suspend => (
+            "Suspending Purple OS...",
+            "Syncing filesystems and entering low-power state",
+            ShellIcon::Power,
+            0xFFC084FC,
+        ),
     };
 
     shell_icon(
@@ -2395,26 +2744,28 @@ pub fn panel_action(
 ) -> DesktopAction {
     match panel {
         Panel::Applications(mut launcher) => {
-            let chip_y = area.y + 92;
-            let mut chip_x = area.x + 20;
-            for (cat_idx, label) in [(0u8, "All"), (1u8, "System"), (2u8, "Tools")] {
-                let weight = if launcher.category == cat_idx {
-                    FontWeight::Bold
-                } else {
-                    FontWeight::Regular
-                };
-                let pill_w = font::text_width(label, weight) + 24;
-                if Rect::new(chip_x, chip_y, pill_w, 22).contains(x, y) {
+            let pad = 22i32;
+            let px = area.x + pad;
+            let chip_y = area.y + 84;
+            let mut chip_x = px;
+            for (cat_idx, label) in [(0u8, "Pinned"), (1u8, "System"), (2u8, "Tools")] {
+                let weight = if launcher.category == cat_idx { FontWeight::Bold } else { FontWeight::Regular };
+                let pill_w = font::text_width(label, weight) + 26;
+                if Rect::new(chip_x, chip_y, pill_w, 26).contains(x, y) {
                     launcher.category = cat_idx;
                     launcher.page = 0;
                     launcher.selection = 0;
                     return DesktopAction::ShowPanel(Panel::Applications(launcher));
                 }
-                chip_x += pill_w as i32 + 8;
+                chip_x += pill_w as i32 + 10;
             }
-            let (entries, more) = launcher.results();
+            let (entries, _more) = launcher.results();
+            let grid_top = chip_y + 44;
             for (index, entry) in entries.into_iter().enumerate() {
-                if let Some(entry) = entry.filter(|_| Rect::new(area.x + 20, area.y + 126 + index as i32 * 54, area.w.saturating_sub(40), 48).contains(x, y)) {
+                let col = (index % 4) as i32;
+                let row = (index / 4) as i32;
+                let cell = Rect::new(px + col * 104, grid_top + row * 104, 96, 94);
+                if let Some(entry) = entry.filter(|_| cell.contains(x, y)) {
                     return if secondary {
                         DesktopAction::PinApp(entry)
                     } else {
@@ -2422,10 +2773,21 @@ pub fn panel_action(
                     };
                 }
             }
-            if let Some(page) = clicked_page(area, launcher.page, more, x, y) {
-                launcher.page = page;
-                launcher.selection = 0;
-                return DesktopAction::ShowPanel(Panel::Applications(launcher));
+            // Footer Lock / Restart / Power pills perform distinct actions
+            let footer_y = area.bottom() - 54;
+            let pill_w = 78usize;
+            let fx = area.right() - pad - (pill_w as i32 * 3 + 16);
+            let lock_rect = Rect::new(fx, footer_y + 10, pill_w, 32);
+            let restart_rect = Rect::new(fx + (pill_w as i32 + 8), footer_y + 10, pill_w, 32);
+            let power_rect = Rect::new(fx + (pill_w as i32 + 8) * 2, footer_y + 10, pill_w, 32);
+            if lock_rect.contains(x, y) {
+                return DesktopAction::Power(crate::kernel::power::Action::Suspend);
+            }
+            if restart_rect.contains(x, y) {
+                return DesktopAction::Power(crate::kernel::power::Action::Restart);
+            }
+            if power_rect.contains(x, y) {
+                return DesktopAction::Power(crate::kernel::power::Action::Shutdown);
             }
         }
         Panel::DockMenu(item, _) => {
@@ -2476,13 +2838,32 @@ pub fn panel_action(
             }
         }
         Panel::Overview => {
+            let pill_w = (area.w.saturating_sub(48)) / 3;
+            for ws_idx in 0u8..3 {
+                let px = area.x + 16 + (ws_idx as i32) * (pill_w as i32 + 8);
+                let pill = Rect::new(px, area.y + 42, pill_w, 30);
+                if pill.contains(x, y) {
+                    set_active_workspace(ws_idx);
+                    let msg = match ws_idx {
+                        0 => "Active workspace: Workspace 1",
+                        1 => "Active workspace: Workspace 2",
+                        _ => "Active workspace: Workspace 3",
+                    };
+                    let _ = crate::kernel::desktop_services::notify(
+                        "Workspace switched",
+                        msg,
+                        crate::kernel::desktop_services::NotificationLevel::Info,
+                    );
+                    return DesktopAction::ShowPanel(Panel::Overview);
+                }
+            }
             for (index, window) in windows
                 .iter()
                 .flatten()
                 .filter(|w| w.is_visible && !w.is_minimized)
                 .enumerate()
             {
-                if index < PANEL_ROWS && list_row(area, index, 42).contains(x, y) {
+                if index < PANEL_ROWS && list_row(area, index, 82).contains(x, y) {
                     return DesktopAction::FocusWindow(window.id);
                 }
             }
@@ -2533,4 +2914,372 @@ pub fn panel_action(
         _ => {}
     }
     DesktopAction::ShowPanel(panel)
+}
+
+/// Render a frosted liquid-glass snap-zone preview while dragging a window
+/// near a screen edge or corner.
+pub fn render_snap_preview(target: &mut Surface, zone: Rect, tick: u64) {
+    if zone.w < 24 || zone.h < 24 {
+        return;
+    }
+    let inset = Rect::new(zone.x + 6, zone.y + 6, zone.w - 12, zone.h - 12);
+    frost_backdrop(target, inset, 14);
+    let accent = crate::kernel::preferences::desktop_accent();
+    let fill = super::blend::scale_alpha(accent, 42);
+    let rim = super::blend::scale_alpha(
+        super::blend::interpolate_color(accent, 0xFFFFFFFF, 1, 2),
+        195,
+    );
+    render_rounded_glass_rect(target, inset.x, inset.y, inset.w, inset.h, 14, fill, rim);
+
+    // Traveling liquid specular highlight along the top edge of the snap preview.
+    if inset.w > 48 {
+        let span = inset.w - 32;
+        let phase = ((tick.wrapping_mul(5)) as usize) % span.max(1);
+        let shimmer_w = 48usize.min(inset.w.saturating_sub(phase + 16));
+        if shimmer_w > 4 {
+            target.fill_rect(
+                Rect::new(inset.x + 16 + phase as i32, inset.y + 1, shimmer_w, 2),
+                0x88FFFFFF,
+            );
+        }
+    }
+}
+
+/// Render an interactive frosted liquid-glass Open/Save File Picker modal
+/// with category filter pills (`All`, `Documents`, `Images`, `Files`).
+pub fn render_file_picker_modal(
+    target: &mut Surface,
+    title: &str,
+    dir_path: &str,
+    filter_idx: usize,
+    entries: &[&str],
+    selected: usize,
+) {
+    let mw = 520usize.min(target.width.saturating_sub(40));
+    let mh = 360usize.min(target.height.saturating_sub(80));
+    let mx = ((target.width - mw) / 2) as i32;
+    let my = ((target.height - mh) / 2) as i32;
+    let rect = Rect::new(mx, my, mw, mh);
+
+    if crate::kernel::preferences::glassy_enabled() {
+        crate::compositor::blend::render_drop_shadow(target, rect, 18);
+        crate::compositor::blend::frost_backdrop(target, rect, 20);
+    }
+    crate::ui::glass::rounded_glass(target, mx, my, mw, mh, 14, 0xCC161026, 0x48E9D5FF);
+
+    target.draw_text_styled(
+        (mx + 18) as usize,
+        (my + 14) as usize,
+        title,
+        0xFFF8FAFC,
+        0,
+        true,
+        (mx + mw as i32 - 18) as usize,
+        FontWeight::Bold,
+    );
+    target.draw_text_styled(
+        (mx + 18) as usize,
+        (my + 36) as usize,
+        dir_path,
+        0xFFB5AACB,
+        0,
+        true,
+        (mx + mw as i32 - 18) as usize,
+        FontWeight::Regular,
+    );
+
+    let filters = ["All", "Documents", "Images", "Files"];
+    let mut fx = mx + 18;
+    for (i, label) in filters.iter().enumerate() {
+        let fw = 76usize;
+        let fill = if i == filter_idx { 0x88A855F7 } else { 0x331E1434 };
+        crate::ui::glass::rounded_glass(target, fx, my + 60, fw, 24, 8, fill, 0x40FFFFFF);
+        target.draw_text_styled(
+            (fx + 10) as usize,
+            (my + 64) as usize,
+            label,
+            0xFFF8FAFC,
+            0,
+            true,
+            (fx + fw as i32 - 4) as usize,
+            FontWeight::Regular,
+        );
+        fx += fw as i32 + 8;
+    }
+
+    for (i, name) in entries.iter().take(8).enumerate() {
+        let ry = my + 96 + (i as i32) * 28;
+        if i == selected {
+            crate::ui::glass::rounded_glass(target, mx + 14, ry, mw - 28, 24, 7, 0x58A855F7, 0x66E9D5FF);
+        }
+        target.draw_text_styled(
+            (mx + 24) as usize,
+            (ry + 4) as usize,
+            name,
+            0xFFF4F1FA,
+            0,
+            true,
+            (mx + mw as i32 - 20) as usize,
+            FontWeight::Regular,
+        );
+    }
+}
+
+/// Render the frosted OS Clipboard Manager panel (`Super+V`) with separate tabs
+/// for `Text`, `Files`, `Documents`, and `Images`.
+pub fn render_clipboard_manager_panel(target: &mut Surface, active_tab: usize) {
+    use crate::kernel::desktop_services::{clipboard_get_typed, clipboard_kinds_mask, ClipboardKind};
+    let pw = 472usize.min(target.width.saturating_sub(32));
+    let ph = 280usize.min(target.height.saturating_sub(80));
+    let px = (target.width.saturating_sub(pw + 16)) as i32;
+    let py = (BAR_HEIGHT + 12) as i32;
+    let rect = Rect::new(px, py, pw, ph);
+
+    if crate::kernel::preferences::glassy_enabled() {
+        crate::compositor::blend::render_drop_shadow(target, rect, 16);
+        crate::compositor::blend::frost_backdrop(target, rect, 20);
+    }
+    crate::ui::glass::rounded_glass(target, px, py, pw, ph, 14, 0xCC161026, 0x48E9D5FF);
+
+    target.draw_text_styled(
+        (px + 16) as usize,
+        (py + 12) as usize,
+        "Clipboard Manager",
+        0xFFF8FAFC,
+        0,
+        true,
+        (px + pw as i32 - 16) as usize,
+        FontWeight::Bold,
+    );
+
+    let (mask, _latest) = clipboard_kinds_mask();
+    let tabs = [
+        ("Text", ClipboardKind::Text),
+        ("Files", ClipboardKind::File),
+        ("Docs", ClipboardKind::Document),
+        ("Images", ClipboardKind::Image),
+        ("Media", ClipboardKind::Media),
+    ];
+    let mut tx = px + 16;
+    for (i, (label, _)) in tabs.iter().enumerate() {
+        let tw = 80usize;
+        let selected = i == (active_tab % 5);
+        let has_data = (mask & (1 << i)) != 0;
+        let fill = if selected {
+            0x88A855F7
+        } else if has_data {
+            0x443B2264
+        } else {
+            0x281E1434
+        };
+        crate::ui::glass::rounded_glass(target, tx, py + 40, tw, 24, 8, fill, 0x42FFFFFF);
+        target.draw_text_styled(
+            (tx + 12) as usize,
+            (py + 44) as usize,
+            label,
+            0xFFF8FAFC,
+            0,
+            true,
+            (tx + tw as i32 - 6) as usize,
+            FontWeight::Regular,
+        );
+        tx += tw as i32 + 8;
+    }
+
+    let kind = tabs[active_tab % 5].1;
+    let (_k, data) = clipboard_get_typed(Some(kind));
+    let preview = if data.is_empty() {
+        "(Empty)"
+    } else if let Ok(s) = core::str::from_utf8(&data) {
+        s
+    } else {
+        "[Binary Image / Media Payload]"
+    };
+    crate::ui::glass::rounded_glass(target, px + 16, py + 76, pw - 32, ph - 96, 10, 0x66100A1C, 0x30FFFFFF);
+    target.draw_text_styled(
+        (px + 26) as usize,
+        (py + 88) as usize,
+        preview,
+        0xFFE9D5FF,
+        0,
+        true,
+        (px + pw as i32 - 26) as usize,
+        FontWeight::Regular,
+    );
+}
+
+
+/// Compute the centered geometry and button rects `(allow_once, always_allow, deny)`
+/// for the interactive VoidGate firewall prompt modal.
+fn voidgate_prompt_layout(screen_w: usize, screen_h: usize) -> (Rect, Rect, Rect, Rect) {
+    let mw = 460usize.min(screen_w.saturating_sub(32));
+    let mh = 204usize.min(screen_h.saturating_sub(64));
+    let mx = ((screen_w.saturating_sub(mw)) / 2) as i32;
+    let my = ((screen_h.saturating_sub(mh)) / 2) as i32;
+    let modal = Rect::new(mx, my, mw, mh);
+    let bw = ((mw.saturating_sub(56)) / 3).max(96);
+    let bh = 32usize;
+    let by = my + mh as i32 - bh as i32 - 16;
+    let b1 = Rect::new(mx + 18, by, bw, bh);
+    let b2 = Rect::new(mx + 28 + bw as i32, by, bw, bh);
+    let b3 = Rect::new(mx + 38 + (bw * 2) as i32, by, bw, bh);
+    (modal, b1, b2, b3)
+}
+
+/// Render the frosted liquid-glass VoidGate firewall prompt modal when an
+/// outbound connection triggers `VERDICT_PROMPT`.
+pub fn render_voidgate_prompt_modal(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
+    let Some(prompt) = crate::net::voidgate_builtin::pending_prompt() else {
+        return;
+    };
+    let (rect, b_once, b_always, b_deny) = voidgate_prompt_layout(target.width, target.height);
+
+    if crate::kernel::preferences::glassy_enabled() {
+        crate::compositor::blend::render_drop_shadow(target, rect, 20);
+        crate::compositor::blend::frost_backdrop(target, rect, 22);
+    }
+    crate::ui::glass::rounded_glass(
+        target,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        14,
+        0xD8150F24,
+        0x66C084FC,
+    );
+
+    // Shield accent pill
+    crate::ui::glass::rounded_glass(
+        target,
+        rect.x + 18,
+        rect.y + 16,
+        92,
+        22,
+        10,
+        0x78A855F7,
+        0x66E9D5FF,
+    );
+    target.draw_text_styled(
+        (rect.x + 28) as usize,
+        (rect.y + 20) as usize,
+        "VOIDGATE",
+        0xFFF8FAFC,
+        0,
+        true,
+        (rect.x + 106) as usize,
+        FontWeight::Bold,
+    );
+
+    target.draw_text_styled(
+        (rect.x + 120) as usize,
+        (rect.y + 19) as usize,
+        "Connection Request",
+        0xFFF8FAFC,
+        0,
+        true,
+        (rect.x + rect.w as i32 - 18) as usize,
+        FontWeight::Bold,
+    );
+
+    let app_line = alloc::format!("Application: {}", prompt.app_name);
+    let proto_name = match prompt.proto {
+        6 => "TCP",
+        17 => "UDP",
+        1 => "ICMP",
+        _ => "IP",
+    };
+    let dst_line = alloc::format!(
+        "Destination: {}.{}.{}.{}:{} ({})",
+        prompt.dst_ip[0],
+        prompt.dst_ip[1],
+        prompt.dst_ip[2],
+        prompt.dst_ip[3],
+        prompt.dst_port,
+        proto_name
+    );
+
+    target.draw_text_styled(
+        (rect.x + 20) as usize,
+        (rect.y + 56) as usize,
+        &app_line,
+        0xFFF4F1FA,
+        0,
+        true,
+        (rect.x + rect.w as i32 - 20) as usize,
+        FontWeight::Regular,
+    );
+    target.draw_text_styled(
+        (rect.x + 20) as usize,
+        (rect.y + 82) as usize,
+        &dst_line,
+        0xFFC4B5FD,
+        0,
+        true,
+        (rect.x + rect.w as i32 - 20) as usize,
+        FontWeight::Regular,
+    );
+    target.draw_text_styled(
+        (rect.x + 20) as usize,
+        (rect.y + 110) as usize,
+        "Choose whether to allow this connection or block the app.",
+        0xFFA79BBF,
+        0,
+        true,
+        (rect.x + rect.w as i32 - 20) as usize,
+        FontWeight::Regular,
+    );
+
+    let buttons = [
+        (b_once, "Allow Once", 0x663B82F6, 0x9960A5FA),
+        (b_always, "Always Allow", 0x7822C55E, 0xAA4ADE80),
+        (b_deny, "Deny", 0x78EF4444, 0xAAF87171),
+    ];
+    for (btn, label, base_fill, hover_fill) in buttons {
+        let hovered = btn.contains(mouse_x, mouse_y);
+        let fill = if hovered { hover_fill } else { base_fill };
+        crate::ui::glass::rounded_glass(
+            target,
+            btn.x,
+            btn.y,
+            btn.w,
+            btn.h,
+            9,
+            fill,
+            0x55FFFFFF,
+        );
+        target.draw_text_styled(
+            (btn.x + 12) as usize,
+            (btn.y + 8) as usize,
+            label,
+            0xFFF8FAFC,
+            0,
+            true,
+            (btn.x + btn.w as i32 - 8) as usize,
+            FontWeight::Bold,
+        );
+    }
+}
+
+/// Handle a left mouse click on the active VoidGate firewall prompt modal.
+/// Returns `true` if a prompt was active and the click was consumed.
+pub fn handle_voidgate_prompt_click(x: i32, y: i32, screen_w: usize, screen_h: usize) -> bool {
+    let Some(prompt) = crate::net::voidgate_builtin::pending_prompt() else {
+        return false;
+    };
+    let (modal, b_once, b_always, b_deny) = voidgate_prompt_layout(screen_w, screen_h);
+    if b_once.contains(x, y) {
+        crate::net::voidgate_builtin::resolve_prompt(prompt.id, true, false);
+        return true;
+    }
+    if b_always.contains(x, y) {
+        crate::net::voidgate_builtin::resolve_prompt(prompt.id, true, true);
+        return true;
+    }
+    if b_deny.contains(x, y) {
+        crate::net::voidgate_builtin::resolve_prompt(prompt.id, false, true);
+        return true;
+    }
+    modal.contains(x, y)
 }

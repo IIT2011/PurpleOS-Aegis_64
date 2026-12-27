@@ -24,6 +24,52 @@ pub struct Ipv4Header {
 }
 
 impl Ipv4Header {
+    pub fn parse_allow_fragments(data: &[u8]) -> Option<(Self, &[u8])> {
+        if data.len() < IPV4_HEADER_MIN_LEN {
+            return None;
+        }
+        let version_ihl = data[0];
+        let version = version_ihl >> 4;
+        let ihl = (version_ihl & 0x0F) as usize * 4;
+        if version != IPV4_VERSION || ihl < IPV4_HEADER_MIN_LEN || data.len() < ihl {
+            return None;
+        }
+        let dscp_ecn = data[1];
+        let total_len = u16::from_be_bytes([data[2], data[3]]);
+        let id = u16::from_be_bytes([data[4], data[5]]);
+        let flags_frag = u16::from_be_bytes([data[6], data[7]]);
+        let ttl = data[8];
+        let protocol = data[9];
+        let checksum = u16::from_be_bytes([data[10], data[11]]);
+        if (total_len as usize) < ihl
+            || total_len as usize > data.len()
+            || flags_frag & 0x8000 != 0
+            || compute_checksum(&data[..ihl]) != 0
+        {
+            return None;
+        }
+        let mut src_ip = [0u8; 4];
+        let mut dst_ip = [0u8; 4];
+        src_ip.copy_from_slice(&data[12..16]);
+        dst_ip.copy_from_slice(&data[16..20]);
+        let payload_len = total_len as usize - ihl;
+        Some((
+            Self {
+                version_ihl,
+                dscp_ecn,
+                total_len,
+                id,
+                flags_frag,
+                ttl,
+                protocol,
+                checksum,
+                src_ip,
+                dst_ip,
+            },
+            &data[ihl..ihl + payload_len],
+        ))
+    }
+
     pub fn parse(data: &[u8]) -> Option<(Self, &[u8])> {
         if data.len() < IPV4_HEADER_MIN_LEN {
             return None;

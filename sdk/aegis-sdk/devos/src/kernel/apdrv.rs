@@ -72,7 +72,8 @@ pub const APDRV_CAPS_SUPPORTED: u32 = APDRV_CAP_DMA_COHERENT
     | APDRV_CAP_DMA_MAP
     | APDRV_CAP_FIRMWARE
     | APDRV_CAP_BLOCK
-    | APDRV_CAP_AUDIO;
+    | APDRV_CAP_AUDIO
+    | APDRV_CAP_WIRELESS;
 
 /// ABI v3 metadata descriptor, placed at `.rodata` offset 0 by the driver
 /// SDK and the module packager (`drivers-modules/sdk`).
@@ -358,19 +359,30 @@ pub fn load_matching_drivers() -> (usize, usize) {
         crate::kprintln!("APDRV: no driver bundles found in /System/Drivers");
     }
     for source in &files {
-        match read_driver_file(source) {
-            Err(reason) => {
-                failed += 1;
-                crate::kprintln!("APDRV: failed to read {} ({})", source, reason);
-            }
-            Ok(image) => match load_driver_image(&image, Some(source)) {
+        if source.ends_with(".apdrvb") {
+            match load_bundle_streaming(source) {
                 Ok(n) if n > 0 => loaded += 1,
                 Ok(_) => skipped += 1,
                 Err(reason) => {
                     failed += 1;
                     crate::kprintln!("APDRV: failed to load {} ({})", source, reason);
                 }
-            },
+            }
+        } else {
+            match read_driver_file(source) {
+                Err(reason) => {
+                    failed += 1;
+                    crate::kprintln!("APDRV: failed to read {} ({})", source, reason);
+                }
+                Ok(image) => match load_driver_image(&image, Some(source)) {
+                    Ok(n) if n > 0 => loaded += 1,
+                    Ok(_) => skipped += 1,
+                    Err(reason) => {
+                        failed += 1;
+                        crate::kprintln!("APDRV: failed to load {} ({})", source, reason);
+                    }
+                },
+            }
         }
     }
 
@@ -400,10 +412,10 @@ pub const APDRVB_MAGIC: &[u8; 8] = b"APDRVB01";
 pub const APDRVB_VERSION: u32 = 1;
 pub const APDRVB_HEADER_SIZE: usize = 48;
 pub const APDRVB_ENTRY_SIZE: usize = 56;
-pub const APDRVB_MAX_BUNDLE_SIZE: usize = 4 * 1024 * 1024;
+pub const APDRVB_MAX_BUNDLE_SIZE: usize = 512 * 1024 * 1024;
 pub const APDRVB_MAX_MANIFEST_SIZE: usize = 256 * 1024;
 pub const APDRVB_MAX_MEMBERS: usize = 256;
-pub const APDRVB_MAX_MEMBER_SIZE: usize = 1024 * 1024;
+pub const APDRVB_MAX_MEMBER_SIZE: usize = 64 * 1024 * 1024;
 pub const APDRVB_BUNDLE_CRC_OFFSET: usize = 40;
 
 #[repr(C, packed)]
@@ -457,6 +469,263 @@ fn read_driver_file(source: &str) -> Result<alloc::vec::Vec<u8>, &'static str> {
 /// number of successfully loaded members. Bundle-level failures
 /// (signature, CRC, manifest, limits) reject the whole bundle;
 /// member-level failures reject only that member.
+/// Streaming PurpleDetect + AegisDetect `.apdrvb` selective loader.
+///
+/// Never allocates the full bundle in memory:
+/// 1. Reads only the 48-byte `ApdrvbHeader` via `vfs::read_at`.
+/// 2. Streams the bundle through `aegis_detect::verify_bundle_file_streaming`
+///    using a fixed 4 KiB chunk buffer (RSA-2048 + IEEE CRC-32).
+/// 3. Reads only the compact manifest table (`count * 56` bytes).
+/// 4. Pre-filters each member against PurpleDetect / `driver_model` hardware
+///    using manifest PCI IDs (0 bytes read for ABI < 3) or only the tiny
+///    `ApdrvHeader` + `ApdrvMetaV3` match table (for ABI v3).
+/// 5. Reads and loads ONLY matching `.apdrv` member binaries via `vfs::read_at`.
+fn load_bundle_streaming(source: &str) -> Result<usize, &'static str> {
+    let sig_len = crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE;
+    let total_file_size = crate::fs::vfs::file_size(source)?;
+    if total_file_size < APDRVB_HEADER_SIZE + sig_len {
+        return Err("Bundle smaller than header+signature");
+    }
+    let payload_len = total_file_size - sig_len;
+    if payload_len > APDRVB_MAX_BUNDLE_SIZE {
+        return Err("Bundle exceeds maximum size");
+    }
+
+    // 1. Read only the 48-byte header.
+    let mut hdr_buf = [0u8; APDRVB_HEADER_SIZE];
+    if crate::fs::vfs::read_at(source, 0, &mut hdr_buf)? != APDRVB_HEADER_SIZE {
+        return Err("Failed to read bundle header");
+    }
+    let hdr = unsafe { core::ptr::read_unaligned(hdr_buf.as_ptr() as *const ApdrvbHeader) };
+    if &hdr.magic != APDRVB_MAGIC {
+        return Err("Invalid bundle magic");
+    }
+    if hdr.version != APDRVB_VERSION {
+        return Err("Unsupported bundle format version");
+    }
+    if hdr.header_size as usize != APDRVB_HEADER_SIZE {
+        return Err("Invalid bundle header size");
+    }
+    if hdr.category_id == 0 {
+        return Err("Invalid bundle category (0)");
+    }
+    if hdr.total_size as usize != payload_len {
+        return Err("Bundle size mismatch (truncated or trailing data)");
+    }
+    let count = hdr.member_count as usize;
+    if count > APDRVB_MAX_MEMBERS {
+        return Err("Bundle resource limit exceeded (member count)");
+    }
+    let man_off = hdr.manifest_offset as usize;
+    let man_size = hdr.manifest_size as usize;
+    if man_size > APDRVB_MAX_MANIFEST_SIZE {
+        return Err("Bundle resource limit exceeded (manifest size)");
+    }
+    if man_off < APDRVB_HEADER_SIZE
+        || man_off.checked_add(man_size).map_or(true, |end| end > payload_len)
+    {
+        return Err("Bundle manifest out of bounds");
+    }
+    if man_size != count * APDRVB_ENTRY_SIZE {
+        return Err("Bundle manifest size mismatch");
+    }
+
+    // 2. Stream-verify Creator RSA-2048 signature + CRC-32 with a 4 KiB buffer.
+    crate::security::aegis_detect::verify_bundle_file_streaming(
+        source,
+        payload_len,
+        APDRVB_BUNDLE_CRC_OFFSET,
+        hdr.crc32,
+    )?;
+
+    if count == 0 {
+        let category_id = hdr.category_id;
+        crate::kprintln!(
+            "APDRV: empty category bundle {} (category {})",
+            source,
+            category_id
+        );
+        return Ok(0);
+    }
+
+    // 3. Read only the manifest table (`man_size` bytes).
+    let mut man_buf = alloc::vec![0u8; man_size];
+    if crate::fs::vfs::read_at(source, man_off, &mut man_buf)? != man_size {
+        return Err("Failed to read bundle manifest");
+    }
+
+    let mut entries: alloc::vec::Vec<ApdrvbEntry> = alloc::vec::Vec::new();
+    for i in 0..count {
+        let e = unsafe {
+            core::ptr::read_unaligned(
+                man_buf.as_ptr().add(i * APDRVB_ENTRY_SIZE) as *const ApdrvbEntry,
+            )
+        };
+        let name_len = e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len());
+        if name_len == 0 {
+            return Err("Bundle manifest member with empty name");
+        }
+        let off = e.offset as usize;
+        let size = e.size as usize;
+        if size == 0 || size > APDRVB_MAX_MEMBER_SIZE {
+            return Err("Bundle resource limit exceeded (member size)");
+        }
+        if off < man_off + man_size
+            || off.checked_add(size).map_or(true, |end| end > payload_len)
+        {
+            return Err("Bundle member out of bounds");
+        }
+        for prev in &entries {
+            if prev.name == e.name {
+                return Err("Duplicate member in bundle manifest");
+            }
+            let (s1, e1) = (prev.offset as usize, prev.offset as usize + prev.size as usize);
+            if off < e1 && s1 < off + size {
+                return Err("Overlapping bundle members");
+            }
+        }
+        entries.push(e);
+    }
+
+    // 4. Filter members against PurpleDetect / driver_model BEFORE reading member payloads.
+    let mut loaded = 0usize;
+    let mut skipped_hw = 0usize;
+    let mut rejected = 0usize;
+    let mut bytes_loaded = 0usize;
+
+    for e in &entries {
+        let off = e.offset as usize;
+        let size = e.size as usize;
+        let mname = core::str::from_utf8(
+            &e.name[..e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len())],
+        )
+        .unwrap_or("?");
+
+        if !member_matches_present_hardware_streaming(source, e) {
+            skipped_hw += 1;
+            continue;
+        }
+
+        // 5. Read ONLY this single matching `.apdrv` member from disk.
+        let mut member = alloc::vec![0u8; size];
+        if crate::fs::vfs::read_at(source, off, &mut member)? != size {
+            rejected += 1;
+            crate::kprintln!("APDRV: bundle member {} truncated on ranged read", mname);
+            continue;
+        }
+        bytes_loaded += size;
+        match load_binary(&member, Some(source)) {
+            Ok(_) => loaded += 1,
+            Err(reason) => {
+                rejected += 1;
+                crate::kprintln!("APDRV: bundle member {} rejected ({})", mname, reason);
+            }
+        }
+    }
+
+    crate::kprintln!(
+        "APDRV: stream-bundle {}: {} loaded ({}B read of {}B), {} skipped (no hardware), {} rejected",
+        source,
+        loaded,
+        bytes_loaded,
+        payload_len,
+        skipped_hw,
+        rejected
+    );
+    Ok(loaded)
+}
+
+/// Ranged-read hardware match check for a bundle member without reading its
+/// full `.apdrv` binary from disk.
+fn member_matches_present_hardware_streaming(source: &str, entry: &ApdrvbEntry) -> bool {
+    let abi_major = entry.abi_major;
+    if abi_major >= 3 {
+        let hdr_size = core::mem::size_of::<ApdrvHeader>();
+        let msize = entry.size as usize;
+        if msize < hdr_size {
+            return true;
+        }
+        let payload_len =
+            msize.saturating_sub(crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE);
+        let mut hdr_buf = [0u8; core::mem::size_of::<ApdrvHeader>()];
+        if crate::fs::vfs::read_at(source, entry.offset as usize, &mut hdr_buf) != Ok(hdr_size) {
+            return true;
+        }
+        let hdr = unsafe { core::ptr::read_unaligned(hdr_buf.as_ptr() as *const ApdrvHeader) };
+        if &hdr.magic != APDRV_MAGIC
+            || hdr.version != APDRV_VERSION
+            || hdr.header_size as usize != hdr_size
+        {
+            return true;
+        }
+        let ro_off = hdr.rodata_offset as usize;
+        let ro_size = hdr.rodata_size as usize;
+        let Some(ro_end) = ro_off.checked_add(ro_size) else {
+            return true;
+        };
+        if ro_end > payload_len || ro_size < APDRV_META_SIZE {
+            return true;
+        }
+        let mut meta_buf = [0u8; APDRV_META_SIZE];
+        if crate::fs::vfs::read_at(source, entry.offset as usize + ro_off, &mut meta_buf)
+            != Ok(APDRV_META_SIZE)
+        {
+            return true;
+        }
+        let meta = unsafe { core::ptr::read_unaligned(meta_buf.as_ptr() as *const ApdrvMetaV3) };
+        if meta.magic != APDRV_META_MAGIC
+            || meta.version != APDRV_META_VERSION
+            || meta.size as usize != APDRV_META_SIZE
+        {
+            return true;
+        }
+        let match_count = meta.match_count as usize;
+        if match_count == 0 {
+            return true;
+        }
+        let match_off = meta.match_off as usize;
+        let Some(match_bytes) = match_count.checked_mul(APDRV_MATCH_SIZE) else {
+            return true;
+        };
+        let Some(match_end) = match_off.checked_add(match_bytes) else {
+            return true;
+        };
+        if match_off < APDRV_META_SIZE || match_count > 64 || match_end > ro_size {
+            return true;
+        }
+        // Read only up to match_end of .rodata (typically <= 1.6 KiB).
+        let mut ro_slice = alloc::vec![0u8; match_end];
+        if crate::fs::vfs::read_at(source, entry.offset as usize + ro_off, &mut ro_slice)
+            != Ok(match_end)
+        {
+            return true;
+        }
+        let mut matched = false;
+        crate::kernel::driver_model::for_each(|_id, dev| {
+            if !matched
+                && v3_match_score_from_rodata(&ro_slice, match_off, match_count, &dev).is_some()
+            {
+                matched = true;
+            }
+        });
+        return matched;
+    }
+
+    // Legacy member (< ABI v3): zero disk reads — inspect manifest PCI ID directly.
+    let vendor = (entry.packed_vendor_device >> 16) as u16;
+    let device = (entry.packed_vendor_device & 0xFFFF) as u16;
+    if vendor == 0 && device == 0 {
+        return true;
+    }
+    let mut matched = false;
+    crate::kernel::driver_model::for_each(|_id, dev| {
+        if !matched && header_vendor_device_matches(vendor, device, &dev) {
+            matched = true;
+        }
+    });
+    matched
+}
+
 fn load_bundle(image: &[u8], source: Option<&str>) -> Result<usize, &'static str> {
     if image.len() < APDRVB_HEADER_SIZE + crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE {
         return Err("Bundle smaller than header+signature");
@@ -742,7 +1011,14 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
     let mod_name = core::str::from_utf8(&hdr.name)
         .unwrap_or("module")
         .trim_matches('\0');
-    if !crate::security::aegis_detect::verify_driver(mod_name, image) {
+    let driver_ok = if crate::security::aegis_detect::is_wifi_module_name(mod_name) {
+        crate::security::aegis_detect::verify_wifi_module(mod_name, image)
+    } else if crate::security::aegis_detect::is_bt_module_name(mod_name) {
+        crate::security::aegis_detect::verify_bt_module(mod_name, image)
+    } else {
+        crate::security::aegis_detect::verify_driver(mod_name, image)
+    };
+    if !driver_ok {
         return Err("APDRV signature verification failed");
     }
     let payload_len = image.len() - crate::security::aegis_detect::APDRV_SIGNATURE_HEX_SIZE;
@@ -1051,6 +1327,8 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
                             APDRV_CAP_BLOCK
                         } else if name.starts_with("audio_") {
                             APDRV_CAP_AUDIO
+                        } else if name.starts_with("wlan_") {
+                            APDRV_CAP_WIRELESS
                         } else if name.starts_with("pci_")
                             || name.starts_with("dev_")
                             || name.starts_with("port_")
@@ -1126,7 +1404,7 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
                 | crate::mm::vmm::PAGE_NO_EXECUTE,
         ),
     ];
-    let mut mapped_pages = 0usize;
+    let _mapped_pages = 0usize;
     for (start_addr, page_count, permissions) in ranges {
         for page in 0..page_count {
             let address = (start_addr + page * PAGE_SIZE) as u64;
@@ -1135,36 +1413,33 @@ fn load_binary_native(image: &[u8], source: Option<&str>) -> Result<usize, &'sta
                 let _ = crate::mm::pmm::free_frames(base_phys, total_pages);
                 return Err("Failed to enforce APDRV W^X page permissions");
             }
-            mapped_pages += 1;
+            let _ = _mapped_pages;
         }
     }
 
-    // Function pointers
-    let fn_init: Option<extern "C" fn() -> i32> = if hdr.entry_init != APDRV_ENTRY_ABSENT {
-        Some(unsafe { core::mem::transmute(text_addr + hdr.entry_init as usize) })
-    } else {
-        None
+    // Bounds-checked function pointers (must reside strictly inside mapped .text)
+    let text_len = hdr.text_size as usize;
+    let check_entry = |off: u32| -> Result<Option<usize>, &'static str> {
+        if off == APDRV_ENTRY_ABSENT {
+            return Ok(None);
+        }
+        let off_u = off as usize;
+        if off_u >= text_len {
+            return Err("APDRV entry offset outside .text section");
+        }
+        text_addr
+            .checked_add(off_u)
+            .map(Some)
+            .ok_or("APDRV entry address overflow")
     };
-
-    let fn_fini: Option<extern "C" fn() -> i32> = if hdr.entry_fini != APDRV_ENTRY_ABSENT {
-        Some(unsafe { core::mem::transmute(text_addr + hdr.entry_fini as usize) })
-    } else {
-        None
-    };
-
-    let fn_probe: Option<extern "C" fn(u32, u32) -> i32> = if hdr.entry_probe != APDRV_ENTRY_ABSENT
-    {
-        Some(unsafe { core::mem::transmute(text_addr + hdr.entry_probe as usize) })
-    } else {
-        None
-    };
-
+    let fn_init: Option<extern "C" fn() -> i32> =
+        check_entry(hdr.entry_init)?.map(|a| unsafe { core::mem::transmute(a) });
+    let fn_fini: Option<extern "C" fn() -> i32> =
+        check_entry(hdr.entry_fini)?.map(|a| unsafe { core::mem::transmute(a) });
+    let fn_probe: Option<extern "C" fn(u32, u32) -> i32> =
+        check_entry(hdr.entry_probe)?.map(|a| unsafe { core::mem::transmute(a) });
     let fn_ioctl: Option<extern "C" fn(u32, *mut u8) -> i32> =
-        if hdr.entry_ioctl != APDRV_ENTRY_ABSENT {
-            Some(unsafe { core::mem::transmute(text_addr + hdr.entry_ioctl as usize) })
-        } else {
-            None
-        };
+        check_entry(hdr.entry_ioctl)?.map(|a| unsafe { core::mem::transmute(a) });
 
     // Resolve optional exports: addresses in the export table are offsets
     // within the text section. K-04: net exports are honored only under
@@ -1776,6 +2051,26 @@ pub fn insmod(name: &str) {
             .any(|component| component.is_empty() || component == "." || component == "..")
     {
         crate::drivers::serial::println("APDRV: Invalid module path");
+        return;
+    }
+    if clean.ends_with(".apdrvb") {
+        let resolved = if crate::fs::vfs::file_size(clean).is_ok() {
+            alloc::string::String::from(clean)
+        } else {
+            alloc::format!("System/Drivers/{}", clean)
+        };
+        match load_bundle_streaming(&resolved) {
+            Ok(n) if n > 0 => {
+                probe_all_devices();
+                crate::kprintln!("APDRV: Successfully streamed {} module(s) from '{}'", n, resolved);
+            }
+            Ok(_) => {
+                crate::kprintln!("APDRV: No matching hardware members in '{}'", resolved);
+            }
+            Err(reason) => {
+                crate::kprintln!("APDRV: Failed to stream bundle '{}': {}", resolved, reason);
+            }
+        }
         return;
     }
     let mut result: Result<(), &'static str> = Err("Module not found");

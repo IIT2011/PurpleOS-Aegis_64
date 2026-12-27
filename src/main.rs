@@ -117,6 +117,12 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     mm::heap::init();
     drivers::serial::println("Boot milestone: memory ready");
 
+    // 4c. Early GOP Framebuffer Bring-Up (real-hardware visibility before PCI/SMP/USB)
+    drivers::video::init(mbi);
+    if drivers::video::is_available() {
+        drivers::video::puts("Purple OS / Aegis64 [1/6] Memory & GOP Framebuffer online\n");
+    }
+
     // 5. GDT, TSS and IDT
     arch::x86_64::gdt::init();
     arch::x86_64::idt::init();
@@ -145,6 +151,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::smp::init();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::CoreInit);
     drivers::serial::println("Boot milestone: core initialization complete");
+    if drivers::video::is_available() { drivers::video::puts("Purple OS / Aegis64 [2/6] APIC, Timers & SMP online\n"); }
 
     // 11. PCI Bus Enumeration
     drivers::pci::init();
@@ -153,7 +160,22 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::driver_model::init();
 
     // 12. Storage Subsystem & AegisFS Auto-Mount
+    if boot_info.flags & arch::x86_64::boot::AEGIS_UEFI_RAMDISK != 0
+        && boot_info.drives_addr != 0
+        && boot_info.drives_length != 0
+    {
+        kernel::storage::set_uefi_ramdisk(
+            boot_info.drives_addr as u64,
+            boot_info.drives_length as u64,
+        );
+    }
     kernel::storage::init();
+    kernel::boot_mode::detect_and_announce(boot_info.flags);
+    drivers::vmware_tools::init();
+    #[cfg(feature = "fs-verify-boot")]
+    let _ = fs::aegisfs_scale::run_live_v4_verification();
+    #[cfg(feature = "fs-battle-boot")]
+    let _ = fs::aegisfs_scale::run_battle_test_v4();
     drivers::storage::virtio_scsi::init();
     drivers::storage::floppy::init();
     drivers::storage::atapi::init();
@@ -162,9 +184,11 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     if kernel::storage::is_mounted() {
         kernel::health::mark_boot_phase(kernel::health::BootPhase::StorageMount);
         drivers::serial::println("Boot milestone: system filesystem mounted");
+    if drivers::video::is_available() { drivers::video::puts("Purple OS / Aegis64 [3/6] PCI & AegisFS v4 mounted\n"); }
     }
 
     // 13. Security & Integrity Subsystems
+    security::hardening::capture_boot_baseline(kstart, kend);
     security::aegis_detect::enforce_boot_policy();
     if kernel::storage::is_mounted() {
         kernel::storage::set_read_write(true);
@@ -179,6 +203,7 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     #[cfg(feature = "zyrix-kernel")]
     zyrix::kernel::init();
     drivers::serial::println("Boot milestone: system trust checks complete");
+    if drivers::video::is_available() { drivers::video::puts("Purple OS / Aegis64 [4/6] AegisDetect trust checks passed\n"); }
 
     // 14. Peripheral Discovery Daemon
     drivers::purple_detect::init();
@@ -222,11 +247,16 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     kernel::apexec::init();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::DriversInit);
     drivers::serial::println("Boot milestone: device initialization pass complete");
+    if drivers::video::is_available() { drivers::video::puts("Purple OS / Aegis64 [5/6] USB, Network & APDRV drivers ready\n"); }
 
     // 16. Linear Framebuffer Driver Initialization
     drivers::font::init_desktop();
     drivers::qxl::init();
-    drivers::vmware_svga::init();
+    let (pref_w, pref_h) = mbi
+        .filter(|info| drivers::video::has_boot_framebuffer(info))
+        .map(|info| (info.framebuffer_width, info.framebuffer_height))
+        .unwrap_or((0, 0));
+    drivers::vmware_svga::init_with_preferred(pref_w, pref_h);
     drivers::cirrus::init();
     drivers::video::init(mbi);
 
@@ -234,6 +264,13 @@ pub extern "C" fn _start_rust(mbi_addr: u32, magic: u32) -> ! {
     drivers::boot_splash::show();
 
     // 16b. Direct Boot to Native Compositor (No CUI on display)
+    #[cfg(feature = "fs-verify-boot")]
+    {
+        let _ = kernel::desktop_lock::configure(b"1234");
+        for &b in b"1234\n" {
+            let _ = kernel::desktop_lock::key(b);
+        }
+    }
     compositor::init();
     compositor::start();
     kernel::health::mark_boot_phase(kernel::health::BootPhase::CompositorInit);

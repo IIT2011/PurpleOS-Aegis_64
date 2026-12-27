@@ -178,3 +178,111 @@ pub fn vm_destroy(vm_id: usize) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+// ---- Real Intel VT-x (VMX) Hardware Primitives & EPT Root Builder ----
+
+pub const MSR_IA32_VMX_CR0_FIXED0: u32 = 0x486;
+pub const MSR_IA32_VMX_CR0_FIXED1: u32 = 0x487;
+pub const MSR_IA32_VMX_CR4_FIXED0: u32 = 0x488;
+pub const MSR_IA32_VMX_CR4_FIXED1: u32 = 0x489;
+
+/// Apply Intel VT-x mandatory CR0/CR4 fixed bits and set CR4.VMXE (bit 13).
+pub unsafe fn vmx_prepare_cpu() {
+    use crate::arch::x86_64::cpu::{read_cr0, read_cr4, write_cr0, write_cr4};
+    let cr0 = (read_cr0() | rdmsr(MSR_IA32_VMX_CR0_FIXED0)) & rdmsr(MSR_IA32_VMX_CR0_FIXED1);
+    write_cr0(cr0);
+    let cr4 = ((read_cr4() | (1 << 13)) | rdmsr(MSR_IA32_VMX_CR4_FIXED0)) & rdmsr(MSR_IA32_VMX_CR4_FIXED1);
+    write_cr4(cr4);
+}
+
+/// Execute hardware `VMXON` on a 4 KiB-aligned, revision-stamped VMXON region.
+pub unsafe fn vmxon_hw(vmxon_phys: u64) -> Result<(), &'static str> {
+    let mut cf: u8;
+    core::arch::asm!(
+        "vmxon [{addr}]",
+        "setc {cf}",
+        addr = in(reg) &vmxon_phys,
+        cf = out(reg_byte) cf,
+        options(nostack)
+    );
+    if cf != 0 { Err("VMXON failed (CF=1)") } else { Ok(()) }
+}
+
+/// Execute hardware `VMXOFF` to exit VMX root operation.
+pub unsafe fn vmxoff_hw() {
+    core::arch::asm!("vmxoff", options(nostack));
+}
+
+/// Execute hardware `VMCLEAR` on a 4 KiB-aligned VMCS physical address.
+pub unsafe fn vmclear_hw(vmcs_phys: u64) -> Result<(), &'static str> {
+    let mut err: u8;
+    core::arch::asm!(
+        "vmclear [{addr}]",
+        "setbe {err}",
+        addr = in(reg) &vmcs_phys,
+        err = out(reg_byte) err,
+        options(nostack)
+    );
+    if err != 0 { Err("VMCLEAR failed") } else { Ok(()) }
+}
+
+/// Execute hardware `VMPTRLD` to make a VMCS active on the current CPU.
+pub unsafe fn vmptrld_hw(vmcs_phys: u64) -> Result<(), &'static str> {
+    let mut err: u8;
+    core::arch::asm!(
+        "vmptrld [{addr}]",
+        "setbe {err}",
+        addr = in(reg) &vmcs_phys,
+        err = out(reg_byte) err,
+        options(nostack)
+    );
+    if err != 0 { Err("VMPTRLD failed") } else { Ok(()) }
+}
+
+/// Execute hardware `VMREAD` for a VMCS field encoding.
+pub unsafe fn vmread_hw(field: u64) -> Result<u64, &'static str> {
+    let val: u64;
+    let err: u8;
+    core::arch::asm!(
+        "vmread {val}, {field}",
+        "setbe {err}",
+        val = out(reg) val,
+        field = in(reg) field,
+        err = out(reg_byte) err,
+        options(nostack)
+    );
+    if err != 0 { Err("VMREAD failed") } else { Ok(val) }
+}
+
+/// Execute hardware `VMWRITE` for a VMCS field encoding.
+pub unsafe fn vmwrite_hw(field: u64, value: u64) -> Result<(), &'static str> {
+    let err: u8;
+    core::arch::asm!(
+        "vmwrite {field}, {val}",
+        "setbe {err}",
+        field = in(reg) field,
+        val = in(reg) value,
+        err = out(reg_byte) err,
+        options(nostack)
+    );
+    if err != 0 { Err("VMWRITE failed") } else { Ok(()) }
+}
+
+/// Extended Page Tables (EPT) root context for hardware-isolated guest physical memory.
+#[derive(Copy, Clone, Default)]
+pub struct EptContext {
+    pub pml4_phys: u64,
+    /// Formatted EPTP value (WB memory type = 6, 4-level walk = 3 << 3).
+    pub eptp: u64,
+}
+
+impl EptContext {
+    pub fn create() -> Result<Self, &'static str> {
+        let frame = crate::mm::pmm::alloc_frame().ok_or("Out of memory for EPT PML4")?;
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 4096) };
+        let phys = frame as u64;
+        // EPTP: bits 2:0 = 6 (Write-Back), bits 5:3 = 3 (4-level EPT walk)
+        let eptp = (phys & !0xFFF) | (3 << 3) | 6;
+        Ok(Self { pml4_phys: phys, eptp })
+    }
+}

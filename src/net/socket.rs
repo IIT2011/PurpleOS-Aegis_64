@@ -7,6 +7,7 @@ use super::addr::IpAddr;
 use super::{eth, ipv4, ipv6, tcp, udp};
 use crate::sync::Spinlock;
 
+pub const AF_UNIX: i32 = 1;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 10;
 pub const SOCK_STREAM: i32 = 1;
@@ -116,18 +117,21 @@ fn enqueue_rx(socks: &mut [KernelSocket; MAX_SOCKETS], sid: usize, data: &[u8]) 
     s.rx_len += n;
     n
 }
-static mut NEXT_EPHEMERAL_PORT: u16 = 49152;
+static NEXT_EPHEMERAL_PORT: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(49152);
 
 fn alloc_ephemeral_port() -> u16 {
-    unsafe {
-        let p = NEXT_EPHEMERAL_PORT;
-        NEXT_EPHEMERAL_PORT = if p >= 65000 { 49152 } else { p + 1 };
-        p
-    }
+    use core::sync::atomic::Ordering;
+    let entropy = crate::arch::x86_64::cpu::rdrand64()
+        .unwrap_or_else(crate::arch::x86_64::cpu::rdtsc);
+    let step = ((entropy & 0x3F) as u16).max(1);
+    let prev = NEXT_EPHEMERAL_PORT.fetch_add(step, Ordering::AcqRel);
+    let span = 65000u16 - 49152u16;
+    49152u16 + (prev.wrapping_sub(49152) % span)
 }
 
 pub fn create(domain: i32, sock_type: i32) -> Result<usize, i64> {
-    if domain != AF_INET && domain != AF_INET6 {
+    if domain != AF_UNIX && domain != AF_INET && domain != AF_INET6 {
         return Err(-97); // -EAFNOSUPPORT
     }
     let kind = match sock_type & 0xF {
@@ -403,6 +407,9 @@ fn dgram_peer(
 }
 
 pub fn send(sid: usize, data: &[u8]) -> Result<usize, i64> {
+    if SOCKETS.lock().get(sid).map(|s| s.family == AF_UNIX as u16).unwrap_or(false) {
+        return unix_send(sid, data);
+    }
     let (kind, local_port, remote_ip, remote_port, state, peer_sid, write_shutdown) = {
         let socks = SOCKETS.lock();
         if sid >= MAX_SOCKETS || socks[sid].state == SocketState::Unused {
@@ -981,6 +988,9 @@ pub fn get_option(sid: usize, level: i32, name: i32) -> Result<u32, i64> {
 }
 
 pub fn recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
+    if SOCKETS.lock().get(sid).map(|s| s.family == AF_UNIX as u16).unwrap_or(false) {
+        return unix_recv(sid, out);
+    }
     let timeout = recv_timeout_ticks_of(sid);
     if timeout > 0 {
         return recv_with_timeout(sid, out, timeout);
@@ -1166,6 +1176,9 @@ pub fn selftest() -> alloc::vec::Vec<(&'static str, bool)> {
 }
 
 pub fn close(sid: usize) {
+    if SOCKETS.lock().get(sid).map(|s| s.family == AF_UNIX as u16).unwrap_or(false) {
+        unix_close(sid);
+    }
     // Every queued SCM_RIGHTS descriptor must be released: the listener's
     // own queue plus the queues of not-yet-accepted children (which are
     // discarded here). Collect first, release outside the socket lock.
@@ -1218,4 +1231,167 @@ pub fn close(sid: usize) {
         }
         crate::kernel::posix::release_fd_indices(&indices);
     }
+}
+
+
+// ============================================================================
+// AF_UNIX Local Domain Socket Helpers (in-kernel stream/dgram ring transport)
+// ============================================================================
+
+const MAX_UNIX_CHANNELS: usize = 16;
+const UNIX_RING_CAP: usize = 2048;
+
+struct UnixChannel {
+    in_use: bool,
+    path: [u8; 64],
+    path_len: usize,
+    owner_sid: usize,
+    peer_sid: Option<usize>,
+    rx_buf: [u8; UNIX_RING_CAP],
+    rx_head: usize,
+    rx_tail: usize,
+    rx_len: usize,
+}
+
+impl UnixChannel {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            path: [0; 64],
+            path_len: 0,
+            owner_sid: 0,
+            peer_sid: None,
+            rx_buf: [0; UNIX_RING_CAP],
+            rx_head: 0,
+            rx_tail: 0,
+            rx_len: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> usize {
+        let mut n = 0;
+        for &b in data {
+            if self.rx_len >= UNIX_RING_CAP {
+                break;
+            }
+            self.rx_buf[self.rx_tail] = b;
+            self.rx_tail = (self.rx_tail + 1) % UNIX_RING_CAP;
+            self.rx_len += 1;
+            n += 1;
+        }
+        n
+    }
+
+    fn pop(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() && self.rx_len > 0 {
+            out[n] = self.rx_buf[self.rx_head];
+            self.rx_head = (self.rx_head + 1) % UNIX_RING_CAP;
+            self.rx_len -= 1;
+            n += 1;
+        }
+        n
+    }
+}
+
+static UNIX_CHANNELS: crate::sync::Spinlock<[UnixChannel; MAX_UNIX_CHANNELS]> =
+    crate::sync::Spinlock::new([const { UnixChannel::empty() }; MAX_UNIX_CHANNELS]);
+
+pub fn unix_bind(sid: usize, path: &[u8]) -> Result<(), i64> {
+    let mut chans = UNIX_CHANNELS.lock();
+    let n = path.len().min(63);
+    if chans.iter().any(|c| c.in_use && c.path_len == n && &c.path[..n] == &path[..n]) {
+        return Err(-98); // EADDRINUSE
+    }
+    let Some(slot) = chans.iter_mut().find(|c| !c.in_use) else {
+        return Err(-24); // EMFILE
+    };
+    *slot = UnixChannel::empty();
+    slot.in_use = true;
+    slot.owner_sid = sid;
+    slot.path[..n].copy_from_slice(&path[..n]);
+    slot.path_len = n;
+    Ok(())
+}
+
+pub fn unix_connect(client_sid: usize, path: &[u8]) -> Result<(), i64> {
+    let mut chans = UNIX_CHANNELS.lock();
+    let n = path.len().min(63);
+    let server_sid = chans
+        .iter()
+        .find(|c| c.in_use && c.path_len == n && &c.path[..n] == &path[..n])
+        .map(|c| c.owner_sid)
+        .ok_or(-111i64)?; // ECONNREFUSED
+
+    // Link server channel -> client_sid and allocate client channel -> server_sid
+    if let Some(srv) = chans.iter_mut().find(|c| c.in_use && c.owner_sid == server_sid) {
+        srv.peer_sid = Some(client_sid);
+    }
+    let Some(cli) = chans.iter_mut().find(|c| !c.in_use) else {
+        return Err(-24);
+    };
+    *cli = UnixChannel::empty();
+    cli.in_use = true;
+    cli.owner_sid = client_sid;
+    cli.peer_sid = Some(server_sid);
+    Ok(())
+}
+
+pub fn unix_send(sid: usize, data: &[u8]) -> Result<usize, i64> {
+    let mut chans = UNIX_CHANNELS.lock();
+    let peer = chans
+        .iter()
+        .find(|c| c.in_use && c.owner_sid == sid)
+        .and_then(|c| c.peer_sid)
+        .ok_or(-107i64)?; // ENOTCONN
+    let target = chans
+        .iter_mut()
+        .find(|c| c.in_use && c.owner_sid == peer)
+        .ok_or(-32i64)?; // EPIPE
+    Ok(target.push(data))
+}
+
+pub fn unix_recv(sid: usize, out: &mut [u8]) -> Result<usize, i64> {
+    let mut chans = UNIX_CHANNELS.lock();
+    let me = chans
+        .iter_mut()
+        .find(|c| c.in_use && c.owner_sid == sid)
+        .ok_or(-107i64)?;
+    Ok(me.pop(out))
+}
+
+pub fn unix_close(sid: usize) {
+    let mut chans = UNIX_CHANNELS.lock();
+    for c in chans.iter_mut() {
+        if c.in_use && c.owner_sid == sid {
+            c.in_use = false;
+            c.peer_sid = None;
+        } else if c.in_use && c.peer_sid == Some(sid) {
+            c.peer_sid = None;
+        }
+    }
+}
+
+
+/// Connect two newly created AF_UNIX sockets directly as a bidirectional socketpair.
+pub fn unix_pair(sid0: usize, sid1: usize) -> Result<(), i64> {
+    let mut chans = UNIX_CHANNELS.lock();
+    let idx0 = chans.iter().position(|c| !c.in_use).ok_or(-24i64)?;
+    chans[idx0] = UnixChannel::empty();
+    chans[idx0].in_use = true;
+    chans[idx0].owner_sid = sid0;
+    chans[idx0].peer_sid = Some(sid1);
+
+    let idx1 = match chans.iter().position(|c| !c.in_use) {
+        Some(i) => i,
+        None => {
+            chans[idx0].in_use = false;
+            return Err(-24);
+        }
+    };
+    chans[idx1] = UnixChannel::empty();
+    chans[idx1].in_use = true;
+    chans[idx1].owner_sid = sid1;
+    chans[idx1].peer_sid = Some(sid0);
+    Ok(())
 }

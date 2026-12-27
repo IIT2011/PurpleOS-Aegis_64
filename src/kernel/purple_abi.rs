@@ -909,7 +909,10 @@ pub fn safe_copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
     if user_dst == 0 {
         return Err(-EFAULT);
     }
-    if is_caller_user() || addr_mapped_as(user_dst, kernel_src.len(), true, true) {
+    if is_caller_user()
+        || user_dst < uaccess::USER_SPACE_MAX
+        || addr_mapped_as(user_dst, kernel_src.len(), true, true)
+    {
         uaccess::copy_to_user(kernel_src, user_dst)
     } else if addr_mapped_as(user_dst, kernel_src.len(), true, false) {
         unsafe {
@@ -932,7 +935,10 @@ pub fn safe_copy_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<(), i
     if user_src == 0 {
         return Err(-EFAULT);
     }
-    if is_caller_user() || addr_mapped_as(user_src, kernel_dst.len(), false, true) {
+    if is_caller_user()
+        || user_src < uaccess::USER_SPACE_MAX
+        || addr_mapped_as(user_src, kernel_dst.len(), false, true)
+    {
         uaccess::copy_from_user(user_src, kernel_dst)
     } else if addr_mapped_as(user_src, kernel_dst.len(), false, false) {
         unsafe {

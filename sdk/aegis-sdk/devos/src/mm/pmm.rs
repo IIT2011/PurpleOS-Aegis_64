@@ -526,3 +526,40 @@ pub fn allocated_frames_count() -> usize {
 pub fn reserved_frames_count() -> usize {
     PMM.lock().reserved_frames
 }
+
+
+// ============================================================================
+// Physical Frame Reference Counting (for Copy-on-Write / Shared Mappings)
+// ============================================================================
+
+const REFCOUNT_MAX_FRAMES: usize = 131_072; // Covers first 512 MiB of physical RAM
+static FRAME_REFS: crate::sync::Spinlock<[u16; REFCOUNT_MAX_FRAMES]> =
+    crate::sync::Spinlock::new([0u16; REFCOUNT_MAX_FRAMES]);
+
+pub fn inc_frame_ref(paddr: usize) -> u16 {
+    let idx = paddr >> 12;
+    if idx >= REFCOUNT_MAX_FRAMES {
+        return 1;
+    }
+    let mut refs = FRAME_REFS.lock();
+    refs[idx] = refs[idx].saturating_add(1);
+    refs[idx]
+}
+
+pub fn dec_frame_ref(paddr: usize) -> u16 {
+    let idx = paddr >> 12;
+    if idx >= REFCOUNT_MAX_FRAMES {
+        return 0;
+    }
+    let mut refs = FRAME_REFS.lock();
+    refs[idx] = refs[idx].saturating_sub(1);
+    refs[idx]
+}
+
+pub fn frame_ref_count(paddr: usize) -> u16 {
+    let idx = paddr >> 12;
+    if idx >= REFCOUNT_MAX_FRAMES {
+        return 0;
+    }
+    FRAME_REFS.lock()[idx]
+}

@@ -38,6 +38,14 @@ pub const AFS3_FEATURE_SNAPSHOTS: u32 = 1;
 pub const AFS3_FEATURE_COMPRESSION: u32 = 2;
 pub const AFS3_NO_SNAPSHOT_TABLE: u64 = 0xFFFF_FFFF;
 pub const AFS3_MAX_SNAPSHOTS: usize = 16;
+pub const PFS4_MAX_SNAPSHOTS: usize = 32;
+pub const PFS4_INODE_REFLINK_OFFSET: usize = 0x65;
+/// Dynamic v4 inode table ceiling: 2048 blocks = 65,536 inodes (grows on demand from 8 blocks).
+pub const PFS4_MAX_INODE_BLOCKS: u64 = 2048;
+/// Optional directory-block chaining footer at bytes 4080..4096 of a 4 KiB dir block.
+pub const PFS4_DIR_CHAIN_MAGIC: [u8; 8] = *b"PFS4DIRC";
+pub const PFS4_DIR_USABLE_BYTES: usize = 4080;
+pub const PFS4_MAX_FILENAME_LEN: usize = 240;
 
 /// AegisFS v4 superblock extension at SB offset 0xC8 (128 bytes, own CRC
 /// over the first 120 bytes). Layout (all little-endian): magic "PFS4"
@@ -102,7 +110,23 @@ pub struct AegisFsV4<'a> {
     pub snap_table_block: u64,
     pub(crate) snap_descs: alloc::vec::Vec<SnapshotDesc>,
     pub(crate) snap_bitmaps: alloc::vec::Vec<[u8; AFS2_BLOCK_SIZE]>,
+    /// Optional 3-level 512-way Sparse CoW Inode Tree root block (0 = contiguous table).
+    /// When non-zero, the volume addresses up to 4,294,967,296 (u32::MAX) sparse inodes
+    /// with O(1) snapshot root cloning.
+    pub inode_tree_root: u64,
+    /// On-disk chained security metadata root block (ACLs, xattrs, symlinks, modes; 0 = none).
+    /// Persisted in v4 superblock extension `reserved[1]` (`PFS4_EXT_OFFSET + 112`).
+    pub sec_meta_block: u64,
+    /// On-disk chained per-block data checksum root block (`AF4CSUM1`; 0 = none).
+    /// Persisted at superblock offset `PFS4_SB_CSUM_OFFSET` (`0x148`).
+    pub data_csum_block: u64,
 }
+
+/// Hard-enforced maximum disk fill percentage baked into AegisFS (92% used, 8% safety headroom reserved).
+pub const AFS_MAX_FILL_PERCENT: u8 = 92;
+
+/// Cooldown tracker (PIT ticks) so repeated writes past 92% don't flood the desktop popup queue.
+static LAST_FILL_WARN_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Read-only integrity report from `AegisFsV4::check_integrity`.
 /// `first_error` is a static diagnostic string (empty iff ok).
@@ -208,7 +232,9 @@ fn first_overlap(intervals: &[(u64, u64)], singles: &[u64]) -> Option<u64> {
 /// Validated layout of a v4 tree-mapped inode (flag 2 plain / 3 compressed).
 struct TreeLayout {
     size: u64,
+    #[allow(dead_code)]
     compressed: bool,
+    #[allow(dead_code)]
     stored_len: u64,
     root: u64,
     /// Coalesced physical (start, len) intervals in traversal order.
@@ -252,7 +278,7 @@ fn lz_compress(input: &[u8], out: &mut [u8]) -> Option<usize> {
     };
     let hash3 = |pos: usize| -> usize {
         if pos + 2 < input.len() {
-            (((input[pos] as usize) * 257 + (input[pos + 1] as usize) * 17 + input[pos + 2] as usize) % 4096)
+            ((input[pos] as usize) * 257 + (input[pos + 1] as usize) * 17 + input[pos + 2] as usize) % 4096
         } else {
             0
         }
@@ -378,15 +404,7 @@ const AFS_COMP_HEADER: usize = 12;
 pub const AFS_COMP_MAX_STREAM: usize = 2 * AFS_COMP_MAX_LOGICAL + 128 + AFS_COMP_HEADER;
 
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crate::fs::aegisfs_csum::crc32_bytes(bytes)
 }
 
 impl<'a> AegisFsV4<'a> {
@@ -395,6 +413,11 @@ impl<'a> AegisFsV4<'a> {
         start_lba: u64,
         partition_sector_count: u64,
     ) -> Result<Self, &'static str> {
+        // Invalidate block cache on unpartitioned/RAM/FDE volumes (start_lba == 0)
+        // so back-to-back mounts of distinct devices never observe stale cached sectors.
+        if start_lba == 0 {
+            crate::fs::aegisfs_cache::invalidate_all();
+        }
         if dev.block_size() as usize != AFS2_SECTOR_SIZE {
             return Err("AegisFS v4 requires 512-byte logical sectors");
         }
@@ -559,6 +582,9 @@ impl<'a> AegisFsV4<'a> {
             snap_table_block,
             snap_descs: alloc::vec::Vec::new(),
             snap_bitmaps: alloc::vec::Vec::new(),
+            inode_tree_root: 0,
+            sec_meta_block: 0,
+            data_csum_block: 0,
         };
         fs.recover_journal()?;
         if version == 3 && features & AFS3_FEATURE_SNAPSHOTS != 0 && snap_table_block != AFS3_NO_SNAPSHOT_TABLE {
@@ -567,6 +593,9 @@ impl<'a> AegisFsV4<'a> {
         if version == 3 && features & AFS3_FEATURE_SNAPSHOTS != 0 && fs.snap_descs.len() as u32 != snap_count_ext {
             return Err("AegisFS v3 snapshot count mismatch");
         }
+        let vol_tag = fs.root_block ^ (fs.generation.rotate_left(17)) ^ (fs.start_lba.rotate_left(31));
+        crate::fs::aegisfs_scale::invalidate_all(vol_tag);
+        crate::fs::aegisfs_csum::set_volume_tag(vol_tag);
         Ok(fs)
     }
 
@@ -604,6 +633,8 @@ impl<'a> AegisFsV4<'a> {
         let snap_table_block = rd64(72);
         let snap_count = rd64(80);
         let generation = rd64(88);
+        let inode_tree_root = rd64(104);
+        let sec_meta_block = rd64(112);
         let journal_end = journal_start
             .checked_add(journal_blocks)
             .ok_or("AegisFS v4 journal range overflow")?;
@@ -620,7 +651,8 @@ impl<'a> AegisFsV4<'a> {
             || bitmap_dir_root < 1
             || bitmap_dir_root >= journal_start
             || inode_start < 1
-            || inode_count != 8
+            || inode_count < 8
+            || inode_count > PFS4_MAX_INODE_BLOCKS
             || inode_end > journal_start
             || root_block < 10
             || root_block >= journal_start
@@ -678,6 +710,9 @@ impl<'a> AegisFsV4<'a> {
             snap_table_block,
             snap_descs: alloc::vec::Vec::new(),
             snap_bitmaps: alloc::vec::Vec::new(),
+            inode_tree_root: 0,
+            sec_meta_block: 0,
+            data_csum_block: 0,
         };
         fs.recover_journal()?;
         if features & PFS4_FEATURE_SNAPSHOTS != 0 && snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
@@ -685,6 +720,36 @@ impl<'a> AegisFsV4<'a> {
         }
         if features & PFS4_FEATURE_SNAPSHOTS != 0 && fs.snap_descs.len() as u64 != snap_count {
             return Err("AegisFS v4 snapshot count mismatch");
+        }
+        fs.inode_tree_root = if inode_tree_root < journal_start { inode_tree_root } else { 0 };
+        fs.sec_meta_block = if sec_meta_block >= AFS2_FIRST_DATA_BLOCK as u64 && sec_meta_block < journal_start {
+            sec_meta_block
+        } else {
+            0
+        };
+        let co = crate::fs::aegisfs_csum::PFS4_SB_CSUM_OFFSET;
+        if &sb_buf[co..co + 8] == &crate::fs::aegisfs_csum::CSUM_MAGIC {
+            let hdr_crc = u32::from_le_bytes([sb_buf[co + 20], sb_buf[co + 21], sb_buf[co + 22], sb_buf[co + 23]]);
+            if crc32(&sb_buf[co..co + 20]) == hdr_crc {
+                let cblk = u64::from_le_bytes([
+                    sb_buf[co + 8], sb_buf[co + 9], sb_buf[co + 10], sb_buf[co + 11],
+                    sb_buf[co + 12], sb_buf[co + 13], sb_buf[co + 14], sb_buf[co + 15],
+                ]);
+                if cblk >= AFS2_FIRST_DATA_BLOCK as u64 && cblk < journal_start {
+                    fs.data_csum_block = cblk;
+                }
+            }
+        }
+        let tag = fs.root_block ^ (fs.generation.rotate_left(17));
+        crate::fs::aegisfs_scale::invalidate_all(tag);
+        crate::fs::aegisfs_scale::set_inode_tree_root(fs.inode_tree_root);
+        if fs.sec_meta_block != 0 && crate::fs::aegisfs_security::security_entry_count() == 0 {
+            let _ = fs.load_security_metadata_v4();
+        }
+        let csum_tag = fs.start_lba ^ fs.total_blocks.rotate_left(13) ^ fs.journal_start.rotate_left(29);
+        crate::fs::aegisfs_csum::set_volume_tag(csum_tag);
+        if fs.data_csum_block != 0 && crate::fs::aegisfs_csum::checksum_stats().2 == 0 {
+            let _ = fs.load_data_checksums_v4();
         }
         Ok(fs)
     }
@@ -721,7 +786,6 @@ impl<'a> AegisFsV4<'a> {
         sb[e + 80..e + 88].copy_from_slice(&snap_count.to_le_bytes());
         sb[e + 88..e + 96].copy_from_slice(&generation.to_le_bytes());
         sb[e + 96..e + 104].copy_from_slice(&PFS4_MAX_FILE_BLOCKS.to_le_bytes());
-        sb[e + 104..e + 120].fill(0);
         let crc = crc32(&sb[e..e + 120]);
         sb[e + 120..e + 124].copy_from_slice(&crc.to_le_bytes());
         sb[e + 124..e + 128].fill(0);
@@ -788,7 +852,7 @@ impl<'a> AegisFsV4<'a> {
             if state != 1 {
                 return Err("Invalid snapshot descriptor state");
             }
-            if descs.len() >= AFS3_MAX_SNAPSHOTS {
+            if descs.len() >= PFS4_MAX_SNAPSHOTS {
                 return Err("Too many snapshot descriptors");
             }
             let rd64 = |o: usize| u64::from_le_bytes(table[base + o..base + o + 8].try_into().unwrap());
@@ -837,6 +901,142 @@ impl<'a> AegisFsV4<'a> {
         Ok(())
     }
 
+    /// Format a blank AegisFS v4 volume (tree-mapped, segmented-bitmap, 64-block journal)
+    /// directly onto any `BlockDevice` (including `EncryptedBlockDevice` for FDE).
+    /// Supports volumes from 128 blocks (512 KiB) up to 32768 blocks (128 MiB) in single-segment mode.
+    pub fn format_v4_device(
+        dev: &mut dyn BlockDevice,
+        total_blocks: u64,
+        label: &str,
+    ) -> Result<(), &'static str> {
+        if total_blocks < 128 || total_blocks > PFS4_SEG_BLOCKS {
+            return Err("format_v4_device requires 128..=32768 blocks");
+        }
+        let needed_sectors = total_blocks
+            .checked_mul(AFS2_SECTORS_PER_BLOCK)
+            .ok_or("Sector count overflow")?;
+        if dev.total_blocks() < needed_sectors {
+            return Err("BlockDevice smaller than requested total_blocks");
+        }
+        let journal_blocks = 64u64;
+        let journal_start = total_blocks - journal_blocks;
+        let l1_blk = 1u64;
+        let l2_blk = 11u64;
+        let l3_blk = 13u64;
+        let seg0_blk = 14u64;
+        let free_blocks = (journal_start - 11) - 3;
+
+        let write_blk = |d: &mut dyn BlockDevice, b: u64, buf: &[u8; AFS2_BLOCK_SIZE]| -> Result<(), &'static str> {
+            if d.write_blocks(b * AFS2_SECTORS_PER_BLOCK, AFS2_SECTORS_PER_BLOCK as u32, buf) == 0 {
+                Ok(())
+            } else {
+                Err("BlockDevice write failed during format_v4_device")
+            }
+        };
+
+        let mut page_buf = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let page: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page_buf).try_into().map_err(|_| "Page size mismatch")?;
+
+        page.fill(0);
+        page[0..8].copy_from_slice(&l2_blk.to_le_bytes());
+        write_blk(dev, l1_blk, page)?;
+        page.fill(0);
+        page[0..8].copy_from_slice(&l3_blk.to_le_bytes());
+        write_blk(dev, l2_blk, page)?;
+        page.fill(0);
+        page[0..8].copy_from_slice(&seg0_blk.to_le_bytes());
+        write_blk(dev, l3_blk, page)?;
+
+        page.fill(0);
+        for b in 0..11u64 {
+            page[(b as usize) / 8] |= 1u8 << ((b % 8) as u8);
+        }
+        for b in [l2_blk, l3_blk, seg0_blk] {
+            page[(b as usize) / 8] |= 1u8 << ((b % 8) as u8);
+        }
+        for b in journal_start..total_blocks {
+            page[(b as usize) / 8] |= 1u8 << ((b % 8) as u8);
+        }
+        write_blk(dev, seg0_blk, page)?;
+
+        page.fill(0);
+        for b in 3..10u64 {
+            write_blk(dev, b, page)?;
+        }
+
+        page.fill(0);
+        {
+            let ino = &mut page[128..256];
+            ino[0..2].copy_from_slice(&0x41EDu16.to_le_bytes());
+            ino[6..8].copy_from_slice(&2u16.to_le_bytes());
+            ino[8..16].copy_from_slice(&(AFS2_BLOCK_SIZE as u64).to_le_bytes());
+            ino[0x2C..0x30].copy_from_slice(&10u32.to_le_bytes());
+            let icrc = crc32(&ino[..0x7C]);
+            ino[0x7C..0x80].copy_from_slice(&icrc.to_le_bytes());
+        }
+        write_blk(dev, 2, page)?;
+
+        page.fill(0);
+        for (off, name) in [(0usize, b"." as &[u8]), (32usize, b".." as &[u8])] {
+            page[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+            page[off + 4..off + 6].copy_from_slice(&32u16.to_le_bytes());
+            page[off + 6] = name.len() as u8;
+            page[off + 7] = 2;
+            page[off + 8..off + 8 + name.len()].copy_from_slice(name);
+        }
+        write_blk(dev, AFS2_ROOT_DIR_BLOCK as u64, page)?;
+
+        page.fill(0);
+        write_blk(dev, journal_start, page)?;
+
+        page.fill(0);
+        page[0..16].copy_from_slice(b"AEGISFS\0PFS4\0\0\0\0");
+        let fields32 = [
+            4u32,
+            AFS2_BLOCK_SIZE as u32,
+            total_blocks as u32,
+            free_blocks as u32,
+            256,
+            256,
+            1,
+            1,
+            2,
+            8,
+            10,
+            journal_start as u32,
+        ];
+        for (i, f) in fields32.iter().enumerate() {
+            page[16 + i * 4..20 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        page[64..68].copy_from_slice(&(journal_blocks as u32).to_le_bytes());
+        page[68..72].copy_from_slice(&1u32.to_le_bytes());
+        page[92..96].copy_from_slice(&1u32.to_le_bytes());
+        let lb = label.as_bytes();
+        let llen = lb.len().min(32);
+        page[0x70..0x70 + llen].copy_from_slice(&lb[..llen]);
+        Self::patch_sb_ext4(
+            page,
+            PFS4_FEATURE_SNAPSHOTS | PFS4_FEATURE_COMPRESSION | PFS4_FEATURE_TREE | PFS4_FEATURE_SEGMAP,
+            total_blocks,
+            free_blocks,
+            journal_start,
+            journal_blocks,
+            1,
+            2,
+            8,
+            10,
+            PFS4_NO_SNAPSHOT_TABLE,
+            0,
+            1,
+        );
+        let sbcrc = crc32(&page[..AFS2_SUPERBLOCK_CRC_OFFSET]);
+        page[AFS2_SUPERBLOCK_CRC_OFFSET..AFS2_SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&sbcrc.to_le_bytes());
+        write_blk(dev, 0, page)?;
+        let _ = dev.flush();
+        Ok(())
+    }
+
     /// Read an entire 4096-byte filesystem block (8 sectors of 512 bytes)
     pub fn read_fs_block(
         &mut self,
@@ -853,11 +1053,17 @@ impl<'a> AegisFsV4<'a> {
             .start_lba
             .checked_add(sector_offset)
             .ok_or("Filesystem block LBA overflow")?;
+        if self.start_lba > 0 && crate::fs::aegisfs_cache::lookup_block(lba, buf) {
+            return Ok(());
+        }
         if self
             .dev
             .read_blocks(lba, AFS2_SECTORS_PER_BLOCK as u32, buf)
             == 0
         {
+            if self.start_lba > 0 {
+                crate::fs::aegisfs_cache::insert_block(lba, buf);
+            }
             Ok(())
         } else {
             Err("Block device read failure")
@@ -879,11 +1085,18 @@ impl<'a> AegisFsV4<'a> {
             .start_lba
             .checked_add(sector_offset)
             .ok_or("Filesystem block LBA overflow")?;
+        crate::fs::aegisfs_cache::invalidate_block(lba);
+        if block_idx == self.root_block {
+            crate::fs::aegisfs_scale::invalidate_all(self.root_block);
+        }
         if self
             .dev
             .write_blocks(lba, AFS2_SECTORS_PER_BLOCK as u32, buf)
             == 0
         {
+            if self.start_lba > 0 {
+                crate::fs::aegisfs_cache::insert_block(lba, buf);
+            }
             Ok(())
         } else {
             Err("Block device write failure")
@@ -1270,42 +1483,672 @@ impl<'a> AegisFsV4<'a> {
         Ok(())
     }
 
-    pub fn lookup(&mut self, filename: &str) -> Option<u32> {
-        let filename = filename.trim_start_matches('/');
-        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
-        if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
-            return None;
+    /// Dynamic inode capacity for this volume.
+    /// - Contiguous table mode: `inode_block_count * 32` (auto-grows up to 65,536).
+    /// - Sparse CoW Inode Tree mode (`inode_tree_root != 0`): full `u32::MAX` (4.29 billion inodes).
+    pub fn max_inodes(&self) -> u32 {
+        if self.version == 4 && self.inode_tree_root != 0 {
+            u32::MAX
+        } else {
+            self.materialized_inodes()
         }
+    }
 
-        let mut off = 0;
-        while off + 32 <= AFS2_BLOCK_SIZE {
-            let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-            let rec_len =
-                u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            let name_len = dir_block[off + 6] as usize;
+    /// Number of currently materialized inode slots (used for bounded scan loops and fsck).
+    #[inline]
+    pub fn materialized_inodes(&self) -> u32 {
+        (self.inode_block_count.saturating_mul(32)).min((PFS4_MAX_INODE_BLOCKS * 32) as u64) as u32
+    }
 
-            if rec_len == 0
-                || rec_len < 8 + name_len
-                || rec_len % 4 != 0
-                || rec_len > AFS2_BLOCK_SIZE - off
-            {
-                return None;
+    #[inline]
+    fn dir_index_tag(&self) -> u64 {
+        self.root_block ^ self.generation.rotate_left(17)
+    }
+
+    /// Resolve the on-disk 4 KiB block and byte offset for `ino` via either the
+    /// 3-level Sparse CoW Inode Tree (`inode_tree_root != 0`, up to 4.29B inodes)
+    /// or the contiguous inode table. Returns `Ok(None)` for unallocated sparse leaves.
+    pub fn resolve_inode_slot(&mut self, ino: u32) -> Result<Option<(u64, usize)>, &'static str> {
+        if self.version == 4 && self.inode_tree_root != 0 {
+            let c = crate::fs::aegisfs_scale::inode_tree_coords(ino);
+            let mut page =
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            self.read_fs_block(self.inode_tree_root, (&mut *page).try_into().unwrap())?;
+            let l2_blk = u64::from_le_bytes(page[c.l1_idx * 8..c.l1_idx * 8 + 8].try_into().unwrap());
+            if l2_blk == 0 {
+                return Ok(None);
             }
-            if ino != 0 && ino < AFS2_MAX_INODES && name_len > 0 && name_len <= rec_len - 8 {
-                let name = &dir_block[off + 8..off + 8 + name_len];
-                if name == filename.as_bytes() {
-                    return Some(ino);
+            self.read_fs_block(l2_blk, (&mut *page).try_into().unwrap())?;
+            let l3_blk = u64::from_le_bytes(page[c.l2_idx * 8..c.l2_idx * 8 + 8].try_into().unwrap());
+            if l3_blk == 0 {
+                return Ok(None);
+            }
+            self.read_fs_block(l3_blk, (&mut *page).try_into().unwrap())?;
+            let leaf_blk = u64::from_le_bytes(page[c.l3_idx * 8..c.l3_idx * 8 + 8].try_into().unwrap());
+            if leaf_blk == 0 {
+                return Ok(None);
+            }
+            Ok(Some((leaf_blk, c.byte_offset)))
+        } else {
+            if ino >= self.max_inodes() {
+                return Ok(None);
+            }
+            let blk = self.inode_start + (ino / 32) as u64;
+            let off = ((ino % 32) * 128) as usize;
+            Ok(Some((blk, off)))
+        }
+    }
+
+    /// Upgrade a live AegisFS v4 volume into **Sparse CoW Inode Tree** mode
+    /// (`512^3 * 32 = 4,294,967,296` addressable inodes with O(1) CoW snapshots).
+    /// Links all existing contiguous inode blocks as the initial L3 leaves and
+    /// persists `inode_tree_root` in the v4 superblock extension (`reserved[0]`).
+    pub fn enable_sparse_inode_tree_v4(&mut self) -> Result<u64, &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        if self.version != 4 {
+            return Err("Sparse CoW inode tree requires AegisFS v4");
+        }
+        if self.inode_tree_root != 0 {
+            return Ok(self.inode_tree_root);
+        }
+        self.ensure_journal_capacity(16)?;
+        let mut txn = self.bitmap_begin();
+        let l1_blk = self.txn_alloc(&mut txn)?;
+        let l2_blk = self.txn_alloc(&mut txn)?;
+        let l3_blk = self.txn_alloc(&mut txn)?;
+        let mut l1 = [0u8; AFS2_BLOCK_SIZE];
+        let mut l2 = [0u8; AFS2_BLOCK_SIZE];
+        let mut l3 = [0u8; AFS2_BLOCK_SIZE];
+        l1[0..8].copy_from_slice(&l2_blk.to_le_bytes());
+        l2[0..8].copy_from_slice(&l3_blk.to_le_bytes());
+        let init_leaves = (self.inode_block_count as usize).min(PFS4_PTRS_PER_BLOCK);
+        for i in 0..init_leaves {
+            let leaf_blk = self.inode_start + i as u64;
+            l3[i * 8..i * 8 + 8].copy_from_slice(&leaf_blk.to_le_bytes());
+        }
+        self.write_fs_block(l3_blk, &l3)?;
+        self.write_fs_block(l2_blk, &l2)?;
+        self.write_fs_block(l1_blk, &l1)?;
+        self.flush_device()?;
+        self.txn_finalize(&mut txn);
+        let free = self.txn_free_count(&txn);
+        let mut sb = self.build_updated_superblock_v4(free)?;
+        let e4 = PFS4_EXT_OFFSET;
+        sb[e4 + 104..e4 + 112].copy_from_slice(&l1_blk.to_le_bytes());
+        let crc = crc32(&sb[e4..e4 + 120]);
+        sb[e4 + 120..e4 + 124].copy_from_slice(&crc.to_le_bytes());
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        Self::txn_append_entries(&txn, &mut entries);
+        entries.push((0, &sb));
+        self.commit_metadata_tx(&entries)?;
+        self.inode_tree_root = l1_blk;
+        crate::fs::aegisfs_scale::set_inode_tree_root(l1_blk);
+        Ok(l1_blk)
+    }
+
+    /// Persist all in-memory `aegisfs_security` metadata (ACLs, xattrs, symlinks, POSIX modes,
+    /// encryption flags) into chained 4 KiB on-disk blocks (`AF4SECM1`) with CRC32 integrity,
+    /// linked from v4 superblock `reserved[1]` (`PFS4_EXT_OFFSET + 112`).
+    pub fn flush_security_metadata_v4(&mut self) -> Result<u64, &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        if self.version != 4 {
+            return Err("Security metadata persistence requires AegisFS v4");
+        }
+        let stream = crate::fs::aegisfs_security::serialize_security_table();
+        let chunk_cap = crate::fs::aegisfs_security::SEC_META_BLOCK_PAYLOAD;
+        let num_blocks = ((stream.len() + chunk_cap - 1) / chunk_cap).max(1);
+        self.ensure_journal_capacity((num_blocks + 8).min(PFS4_JRNL_MAX_ENTRIES))?;
+        let mut txn = self.bitmap_begin();
+        let mut blks: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            blks.push(self.txn_alloc(&mut txn)?);
+        }
+        for (i, &blk) in blks.iter().enumerate() {
+            let start = i * chunk_cap;
+            let end = (start + chunk_cap).min(stream.len());
+            let payload = if start < stream.len() { &stream[start..end] } else { &[] };
+            let next_blk = if i + 1 < blks.len() { blks[i + 1] } else { 0u64 };
+            let mut page_buf = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let page: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page_buf).try_into().map_err(|_| "Page size mismatch")?;
+            page.fill(0);
+            page[0..8].copy_from_slice(&crate::fs::aegisfs_security::SEC_META_MAGIC);
+            page[8..12].copy_from_slice(&crate::fs::aegisfs_security::SEC_META_VERSION.to_le_bytes());
+            page[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            page[16..24].copy_from_slice(&next_blk.to_le_bytes());
+            let hdr_sz = crate::fs::aegisfs_security::SEC_META_BLOCK_HDR_SIZE;
+            page[hdr_sz..hdr_sz + payload.len()].copy_from_slice(payload);
+            let mut crc_buf = alloc::vec::Vec::with_capacity(24 + payload.len());
+            crc_buf.extend_from_slice(&page[0..24]);
+            crc_buf.extend_from_slice(payload);
+            let c = crc32(&crc_buf);
+            page[24..28].copy_from_slice(&c.to_le_bytes());
+            self.write_fs_block(blk, &page)?;
+        }
+        self.flush_device()?;
+        self.txn_finalize(&mut txn);
+        let free = self.txn_free_count(&txn);
+        let mut sb = self.build_updated_superblock_v4(free)?;
+        let e4 = PFS4_EXT_OFFSET;
+        sb[e4 + 112..e4 + 120].copy_from_slice(&blks[0].to_le_bytes());
+        let crc = crc32(&sb[e4..e4 + 120]);
+        sb[e4 + 120..e4 + 124].copy_from_slice(&crc.to_le_bytes());
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        Self::txn_append_entries(&txn, &mut entries);
+        entries.push((0, &sb));
+        self.commit_metadata_tx(&entries)?;
+        self.sec_meta_block = blks[0];
+        Ok(blks[0])
+    }
+
+    /// Load and CRC32-verify persisted `aegisfs_security` metadata from disk into kernel RAM.
+    pub fn load_security_metadata_v4(&mut self) -> Result<usize, &'static str> {
+        if self.sec_meta_block == 0 {
+            return Ok(0);
+        }
+        let mut stream: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut cur = self.sec_meta_block;
+        let mut visited = 0usize;
+        let hdr_sz = crate::fs::aegisfs_security::SEC_META_BLOCK_HDR_SIZE;
+        while cur != 0 && visited < 64 {
+            if cur >= self.journal_start {
+                return Err("Security metadata block out of bounds");
+            }
+            let mut page_buf = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let page: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page_buf).try_into().map_err(|_| "Page size mismatch")?;
+            self.read_fs_block(cur, page)?;
+            if &page[0..8] != &crate::fs::aegisfs_security::SEC_META_MAGIC {
+                return Err("Invalid security metadata magic");
+            }
+            let plen = u32::from_le_bytes([page[12], page[13], page[14], page[15]]) as usize;
+            if plen > crate::fs::aegisfs_security::SEC_META_BLOCK_PAYLOAD {
+                return Err("Invalid security metadata payload length");
+            }
+            let stored_crc = u32::from_le_bytes([page[24], page[25], page[26], page[27]]);
+            let mut crc_buf = alloc::vec::Vec::with_capacity(24 + plen);
+            crc_buf.extend_from_slice(&page[0..24]);
+            crc_buf.extend_from_slice(&page[hdr_sz..hdr_sz + plen]);
+            if crc32(&crc_buf) != stored_crc {
+                return Err("Security metadata CRC32 mismatch");
+            }
+            stream.extend_from_slice(&page[hdr_sz..hdr_sz + plen]);
+            cur = u64::from_le_bytes([
+                page[16], page[17], page[18], page[19],
+                page[20], page[21], page[22], page[23],
+            ]);
+            visited += 1;
+        }
+        crate::fs::aegisfs_security::deserialize_security_table(&stream)
+    }
+
+    /// Persist all tracked per-block data checksums (`AF4CSUM1`) to chained 4 KiB blocks
+    /// linked from superblock offset `PFS4_SB_CSUM_OFFSET` (`0x148`).
+    pub fn flush_data_checksums_v4(&mut self) -> Result<u64, &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        if self.version != 4 {
+            return Err("Data checksum persistence requires AegisFS v4");
+        }
+        let items = crate::fs::aegisfs_csum::snapshot_entries();
+        let per_blk = crate::fs::aegisfs_csum::CSUM_ENTRIES_PER_BLOCK;
+        let num_blocks = ((items.len() + per_blk - 1) / per_blk).max(1);
+        self.ensure_journal_capacity((num_blocks + 8).min(PFS4_JRNL_MAX_ENTRIES))?;
+        let mut txn = self.bitmap_begin();
+        let mut blks: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            blks.push(self.txn_alloc(&mut txn)?);
+        }
+        let hdr_sz = crate::fs::aegisfs_csum::CSUM_BLOCK_HDR_SIZE;
+        let ent_sz = crate::fs::aegisfs_csum::CSUM_ENTRY_SIZE;
+        for (i, &blk) in blks.iter().enumerate() {
+            let start = i * per_blk;
+            let end = (start + per_blk).min(items.len());
+            let slice = if start < items.len() { &items[start..end] } else { &[] };
+            let next_blk = if i + 1 < blks.len() { blks[i + 1] } else { 0u64 };
+            let mut page_buf = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let page: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page_buf).try_into().map_err(|_| "Page size mismatch")?;
+            page.fill(0);
+            page[0..8].copy_from_slice(&crate::fs::aegisfs_csum::CSUM_MAGIC);
+            page[8..12].copy_from_slice(&(slice.len() as u32).to_le_bytes());
+            page[12..20].copy_from_slice(&next_blk.to_le_bytes());
+            for (j, &(bnum, cval)) in slice.iter().enumerate() {
+                let o = hdr_sz + j * ent_sz;
+                page[o..o + 8].copy_from_slice(&bnum.to_le_bytes());
+                page[o + 8..o + 12].copy_from_slice(&cval.to_le_bytes());
+            }
+            let payload_end = hdr_sz + slice.len() * ent_sz;
+            let mut crc_buf = alloc::vec::Vec::with_capacity(20 + slice.len() * ent_sz);
+            crc_buf.extend_from_slice(&page[0..20]);
+            crc_buf.extend_from_slice(&page[hdr_sz..payload_end]);
+            let c = crc32(&crc_buf);
+            page[20..24].copy_from_slice(&c.to_le_bytes());
+            self.write_fs_block(blk, &page)?;
+        }
+        self.flush_device()?;
+        self.txn_finalize(&mut txn);
+        let free = self.txn_free_count(&txn);
+        let mut sb = self.build_updated_superblock_v4(free)?;
+        let co = crate::fs::aegisfs_csum::PFS4_SB_CSUM_OFFSET;
+        sb[co..co + 8].copy_from_slice(&crate::fs::aegisfs_csum::CSUM_MAGIC);
+        sb[co + 8..co + 16].copy_from_slice(&blks[0].to_le_bytes());
+        sb[co + 16..co + 20].copy_from_slice(&(items.len() as u32).to_le_bytes());
+        let hcrc = crc32(&sb[co..co + 20]);
+        sb[co + 20..co + 24].copy_from_slice(&hcrc.to_le_bytes());
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        Self::txn_append_entries(&txn, &mut entries);
+        entries.push((0, &sb));
+        self.commit_metadata_tx(&entries)?;
+        self.data_csum_block = blks[0];
+        Ok(blks[0])
+    }
+
+    /// Load and CRC32-verify persisted per-block data checksums from disk.
+    pub fn load_data_checksums_v4(&mut self) -> Result<usize, &'static str> {
+        if self.data_csum_block == 0 {
+            return Ok(0);
+        }
+        let mut loaded: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+        let mut cur = self.data_csum_block;
+        let mut visited = 0usize;
+        let hdr_sz = crate::fs::aegisfs_csum::CSUM_BLOCK_HDR_SIZE;
+        let ent_sz = crate::fs::aegisfs_csum::CSUM_ENTRY_SIZE;
+        while cur != 0 && visited < 256 {
+            if cur >= self.journal_start {
+                return Err("Data checksum block out of bounds");
+            }
+            let mut page_buf = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            let page: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page_buf).try_into().map_err(|_| "Page size mismatch")?;
+            self.read_fs_block(cur, page)?;
+            if &page[0..8] != &crate::fs::aegisfs_csum::CSUM_MAGIC {
+                return Err("Invalid data checksum block magic");
+            }
+            let cnt = u32::from_le_bytes([page[8], page[9], page[10], page[11]]) as usize;
+            if cnt > crate::fs::aegisfs_csum::CSUM_ENTRIES_PER_BLOCK {
+                return Err("Invalid data checksum entry count");
+            }
+            let stored_crc = u32::from_le_bytes([page[20], page[21], page[22], page[23]]);
+            let mut crc_buf = alloc::vec::Vec::with_capacity(20 + cnt * ent_sz);
+            crc_buf.extend_from_slice(&page[0..20]);
+            crc_buf.extend_from_slice(&page[hdr_sz..hdr_sz + cnt * ent_sz]);
+            if crc32(&crc_buf) != stored_crc {
+                return Err("Data checksum block CRC32 mismatch");
+            }
+            for j in 0..cnt {
+                let o = hdr_sz + j * ent_sz;
+                let bnum = u64::from_le_bytes([
+                    page[o], page[o + 1], page[o + 2], page[o + 3],
+                    page[o + 4], page[o + 5], page[o + 6], page[o + 7],
+                ]);
+                let cval = u32::from_le_bytes([page[o + 8], page[o + 9], page[o + 10], page[o + 11]]);
+                loaded.push((bnum, cval));
+            }
+            cur = u64::from_le_bytes([
+                page[12], page[13], page[14], page[15],
+                page[16], page[17], page[18], page[19],
+            ]);
+            visited += 1;
+        }
+        let n = loaded.len();
+        crate::fs::aegisfs_csum::load_entries(loaded);
+        Ok(n)
+    }
+
+    /// Scrub/verify a specific physical data block on disk against its recorded checksum.
+    pub fn verify_data_block_v4(&mut self, block_idx: u64) -> Result<(), &'static str> {
+        let mut page_buf = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let page: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page_buf).try_into().map_err(|_| "Page size mismatch")?;
+        self.read_fs_block(block_idx, page)?;
+        crate::fs::aegisfs_csum::verify_block_checksum(block_idx, page)
+    }
+
+    /// Proactively scrub all checksummed physical data blocks directly from disk
+    /// (bypassing the RAM block cache) to detect silent media bit-rot.
+    pub fn scrub_data_blocks_v4(&mut self) -> (usize, usize, alloc::vec::Vec<u64>, usize) {
+        let entries = crate::fs::aegisfs_csum::snapshot_entries();
+        let mut checked = 0usize;
+        let mut verified = 0usize;
+        let mut corrupted = alloc::vec::Vec::new();
+        let mut read_errors = 0usize;
+        let Some(mut page_buf) = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) else {
+            return (0, 0, corrupted, entries.len());
+        };
+        let Ok(page) = <&mut [u8; AFS2_BLOCK_SIZE]>::try_from(&mut *page_buf) else {
+            return (0, 0, corrupted, entries.len());
+        };
+        for (block_idx, _) in entries {
+            if block_idx >= self.total_blocks {
+                read_errors += 1;
+                continue;
+            }
+            let Some(sector_off) = block_idx.checked_mul(AFS2_SECTORS_PER_BLOCK) else {
+                read_errors += 1;
+                continue;
+            };
+            let Some(lba) = self.start_lba.checked_add(sector_off) else {
+                read_errors += 1;
+                continue;
+            };
+            if self.dev.read_blocks(lba, AFS2_SECTORS_PER_BLOCK as u32, page) != 0 {
+                read_errors += 1;
+                continue;
+            }
+            checked += 1;
+            if crate::fs::aegisfs_csum::verify_block_checksum(block_idx, page).is_ok() {
+                verified += 1;
+            } else {
+                corrupted.push(block_idx);
+            }
+        }
+        (checked, verified, corrupted, read_errors)
+    }
+
+    /// Collect all blocks belonging to the `sec_meta_block` and `data_csum_block` metadata chains.
+    fn collect_sec_and_csum_blocks_v4(&mut self, out: &mut alloc::collections::BTreeSet<u64>) {
+        if self.inode_tree_root != 0 && self.inode_tree_root < self.journal_start {
+            out.insert(self.inode_tree_root);
+            if let Some(mut l1_buf) = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
+                if let Ok(l1) = <&mut [u8; AFS2_BLOCK_SIZE]>::try_from(&mut *l1_buf) {
+                    if self.read_fs_block(self.inode_tree_root, l1).is_ok() {
+                        for i in 0..PFS4_PTRS_PER_BLOCK {
+                            let l2_blk = u64::from_le_bytes([
+                                l1[i * 8], l1[i * 8 + 1], l1[i * 8 + 2], l1[i * 8 + 3],
+                                l1[i * 8 + 4], l1[i * 8 + 5], l1[i * 8 + 6], l1[i * 8 + 7],
+                            ]);
+                            if l2_blk == 0 || l2_blk >= self.journal_start || !out.insert(l2_blk) {
+                                continue;
+                            }
+                            if let Some(mut l2_buf) = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
+                                if let Ok(l2) = <&mut [u8; AFS2_BLOCK_SIZE]>::try_from(&mut *l2_buf) {
+                                    if self.read_fs_block(l2_blk, l2).is_ok() {
+                                        for j in 0..PFS4_PTRS_PER_BLOCK {
+                                            let l3_blk = u64::from_le_bytes([
+                                                l2[j * 8], l2[j * 8 + 1], l2[j * 8 + 2], l2[j * 8 + 3],
+                                                l2[j * 8 + 4], l2[j * 8 + 5], l2[j * 8 + 6], l2[j * 8 + 7],
+                                            ]);
+                                            if l3_blk != 0 && l3_blk < self.journal_start {
+                                                out.insert(l3_blk);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-
-            off += rec_len;
         }
+        let mut cur = self.sec_meta_block;
+        let mut steps = 0usize;
+        while cur != 0 && cur < self.journal_start && steps < 64 {
+            if !out.insert(cur) {
+                break;
+            }
+            let Some(mut page_buf) = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) else { break; };
+            let Ok(page): Result<&mut [u8; AFS2_BLOCK_SIZE], _> = (&mut *page_buf).try_into() else { break; };
+            if self.read_fs_block(cur, page).is_err()
+                || &page[0..8] != &crate::fs::aegisfs_security::SEC_META_MAGIC
+            {
+                break;
+            }
+            cur = u64::from_le_bytes([
+                page[16], page[17], page[18], page[19],
+                page[20], page[21], page[22], page[23],
+            ]);
+            steps += 1;
+        }
+        cur = self.data_csum_block;
+        steps = 0;
+        while cur != 0 && cur < self.journal_start && steps < 256 {
+            if !out.insert(cur) {
+                break;
+            }
+            let Some(mut page_buf) = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) else { break; };
+            let Ok(page): Result<&mut [u8; AFS2_BLOCK_SIZE], _> = (&mut *page_buf).try_into() else { break; };
+            if self.read_fs_block(cur, page).is_err()
+                || &page[0..8] != &crate::fs::aegisfs_csum::CSUM_MAGIC
+            {
+                break;
+            }
+            cur = u64::from_le_bytes([
+                page[12], page[13], page[14], page[15],
+                page[16], page[17], page[18], page[19],
+            ]);
+            steps += 1;
+        }
+    }
 
+    fn dir_next_block(buf: &[u8; AFS2_BLOCK_SIZE]) -> u64 {
+        if &buf[PFS4_DIR_USABLE_BYTES..PFS4_DIR_USABLE_BYTES + 8] == &PFS4_DIR_CHAIN_MAGIC {
+            u64::from_le_bytes(
+                buf[PFS4_DIR_USABLE_BYTES + 8..AFS2_BLOCK_SIZE]
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            0
+        }
+    }
+
+    fn set_dir_next_block(buf: &mut [u8; AFS2_BLOCK_SIZE], next_blk: u64) {
+        buf[PFS4_DIR_USABLE_BYTES..PFS4_DIR_USABLE_BYTES + 8]
+            .copy_from_slice(&PFS4_DIR_CHAIN_MAGIC);
+        buf[PFS4_DIR_USABLE_BYTES + 8..AFS2_BLOCK_SIZE]
+            .copy_from_slice(&next_blk.to_le_bytes());
+    }
+
+    /// Walk all linked directory blocks starting at `start` (with cycle detection).
+    fn dir_chain_blocks_from(&mut self, start: u64) -> Result<alloc::vec::Vec<u64>, &'static str> {
+        let mut out = alloc::vec::Vec::new();
+        let mut cur = start;
+        let mut page = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        while cur != 0 {
+            if cur >= self.journal_start || out.contains(&cur) || out.len() >= 1024 {
+                return Err("Directory chain cycle or invalid block");
+            }
+            out.push(cur);
+            if self.version != 4 {
+                break;
+            }
+            self.read_fs_block(cur, (&mut *page).try_into().unwrap())?;
+            cur = Self::dir_next_block((&page[..]).try_into().unwrap());
+        }
+        Ok(out)
+    }
+
+    /// Dynamically double the AegisFS v4 inode table (up to `PFS4_MAX_INODE_BLOCKS` = 65,536 inodes).
+    pub fn grow_inode_table_v4(&mut self) -> Result<u32, &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        if self.version != 4 {
+            return Err("Dynamic inode growth requires AegisFS v4");
+        }
+        let old_count = self.inode_block_count;
+        if old_count >= PFS4_MAX_INODE_BLOCKS {
+            return Err("Inode table reached maximum capacity");
+        }
+        let new_count = (old_count.saturating_mul(2)).min(PFS4_MAX_INODE_BLOCKS);
+        self.ensure_journal_capacity(16)?;
+        let mut txn = self.bitmap_begin();
+        let new_start = self.txn_alloc_contiguous(&mut txn, new_count)?;
+        let mut scratch =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        for i in 0..old_count {
+            let sbuf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch).try_into().unwrap();
+            self.read_fs_block(self.inode_start + i, sbuf)?;
+            self.write_fs_block(new_start + i, sbuf)?;
+        }
+        let zero = [0u8; AFS2_BLOCK_SIZE];
+        for i in old_count..new_count {
+            self.write_fs_block(new_start + i, &zero)?;
+        }
+        self.flush_device()?;
+        // Clear old inode blocks in live bitmap (snapshots keep them pinned via union mask).
+        self.txn_clear_range(&mut txn, self.inode_start, old_count)?;
+        self.txn_finalize(&mut txn);
+        let free = self.txn_free_count(&txn);
+        let mut sb = self.build_updated_superblock_v4(free)?;
+        Self::patch_sb_ext4(
+            &mut sb,
+            self.features,
+            self.total_blocks,
+            free,
+            self.journal_start,
+            self.journal_blocks,
+            self.bitmap_dir_root,
+            new_start,
+            new_count,
+            self.root_block,
+            self.snap_table_block,
+            self.snap_descs.len() as u64,
+            self.generation,
+        );
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        Self::txn_append_entries(&txn, &mut entries);
+        entries.push((0, &sb));
+        self.commit_metadata_tx(&entries)?;
+        self.inode_start = new_start;
+        self.inode_block_count = new_count;
+        Ok(self.max_inodes())
+    }
+
+    /// Insert a new dirent across the dynamic directory chain, automatically
+    /// allocating & chaining a new 4 KiB directory block when the tail is full.
+    fn commit_new_dirent_v4(
+        &mut self,
+        new_ino: u32,
+        clean: &str,
+        ftype: u8,
+        target_blk: u64,
+        inode_block: &[u8; AFS2_BLOCK_SIZE],
+    ) -> Result<(), &'static str> {
+        let b = clean.as_bytes();
+        let name_len = b.len();
+        let rec_len = ((8 + name_len + 3) & !3) as u16;
+        let chain = self.dir_chain_blocks_from(self.root_block)?;
+        let limit = if self.version == 4 {
+            PFS4_DIR_USABLE_BYTES
+        } else {
+            AFS2_BLOCK_SIZE
+        };
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
+        for &dblk in &chain {
+            self.read_fs_block(dblk, &mut dir_block)?;
+            let mut off = 0usize;
+            while off + (rec_len as usize) <= limit {
+                let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
+                let cur_rec_len =
+                    u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
+                if (cur_rec_len == 0 && off + rec_len as usize <= limit)
+                    || (ino == 0 && cur_rec_len >= rec_len as usize)
+                {
+                    let write_rec_len = if cur_rec_len >= rec_len as usize {
+                        cur_rec_len as u16
+                    } else {
+                        rec_len
+                    };
+                    dir_block[off..off + 4].copy_from_slice(&new_ino.to_le_bytes());
+                    dir_block[off + 4..off + 6].copy_from_slice(&write_rec_len.to_le_bytes());
+                    dir_block[off + 6] = name_len as u8;
+                    dir_block[off + 7] = ftype;
+                    dir_block[off + 8..off + (write_rec_len as usize)].fill(0);
+                    dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
+                    self.commit_metadata_tx(&[
+                        (target_blk, inode_block),
+                        (dblk, &dir_block),
+                    ])?;
+                    crate::fs::aegisfs_scale::dir_index_insert(self.dir_index_tag(), clean, new_ino);
+                    return Ok(());
+                }
+                if cur_rec_len < 8 || cur_rec_len % 4 != 0 || cur_rec_len > limit - off {
+                    break;
+                }
+                off += cur_rec_len;
+            }
+        }
+        if self.version != 4 {
+            return Err("Root directory full");
+        }
+        // Dynamically allocate and chain a new 4 KiB directory block.
+        let tail_blk = *chain.last().ok_or("Empty directory chain")?;
+        self.ensure_journal_capacity(16)?;
+        let mut txn = self.bitmap_begin();
+        let new_dir_blk = self.txn_alloc(&mut txn)?;
+        let mut tail_dir = [0u8; AFS2_BLOCK_SIZE];
+        self.read_fs_block(tail_blk, &mut tail_dir)?;
+        Self::set_dir_next_block(&mut tail_dir, new_dir_blk);
+        let mut new_dir = [0u8; AFS2_BLOCK_SIZE];
+        new_dir[0..4].copy_from_slice(&new_ino.to_le_bytes());
+        new_dir[4..6].copy_from_slice(&rec_len.to_le_bytes());
+        new_dir[6] = name_len as u8;
+        new_dir[7] = ftype;
+        new_dir[8..8 + name_len].copy_from_slice(b);
+        self.txn_finalize(&mut txn);
+        let free = self.txn_free_count(&txn);
+        let sb = self.build_updated_superblock_v4(free)?;
+        let mut entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::new();
+        Self::txn_append_entries(&txn, &mut entries);
+        entries.push((target_blk, inode_block));
+        entries.push((tail_blk, &tail_dir));
+        entries.push((new_dir_blk, &new_dir));
+        entries.push((0, &sb));
+        self.commit_metadata_tx(&entries)?;
+        crate::fs::aegisfs_scale::dir_index_insert(self.dir_index_tag(), clean, new_ino);
+        Ok(())
+    }
+
+    pub fn lookup(&mut self, filename: &str) -> Option<u32> {
+        let filename = filename.trim_start_matches('/');
+        let tag = self.dir_index_tag();
+        if let Some(hit) = crate::fs::aegisfs_scale::dir_index_lookup(tag, filename) {
+            return Some(hit);
+        }
+        let max_ino = self.materialized_inodes();
+        let chain = self.dir_chain_blocks_from(self.root_block).ok()?;
+        let limit = if self.version == 4 {
+            PFS4_DIR_USABLE_BYTES
+        } else {
+            AFS2_BLOCK_SIZE
+        };
+        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
+        for dblk in chain {
+            if self.read_fs_block(dblk, &mut dir_block).is_err() {
+                return None;
+            }
+            let mut off = 0;
+            while off + 8 <= limit {
+                let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
+                let rec_len =
+                    u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
+                let name_len = dir_block[off + 6] as usize;
+
+                if rec_len == 0
+                    || rec_len < 8 + name_len
+                    || rec_len % 4 != 0
+                    || rec_len > limit - off
+                {
+                    break;
+                }
+                if ino != 0 && ino < max_ino && name_len > 0 && name_len <= rec_len - 8 {
+                    let name = &dir_block[off + 8..off + 8 + name_len];
+                    if name == filename.as_bytes() {
+                        crate::fs::aegisfs_scale::dir_index_insert(tag, filename, ino);
+                        return Some(ino);
+                    }
+                }
+
+                off += rec_len;
+            }
+        }
         None
     }
 
     pub fn get_file_size(&mut self, inode: u32) -> Option<usize> {
-        if inode == 0 || inode >= AFS2_MAX_INODES {
+        if inode == 0 || inode >= self.max_inodes() {
             return None;
         }
         let blk_idx = self.inode_start + (inode / 32) as u64;
@@ -1321,7 +2164,7 @@ impl<'a> AegisFsV4<'a> {
 
     pub fn metadata(&mut self, filename: &str) -> Option<AegisFsMetadata> {
         let inode = self.lookup(filename)?;
-        if inode == 0 || inode >= AFS2_MAX_INODES { return None; }
+        if inode == 0 || inode >= self.max_inodes() { return None; }
         let block = self.inode_start + (inode / 32) as u64 as u64;
         let offset = ((inode % 32) * 128) as usize;
         let mut bytes = [0; AFS2_BLOCK_SIZE];
@@ -1340,26 +2183,30 @@ impl<'a> AegisFsV4<'a> {
     /// destination from a corrupt/unreadable existing one.
     fn dirent_exists(&mut self, filename: &str) -> Result<bool, &'static str> {
         let filename = filename.trim_start_matches('/');
+        let chain = self.dir_chain_blocks_from(self.root_block)?;
+        let limit = if self.version == 4 { PFS4_DIR_USABLE_BYTES } else { AFS2_BLOCK_SIZE };
         let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
-        self.read_fs_block(self.root_block, &mut dir_block)?;
-        let mut off = 0;
-        while off + 32 <= AFS2_BLOCK_SIZE {
-            let rec_len =
-                u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            let name_len = dir_block[off + 6] as usize;
-            if rec_len == 0 {
-                return Ok(false);
+        for &dblk in &chain {
+            self.read_fs_block(dblk, &mut dir_block)?;
+            let mut off = 0;
+            while off + 8 <= limit {
+                let rec_len =
+                    u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
+                let name_len = dir_block[off + 6] as usize;
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > limit - off {
+                    return Err("Invalid root directory entry");
+                }
+                let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
+                if ino != 0 && name_len > 0 && name_len <= rec_len - 8
+                    && &dir_block[off + 8..off + 8 + name_len] == filename.as_bytes()
+                {
+                    return Ok(true);
+                }
+                off += rec_len;
             }
-            if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > AFS2_BLOCK_SIZE - off {
-                return Err("Invalid root directory entry");
-            }
-            let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-            if ino != 0 && name_len > 0 && name_len <= rec_len - 8
-                && &dir_block[off + 8..off + 8 + name_len] == filename.as_bytes()
-            {
-                return Ok(true);
-            }
-            off += rec_len;
         }
         Ok(false)
     }
@@ -1392,38 +2239,43 @@ impl<'a> AegisFsV4<'a> {
 
     pub fn chown_prefix(&mut self, prefix: &str, uid: u16, gid: u16) -> Result<usize, &'static str> {
         if self.read_only { return Err("Filesystem is mounted read-only"); }
+        let chain = self.dir_chain_blocks_from(self.root_block)?;
+        let limit = if self.version == 4 { PFS4_DIR_USABLE_BYTES } else { AFS2_BLOCK_SIZE };
+        let max_inodes = (self.inode_block_count * 32).min(u32::MAX as u64) as u32;
         let mut directory = [0; AFS2_BLOCK_SIZE];
-        self.read_fs_block(self.root_block, &mut directory)?;
-        let mut offset = 0usize;
         let mut changed = 0;
-        while offset + 8 <= directory.len() {
-            let inode = u32::from_le_bytes(directory[offset..offset + 4].try_into().unwrap());
-            let record_len = u16::from_le_bytes(directory[offset + 4..offset + 6].try_into().unwrap()) as usize;
-            let name_len = directory[offset + 6] as usize;
-            if record_len == 0 { break; }
-            if record_len < 8 || record_len % 4 != 0 || record_len > directory.len() - offset {
-                return Err("Invalid root directory entry");
-            }
-            if inode != 0 && name_len <= record_len - 8 {
-                let name = core::str::from_utf8(&directory[offset + 8..offset + 8 + name_len])
-                    .map_err(|_| "Invalid root directory name")?;
-                let child = name.strip_prefix(prefix).and_then(|tail| tail.strip_prefix('/')).is_some();
-                if (name == prefix || child) && inode < AFS2_MAX_INODES {
-                    let block = self.inode_start + (inode / 32) as u64 as u64;
-                    let inode_offset = ((inode % 32) * 128) as usize;
-                    let mut inode_data = [0; AFS2_BLOCK_SIZE];
-                    self.read_fs_block(block, &mut inode_data)?;
-                    inode_data[inode_offset + 2..inode_offset + 4].copy_from_slice(&uid.to_le_bytes());
-                    inode_data[inode_offset + 4..inode_offset + 6].copy_from_slice(&gid.to_le_bytes());
-                    let kind = u16::from_le_bytes(inode_data[inode_offset..inode_offset + 2].try_into().unwrap()) & 0xF000;
-                    let private_mode = if kind == 0x4000 { 0o700 } else { 0o600 };
-                    inode_data[inode_offset..inode_offset + 2].copy_from_slice(&(kind | private_mode).to_le_bytes());
-                    Self::stamp_inode_crc(&mut inode_data, inode_offset);
-                    self.commit_metadata_tx(&[(block, &inode_data)])?;
-                    changed += 1;
+        for &dblk in &chain {
+            self.read_fs_block(dblk, &mut directory)?;
+            let mut offset = 0usize;
+            while offset + 8 <= limit {
+                let inode = u32::from_le_bytes(directory[offset..offset + 4].try_into().unwrap());
+                let record_len = u16::from_le_bytes(directory[offset + 4..offset + 6].try_into().unwrap()) as usize;
+                let name_len = directory[offset + 6] as usize;
+                if record_len == 0 { break; }
+                if record_len < 8 || record_len % 4 != 0 || record_len > limit - offset {
+                    return Err("Invalid root directory entry");
                 }
+                if inode != 0 && name_len <= record_len - 8 {
+                    let name = core::str::from_utf8(&directory[offset + 8..offset + 8 + name_len])
+                        .map_err(|_| "Invalid root directory name")?;
+                    let child = name.strip_prefix(prefix).and_then(|tail| tail.strip_prefix('/')).is_some();
+                    if (name == prefix || child) && inode < max_inodes {
+                        let block = self.inode_start + (inode / 32) as u64;
+                        let inode_offset = ((inode % 32) * 128) as usize;
+                        let mut inode_data = [0; AFS2_BLOCK_SIZE];
+                        self.read_fs_block(block, &mut inode_data)?;
+                        inode_data[inode_offset + 2..inode_offset + 4].copy_from_slice(&uid.to_le_bytes());
+                        inode_data[inode_offset + 4..inode_offset + 6].copy_from_slice(&gid.to_le_bytes());
+                        let kind = u16::from_le_bytes(inode_data[inode_offset..inode_offset + 2].try_into().unwrap()) & 0xF000;
+                        let private_mode = if kind == 0x4000 { 0o700 } else { 0o600 };
+                        inode_data[inode_offset..inode_offset + 2].copy_from_slice(&(kind | private_mode).to_le_bytes());
+                        Self::stamp_inode_crc(&mut inode_data, inode_offset);
+                        self.commit_metadata_tx(&[(block, &inode_data)])?;
+                        changed += 1;
+                    }
+                }
+                offset += record_len;
             }
-            offset += record_len;
         }
         Ok(changed)
     }
@@ -1502,9 +2354,9 @@ impl<'a> AegisFsV4<'a> {
         for phys in 0..phys_blocks {
             let ptr = if phys < AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + phys * 4;
-                (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64
             } else if phys < AFS2_SINGLE_END {
-                let table = (u32::from_le_bytes(iblock[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+                let table = u32::from_le_bytes(iblock[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
                 if !self.valid_data_block(table) {
                     return false;
                 }
@@ -1513,9 +2365,9 @@ impl<'a> AegisFsV4<'a> {
                     return false;
                 }
                 let p = (phys - AFS2_DIRECT_BLOCKS) * 4;
-                (u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64
             } else {
-                let root = (u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64);
+                let root = u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64;
                 if !self.valid_data_block(root) {
                     return false;
                 }
@@ -1526,7 +2378,7 @@ impl<'a> AegisFsV4<'a> {
                 let idx = phys - AFS2_SINGLE_END;
                 let group = idx / AFS2_INDIRECT_POINTERS;
                 let rp = group * 4;
-                let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+                let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
                 if !self.valid_data_block(leaf) {
                     return false;
                 }
@@ -1535,7 +2387,7 @@ impl<'a> AegisFsV4<'a> {
                     return false;
                 }
                 let p = (idx % AFS2_INDIRECT_POINTERS) * 4;
-                (u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(tbl[p..p + 4].try_into().unwrap()) as u64
             };
             if !self.valid_data_block(ptr) || self.read_fs_block(ptr, block).is_err() {
                 return false;
@@ -1596,7 +2448,7 @@ impl<'a> AegisFsV4<'a> {
     }
 
     pub fn read_file_at(&mut self, inode: u32, offset: usize, buf: &mut [u8]) -> usize {
-        if inode == 0 || inode >= AFS2_MAX_INODES || buf.is_empty() {
+        if inode == 0 || inode >= self.materialized_inodes() || buf.is_empty() {
             return 0;
         }
 
@@ -1636,14 +2488,14 @@ impl<'a> AegisFsV4<'a> {
         let mut block_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut indirect_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut loaded_group = None;
-        let indirect_blk = (u32::from_le_bytes(
+        let indirect_blk = u32::from_le_bytes(
             inode_block[ino_off + 0x5C..ino_off + 0x60]
                 .try_into()
                 .unwrap(),
-        ) as u64);
-        let double_indirect = (u32::from_le_bytes(
+        ) as u64;
+        let double_indirect = u32::from_le_bytes(
             inode_block[ino_off + 0x60..ino_off + 0x64].try_into().unwrap(),
-        ) as u64);
+        ) as u64;
 
         for i in offset / AFS2_BLOCK_SIZE..total_file_blocks.min(AFS2_MAX_FILE_BLOCKS) {
             if bytes_copied >= buf.len() {
@@ -1666,7 +2518,7 @@ impl<'a> AegisFsV4<'a> {
 
             let data_blk = if i < AFS2_DIRECT_BLOCKS {
                 let ptr_off = ino_off + 0x2C + i * 4;
-                (u32::from_le_bytes(inode_block[ptr_off..ptr_off + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(inode_block[ptr_off..ptr_off + 4].try_into().unwrap()) as u64
             } else {
                 let (group, index) = if i < AFS2_SINGLE_END {
                     (0, i - AFS2_DIRECT_BLOCKS)
@@ -1682,7 +2534,7 @@ impl<'a> AegisFsV4<'a> {
                             break;
                         }
                         let pointer = (group - 1) * size_of::<u32>();
-                        (u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64)
+                        u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64
                     };
                     if !self.valid_data_block(leaf) || self.read_fs_block(leaf, &mut indirect_buf).is_err() {
                         break;
@@ -1690,7 +2542,7 @@ impl<'a> AegisFsV4<'a> {
                     loaded_group = Some(group);
                 }
                 let pointer = index * size_of::<u32>();
-                (u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64)
+                u32::from_le_bytes(indirect_buf[pointer..pointer + 4].try_into().unwrap()) as u64
             };
             if !self.valid_data_block(data_blk) {
                 break;
@@ -1720,46 +2572,56 @@ impl<'a> AegisFsV4<'a> {
     }
 
     pub fn list_files<F: FnMut(u32, u8, u64, &str)>(&mut self, mut callback: F) {
+        let max_ino = self.materialized_inodes();
+        let chain = match self.dir_chain_blocks_from(self.root_block) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let limit = if self.version == 4 {
+            PFS4_DIR_USABLE_BYTES
+        } else {
+            AFS2_BLOCK_SIZE
+        };
         let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
-        if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
-            return;
-        }
-
-        let mut off = 0;
-        while off + 32 <= AFS2_BLOCK_SIZE {
-            let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-            let rec_len =
-                u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            let name_len = dir_block[off + 6] as usize;
-            let ftype = dir_block[off + 7];
-
-            if rec_len == 0
-                || rec_len < 8 + name_len
-                || rec_len % 4 != 0
-                || rec_len > AFS2_BLOCK_SIZE - off
-            {
-                break;
+        for dblk in chain {
+            if self.read_fs_block(dblk, &mut dir_block).is_err() {
+                return;
             }
-            if ino != 0 && ino < AFS2_MAX_INODES && name_len > 0 && name_len <= rec_len - 8 {
-                if let Ok(name_str) = core::str::from_utf8(&dir_block[off + 8..off + 8 + name_len])
+            let mut off = 0;
+            while off + 8 <= limit {
+                let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
+                let rec_len =
+                    u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
+                let name_len = dir_block[off + 6] as usize;
+                let ftype = dir_block[off + 7];
+
+                if rec_len == 0
+                    || rec_len < 8 + name_len
+                    || rec_len % 4 != 0
+                    || rec_len > limit - off
                 {
-                    if name_str != "." && name_str != ".." {
-                        // Lookup size from inode
-                        let blk_idx = self.inode_start + (ino / 32) as u64;
-                        let ino_off = ((ino % 32) * 128) as usize;
-                        let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
-                        let mut fsize = 0u64;
-                        if self.read_fs_block(blk_idx, &mut inode_block).is_ok() {
-                            fsize = u64::from_le_bytes(
-                                inode_block[ino_off + 8..ino_off + 16].try_into().unwrap(),
-                            );
+                    break;
+                }
+                if ino != 0 && ino < max_ino && name_len > 0 && name_len <= rec_len - 8 {
+                    if let Ok(name_str) =
+                        core::str::from_utf8(&dir_block[off + 8..off + 8 + name_len])
+                    {
+                        if name_str != "." && name_str != ".." {
+                            let blk_idx = self.inode_start + (ino / 32) as u64;
+                            let ino_off = ((ino % 32) * 128) as usize;
+                            let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
+                            let mut fsize = 0u64;
+                            if self.read_fs_block(blk_idx, &mut inode_block).is_ok() {
+                                fsize = u64::from_le_bytes(
+                                    inode_block[ino_off + 8..ino_off + 16].try_into().unwrap(),
+                                );
+                            }
+                            callback(ino, ftype, fsize, name_str);
                         }
-                        callback(ino, ftype, fsize, name_str);
                     }
                 }
+                off += rec_len;
             }
-
-            off += rec_len;
         }
     }
 
@@ -1775,77 +2637,44 @@ impl<'a> AegisFsV4<'a> {
         if clean.is_empty() {
             return Err("Filename cannot be empty");
         }
-        if clean.len() > 55 {
-            return Err("Filename exceeds the AegisFS 55-byte limit");
+        let max_name = if self.version == 4 { PFS4_MAX_FILENAME_LEN } else { 55 };
+        if clean.len() > max_name {
+            return Err("Filename exceeds the AegisFS name limit");
         }
         if let Some(existing) = self.lookup(clean) {
             return Ok(existing);
         }
 
-        // Find free inode (scan inodes 2..255) before writing anything.
+        // Find free inode across dynamic inode table; auto-grow on v4 if full.
         let mut free_ino = None;
         let mut target_blk = 0;
         let mut target_ino_off = 0;
         let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
 
-        for ino in 2..256 {
-            let blk = self.inode_start + (ino / 32) as u64;
-            let off = ((ino % 32) * 128) as usize;
-            if self.read_fs_block(blk, &mut inode_block).is_ok() {
-                let ino_mode = u16::from_le_bytes(inode_block[off..off + 2].try_into().unwrap());
-                if ino_mode == 0 {
-                    free_ino = Some(ino);
-                    target_blk = blk;
-                    target_ino_off = off;
-                    break;
+        for _attempt in 0..2 {
+            let limit_ino = self.materialized_inodes();
+            for ino in 2..limit_ino {
+                let blk = self.inode_start + (ino / 32) as u64;
+                let off = ((ino % 32) * 128) as usize;
+                if self.read_fs_block(blk, &mut inode_block).is_ok() {
+                    let ino_mode = u16::from_le_bytes(inode_block[off..off + 2].try_into().unwrap());
+                    if ino_mode == 0 {
+                        free_ino = Some(ino);
+                        target_blk = blk;
+                        target_ino_off = off;
+                        break;
+                    }
                 }
             }
+            if free_ino.is_some() || self.version != 4 {
+                break;
+            }
+            let _ = self.grow_inode_table_v4();
         }
 
         let new_ino: u32 = free_ino.ok_or("No free inodes available")?;
 
-        // Prepare dirent in root dir block (block 10) before committing either block.
-        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
-        self.read_fs_block(self.root_block, &mut dir_block)?;
-
-        let mut off = 0;
-        let mut slot_found = false;
-        let b = clean.as_bytes();
-        let name_len = b.len();
-        let rec_len = ((8 + name_len + 3) & !3) as u16;
-
-        while off + (rec_len as usize) <= AFS2_BLOCK_SIZE {
-            let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-            let cur_rec_len =
-                u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            if (cur_rec_len == 0 && off + rec_len as usize <= AFS2_BLOCK_SIZE)
-                || (ino == 0 && cur_rec_len >= rec_len as usize)
-            {
-                let write_rec_len = if cur_rec_len >= rec_len as usize {
-                    cur_rec_len as u16
-                } else {
-                    rec_len
-                };
-                dir_block[off..off + 4].copy_from_slice(&new_ino.to_le_bytes());
-                dir_block[off + 4..off + 6].copy_from_slice(&write_rec_len.to_le_bytes());
-                dir_block[off + 6] = name_len as u8;
-                dir_block[off + 7] = 1; // regular file
-                dir_block[off + 8..off + (write_rec_len as usize)].fill(0);
-                dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
-                slot_found = true;
-                break;
-            }
-            if cur_rec_len < 8 || cur_rec_len % 4 != 0 || cur_rec_len > AFS2_BLOCK_SIZE - off {
-                break;
-            }
-            off += cur_rec_len;
-        }
-
-        if !slot_found {
-            return Err("Root directory full");
-        }
-
-        // Initialize regular inode and commit both metadata blocks atomically via journal.
+        // Initialize regular inode and commit inode + dynamic dirent chain atomically.
         inode_block[target_ino_off..target_ino_off + 128].fill(0);
         inode_block[target_ino_off..target_ino_off + 2]
             .copy_from_slice(&(0x8000u16 | (mode & 0o7777)).to_le_bytes());
@@ -1854,17 +2683,13 @@ impl<'a> AegisFsV4<'a> {
         inode_block[target_ino_off + 6..target_ino_off + 8].copy_from_slice(&1u16.to_le_bytes());
         inode_block[target_ino_off + 8..target_ino_off + 16].copy_from_slice(&0u64.to_le_bytes());
         if self.version == 4 {
-            // New regular files on v4 are tree-mapped (flag 2).
             inode_block[target_ino_off + 0x64] = 2;
         }
         inode_block[target_ino_off + 0x6C..target_ino_off + 0x70]
             .copy_from_slice(&(self.generation as u32).to_le_bytes());
         Self::stamp_inode_crc(&mut inode_block, target_ino_off);
 
-        self.commit_metadata_tx(&[
-            (target_blk, &inode_block),
-            (self.root_block, &dir_block),
-        ])?;
+        self.commit_new_dirent_v4(new_ino, clean, 1, target_blk, &inode_block)?;
         Ok(new_ino)
     }
 
@@ -1891,70 +2716,36 @@ impl<'a> AegisFsV4<'a> {
             return Err("Directory already exists");
         }
 
-        // Find free inode (scan inodes 2..256)
+        // Find free inode across dynamic inode table; auto-grow on v4 if full.
         let mut free_ino = None;
         let mut target_blk = 0;
         let mut target_ino_off = 0;
         let mut inode_block = [0u8; AFS2_BLOCK_SIZE];
 
-        for ino in 2..256 {
-            let blk = self.inode_start + (ino / 32) as u64;
-            let off = ((ino % 32) * 128) as usize;
-            if self.read_fs_block(blk, &mut inode_block).is_ok() {
-                let mode = u16::from_le_bytes(inode_block[off..off + 2].try_into().unwrap());
-                if mode == 0 {
-                    free_ino = Some(ino);
-                    target_blk = blk;
-                    target_ino_off = off;
-                    break;
+        for _attempt in 0..2 {
+            let limit_ino = self.materialized_inodes();
+            for ino in 2..limit_ino {
+                let blk = self.inode_start + (ino / 32) as u64;
+                let off = ((ino % 32) * 128) as usize;
+                if self.read_fs_block(blk, &mut inode_block).is_ok() {
+                    let ino_mode = u16::from_le_bytes(inode_block[off..off + 2].try_into().unwrap());
+                    if ino_mode == 0 {
+                        free_ino = Some(ino);
+                        target_blk = blk;
+                        target_ino_off = off;
+                        break;
+                    }
                 }
             }
+            if free_ino.is_some() || self.version != 4 {
+                break;
+            }
+            let _ = self.grow_inode_table_v4();
         }
 
         let new_ino: u32 = free_ino.ok_or("No free inodes available")?;
 
-        // Prepare dirent in root dir block (block 10) before committing either block.
-        let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
-        self.read_fs_block(self.root_block, &mut dir_block)?;
-
-        let mut off = 0;
-        let mut slot_found = false;
-        let b = clean.as_bytes();
-        let name_len = b.len();
-        let rec_len = ((8 + name_len + 3) & !3) as u16;
-
-        while off + (rec_len as usize) <= AFS2_BLOCK_SIZE {
-            let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-            let cur_rec_len =
-                u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-            if (cur_rec_len == 0 && off + rec_len as usize <= AFS2_BLOCK_SIZE)
-                || (ino == 0 && cur_rec_len >= rec_len as usize)
-            {
-                let write_rec_len = if cur_rec_len >= rec_len as usize {
-                    cur_rec_len as u16
-                } else {
-                    rec_len
-                };
-                dir_block[off..off + 4].copy_from_slice(&new_ino.to_le_bytes());
-                dir_block[off + 4..off + 6].copy_from_slice(&write_rec_len.to_le_bytes());
-                dir_block[off + 6] = name_len as u8;
-                dir_block[off + 7] = 2; // Directory file type
-                dir_block[off + 8..off + (write_rec_len as usize)].fill(0);
-                dir_block[off + 8..off + 8 + name_len].copy_from_slice(b);
-                slot_found = true;
-                break;
-            }
-            if cur_rec_len < 8 || cur_rec_len % 4 != 0 || cur_rec_len > AFS2_BLOCK_SIZE - off {
-                break;
-            }
-            off += cur_rec_len;
-        }
-
-        if !slot_found {
-            return Err("Root directory full");
-        }
-
-        // Initialize directory inode and commit both metadata blocks atomically.
+        // Initialize directory inode and commit into the (possibly chained) root directory.
         inode_block[target_ino_off..target_ino_off + 128].fill(0);
         inode_block[target_ino_off..target_ino_off + 2]
             .copy_from_slice(&(0x4000u16 | (mode & 0o7777)).to_le_bytes());
@@ -1967,10 +2758,7 @@ impl<'a> AegisFsV4<'a> {
             .copy_from_slice(&(self.generation as u32).to_le_bytes());
         Self::stamp_inode_crc(&mut inode_block, target_ino_off);
 
-        self.commit_metadata_tx(&[
-            (target_blk, &inode_block),
-            (self.root_block, &dir_block),
-        ])?;
+        self.commit_new_dirent_v4(new_ino, clean, 2, target_blk, &inode_block)?;
         Ok(new_ino)
     }
 
@@ -2026,6 +2814,21 @@ impl<'a> AegisFsV4<'a> {
         &mut self,
         bitmap: &mut [u8; AFS2_BLOCK_SIZE],
     ) -> Result<u64, &'static str> {
+        let reserve = self.reserved_headroom_blocks();
+        if reserve > 0 {
+            let mut free_now = 0u64;
+            for b in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
+                let byte = (b / 8) as usize;
+                let bit = b % 8;
+                if byte < bitmap.len() && bitmap[byte] & (1 << bit) == 0 {
+                    free_now += 1;
+                }
+            }
+            if free_now <= reserve {
+                self.notify_fill_limit_reached();
+                return Err("Filesystem 92% safety fill limit reached (8% headroom reserved)");
+            }
+        }
         for block in (AFS2_FIRST_DATA_BLOCK as u64)..self.journal_start {
             let byte = (block / 8) as usize;
             let bit = block % 8;
@@ -2254,7 +3057,7 @@ impl<'a> AegisFsV4<'a> {
 
             let data_block = if logical < AFS2_DIRECT_BLOCKS {
                 let pointer = direct_base + logical * size_of::<u32>();
-                let mut block = (u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64);
+                let block = u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64;
                 if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt direct block pointer");
                 }
@@ -2262,7 +3065,7 @@ impl<'a> AegisFsV4<'a> {
             } else if logical < AFS2_SINGLE_END {
                 let pointer_offset = ino_off + 0x5C;
                 let single_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *single_page).try_into().unwrap();
-                let mut table = (u32::from_le_bytes(inode_block[pointer_offset..pointer_offset + 4].try_into().unwrap()) as u64);
+                let mut table = u32::from_le_bytes(inode_block[pointer_offset..pointer_offset + 4].try_into().unwrap()) as u64;
                 if table == 0 {
                     table = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[pointer_offset..pointer_offset + 4].copy_from_slice(&(table as u32).to_le_bytes());
@@ -2288,7 +3091,7 @@ impl<'a> AegisFsV4<'a> {
                 }
                 let index = logical - AFS2_DIRECT_BLOCKS;
                 single_entry_off = index * size_of::<u32>();
-                let block = (u32::from_le_bytes(single_buf[single_entry_off..single_entry_off + 4].try_into().unwrap()) as u64);
+                let block = u32::from_le_bytes(single_buf[single_entry_off..single_entry_off + 4].try_into().unwrap()) as u64;
                 if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt indirect data block pointer");
                 }
@@ -2297,7 +3100,7 @@ impl<'a> AegisFsV4<'a> {
                 let root_offset = ino_off + 0x60;
                 let roots_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *roots_page).try_into().unwrap();
                 let leaf_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *leaf_page).try_into().unwrap();
-                let mut root = (u32::from_le_bytes(inode_block[root_offset..root_offset + 4].try_into().unwrap()) as u64);
+                let mut root = u32::from_le_bytes(inode_block[root_offset..root_offset + 4].try_into().unwrap()) as u64;
                 if root == 0 {
                     root = self.allocate_pointer_block(&mut bitmap)?;
                     inode_block[root_offset..root_offset + 4].copy_from_slice(&(root as u32).to_le_bytes());
@@ -2323,7 +3126,7 @@ impl<'a> AegisFsV4<'a> {
                     return Err("File exceeds double-indirect pointer range");
                 }
                 let root_pointer = group * size_of::<u32>();
-                let mut leaf = (u32::from_le_bytes(roots_buf[root_pointer..root_pointer + 4].try_into().unwrap()) as u64);
+                let mut leaf = u32::from_le_bytes(roots_buf[root_pointer..root_pointer + 4].try_into().unwrap()) as u64;
                 if leaf == 0 {
                     leaf = self.allocate_pointer_block(&mut bitmap)?;
                     roots_buf[root_pointer..root_pointer + 4].copy_from_slice(&(leaf as u32).to_le_bytes());
@@ -2346,7 +3149,7 @@ impl<'a> AegisFsV4<'a> {
                     }
                 }
                 leaf_entry_off = (index % AFS2_INDIRECT_POINTERS) * size_of::<u32>();
-                let block = (u32::from_le_bytes(leaf_buf[leaf_entry_off..leaf_entry_off + 4].try_into().unwrap()) as u64);
+                let block = u32::from_le_bytes(leaf_buf[leaf_entry_off..leaf_entry_off + 4].try_into().unwrap()) as u64;
                 if block != 0 && (block < AFS2_FIRST_DATA_BLOCK as u64 || block >= self.journal_start) {
                     return Err("Corrupt double-indirect data pointer");
                 }
@@ -2463,26 +3266,29 @@ impl<'a> AegisFsV4<'a> {
     }
 
     fn txn_flush_seg_cache(&mut self, txn: &mut BitmapTxn) {
-        if txn.seg_buf.is_some() && txn.seg_dirty {
-            let buf = txn.seg_buf.take().unwrap();
-            Self::txn_put_dirty(txn, txn.seg_blk, buf);
+        if txn.seg_dirty {
+            if let Some(buf) = txn.seg_buf.take() {
+                Self::txn_put_dirty(txn, txn.seg_blk, buf);
+            }
         }
         txn.seg_dirty = false;
     }
 
     fn txn_flush_l3_cache(&mut self, txn: &mut BitmapTxn) {
-        if txn.l3_buf.is_some() && txn.l3_dirty {
-            let buf = txn.l3_buf.take().unwrap();
-            Self::txn_put_dirty(txn, txn.l3_blk, buf);
+        if txn.l3_dirty {
+            if let Some(buf) = txn.l3_buf.take() {
+                Self::txn_put_dirty(txn, txn.l3_blk, buf);
+            }
         }
         txn.l3_dirty = false;
     }
 
     fn txn_flush_l2_cache(&mut self, txn: &mut BitmapTxn) {
         self.txn_flush_l3_cache(txn);
-        if txn.l2_buf.is_some() && txn.l2_dirty {
-            let buf = txn.l2_buf.take().unwrap();
-            Self::txn_put_dirty(txn, txn.l2_blk, buf);
+        if txn.l2_dirty {
+            if let Some(buf) = txn.l2_buf.take() {
+                Self::txn_put_dirty(txn, txn.l2_blk, buf);
+            }
         }
         txn.l2_dirty = false;
     }
@@ -2496,7 +3302,7 @@ impl<'a> AegisFsV4<'a> {
 
     fn txn_l2_ptr(&mut self, txn: &mut BitmapTxn, l2_idx: u64) -> Result<u64, &'static str> {
         self.txn_ensure_l1(txn)?;
-        let l1 = txn.l1_buf.as_ref().unwrap();
+        let l1 = txn.l1_buf.as_ref().ok_or("Bitmap L1 buffer missing")?;
         let off = (l2_idx as usize) * 8;
         Ok(u64::from_le_bytes(l1[off..off + 8].try_into().unwrap()))
     }
@@ -2535,7 +3341,7 @@ impl<'a> AegisFsV4<'a> {
         }
         let l2_off = ((seg_idx / PFS4_PTRS_PER_BLOCK as u64) % PFS4_PTRS_PER_BLOCK as u64) as usize * 8;
         let entry = u64::from_le_bytes(
-            txn.l2_buf.as_ref().unwrap()[l2_off..l2_off + 8]
+            txn.l2_buf.as_ref().ok_or("Bitmap L2 buffer missing")?[l2_off..l2_off + 8]
                 .try_into()
                 .unwrap(),
         );
@@ -2641,7 +3447,7 @@ impl<'a> AegisFsV4<'a> {
                             % PFS4_PTRS_PER_BLOCK as u64) as usize
                             * 8;
                         u64::from_le_bytes(
-                            txn.l2_buf.as_ref().unwrap()[l2_off..l2_off + 8]
+                            txn.l2_buf.as_ref().ok_or("Bitmap L2 buffer missing")?[l2_off..l2_off + 8]
                                 .try_into()
                                 .unwrap(),
                         ) != 0
@@ -2706,7 +3512,7 @@ impl<'a> AegisFsV4<'a> {
             txn.reserved.retain(|b| *b != new_blk);
             self.txn_load_l2(txn, l2_key)?;
             self.txn_ensure_l1(txn)?;
-            let l1 = txn.l1_buf.as_mut().unwrap();
+            let l1 = txn.l1_buf.as_mut().ok_or("Bitmap L1 buffer missing")?;
             let off = (l1_idx as usize) * 8;
             l1[off..off + 8].copy_from_slice(&new_blk.to_le_bytes());
             txn.l1_dirty = true;
@@ -2714,7 +3520,7 @@ impl<'a> AegisFsV4<'a> {
         }
         let l2_off = (l2_idx as usize) * 8;
         let mut l3_blk = u64::from_le_bytes(
-            txn.l2_buf.as_ref().unwrap()[l2_off..l2_off + 8]
+            txn.l2_buf.as_ref().ok_or("Bitmap L2 buffer missing")?[l2_off..l2_off + 8]
                 .try_into()
                 .unwrap(),
         );
@@ -2730,7 +3536,7 @@ impl<'a> AegisFsV4<'a> {
             self.txn_set_bit_depth(txn, new_blk, 0)?;
             txn.reserved.retain(|b| *b != new_blk);
             self.txn_load_l2(txn, l2_key)?;
-            let l2 = txn.l2_buf.as_mut().unwrap();
+            let l2 = txn.l2_buf.as_mut().ok_or("Bitmap L2 buffer missing")?;
             l2[l2_off..l2_off + 8].copy_from_slice(&new_blk.to_le_bytes());
             txn.l2_dirty = true;
             l3_blk = new_blk;
@@ -2748,7 +3554,7 @@ impl<'a> AegisFsV4<'a> {
         self.txn_ensure_path(txn, seg_idx)?;
         self.txn_flush_seg_cache(txn);
         self.txn_load_l3(txn, seg_idx)?;
-        let l3 = txn.l3_buf.as_mut().unwrap();
+        let l3 = txn.l3_buf.as_mut().ok_or("Bitmap L3 buffer missing")?;
         let off = ((seg_idx % PFS4_PTRS_PER_BLOCK as u64) as usize) * 8;
         l3[off..off + 8].copy_from_slice(&seg_blk.to_le_bytes());
         txn.l3_dirty = true;
@@ -2793,7 +3599,7 @@ impl<'a> AegisFsV4<'a> {
                 // allocator can never reissue it as data while the
                 // directory references it (mirrors the COW branch below).
                 if new_blk / PFS4_SEG_BLOCKS == seg_idx {
-                    let buf = txn.seg_buf.as_mut().unwrap();
+                    let buf = txn.seg_buf.as_mut().ok_or("Bitmap segment buffer missing")?;
                     let off = ((new_blk % PFS4_SEG_BLOCKS) / 8) as usize;
                     let bit = 1u8 << ((new_blk % 8) as u8);
                     if buf[off] & bit == 0 {
@@ -2816,11 +3622,14 @@ impl<'a> AegisFsV4<'a> {
                 self.txn_install_segment(txn, seg_idx, new_blk, content)?;
                 seg_blk = new_blk;
                 if new_blk / PFS4_SEG_BLOCKS == seg_idx {
-                    let buf = txn.seg_buf.as_mut().unwrap();
+                    let buf = txn.seg_buf.as_mut().ok_or("Bitmap segment buffer missing")?;
                     let off = ((new_blk % PFS4_SEG_BLOCKS) / 8) as usize;
                     buf[off] |= 1u8 << ((new_blk % 8) as u8);
                     txn.seg_dirty = true;
-                    txn.free_delta -= 1;
+                    txn.free_delta = txn
+                        .free_delta
+                        .checked_sub(1)
+                        .ok_or("Bitmap free-count underflow")?;
                     txn.reserved.retain(|b| *b != new_blk);
                 } else {
                     self.txn_set_bit_depth(txn, new_blk, depth + 1)?;
@@ -2836,7 +3645,7 @@ impl<'a> AegisFsV4<'a> {
         if self.txn_load_l3(txn, seg_idx)? == 0 {
             return Ok(0);
         }
-        let l3 = txn.l3_buf.as_ref().unwrap();
+        let l3 = txn.l3_buf.as_ref().ok_or("Bitmap L3 buffer missing")?;
         let off = ((seg_idx % PFS4_PTRS_PER_BLOCK as u64) as usize) * 8;
         Ok(u64::from_le_bytes(l3[off..off + 8].try_into().unwrap()))
     }
@@ -2879,7 +3688,7 @@ impl<'a> AegisFsV4<'a> {
             return Ok(false);
         }
         self.txn_load_segment(txn, seg_idx, false)?;
-        let buf = txn.seg_buf.as_ref().unwrap();
+        let buf = txn.seg_buf.as_ref().ok_or("Bitmap segment buffer missing")?;
         let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
         Ok(buf[off] & (1u8 << ((blk % 8) as u8)) != 0)
     }
@@ -2892,7 +3701,7 @@ impl<'a> AegisFsV4<'a> {
     ) -> Result<bool, &'static str> {
         let seg_idx = blk / PFS4_SEG_BLOCKS;
         self.txn_load_segment_depth(txn, seg_idx, true, depth)?;
-        let buf = txn.seg_buf.as_mut().unwrap();
+        let buf = txn.seg_buf.as_mut().ok_or("Bitmap segment buffer missing")?;
         let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
         let bit = 1u8 << ((blk % 8) as u8);
         let was = buf[off] & bit != 0;
@@ -2915,7 +3724,7 @@ impl<'a> AegisFsV4<'a> {
     fn txn_clear_bit(&mut self, txn: &mut BitmapTxn, blk: u64) -> Result<bool, &'static str> {
         let seg_idx = blk / PFS4_SEG_BLOCKS;
         self.txn_load_segment(txn, seg_idx, true)?;
-        let buf = txn.seg_buf.as_mut().unwrap();
+        let buf = txn.seg_buf.as_mut().ok_or("Bitmap segment buffer missing")?;
         let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
         let bit = 1u8 << ((blk % 8) as u8);
         let was = buf[off] & bit != 0;
@@ -2930,7 +3739,40 @@ impl<'a> AegisFsV4<'a> {
         Ok(was)
     }
 
+    /// Trigger a frosted-glass amber warning popup on the desktop (rate-limited to once per 5s)
+    /// whenever a real mounted volume hits the 92% safety fill ceiling.
+    fn notify_fill_limit_reached(&self) {
+        if self.start_lba == 0 {
+            return;
+        }
+        let now = crate::drivers::pit::get_ticks();
+        let prev = LAST_FILL_WARN_TICK.load(core::sync::atomic::Ordering::Relaxed);
+        if prev != 0 && crate::drivers::pit::ticks_to_millis(now.saturating_sub(prev)) < 5000 {
+            return;
+        }
+        LAST_FILL_WARN_TICK.store(now, core::sync::atomic::Ordering::Relaxed);
+        let _ = crate::kernel::desktop_services::notify(
+            "Storage Safety Lock (92%)",
+            "Drive at 92% cap (8% reserved).",
+            crate::kernel::desktop_services::NotificationLevel::Warning,
+        );
+    }
+
+    fn check_fill_headroom_txn(&self, txn: &BitmapTxn, needed: u64) -> Result<(), &'static str> {
+        let reserve = self.reserved_headroom_blocks();
+        if reserve == 0 {
+            return Ok(());
+        }
+        let projected_free = (txn.base_free as i128 + txn.free_delta as i128) - (needed as i128);
+        if projected_free < reserve as i128 {
+            self.notify_fill_limit_reached();
+            return Err("Filesystem 92% safety fill limit reached (8% headroom reserved)");
+        }
+        Ok(())
+    }
+
     fn txn_alloc(&mut self, txn: &mut BitmapTxn) -> Result<u64, &'static str> {
+        self.check_fill_headroom_txn(txn, 1)?;
         let blk = self.txn_find_free(txn, false)?;
         self.txn_set_bit(txn, blk)?;
         Ok(blk)
@@ -2961,6 +3803,7 @@ impl<'a> AegisFsV4<'a> {
         if n == 0 || self.journal_start < AFS2_FIRST_DATA_BLOCK as u64 + n {
             return Err("No contiguous free blocks available");
         }
+        self.check_fill_headroom_txn(txn, n)?;
         let mut start = AFS2_FIRST_DATA_BLOCK as u64;
         while start + n <= self.journal_start {
             let mut ok = true;
@@ -3004,7 +3847,7 @@ impl<'a> AegisFsV4<'a> {
             }
             self.txn_load_segment(txn, seg_idx, false)?;
             let seg_end = ((seg_idx + 1) * PFS4_SEG_BLOCKS).min(end);
-            let buf = txn.seg_buf.as_ref().unwrap();
+            let buf = txn.seg_buf.as_ref().ok_or("Bitmap segment buffer missing")?;
             let mut b = blk;
             while b < seg_end {
                 let byte_off = ((b % PFS4_SEG_BLOCKS) / 8) as usize;
@@ -3041,7 +3884,7 @@ impl<'a> AegisFsV4<'a> {
             let seg_idx = blk / PFS4_SEG_BLOCKS;
             self.txn_load_segment(txn, seg_idx, true)?;
             let seg_end = ((seg_idx + 1) * PFS4_SEG_BLOCKS).min(end);
-            let buf = txn.seg_buf.as_mut().unwrap();
+            let buf = txn.seg_buf.as_mut().ok_or("Bitmap segment buffer missing")?;
             let mut b = blk;
             while b < seg_end {
                 let byte_off = ((b % PFS4_SEG_BLOCKS) / 8) as usize;
@@ -3081,9 +3924,10 @@ impl<'a> AegisFsV4<'a> {
         self.txn_flush_seg_cache(txn);
         self.txn_flush_l3_cache(txn);
         self.txn_flush_l2_cache(txn);
-        if txn.l1_buf.is_some() && txn.l1_dirty {
-            let buf = txn.l1_buf.take().unwrap();
-            Self::txn_put_dirty(txn, txn.dir_root, buf);
+        if txn.l1_dirty {
+            if let Some(buf) = txn.l1_buf.take() {
+                Self::txn_put_dirty(txn, txn.dir_root, buf);
+            }
             txn.l1_dirty = false;
         }
     }
@@ -3120,7 +3964,7 @@ impl<'a> AegisFsV4<'a> {
             crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let iblock: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *iblock_page).try_into().unwrap();
         self.read_fs_block(blk_idx, iblock)?;
-        let rd32 = |off: usize| (u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64);
+        let rd32 = |off: usize| u32::from_le_bytes(iblock[off..off + 4].try_into().unwrap()) as u64;
         let mode = u16::from_le_bytes(iblock[ino_off..ino_off + 2].try_into().unwrap());
         let mut layout = InodeLayout {
             mode,
@@ -3205,7 +4049,7 @@ impl<'a> AegisFsV4<'a> {
             let tbl: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *scratch_page).try_into().unwrap();
             self.read_fs_block(s_ptr, tbl)?;
             for idx in 0..AFS2_INDIRECT_POINTERS {
-                let ptr = (u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64);
+                let ptr = u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64;
                 if AFS2_DIRECT_BLOCKS + idx < n {
                     mark!(ptr);
                     layout.phys_blocks.push(ptr);
@@ -3235,7 +4079,7 @@ impl<'a> AegisFsV4<'a> {
             self.read_fs_block(d_ptr, roots)?;
             let need_groups = (n - AFS2_SINGLE_END).div_ceil(AFS2_INDIRECT_POINTERS);
             for group in 0..AFS2_INDIRECT_POINTERS {
-                let leaf = (u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap()) as u64);
+                let leaf = u32::from_le_bytes(roots[group * 4..group * 4 + 4].try_into().unwrap()) as u64;
                 if group < need_groups {
                     mark!(leaf);
                     layout.table_blocks.push(leaf);
@@ -3244,7 +4088,7 @@ impl<'a> AegisFsV4<'a> {
                     self.read_fs_block(leaf, tbl)?;
                     for idx in 0..AFS2_INDIRECT_POINTERS {
                         let ptr =
-                            (u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64);
+                            u32::from_le_bytes(tbl[idx * 4..idx * 4 + 4].try_into().unwrap()) as u64;
                         if AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < n {
                             mark!(ptr);
                             layout.phys_blocks.push(ptr);
@@ -3723,13 +4567,20 @@ impl<'a> AegisFsV4<'a> {
     fn v4_meta_set(&mut self) -> Result<alloc::collections::BTreeSet<u64>, &'static str> {
         let mut meta = alloc::collections::BTreeSet::new();
         self.collect_dir_blocks(self.bitmap_dir_root, &mut meta)?;
-        for i in 0..8u64 {
+        for i in 0..self.inode_block_count {
             meta.insert(self.inode_start + i);
         }
-        meta.insert(self.root_block);
+        if let Ok(dchain) = self.dir_chain_blocks_from(self.root_block) {
+            for db in dchain {
+                meta.insert(db);
+            }
+        } else {
+            meta.insert(self.root_block);
+        }
         if self.snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
             meta.insert(self.snap_table_block);
         }
+        self.collect_sec_and_csum_blocks_v4(&mut meta);
         for desc in self.snap_descs.clone() {
             self.collect_dir_blocks(desc.bitmap_blk, &mut meta)?;
             for i in 0..8u64 {
@@ -3760,7 +4611,7 @@ impl<'a> AegisFsV4<'a> {
             self.read_fs_block(sblk, (&mut *page).try_into().unwrap())?;
             *cache = Some((seg_idx, page));
         }
-        let page = &cache.as_ref().unwrap().1;
+        let page = &cache.as_ref().ok_or("Segment cache missing")?.1;
         let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
         Ok(page[off] & (1u8 << ((blk % 8) as u8)) != 0)
     }
@@ -3808,7 +4659,57 @@ impl<'a> AegisFsV4<'a> {
             self.tree_collect(root, 4, 0, limit, &mut phys, &mut ptrs)?;
             out.extend(ptrs);
         }
+        // Also protect tree pointer pages shared with other live reflinked inodes.
+        if self.inode_is_reflinked(ino) {
+            for other_ino in 2..self.materialized_inodes() {
+                if other_ino == ino {
+                    continue;
+                }
+                let blk_idx = self.inode_start + (other_ino / 32) as u64;
+                let ino_off = ((other_ino % 32) * 128) as usize;
+                let mut page =
+                    crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+                if self.read_fs_block(blk_idx, (&mut *page).try_into().unwrap()).is_err() {
+                    continue;
+                }
+                let arr: &[u8; AFS2_BLOCK_SIZE] = (&page[..]).try_into().unwrap();
+                let mode = u16::from_le_bytes(arr[ino_off..ino_off + 2].try_into().unwrap());
+                if mode == 0 || mode & 0xF000 != 0x8000 || arr[ino_off + PFS4_INODE_REFLINK_OFFSET] == 0 {
+                    continue;
+                }
+                let flag = arr[ino_off + 0x64];
+                if flag < 2 {
+                    continue;
+                }
+                let root = Self::tree_root_of(arr, ino_off);
+                if root == 0 {
+                    continue;
+                }
+                let limit = u64::from_le_bytes(arr[ino_off + 8..ino_off + 16].try_into().unwrap())
+                    .div_ceil(AFS2_BLOCK_SIZE as u64);
+                let mut phys: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+                let mut ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+                if self.tree_collect(root, 4, 0, limit, &mut phys, &mut ptrs).is_ok() {
+                    out.extend(ptrs);
+                }
+            }
+        }
         Ok(out)
+    }
+
+    fn inode_is_reflinked(&mut self, ino: u32) -> bool {
+        if self.version != 4 || ino < 2 || ino >= self.max_inodes() {
+            return false;
+        }
+        let mut page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
+            Some(p) => p,
+            None => return false,
+        };
+        let ib: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *page).try_into().unwrap();
+        if self.read_fs_block(self.inode_start + (ino / 32) as u64, ib).is_err() {
+            return false;
+        }
+        ib[((ino % 32) * 128) as usize + PFS4_INODE_REFLINK_OFFSET] != 0
     }
 
     fn tree_read_range(
@@ -3835,9 +4736,14 @@ impl<'a> AegisFsV4<'a> {
         // corrupted leaf points at them. Computed once per read call
         // (merged intervals); only blocks actually touched by this
         // read are checked against it.
-        let others = match self.referenced_by_others_v4(ino) {
-            Ok(o) => o,
-            Err(_) => return 0,
+        let is_reflink = self.inode_is_reflinked(ino);
+        let others = if is_reflink {
+            alloc::vec::Vec::new()
+        } else {
+            match self.referenced_by_others_v4(ino) {
+                Ok(o) => o,
+                Err(_) => return 0,
+            }
         };
         let mut seg_cache: Option<(u64, crate::mm::pmm::PageBuffer)> = None;
         let mut done = 0usize;
@@ -3875,6 +4781,9 @@ impl<'a> AegisFsV4<'a> {
                         .read_fs_block(phys, (&mut *block_page).try_into().unwrap())
                         .is_err()
                     {
+                        break;
+                    }
+                    if crate::fs::aegisfs_csum::verify_block_checksum(phys, &*block_page).is_err() {
                         break;
                     }
                     buf[done..done + chunk]
@@ -4020,8 +4929,9 @@ impl<'a> AegisFsV4<'a> {
         if new_size >= layout.size {
             return Ok(());
         }
+        let is_reflink = self.inode_is_reflinked(ino);
         let others = self.referenced_by_others_v4(ino)?;
-        {
+        if !is_reflink {
             let mut mine: alloc::vec::Vec<(u64, u64)> = layout.phys_intervals.clone();
             mine.extend(layout.ptr_blocks.iter().map(|&b| (b, 1)));
             mine.sort_by_key(|&(s, _)| s);
@@ -4058,10 +4968,28 @@ impl<'a> AegisFsV4<'a> {
             )?
         };
         for &(s, l) in &freed_phys {
-            self.txn_clear_range(&mut txn, s, l)?;
+            if !is_reflink {
+                self.txn_clear_range(&mut txn, s, l)?;
+            } else {
+                for b in s..(s + l) {
+                    let idx = others.partition_point(|&(os, ol)| os + ol <= b);
+                    let shared = idx < others.len() && others[idx].0 <= b && b < others[idx].0 + others[idx].1;
+                    if !shared {
+                        self.txn_clear_bit(&mut txn, b)?;
+                    }
+                }
+            }
         }
         for &b in &freed_ptrs {
-            self.txn_clear_bit(&mut txn, b)?;
+            if !is_reflink {
+                self.txn_clear_bit(&mut txn, b)?;
+            } else {
+                let idx = others.partition_point(|&(os, ol)| os + ol <= b);
+                let shared = idx < others.len() && others[idx].0 <= b && b < others[idx].0 + others[idx].1;
+                if !shared {
+                    self.txn_clear_bit(&mut txn, b)?;
+                }
+            }
         }
         let blk_idx = self.inode_start + (ino / 32) as u64;
         let ino_off = ((ino % 32) * 128) as usize;
@@ -4122,6 +5050,12 @@ impl<'a> AegisFsV4<'a> {
         // never be modified in place. Computed once per write call;
         // snapshot references do not change during the call.
         let shared_ptrs = self.snapshot_tree_ptrs(ino)?;
+        let is_reflink = inode_block[ino_off + PFS4_INODE_REFLINK_OFFSET] != 0;
+        let other_live_refs = if is_reflink {
+            self.referenced_by_others_v4(ino)?
+        } else {
+            alloc::vec::Vec::new()
+        };
         let mut data_page =
             crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
         let mut bytes_written = 0usize;
@@ -4138,7 +5072,7 @@ impl<'a> AegisFsV4<'a> {
             for stage in 0..4u32 {
                 let shift = 9 * (3 - stage);
                 let idx = ((logical >> shift) & 511) as usize;
-                let (blk, mut buf) = if cur_blk == 0 {
+                let (blk, buf) = if cur_blk == 0 {
                     let nb = self.txn_alloc(&mut txn)?;
                     (nb, crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?)
                 } else {
@@ -4196,8 +5130,17 @@ impl<'a> AegisFsV4<'a> {
                 .copy_from_slice(&content[bytes_written..bytes_written + chunk_len]);
             let new_phys = self.txn_alloc(&mut txn)?;
             self.write_fs_block(new_phys, (&*data_page).try_into().unwrap())?;
+            crate::fs::aegisfs_csum::record_block_checksum(new_phys, &*data_page);
             if old_phys != 0 {
-                self.txn_clear_bit(&mut txn, old_phys)?;
+                let shared_live = is_reflink && {
+                    let idx = other_live_refs.partition_point(|&(os, ol)| os + ol <= old_phys);
+                    idx < other_live_refs.len()
+                        && other_live_refs[idx].0 <= old_phys
+                        && old_phys < other_live_refs[idx].0 + other_live_refs[idx].1
+                };
+                if !shared_live {
+                    self.txn_clear_bit(&mut txn, old_phys)?;
+                }
             }
             stages[3].1[leaf_idx * 8..leaf_idx * 8 + 8].copy_from_slice(&new_phys.to_le_bytes());
             let new_size = current_size.max((cur_pos + chunk_len) as u64);
@@ -4346,6 +5289,7 @@ impl<'a> AegisFsV4<'a> {
             let end = (start + AFS2_BLOCK_SIZE).min(physical.len());
             data_page[..end - start].copy_from_slice(&physical[start..end]);
             self.write_fs_block(blk, (&*data_page).try_into().unwrap())?;
+            crate::fs::aegisfs_csum::record_block_checksum(blk, &*data_page);
         }
         for (i, &b) in leaf_blks.iter().enumerate() {
             self.write_fs_block(b, (&*leaf_pages[i]).try_into().unwrap())?;
@@ -4507,6 +5451,7 @@ impl<'a> AegisFsV4<'a> {
             let end = (start + AFS2_BLOCK_SIZE).min(physical.len());
             data_page[..end - start].copy_from_slice(&physical[start..end]);
             self.write_fs_block(blk, (&*data_page).try_into().unwrap())?;
+            crate::fs::aegisfs_csum::record_block_checksum(blk, &*data_page);
         }
         if single_blk != 0 {
             self.write_fs_block(single_blk, (&*single_page).try_into().unwrap())?;
@@ -4705,7 +5650,7 @@ impl<'a> AegisFsV4<'a> {
     pub fn truncate_file(&mut self, filename: &str, new_size: usize) -> Result<(), &'static str> {
         let filename = filename.trim_start_matches('/');
         let ino = self.lookup(filename).ok_or("File not found")?;
-        if ino < 2 || ino >= AFS2_MAX_INODES {
+        if ino < 2 || ino >= self.max_inodes() {
             return Err("Invalid inode");
         }
         let blk_idx = self.inode_start + (ino / 32) as u64;
@@ -4758,11 +5703,11 @@ impl<'a> AegisFsV4<'a> {
             let mut dup_retained = false;
             for logical in 0..AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + logical * size_of::<u32>();
-                let blk = (u32::from_le_bytes(inode_block[p..p + 4].try_into().unwrap()) as u64);
+                let blk = u32::from_le_bytes(inode_block[p..p + 4].try_into().unwrap()) as u64;
                 Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, logical < keep_blocks, js);
             }
             let s_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
-            let s_tbl = (u32::from_le_bytes(inode_block[s_off..s_off + 4].try_into().unwrap()) as u64);
+            let s_tbl = u32::from_le_bytes(inode_block[s_off..s_off + 4].try_into().unwrap()) as u64;
             if self.valid_data_block(s_tbl) {
                 // L1: a retained table block already referenced as retained
                 // (data or another table) is corrupt aliasing - reject here,
@@ -4775,12 +5720,12 @@ impl<'a> AegisFsV4<'a> {
                 self.read_fs_block(s_tbl, &mut table)?;
                 for idx in 0..AFS2_INDIRECT_POINTERS {
                     let p = idx * size_of::<u32>();
-                    let blk = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                    let blk = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                     Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, AFS2_DIRECT_BLOCKS + idx < keep_blocks, js);
                 }
             }
             let d_off = s_off + size_of::<u32>();
-            let d_root = (u32::from_le_bytes(inode_block[d_off..d_off + 4].try_into().unwrap()) as u64);
+            let d_root = u32::from_le_bytes(inode_block[d_off..d_off + 4].try_into().unwrap()) as u64;
             if self.valid_data_block(d_root) {
                 if keep_blocks > AFS2_SINGLE_END && Self::block_marked(&retained_set, d_root) {
                     return Err("Duplicate block reference in truncate range");
@@ -4795,7 +5740,7 @@ impl<'a> AegisFsV4<'a> {
                 self.read_fs_block(d_root, &mut roots_v)?;
                 for group in 0..AFS2_INDIRECT_POINTERS {
                     let rp = group * size_of::<u32>();
-                    let leaf = (u32::from_le_bytes(roots_v[rp..rp + 4].try_into().unwrap()) as u64);
+                    let leaf = u32::from_le_bytes(roots_v[rp..rp + 4].try_into().unwrap()) as u64;
                     if !self.valid_data_block(leaf) {
                         continue;
                     }
@@ -4807,7 +5752,7 @@ impl<'a> AegisFsV4<'a> {
                     self.read_fs_block(leaf, &mut table)?;
                     for idx in 0..AFS2_INDIRECT_POINTERS {
                         let p = idx * size_of::<u32>();
-                        let blk = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                        let blk = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                         Self::classify_block(retained_set, freed_set, &mut dup_freed, &mut dup_retained, blk, AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < keep_blocks, js);
                     }
                 }
@@ -4850,7 +5795,7 @@ impl<'a> AegisFsV4<'a> {
         };
         for logical in keep_blocks..AFS2_DIRECT_BLOCKS {
             let pointer = ino_off + 0x2C + logical * size_of::<u32>();
-            let block = (u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64);
+            let block = u32::from_le_bytes(inode_block[pointer..pointer + 4].try_into().unwrap()) as u64;
             free_block(block);
             inode_block[pointer..pointer + 4].copy_from_slice(&0u32.to_le_bytes());
         }
@@ -4867,7 +5812,7 @@ impl<'a> AegisFsV4<'a> {
         let mut roots_buf = [0u8; AFS2_BLOCK_SIZE];
         let mut roots_modified = false;
         let single_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * size_of::<u32>();
-        let single = (u32::from_le_bytes(inode_block[single_off..single_off + 4].try_into().unwrap()) as u64);
+        let single = u32::from_le_bytes(inode_block[single_off..single_off + 4].try_into().unwrap()) as u64;
         if single != 0 {
             if self.valid_data_block(single) {
                 let mut table = [0u8; AFS2_BLOCK_SIZE];
@@ -4892,14 +5837,14 @@ impl<'a> AegisFsV4<'a> {
             }
         }
         let double_off = single_off + size_of::<u32>();
-        let double = (u32::from_le_bytes(inode_block[double_off..double_off + 4].try_into().unwrap()) as u64);
+        let double = u32::from_le_bytes(inode_block[double_off..double_off + 4].try_into().unwrap()) as u64;
         if double != 0 {
             if self.valid_data_block(double) {
                 let mut roots = [0u8; AFS2_BLOCK_SIZE];
                 self.read_fs_block(double, &mut roots)?;
                 if keep_blocks <= AFS2_SINGLE_END {
                     for ptr in roots.chunks_exact(size_of::<u32>()) {
-                        let leaf = (u32::from_le_bytes(ptr.try_into().unwrap()) as u64);
+                        let leaf = u32::from_le_bytes(ptr.try_into().unwrap()) as u64;
                         if self.valid_data_block(leaf) {
                             let mut table = [0u8; AFS2_BLOCK_SIZE];
                             self.read_fs_block(leaf, &mut table)?;
@@ -4918,7 +5863,7 @@ impl<'a> AegisFsV4<'a> {
                     let mut roots_changed = false;
                     for group in 0..AFS2_INDIRECT_POINTERS {
                         let rp = group * size_of::<u32>();
-                        let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+                        let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
                         if leaf == 0 || group < keep_group {
                             continue;
                         }
@@ -4978,6 +5923,82 @@ impl<'a> AegisFsV4<'a> {
         self.ensure_journal_capacity(entries.len())?;
         self.commit_metadata_tx(&entries)?;
         Ok(())
+    }
+
+    /// Zero-copy O(1) CoW reflink clone for AegisFS v4 tree-mapped regular files.
+    /// Shares the 4-level extent tree root between `src_name` and `dst_name` and
+    /// marks both inodes as reflinked so subsequent writes or truncates CoW-clone
+    /// modified blocks and pointer pages without duplicating unchanged data.
+    pub fn reflink_file(&mut self, src_name: &str, dst_name: &str) -> Result<usize, &'static str> {
+        if self.read_only {
+            return Err("Filesystem is mounted read-only");
+        }
+        if self.version != 4 {
+            return Err("Reflinks require AegisFS v4");
+        }
+        let src_clean = src_name.trim_start_matches('/');
+        let dst_clean = dst_name.trim_start_matches('/');
+        let src_ino = self.lookup(src_clean).ok_or("Source file not found")?;
+        if self.lookup(dst_clean) == Some(src_ino) {
+            return Ok(self.get_file_size(src_ino).unwrap_or(0));
+        }
+        let src_blk_idx = self.inode_start + (src_ino / 32) as u64;
+        let src_off = ((src_ino % 32) * 128) as usize;
+        let mut src_page =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        self.read_fs_block(src_blk_idx, (&mut *src_page).try_into().unwrap())?;
+        let src_mode = u16::from_le_bytes(src_page[src_off..src_off + 2].try_into().unwrap());
+        if src_mode & 0xF000 != 0x8000 {
+            return Err("Source is not a regular file");
+        }
+        let src_flag = src_page[src_off + 0x64];
+        if src_flag != 2 {
+            // Fall back to regular copy for compressed or legacy-mapped files.
+            return self.copy_file(src_name, dst_name);
+        }
+        let src_size = u64::from_le_bytes(src_page[src_off + 8..src_off + 16].try_into().unwrap());
+        let src_root = Self::tree_root_of((&src_page[..]).try_into().unwrap(), src_off);
+        let dst_ino = match self.lookup(dst_clean) {
+            Some(i) => {
+                self.truncate_file(dst_clean, 0)?;
+                i
+            }
+            None => self.touch_owned(
+                dst_clean,
+                0,
+                0,
+                if dst_clean.starts_with("Users/") { 0o600 } else { 0o644 },
+            )?,
+        };
+        let dst_blk_idx = self.inode_start + (dst_ino / 32) as u64;
+        let dst_off = ((dst_ino % 32) * 128) as usize;
+        self.ensure_journal_capacity(4)?;
+        // Re-read src_page in case touch_owned modified the same inode block.
+        self.read_fs_block(src_blk_idx, (&mut *src_page).try_into().unwrap())?;
+        src_page[src_off + PFS4_INODE_REFLINK_OFFSET] = 1;
+        Self::stamp_inode_crc((&mut *src_page).try_into().unwrap(), src_off);
+        if dst_blk_idx == src_blk_idx {
+            src_page[dst_off + 8..dst_off + 16].copy_from_slice(&src_size.to_le_bytes());
+            src_page[dst_off + 0x64] = 2;
+            src_page[dst_off + PFS4_INODE_REFLINK_OFFSET] = 1;
+            src_page[dst_off + 0x70..dst_off + 0x78].copy_from_slice(&src_root.to_le_bytes());
+            Self::stamp_inode_crc((&mut *src_page).try_into().unwrap(), dst_off);
+            self.commit_metadata_tx(&[(src_blk_idx, (&*src_page).try_into().unwrap())])?;
+        } else {
+            let mut dst_page =
+                crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+            self.read_fs_block(dst_blk_idx, (&mut *dst_page).try_into().unwrap())?;
+            dst_page[dst_off + 8..dst_off + 16].copy_from_slice(&src_size.to_le_bytes());
+            dst_page[dst_off + 0x64] = 2;
+            dst_page[dst_off + PFS4_INODE_REFLINK_OFFSET] = 1;
+            dst_page[dst_off + 0x70..dst_off + 0x78].copy_from_slice(&src_root.to_le_bytes());
+            Self::stamp_inode_crc((&mut *dst_page).try_into().unwrap(), dst_off);
+            self.commit_metadata_tx(&[
+                (src_blk_idx, (&*src_page).try_into().unwrap()),
+                (dst_blk_idx, (&*dst_page).try_into().unwrap()),
+            ])?;
+        }
+        Ok(src_size as usize)
     }
 
     pub fn copy_file(&mut self, src_name: &str, dst_name: &str) -> Result<usize, &'static str> {
@@ -5201,6 +6222,9 @@ impl<'a> AegisFsV4<'a> {
         dir_block[offset + 8..offset + 8 + name.len()].copy_from_slice(name);
 
         self.commit_metadata_tx(&[(self.root_block, &dir_block)])?;
+        let tag = self.dir_index_tag();
+        crate::fs::aegisfs_scale::dir_index_remove(tag, src_name.trim_start_matches('/'));
+        crate::fs::aegisfs_scale::dir_index_insert(tag, dst_name.trim_start_matches('/'), ino);
         Ok(())
     }
 
@@ -5220,13 +6244,23 @@ impl<'a> AegisFsV4<'a> {
         }
         let mut dir_page =
             crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
-        {
-            let dir_block: &mut [u8; AFS2_BLOCK_SIZE] =
-                (&mut *dir_page).try_into().unwrap();
-            self.read_fs_block(self.root_block, dir_block)?;
+        let chain = self.dir_chain_blocks_from(self.root_block)?;
+        let mut target_dir_blk = self.root_block;
+        let mut found_entry: Option<(usize, usize)> = None;
+        for dblk in chain {
+            {
+                let dir_block: &mut [u8; AFS2_BLOCK_SIZE] =
+                    (&mut *dir_page).try_into().unwrap();
+                self.read_fs_block(dblk, dir_block)?;
+            }
+            let dir_arr: &[u8; AFS2_BLOCK_SIZE] = (&dir_page[..]).try_into().unwrap();
+            if let Ok(pos) = Self::find_dirent(dir_arr, ino) {
+                target_dir_blk = dblk;
+                found_entry = Some(pos);
+                break;
+            }
         }
-        let dir_arr: &[u8; AFS2_BLOCK_SIZE] = (&dir_page[..]).try_into().unwrap();
-        let (entry_offset, entry_len) = Self::find_dirent(dir_arr, ino)?;
+        let (entry_offset, entry_len) = found_entry.ok_or("Directory entry not found")?;
         if inode_block[ino_off + 0x64] >= 2 {
             // Tree file: free blocks via chunked truncate first (each
             // step atomic, journal-bounded), then remove dirent+inode
@@ -5242,11 +6276,15 @@ impl<'a> AegisFsV4<'a> {
             let free_now = self.free_blocks;
             let sb = self.build_updated_superblock_v4(free_now)?;
             let entries: alloc::vec::Vec<(u64, &[u8; AFS2_BLOCK_SIZE])> = alloc::vec::Vec::from([
-                (self.root_block, (&dir_page[..]).try_into().unwrap()),
+                (target_dir_blk, (&dir_page[..]).try_into().unwrap()),
                 (blk_idx, &*inode_block),
                 (0, &sb),
             ]);
-            return self.commit_metadata_tx(&entries);
+            self.commit_metadata_tx(&entries)?;
+            let clean = filename.trim_start_matches('/');
+            crate::fs::aegisfs_scale::dir_index_remove(self.dir_index_tag(), clean);
+            crate::fs::aegisfs_scale::recycle_inode(ino);
+            return Ok(());
         }
         let mut txn = self.bitmap_begin();
         let flag = inode_block[ino_off + 0x64];
@@ -5340,11 +6378,11 @@ impl<'a> AegisFsV4<'a> {
         for ptr in inode_block[ino_off + 0x2C..direct_end].chunks_exact(size_of::<u32>()) {
             release(u32::from_le_bytes(ptr.try_into().unwrap()) as u64)?;
         }
-        let indirect = (u32::from_le_bytes(
+        let indirect = u32::from_le_bytes(
             inode_block[direct_end..direct_end + size_of::<u32>()]
                 .try_into()
                 .unwrap(),
-        ) as u64);
+        ) as u64;
         if indirect != 0 {
             release(indirect)?;
             self.read_fs_block(indirect, &mut dir_block)?;
@@ -5352,9 +6390,9 @@ impl<'a> AegisFsV4<'a> {
                 release(u32::from_le_bytes(ptr.try_into().unwrap()) as u64)?;
             }
         }
-        let double_indirect = (u32::from_le_bytes(
+        let double_indirect = u32::from_le_bytes(
             inode_block[direct_end + 4..direct_end + 8].try_into().unwrap(),
-        ) as u64);
+        ) as u64;
         if double_indirect != 0 {
             release(double_indirect)?;
             let mut pointers = crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE)
@@ -5362,7 +6400,7 @@ impl<'a> AegisFsV4<'a> {
             let pointers: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *pointers).try_into().unwrap();
             self.read_fs_block(double_indirect, pointers)?;
             for pointer in pointers.chunks_exact(4) {
-                let leaf = (u32::from_le_bytes(pointer.try_into().unwrap()) as u64);
+                let leaf = u32::from_le_bytes(pointer.try_into().unwrap()) as u64;
                 if leaf == 0 {
                     continue;
                 }
@@ -5387,6 +6425,7 @@ impl<'a> AegisFsV4<'a> {
             (self.bitmap_block, &bitmap),
             (0, &sb),
         ])?;
+        crate::fs::aegisfs_scale::dir_index_remove(self.root_block, filename);
 
         Ok(())
     }
@@ -5420,6 +6459,11 @@ impl<'a> AegisFsV4<'a> {
     }
 
     pub fn sync(&mut self) -> Result<(), &'static str> {
+        if !self.read_only && crate::fs::aegisfs_csum::is_dirty() {
+            if self.flush_data_checksums_v4().is_ok() {
+                crate::fs::aegisfs_csum::clear_dirty();
+            }
+        }
         self.flush_device()
     }
 
@@ -5929,7 +6973,7 @@ impl<'a> AegisFsV4<'a> {
         if nb.is_empty() || nb.len() > 24 || !nb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err("Invalid snapshot name");
         }
-        if self.snap_descs.len() >= AFS3_MAX_SNAPSHOTS {
+        if self.snap_descs.len() >= PFS4_MAX_SNAPSHOTS {
             return Err("Snapshot limit reached");
         }
         // PF-03: names are unique lookup keys (enforced at load too).
@@ -6125,6 +7169,7 @@ impl<'a> AegisFsV4<'a> {
         self.bitmap_block = fresh_dir_root;
         self.inode_start = fresh_inode_blk;
         self.root_block = fresh_root_blk;
+        crate::fs::aegisfs_scale::invalidate_all(self.dir_index_tag());
         Ok(())
     }
 
@@ -6171,7 +7216,77 @@ impl<'a> AegisFsV4<'a> {
         );
         self.commit_metadata_tx(&[(self.snap_table_block, table), (0, &sb)])?;
         self.snap_descs.remove(pos);
+        // Automatically reclaim now-unreferenced snapshot metadata & data blocks.
+        let _ = self.reclaim_orphan_blocks_v4();
         Ok(())
+    }
+
+    /// Count blocks that are free in the live bitmap but still pinned from
+    /// reallocation by one or more active snapshots.
+    pub fn snapshot_pinned_blocks(&mut self) -> Result<u64, &'static str> {
+        if self.version != 4 || self.snap_descs.is_empty() {
+            return Ok(0);
+        }
+        let seg_count = self.total_blocks.div_ceil(PFS4_SEG_BLOCKS);
+        let mut snap_mask_page =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let mut live_page =
+            crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?;
+        let snap_mask: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *snap_mask_page).try_into().unwrap();
+        let live_buf: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *live_page).try_into().unwrap();
+        let mut pinned = 0u64;
+        for seg_idx in 0..seg_count {
+            let seg_start = seg_idx * PFS4_SEG_BLOCKS;
+            let lo = seg_start.max(AFS2_FIRST_DATA_BLOCK as u64);
+            let hi = (seg_start + PFS4_SEG_BLOCKS).min(self.journal_start);
+            if lo >= hi {
+                continue;
+            }
+            self.snapshot_union_mask(seg_idx, snap_mask)?;
+            let live_blk = self.dir_segment_ptr(self.bitmap_dir_root, seg_idx)?;
+            if live_blk == 0 {
+                live_buf.fill(0);
+            } else {
+                self.read_fs_block(live_blk, live_buf)?;
+            }
+            for blk in lo..hi {
+                let off = ((blk % PFS4_SEG_BLOCKS) / 8) as usize;
+                let bit = 1u8 << ((blk % 8) as u8);
+                if (live_buf[off] & bit) == 0 && (snap_mask[off] & bit) != 0 {
+                    pinned += 1;
+                }
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// Truly allocatable free blocks (live-free minus snapshot-pinned blocks).
+    pub fn allocatable_free_blocks(&mut self) -> Result<u64, &'static str> {
+        let pinned = self.snapshot_pinned_blocks()?;
+        Ok(self.free_blocks.saturating_sub(pinned))
+    }
+
+    /// Blocks permanently reserved as safety headroom (8%, enforcing the 92% fill ceiling).
+    pub fn reserved_headroom_blocks(&self) -> u64 {
+        let data_blocks = self.journal_start.saturating_sub(AFS2_FIRST_DATA_BLOCK as u64);
+        let reserve_pct = (100 - AFS_MAX_FILL_PERCENT) as u64;
+        (data_blocks.saturating_mul(reserve_pct).saturating_add(99)) / 100
+    }
+
+    /// Free blocks available to normal user writes after enforcing the 92% safety lock.
+    pub fn user_available_blocks(&mut self) -> Result<u64, &'static str> {
+        let allocatable = self.allocatable_free_blocks()?;
+        Ok(allocatable.saturating_sub(self.reserved_headroom_blocks()))
+    }
+
+    /// Current data-region utilization percentage (0..=100).
+    pub fn fill_percent(&self) -> u8 {
+        let data_blocks = self.journal_start.saturating_sub(AFS2_FIRST_DATA_BLOCK as u64);
+        if data_blocks == 0 {
+            return 100;
+        }
+        let used = data_blocks.saturating_sub(self.free_blocks);
+        ((used.saturating_mul(100)) / data_blocks).min(100) as u8
     }
 
     pub fn create_snapshot(&mut self, name: &str) -> Result<u64, &'static str> {
@@ -6568,13 +7683,20 @@ impl<'a> AegisFsV4<'a> {
         let mut refs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
         let mut meta = alloc::collections::BTreeSet::new();
         self.collect_dir_blocks(self.bitmap_dir_root, &mut meta)?;
-        for i in 0..8u64 {
+        for i in 0..self.inode_block_count {
             meta.insert(self.inode_start + i);
         }
-        meta.insert(self.root_block);
+        if let Ok(dchain) = self.dir_chain_blocks_from(self.root_block) {
+            for db in dchain {
+                meta.insert(db);
+            }
+        } else {
+            meta.insert(self.root_block);
+        }
         if self.snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
             meta.insert(self.snap_table_block);
         }
+        self.collect_sec_and_csum_blocks_v4(&mut meta);
         let seg_count = self.total_blocks.div_ceil(PFS4_SEG_BLOCKS);
         for desc in self.snap_descs.clone() {
             self.validate_snapshot_desc_v4(&desc)?;
@@ -6601,7 +7723,8 @@ impl<'a> AegisFsV4<'a> {
                 }
             }
         }
-        for ino in 2..AFS2_MAX_INODES {
+        let max_ino = self.materialized_inodes();
+        for ino in 2..max_ino {
             let blk_idx = self.inode_start + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
             let mut ipage =
@@ -6721,7 +7844,7 @@ impl<'a> AegisFsV4<'a> {
         let refbits: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
         refbits.fill(0);
         let journal_start = self.journal_start;
-        let mut mark = |blk: u64, refbits: &mut [u8; AFS2_BLOCK_SIZE]| {
+        let mark = |blk: u64, refbits: &mut [u8; AFS2_BLOCK_SIZE]| {
             if blk >= AFS2_FIRST_DATA_BLOCK as u64 && blk < journal_start {
                 refbits[(blk / 8) as usize] |= 1u8 << ((blk % 8) as u8);
             }
@@ -6872,89 +7995,96 @@ impl<'a> AegisFsV4<'a> {
                 }
             }
         }
-        // Dirents.
-        let mut dir_inos = [0u32; 128];
-        let mut dir_types = [0u8; 128];
-        let mut dir_count = 0usize;
+        // Dirents (walk full multi-block chained root directory with dynamic inode limit).
+        let max_ino_dir = self.materialized_inodes();
+        let mut dir_inos: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let mut dir_types: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         {
-            let mut dir_block = [0u8; AFS2_BLOCK_SIZE];
-            if self.read_fs_block(self.root_block, &mut dir_block).is_err() {
-                fail!("root directory unreadable");
-                return rep;
-            }
-            let mut off = 0usize;
-            while off + 32 <= AFS2_BLOCK_SIZE {
-                let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-                let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-                let name_len = dir_block[off + 6] as usize;
-                if rec_len == 0 {
-                    break;
+            let chain = match self.dir_chain_blocks_from(self.root_block) {
+                Ok(c) => c,
+                Err(_) => {
+                    fail!("root directory unreadable");
+                    return rep;
                 }
-                if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > AFS2_BLOCK_SIZE - off {
-                    fail!("invalid root directory entry");
-                    break;
+            };
+            let mut seen_names: alloc::collections::BTreeSet<alloc::vec::Vec<u8>> =
+                alloc::collections::BTreeSet::new();
+            let mut dir_page = match crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE) {
+                Some(p) => p,
+                None => {
+                    fail!("out of memory in checker");
+                    return rep;
                 }
-                if ino != 0 {
-                    if ino >= AFS2_MAX_INODES {
-                        fail!("dirent references invalid inode");
-                    } else if name_len == 0 || name_len > rec_len - 8 {
-                        fail!("invalid dirent name length");
-                    } else if dir_count < 128 {
-                        dir_inos[dir_count] = ino;
-                        dir_types[dir_count] = dir_block[off + 7];
-                        dir_count += 1;
-                    } else {
-                        fail!("too many directory entries");
+            };
+            let dir_block: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *dir_page).try_into().unwrap();
+            for dblk in chain {
+                if self.read_fs_block(dblk, dir_block).is_err() {
+                    fail!("root directory unreadable");
+                    return rep;
+                }
+                let usable = if Self::dir_next_block(dir_block) != 0 {
+                    PFS4_DIR_USABLE_BYTES
+                } else {
+                    AFS2_BLOCK_SIZE
+                };
+                let mut off = 0usize;
+                while off + 8 <= usable {
+                    let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
+                    let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
+                    let name_len = dir_block[off + 6] as usize;
+                    if rec_len == 0 {
+                        break;
                     }
-                }
-                off += rec_len;
-            }
-            let mut offsets = [0usize; 128];
-            let mut lens = [0usize; 128];
-            let mut n = 0usize;
-            let mut off = 0usize;
-            while off + 32 <= AFS2_BLOCK_SIZE && n < 128 {
-                let ino = u32::from_le_bytes(dir_block[off..off + 4].try_into().unwrap());
-                let rec_len = u16::from_le_bytes(dir_block[off + 4..off + 6].try_into().unwrap()) as usize;
-                let name_len = dir_block[off + 6] as usize;
-                if rec_len == 0 {
-                    break;
-                }
-                if ino != 0 && name_len > 0 && name_len <= rec_len.saturating_sub(8) {
-                    offsets[n] = off;
-                    lens[n] = name_len;
-                    n += 1;
-                }
-                off += rec_len;
-            }
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let a = &dir_block[offsets[i] + 8..offsets[i] + 8 + lens[i]];
-                    let b = &dir_block[offsets[j] + 8..offsets[j] + 8 + lens[j]];
-                    if a == b {
-                        fail!("duplicate directory name");
+                    if rec_len < 8 + name_len || rec_len % 4 != 0 || rec_len > usable - off {
+                        fail!("invalid root directory entry");
+                        break;
                     }
+                    if ino != 0 {
+                        if ino >= max_ino_dir {
+                            fail!("dirent references invalid inode");
+                        } else if name_len == 0 || name_len > rec_len - 8 {
+                            fail!("invalid dirent name length");
+                        } else {
+                            dir_inos.push(ino);
+                            dir_types.push(dir_block[off + 7]);
+                            let name_vec = dir_block[off + 8..off + 8 + name_len].to_vec();
+                            if !seen_names.insert(name_vec) {
+                                fail!("duplicate directory name");
+                            }
+                        }
+                    }
+                    off += rec_len;
                 }
             }
         }
+        let dir_count = dir_inos.len();
         // Metadata sets.
         let mut meta = alloc::collections::BTreeSet::new();
         if self.collect_dir_blocks(self.bitmap_dir_root, &mut meta).is_err() {
             fail!("live bitmap directory unreadable");
         }
-        for i in 0..8u64 {
+        for i in 0..self.inode_block_count {
             meta.insert(self.inode_start + i);
         }
-        meta.insert(self.root_block);
+        if let Ok(dchain) = self.dir_chain_blocks_from(self.root_block) {
+            for db in dchain {
+                meta.insert(db);
+            }
+        } else {
+            meta.insert(self.root_block);
+        }
         if self.snap_table_block != PFS4_NO_SNAPSHOT_TABLE {
             meta.insert(self.snap_table_block);
         }
+        self.collect_sec_and_csum_blocks_v4(&mut meta);
         // Inode walk. References are coalesced physical intervals
         // (memory ∝ runs/metadata, not referenced blocks).
         let mut refs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-        let mut live_is_dir = [false; 256];
-        let mut live = [false; 256];
-        for ino in 1..AFS2_MAX_INODES {
+        let mut non_reflink_refs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        let max_ino = self.materialized_inodes();
+        let mut live_is_dir = alloc::vec![false; max_ino as usize];
+        let mut live = alloc::vec![false; max_ino as usize];
+        for ino in 1..max_ino {
             let blk_idx = self.inode_start + (ino / 32) as u64;
             let ino_off = ((ino % 32) * 128) as usize;
             let mut iblock = [0u8; AFS2_BLOCK_SIZE];
@@ -7007,6 +8137,11 @@ impl<'a> AegisFsV4<'a> {
                             .map(|&(_, len)| len as usize)
                             .sum::<usize>()
                             + l.ptr_blocks.len();
+                        let is_rl = iblock[ino_off + PFS4_INODE_REFLINK_OFFSET] != 0;
+                        if !is_rl {
+                            non_reflink_refs.extend(l.phys_intervals.iter().copied());
+                            non_reflink_refs.extend(l.ptr_blocks.iter().map(|&b| (b, 1)));
+                        }
                         refs.extend(l.phys_intervals);
                         refs.extend(l.ptr_blocks.iter().map(|&b| (b, 1)));
                         if flag == 3 && self.read_compressed_logical(ino).is_none() {
@@ -7036,7 +8171,7 @@ impl<'a> AegisFsV4<'a> {
         }
         // Cross-inode duplicate detection over live references only
         // (snapshot sharing legitimately overlaps and is merged later).
-        if first_overlap(&refs, &[]).is_some() {
+        if first_overlap(&non_reflink_refs, &[]).is_some() {
             fail!("duplicate block ownership");
         }
         // Snapshots: count, aliasing, frozen refs. Frozen bits are
@@ -7383,7 +8518,7 @@ impl<'a> AegisFsV4<'a> {
         // Dirent <-> inode correspondence.
         for i in 0..dir_count {
             let ino = dir_inos[i] as usize;
-            if ino >= 256 || !live[ino] {
+            if ino >= max_ino as usize || !live[ino] {
                 fail!("dirent references missing inode");
                 continue;
             }
@@ -7394,7 +8529,7 @@ impl<'a> AegisFsV4<'a> {
                 fail!("dirent type does not match inode");
             }
         }
-        for ino in 2..AFS2_MAX_INODES as usize {
+        for ino in 2..max_ino as usize {
             if live[ino] && !dir_inos[..dir_count].contains(&(ino as u32)) {
                 fail!("live inode has no directory entry");
             }
@@ -7563,7 +8698,7 @@ impl<'a> AegisFsV4<'a> {
         };
         let refbits: &mut [u8; AFS2_BLOCK_SIZE] = (&mut *ref_page).try_into().unwrap();
         refbits.fill(0);
-        let mut refbit = |blk: u64, bits: &mut [u8; AFS2_BLOCK_SIZE]| -> bool {
+        let refbit = |blk: u64, bits: &mut [u8; AFS2_BLOCK_SIZE]| -> bool {
             let already = bits[(blk / 8) as usize] & (1u8 << ((blk % 8) as u8)) != 0;
             bits[(blk / 8) as usize] |= 1u8 << ((blk % 8) as u8);
             already
@@ -7718,7 +8853,7 @@ impl<'a> AegisFsV4<'a> {
             // Direct
             for i in 0..AFS2_DIRECT_BLOCKS {
                 let p = ino_off + 0x2C + i * 4;
-                let ptr = (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64);
+                let ptr = u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64;
                 if i < size_blocks {
                     if !self.valid_data_block(ptr) {
                         fail!("referenced block out of range");
@@ -7735,7 +8870,7 @@ impl<'a> AegisFsV4<'a> {
             }
             // Single-indirect
             let s_off = ino_off + 0x5C;
-            let stable = (u32::from_le_bytes(iblock[s_off..s_off + 4].try_into().unwrap()) as u64);
+            let stable = u32::from_le_bytes(iblock[s_off..s_off + 4].try_into().unwrap()) as u64;
             if size_blocks <= AFS2_DIRECT_BLOCKS {
                 if stable != 0 {
                     fail!("stale indirect pointer beyond file size");
@@ -7756,7 +8891,7 @@ impl<'a> AegisFsV4<'a> {
                 } else {
                     for idx in 0..AFS2_INDIRECT_POINTERS {
                         let p = idx * 4;
-                        let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                        let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                         if AFS2_DIRECT_BLOCKS + idx < size_blocks {
                             if !self.valid_data_block(ptr) {
                                 fail!("referenced block out of range");
@@ -7775,7 +8910,7 @@ impl<'a> AegisFsV4<'a> {
             }
             // Double-indirect
             let d_off = s_off + 4;
-            let droot = (u32::from_le_bytes(iblock[d_off..d_off + 4].try_into().unwrap()) as u64);
+            let droot = u32::from_le_bytes(iblock[d_off..d_off + 4].try_into().unwrap()) as u64;
             if size_blocks <= AFS2_SINGLE_END {
                 if droot != 0 {
                     fail!("stale double-indirect pointer beyond file size");
@@ -7796,7 +8931,7 @@ impl<'a> AegisFsV4<'a> {
                 } else {
                     for group in 0..AFS2_INDIRECT_POINTERS {
                         let rp = group * 4;
-                        let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+                        let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
                         let first_logical = AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS;
                         if first_logical >= size_blocks {
                             if leaf != 0 {
@@ -7822,7 +8957,7 @@ impl<'a> AegisFsV4<'a> {
                         }
                         for idx in 0..AFS2_INDIRECT_POINTERS {
                             let p = idx * 4;
-                            let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                            let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                             if first_logical + idx < size_blocks {
                                 if !self.valid_data_block(ptr) {
                                     fail!("referenced block out of range");
@@ -7947,6 +9082,15 @@ impl<'a> AegisFsV4<'a> {
         rep
     }
 }
+
+#[cfg(not(feature = "fs-selftest"))]
+pub fn run_journal_fault_tests() -> bool {
+    true
+}
+
+#[cfg(feature = "fs-selftest")]
+mod journal_fault_tests {
+    use super::*;
 
 struct FaultRamDisk<'a> {
     data: &'a mut [u8],
@@ -8374,7 +9518,7 @@ fn verify_bounds(
     }
     for i in 0..AFS2_DIRECT_BLOCKS {
         let p = ino_off + 0x2C + i * 4;
-        let ptr = (u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64);
+        let ptr = u32::from_le_bytes(iblock[p..p + 4].try_into().unwrap()) as u64;
         if i < keep {
             if !fs.valid_data_block(ptr) || !bit(ptr) {
                 return false;
@@ -8384,7 +9528,7 @@ fn verify_bounds(
         }
     }
     let single_off = ino_off + 0x2C + AFS2_DIRECT_BLOCKS * 4;
-    let single = (u32::from_le_bytes(iblock[single_off..single_off + 4].try_into().unwrap()) as u64);
+    let single = u32::from_le_bytes(iblock[single_off..single_off + 4].try_into().unwrap()) as u64;
     if keep > AFS2_DIRECT_BLOCKS {
         if !fs.valid_data_block(single) || !bit(single) {
             return false;
@@ -8395,7 +9539,7 @@ fn verify_bounds(
         }
         for idx in 0..AFS2_INDIRECT_POINTERS {
             let p = idx * 4;
-            let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+            let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
             if AFS2_DIRECT_BLOCKS + idx < keep {
                 if !fs.valid_data_block(ptr) || !bit(ptr) {
                     return false;
@@ -8408,7 +9552,7 @@ fn verify_bounds(
         return false;
     }
     let double_off = single_off + 4;
-    let double = (u32::from_le_bytes(iblock[double_off..double_off + 4].try_into().unwrap()) as u64);
+    let double = u32::from_le_bytes(iblock[double_off..double_off + 4].try_into().unwrap()) as u64;
     if keep > AFS2_SINGLE_END {
         if !fs.valid_data_block(double) || !bit(double) {
             return false;
@@ -8420,7 +9564,7 @@ fn verify_bounds(
         let keep_group = (keep - AFS2_SINGLE_END) / AFS2_INDIRECT_POINTERS;
         for group in 0..AFS2_INDIRECT_POINTERS {
             let rp = group * 4;
-            let leaf = (u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64);
+            let leaf = u32::from_le_bytes(roots[rp..rp + 4].try_into().unwrap()) as u64;
             if group > keep_group {
                 if leaf != 0 {
                     return false;
@@ -8436,7 +9580,7 @@ fn verify_bounds(
             }
             for idx in 0..AFS2_INDIRECT_POINTERS {
                 let p = idx * 4;
-                let ptr = (u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64);
+                let ptr = u32::from_le_bytes(table[p..p + 4].try_into().unwrap()) as u64;
                 if AFS2_SINGLE_END + group * AFS2_INDIRECT_POINTERS + idx < keep {
                     if !fs.valid_data_block(ptr) || !bit(ptr) {
                         return false;
@@ -8512,7 +9656,7 @@ fn format_test_volume(buf: &mut [u8]) {
     let journal_blocks = 8u32;
     let free_blocks = journal_start - AFS2_FIRST_DATA_BLOCK;
     buf[0..8].copy_from_slice(&AFS2_MAGIC);
-    buf[9..13].copy_from_slice(b"PFS2");
+    buf[8..12].copy_from_slice(b"PFS2");
     buf[16..20].copy_from_slice(&2u32.to_le_bytes());
     buf[20..24].copy_from_slice(&(AFS2_BLOCK_SIZE as u32).to_le_bytes());
     buf[24..28].copy_from_slice(&total_blocks.to_le_bytes());
@@ -8711,7 +9855,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(blk_idx, &mut inode_block).is_err() {
             return false;
         }
-        let single_tbl = (u32::from_le_bytes(inode_block[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+        let single_tbl = u32::from_le_bytes(inode_block[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
         let direct12 = u32::from_le_bytes(inode_block[ino_off + 0x2C + 12 * 4..ino_off + 0x2C + 13 * 4].try_into().unwrap());
         if single_tbl == 0 || direct12 == 0 {
             return false;
@@ -8839,7 +9983,7 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.read_fs_block(dblk, &mut iblock).is_err() {
                 return false;
             }
-            let single_tbl = (u32::from_le_bytes(iblock[doff + 0x5C..doff + 0x60].try_into().unwrap()) as u64);
+            let single_tbl = u32::from_le_bytes(iblock[doff + 0x5C..doff + 0x60].try_into().unwrap()) as u64;
             let mut stable = [0u8; AFS2_BLOCK_SIZE];
             if single_tbl == 0 || fs.read_fs_block(single_tbl, &mut stable).is_err() {
                 return false;
@@ -8961,7 +10105,7 @@ pub fn run_journal_fault_tests() -> bool {
             if fs.read_fs_block(blk_idx, &mut iblock).is_err() {
                 return false;
             }
-            let d_root = (u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64);
+            let d_root = u32::from_le_bytes(iblock[ino_off + 0x60..ino_off + 0x64].try_into().unwrap()) as u64;
             let mut roots = [0u8; AFS2_BLOCK_SIZE];
             if d_root == 0 || fs.read_fs_block(d_root, &mut roots).is_err() {
                 return false;
@@ -9073,7 +10217,7 @@ pub fn run_journal_fault_tests() -> bool {
             backing5[bm5 + (b / 8) as usize] |= 1 << ((b % 8) as u8);
         }
 
-        let mut fail_lba: u64 = 0;
+        let fail_lba: u64;
         {
             let mut dev = FaultRamDisk::new(&mut backing5);
             let mut fs = match AegisFsV4::mount(&mut dev, 0, (total5_bytes / AFS2_SECTOR_SIZE) as u64) {
@@ -9544,12 +10688,12 @@ pub fn run_journal_fault_tests() -> bool {
                 if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                     return false;
                 }
-                let stable = (u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+                let stable = u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
                 let mut tbl = [0u8; AFS2_BLOCK_SIZE];
                 if stable == 0 || fs.read_fs_block(stable, &mut tbl).is_err() {
                     return false;
                 }
-                let blk20 = (u32::from_le_bytes(tbl[8 * 4..9 * 4].try_into().unwrap()) as u64);
+                let blk20 = u32::from_le_bytes(tbl[8 * 4..9 * 4].try_into().unwrap()) as u64;
                 if blk20 == 0 || fs.read_fs_block(blk20, &mut blk).is_err() || blk[..] != exp[..] {
                     return false;
                 }
@@ -9712,7 +10856,7 @@ pub fn run_journal_fault_tests() -> bool {
                 if fs.read_fs_block(blk_idx, &mut ib).is_err() {
                     return false;
                 }
-                let stable = (u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64);
+                let stable = u32::from_le_bytes(ib[ino_off + 0x5C..ino_off + 0x60].try_into().unwrap()) as u64;
                 if stable == 0 || fs.read_fs_block(stable, &mut tbl).is_err() {
                     return false;
                 }
@@ -10358,8 +11502,8 @@ pub fn run_journal_fault_tests() -> bool {
         }
         let chunk_a = [0xA1u8; AFS2_BLOCK_SIZE];
         let chunk_b = [0xB2u8; AFS2_BLOCK_SIZE];
-        let mut snap_blk0: u32 = 0;
-        let mut snap_id: u64 = 0;
+        let snap_blk0: u32;
+        let snap_id: u64;
         {
             let mut dev = FaultRamDisk::new(&mut backing11);
             let mut fs = match AegisFsV4::mount(&mut dev, 0, (total11_bytes / AFS2_SECTOR_SIZE) as u64) {
@@ -10573,7 +11717,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(blk_idx, &mut ib).is_err() {
             return false;
         }
-        let first_blk = (u32::from_le_bytes(ib[ino_off + 0x2C..ino_off + 0x30].try_into().unwrap()) as u64);
+        let first_blk = u32::from_le_bytes(ib[ino_off + 0x2C..ino_off + 0x30].try_into().unwrap()) as u64;
         let mut raw = [0u8; AFS2_BLOCK_SIZE];
         if first_blk == 0 || fs.read_fs_block(first_blk, &mut raw).is_err() {
             return false;
@@ -10833,7 +11977,7 @@ pub fn run_journal_fault_tests() -> bool {
         let ca = [0xA1u8; AFS2_BLOCK_SIZE];
         let cb = [0xB2u8; AFS2_BLOCK_SIZE];
         let cc = [0xC3u8; AFS2_BLOCK_SIZE];
-        let mut snap17: u64 = 0;
+        let snap17: u64;
         {
             let mut dev = FaultRamDisk::new(&mut backing14);
             let mut fs = match AegisFsV4::mount(&mut dev, 0, (total14_bytes / AFS2_SECTOR_SIZE) as u64) {
@@ -10964,7 +12108,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(ablk, &mut aib).is_err() || fs.read_fs_block(bblk, &mut bib).is_err() {
             return false;
         }
-        let b_first = (u32::from_le_bytes(bib[boff + 0x2C..boff + 0x30].try_into().unwrap()) as u64);
+        let b_first = u32::from_le_bytes(bib[boff + 0x2C..boff + 0x30].try_into().unwrap()) as u64;
         let a_saved = aib;
         let mut blk = [0u8; AFS2_BLOCK_SIZE];
         // (a) Cross-file sharing: a.direct[1] = b.direct[0]. Truncate and
@@ -10989,7 +12133,7 @@ pub fn run_journal_fault_tests() -> bool {
         }
         // (b) Duplicate within inode: a.direct[2] = a.direct[1] (restored).
         aib = a_saved;
-        let a_d1 = (u32::from_le_bytes(aib[aoff + 0x2C + 4..aoff + 0x2C + 8].try_into().unwrap()) as u64);
+        let a_d1 = u32::from_le_bytes(aib[aoff + 0x2C + 4..aoff + 0x2C + 8].try_into().unwrap()) as u64;
         aib[aoff + 0x2C + 8..aoff + 0x2C + 12].copy_from_slice(&(a_d1 as u32).to_le_bytes());
         AegisFsV4::stamp_inode_crc(&mut aib, aoff);
         if fs.write_raw_block(ablk, &aib).is_err() || fs.truncate_file("a.bin", 0).is_ok() {
@@ -11154,7 +12298,7 @@ pub fn run_journal_fault_tests() -> bool {
         if fs.read_fs_block(cblk_idx, &mut cib).is_err() {
             return false;
         }
-        let c_first = (u32::from_le_bytes(cib[coff + 0x2C..coff + 0x30].try_into().unwrap()) as u64);
+        let c_first = u32::from_le_bytes(cib[coff + 0x2C..coff + 0x30].try_into().unwrap()) as u64;
         let mut raw = [0u8; AFS2_BLOCK_SIZE];
         if c_first == 0 || fs.read_fs_block(c_first, &mut raw).is_err() {
             return false;
@@ -11489,7 +12633,7 @@ pub fn run_journal_fault_tests() -> bool {
         let pb = [0xB2u8; AFS2_BLOCK_SIZE];
         let pc = [0xC3u8; AFS2_BLOCK_SIZE];
         let pz = [0x5Au8; AFS2_BLOCK_SIZE];
-        let mut snap23: u64 = 0;
+        let snap23: u64;
         {
             let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors23) {
                 Ok(f) => f,
@@ -12391,7 +13535,7 @@ pub fn run_journal_fault_tests() -> bool {
         if dev.write_blocks(blk34 * 8, 8, &orig_table34) != 0 {
             return false;
         }
-        let mut fs = match AegisFsV4::mount(&mut dev, 0, sectors34) {
+        let fs = match AegisFsV4::mount(&mut dev, 0, sectors34) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -12956,3 +14100,9 @@ pub fn run_journal_fault_tests() -> bool {
     crate::drivers::serial::println("PHASE1C40 ok");
     true
 }
+        
+
+}
+
+#[cfg(feature = "fs-selftest")]
+pub use journal_fault_tests::run_journal_fault_tests;

@@ -14,6 +14,9 @@ use aegis3d::memory::BufferDesc;
 
 use crate::AbiError;
 
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+const AEGIS3D_SYSCALL: u64 = 0x1008;
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SyscallTransport {
     last_context: u32,

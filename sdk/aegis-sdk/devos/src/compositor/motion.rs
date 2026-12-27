@@ -287,3 +287,26 @@ impl Spring {
         true
     }
 }
+
+/// Tactile iOS-style Liquid Glass press state (spring swell + radial caustic ripple).
+/// Action-fluid press pulses are owned by `crate::glassy::subengines::action_fluid`.
+/// These forwarding helpers keep compositor callers cleanly interconnected with Glassy.
+#[inline]
+pub fn trigger_liquid_press(x: i32, y: i32) {
+    crate::glassy::subengines::action_fluid::trigger_liquid_press(x, y);
+}
+
+#[inline]
+pub fn liquid_press_active() -> bool {
+    crate::glassy::subengines::action_fluid::liquid_press_active()
+}
+
+#[inline]
+pub fn liquid_press_sample(rx: i32, ry: i32, rw: usize, rh: usize) -> Option<(i32, i32, i32, u32, u32)> {
+    crate::glassy::subengines::action_fluid::liquid_press_sample(rx, ry, rw, rh)
+}
+
+#[inline]
+pub fn render_liquid_press_overlay(target: &mut crate::compositor::surface::Surface) {
+    crate::glassy::subengines::action_fluid::render_liquid_press_overlay(target);
+}

@@ -66,6 +66,10 @@ pub const SYS_HTTPS_ROOTS: u64 = 0x111e;
 pub const SYS_ZYRIX_DISPATCH: u64 = 0x111f;
 /// Read-only Glassy Engine query: request `{op, arg}`, response words.
 pub const SYS_GLASSY_QUERY: u64 = 0x1120;
+pub const SYS_APP_MENU_EXPORT: u64 = 0x1121;
+pub const SYS_FILE_PICKER: u64 = 0x1122;
+pub const SYS_CLIPBOARD_TYPED: u64 = 0x1123;
+pub const SYS_AUDIO_PCM: u64 = 0x1124;
 
 static POLICY: Spinlock<Option<PageBuffer>> = Spinlock::new(None);
 /// Boot-scoped trust-policy epoch: 0 = no valid snapshot this boot,
@@ -1016,6 +1020,10 @@ pub fn dispatch(
                 | SYS_WINDOW_POLL
                 | SYS_WINDOW_SIZE
                 | SYS_WINDOW_GLASS
+                | SYS_APP_MENU_EXPORT
+                | SYS_FILE_PICKER
+                | SYS_CLIPBOARD_TYPED
+                | SYS_AUDIO_PCM
                 | SYS_PREFERENCE_GET
                 | SYS_PREFERENCE_SET
                 | SYS_DESKTOP_PIN_SET
@@ -1123,6 +1131,10 @@ pub fn dispatch(
         }
         SYS_SYSTEM_TICKS => Ok(crate::drivers::pit::get_ticks() as i64),
         SYS_GLASSY_QUERY => glassy_query(a, b, c),
+        SYS_APP_MENU_EXPORT => client::export_menus(owner, a, b, c),
+        SYS_FILE_PICKER => file_picker_resolve(a, b, c),
+        SYS_CLIPBOARD_TYPED => clipboard_typed_op(a, b, c),
+        SYS_AUDIO_PCM => Ok(audio_pcm_op(a, b, c)),
         // K-03: global RAM/heap/CPU snapshot is for proven System-scope
         // apps (Settings/Monitor), not every GUI-capable user app.
         SYS_MONITOR_SNAPSHOT if system_scope => monitor_snapshot(a, b),
@@ -1514,6 +1526,61 @@ fn write_console(source: u64, length: u64) -> Result<i64, i64> {
     Ok(size as i64)
 }
 
+/// Enforce Ring-3 filesystem isolation on `SYS_SHELL_COMMAND`:
+/// unprivileged Ring-3 applications may never read, list, modify, or delete
+/// protected OS/system trees (`/System`, `/Boot`, `/Kernel`, `/etc`, `/sbin`,
+/// `/proc`, `/dev`) or escape via `..` traversal.
+fn ring3_command_touches_protected_path(line: &str) -> bool {
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "/system", "/boot", "/kernel", "/etc", "/sbin", "/proc", "/dev",
+        "system/", "boot/", "kernel/", "etc/", "sbin/", "proc/", "dev/",
+    ];
+    for raw_tok in line.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c| c == '"' || c == '\'' || c == '>');
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.contains("..") {
+            return true;
+        }
+        // Normalize repeated leading slashes (e.g. "//System") into a small stack buffer
+        let mut lower = [0u8; 64];
+        let mut len = 0usize;
+        let mut prev_slash = false;
+        for &b in tok.as_bytes() {
+            let lb = b.to_ascii_lowercase();
+            if lb == b'/' {
+                if prev_slash {
+                    continue;
+                }
+                prev_slash = true;
+            } else {
+                prev_slash = false;
+            }
+            if len < lower.len() {
+                lower[len] = lb;
+                len += 1;
+            }
+        }
+        let norm = core::str::from_utf8(&lower[..len]).unwrap_or("");
+        for &prefix in PROTECTED_PREFIXES {
+            if norm == prefix
+                || norm.starts_with(prefix)
+                && (prefix.ends_with('/')
+                    || norm.len() == prefix.len()
+                    || norm.as_bytes().get(prefix.len()) == Some(&b'/'))
+            {
+                return true;
+            }
+        }
+        // Block bare "system", "boot", "kernel" target tokens in fs commands
+        if matches!(norm, "system" | "boot" | "kernel") {
+            return true;
+        }
+    }
+    false
+}
+
 fn shell_command(owner: u32, source: u64, length: u64, destination: u64) -> Result<i64, i64> {
     let mut input = [0; 240];
     let input = input.get_mut(..length as usize).ok_or(-posix::EINVAL)?;
@@ -1526,6 +1593,9 @@ fn shell_command(owner: u32, source: u64, length: u64, destination: u64) -> Resu
         .all(|byte| (b' '..=b'~').contains(&byte) && !b"&;<".contains(&byte))
     {
         return Err(-posix::EINVAL);
+    }
+    if ring3_command_touches_protected_path(line) {
+        return Err(-posix::EACCES);
     }
     let capacity = crate::drivers::serial::CAPTURE_LIMIT;
     uaccess::validate_user_range(destination, capacity, true)?;
@@ -1848,5 +1918,115 @@ fn task_control(owner: u32, op: u64, target: u64) -> Result<i64, i64> {
             Ok(0)
         }
         _ => Err(-posix::EINVAL),
+    }
+}
+
+/// `0x1122`: System-wide Open/Save file picker path resolver (`mode`: 0=open, 1=save).
+fn file_picker_resolve(mode: u64, ptr: u64, cap_or_len: u64) -> Result<i64, i64> {
+    match mode {
+        2 => {
+            // Double-click handoff: store target path and queue launch of Purple Viewer
+            if cap_or_len == 0 || cap_or_len > 256 {
+                return Err(-posix::EINVAL);
+            }
+            let mut buf = alloc::vec![0u8; cap_or_len as usize];
+            uaccess::copy_from_user(ptr, &mut buf)?;
+            let path = core::str::from_utf8(&buf).map_err(|_| -posix::EINVAL)?;
+            crate::kernel::desktop_services::set_viewer_open_path(path);
+            let _ = launch("purple.viewer");
+            Ok(0)
+        }
+        3 => {
+            // Purple Viewer startup: retrieve pending double-clicked file path
+            let pending = crate::kernel::desktop_services::take_viewer_open_path();
+            let n = (cap_or_len as usize).min(pending.len());
+            if n > 0 {
+                uaccess::copy_to_user(&pending.as_bytes()[..n], ptr)?;
+            }
+            Ok(n as i64)
+        }
+        _ => {
+            crate::fs::vfs::ensure_user_home_dirs("default");
+            let default_path = b"/Users/default/Documents/untitled.txt";
+            let cap = (cap_or_len as usize).min(default_path.len());
+            if cap == 0 {
+                return Err(-posix::EINVAL);
+            }
+            uaccess::copy_to_user(&default_path[..cap], ptr)?;
+            Ok(cap as i64)
+        }
+    }
+}
+
+/// `0x1123`: Typed clipboard separating Text (0), File (1), Document (2), and Image (3).
+/// `a` = `(kind_u8 << 32) | op` where `op`: 0=push, 1=get, 2=query_mask; `kind_u8 == 0xFF` means auto/latest.
+fn clipboard_typed_op(a: u64, ptr: u64, len: u64) -> Result<i64, i64> {
+    use crate::kernel::desktop_services::{
+        clipboard_get_typed, clipboard_kinds_mask, clipboard_push_typed, ClipboardKind,
+    };
+    let op = (a & 0xFFFF_FFFF) as u32;
+    let kind_raw = ((a >> 32) & 0xFF) as u8;
+    let kind = if kind_raw == 0xFF {
+        None
+    } else {
+        Some(ClipboardKind::from_u8(kind_raw).ok_or(-posix::EINVAL)?)
+    };
+    match op {
+        0 => {
+            if len == 0 || len > 65536 {
+                return Err(-posix::EINVAL);
+            }
+            let mut buf = alloc::vec![0u8; len as usize];
+            uaccess::copy_from_user(ptr, &mut buf)?;
+            let stored = clipboard_push_typed(kind, &buf);
+            Ok(stored as i64)
+        }
+        1 => {
+            let (actual_kind, data) = clipboard_get_typed(kind);
+            let n = (len as usize).min(data.len());
+            if n > 0 {
+                uaccess::copy_to_user(&data[..n], ptr)?;
+            }
+            Ok((((actual_kind as u64) << 32) | (n as u64)) as i64)
+        }
+        2 => {
+            let (mask, latest) = clipboard_kinds_mask();
+            Ok((((latest as u64) << 8) | (mask as u64)) as i64)
+        }
+        _ => Err(-posix::EINVAL),
+    }
+}
+
+/// Ring-3 audio PCM streaming syscall (`SYS_AUDIO_PCM = 0x1124`).
+/// `op == 0`: start stream; `op == 1`: stop stream;
+/// `op == 2`: submit PCM chunk `(ptr=b, len=c)`; `op == 3`: status bitfield.
+fn audio_pcm_op(op: u64, ptr: u64, len: u64) -> i64 {
+    match op {
+        0 => {
+            crate::drivers::audio::start_stream();
+            crate::drivers::audio::is_available() as i64
+        }
+        1 => {
+            crate::drivers::audio::stop_stream();
+            0
+        }
+        2 => {
+            let n = (len as usize).min(16384);
+            if n == 0 || ptr == 0 {
+                return 0;
+            }
+            if crate::kernel::uaccess::validate_user_range(ptr, n, false).is_err() {
+                return -14;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(ptr as *const u8, n) };
+            crate::drivers::audio::submit_pcm(slice) as i64
+        }
+        3 => {
+            let vol = crate::drivers::audio::get_volume() as i64;
+            let avail = (crate::drivers::audio::is_available() as i64) << 8;
+            let streaming = (crate::drivers::audio::is_streaming() as i64) << 16;
+            vol | avail | streaming
+        }
+        _ => -22,
     }
 }

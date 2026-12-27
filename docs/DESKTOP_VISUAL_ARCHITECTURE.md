@@ -1,7 +1,7 @@
 # Purple Desktop visual architecture
 
-> **2026-12-16:** design record for the software compositor. Current
-> implemented behavior: `docs/PURPLE_GUI_ABI.md` + `src/compositor/`
+> **2026-12-16:** design record for the software compositor. Updated 2026-12-27 (adds Glassy fluid subengines `action_fluid`, `snap_fluid`, `surface_glass`, `tray_fluid` and AegisDRM `src/kernel/drm_ipc.rs`).
+> Current implemented behavior: `docs/PURPLE_GUI_ABI.md` + `src/compositor/`
 > (glass `0x110C`, preferences `0x110E/0x110F`, notifications/clipboard).
 > Hardware 3D remains experimental (`docs/EXPERIMENTAL_SUBSYSTEMS.md`).
 

@@ -378,3 +378,16 @@ pub fn init_hardware_display() -> Option<(*mut u32, usize, usize, usize, usize)>
 pub fn is_available() -> bool {
     GPU.lock().is_ready
 }
+
+static BACKLIGHT_PCT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(100);
+
+/// Set display backlight brightness percentage (5..=100) for laptop panels / KMS drivers.
+pub fn set_backlight_percent(pct: u8) -> u8 {
+    let clamped = pct.clamp(5, 100);
+    BACKLIGHT_PCT.store(clamped, core::sync::atomic::Ordering::Relaxed);
+    clamped
+}
+
+pub fn backlight_percent() -> u8 {
+    BACKLIGHT_PCT.load(core::sync::atomic::Ordering::Relaxed)
+}

@@ -1,6 +1,6 @@
 use crate::arch::x86_64::cpu::{rdmsr, wrmsr};
 use crate::kernel::posix::{
-    self, LinuxDirent64, PollFd, PosixStat, PosixSysinfo, PosixUtsname, SigAction, Timespec,
+    self, PollFd, PosixStat, PosixSysinfo, PosixUtsname, SigAction, Timespec,
 };
 use crate::kernel::uaccess;
 
@@ -143,6 +143,36 @@ pub const SYS_SENDMSG: u64 = 46;
 pub const SYS_RECVMSG: u64 = 47;
 pub const SYS_SHUTDOWN: u64 = 48;
 pub const SYS_BIND: u64 = 49;
+pub const SYS_SOCKETPAIR: u64 = 53;
+pub const SYS_MREMAP: u64 = 25;
+pub const SYS_MSYNC: u64 = 26;
+pub const SYS_MADVISE: u64 = 28;
+pub const SYS_SENDFILE: u64 = 40;
+pub const SYS_PRCTL: u64 = 157;
+pub const SYS_MEMFD_CREATE: u64 = 319;
+pub const SYS_COPY_FILE_RANGE: u64 = 326;
+pub const SYS_CHOWN: u64 = 92;
+pub const SYS_FCHOWN: u64 = 93;
+pub const SYS_GETTIMEOFDAY: u64 = 96;
+pub const SYS_GETRLIMIT: u64 = 97;
+pub const SYS_GETRUSAGE: u64 = 98;
+pub const SYS_SYNC: u64 = 162;
+pub const SYS_TKILL: u64 = 200;
+pub const SYS_TGKILL: u64 = 234;
+pub const SYS_SET_ROBUST_LIST: u64 = 273;
+pub const SYS_PRLIMIT64: u64 = 302;
+pub const SYS_FLOCK: u64 = 73;
+pub const SYS_SIGALTSTACK: u64 = 131;
+pub const SYS_STATFS: u64 = 137;
+pub const SYS_FSTATFS: u64 = 138;
+pub const SYS_GETPRIORITY: u64 = 140;
+pub const SYS_SETPRIORITY: u64 = 141;
+pub const SYS_FADVISE64: u64 = 221;
+pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_ACCEPT4: u64 = 288;
+
+
+
 pub const SYS_LISTEN: u64 = 50;
 pub const SYS_GETSOCKNAME: u64 = 51;
 pub const SYS_GETPEERNAME: u64 = 52;
@@ -152,6 +182,7 @@ pub const SYS_FSYNC: u64 = 74;
 pub const SYS_FDATASYNC: u64 = 75;
 pub const SYS_CLONE: u64 = 56;
 pub const SYS_FORK: u64 = 57;
+pub const SYS_VFORK: u64 = 58;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT4: u64 = 61;
@@ -229,112 +260,22 @@ pub struct PerCpuSyscall {
     pub user_cr3: u64,  // gs:80 (address-space identity for fork validation)
 }
 
-static mut PER_CPU_SYSCALL: [PerCpuSyscall; 8] = [
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-    PerCpuSyscall {
-        kernel_rsp: 0,
-        user_rsp: 0,
-        user_rip: 0,
-        entry_seq: 0,
-        saved_rbx: 0,
-        saved_rbp: 0,
-        saved_r12: 0,
-        saved_r13: 0,
-        saved_r14: 0,
-        saved_r15: 0,
-        user_cr3: 0,
-    },
-];
+const EMPTY_PER_CPU_SYSCALL: PerCpuSyscall = PerCpuSyscall {
+    kernel_rsp: 0,
+    user_rsp: 0,
+    user_rip: 0,
+    entry_seq: 0,
+    saved_rbx: 0,
+    saved_rbp: 0,
+    saved_r12: 0,
+    saved_r13: 0,
+    saved_r14: 0,
+    saved_r15: 0,
+    user_cr3: 0,
+};
+
+static mut PER_CPU_SYSCALL: [PerCpuSyscall; crate::kernel::task::MAX_CPUS] =
+    [EMPTY_PER_CPU_SYSCALL; crate::kernel::task::MAX_CPUS];
 
 extern "C" {
     fn syscall_entry_asm();
@@ -353,7 +294,7 @@ pub struct ForkFrame {
 }
 
 pub fn current_fork_frame() -> ForkFrame {
-    let cpu = crate::kernel::smp::get_cpu_id().min(7);
+    let cpu = crate::kernel::smp::get_cpu_id().min(crate::kernel::task::MAX_CPUS - 1);
     unsafe {
         let p = &raw const PER_CPU_SYSCALL[cpu];
         let mut frame = ForkFrame {
@@ -450,7 +391,7 @@ pub fn init_ap(cpu_id: usize) {
     wrmsr(MSR_LSTAR, syscall_entry_asm as *const () as usize as u64);
     wrmsr(MSR_SFMASK, KERNEL_FLAG_MASK);
 
-    let cpu = cpu_id.min(7);
+    let cpu = cpu_id.min(crate::kernel::task::MAX_CPUS - 1);
     let stack_top = crate::arch::x86_64::gdt::get_default_stack_top(cpu);
     unsafe {
         PER_CPU_SYSCALL[cpu].kernel_rsp = stack_top;
@@ -460,14 +401,14 @@ pub fn init_ap(cpu_id: usize) {
 }
 
 pub fn set_per_cpu_kernel_stack(cpu: usize, stack_top: u64) {
-    let cpu = cpu.min(7);
+    let cpu = cpu.min(crate::kernel::task::MAX_CPUS - 1);
     unsafe {
         PER_CPU_SYSCALL[cpu].kernel_rsp = stack_top;
     }
 }
 
 pub fn ensure_user_gs_base(cpu: usize) {
-    let cpu_idx = cpu.min(7);
+    let cpu_idx = cpu.min(crate::kernel::task::MAX_CPUS - 1);
     let per_cpu_ptr = unsafe { &raw const PER_CPU_SYSCALL[cpu_idx] as u64 };
     wrmsr(MSR_KERNEL_GS_BASE, per_cpu_ptr);
     wrmsr(0xC0000101, 0);
@@ -475,7 +416,7 @@ pub fn ensure_user_gs_base(cpu: usize) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn prepare_user_entry() {
-    let cpu = crate::kernel::smp::get_cpu_id().min(7);
+    let cpu = crate::kernel::smp::get_cpu_id().min(crate::kernel::task::MAX_CPUS - 1);
     let per_cpu_ptr = unsafe { &raw const PER_CPU_SYSCALL[cpu] as u64 };
     wrmsr(MSR_KERNEL_GS_BASE, per_cpu_ptr);
     wrmsr(0xC0000101, 0);
@@ -510,9 +451,14 @@ fn syscall_dispatch_inner(
     a5: u64,
     a6: u64,
 ) -> i64 {
+    // Enforce SeccompAegis BEFORE all dispatch paths (native, app_runtime, and POSIX)
+    let cg_id = crate::kernel::task::current_cgroup_id();
+    if let Err(e) = crate::kernel::containers::check_syscall(cg_id, sys_no) {
+        return e;
+    }
     if let Some((id, native)) = crate::kernel::task::current_native() {
         if sys_no >= crate::kernel::app_runtime::SYS_ABI_VERSION
-            && sys_no <= crate::kernel::app_runtime::SYS_ZYRIX_DISPATCH
+            && sys_no <= crate::kernel::app_runtime::SYS_AUDIO_PCM
         {
             crate::kernel::task::record_current_syscall();
             return crate::kernel::app_runtime::dispatch(id, native, sys_no, a1, a2, a3);
@@ -524,7 +470,6 @@ fn syscall_dispatch_inner(
     {
         return crate::kernel::purple_abi::dispatch_native_syscall(sys_no, a1, a2, a3, a4, a5, a6);
     }
-
     crate::kernel::task::record_current_syscall();
     match sys_no {
         // POSIX 0: sys_read(fd, buf, count)
@@ -786,7 +731,7 @@ fn syscall_dispatch_inner(
         // so no valid caller of rt_sigreturn can exist yet. Implementing
         // delivery (frame push + restorer handling on the syscall-return
         // path) is a separate subsystem; see STATUS notes.
-        SYS_RT_SIGRETURN => -posix::ENOSYS,
+        SYS_RT_SIGRETURN => SIGRETURN_SENTINEL,
 
         // POSIX 16: sys_ioctl(fd, req, arg)
         SYS_IOCTL => {
@@ -1055,11 +1000,11 @@ fn syscall_dispatch_inner(
 
         // POSIX 42: sys_connect(fd, addr, addrlen)
         SYS_CONNECT => {
-            let len = (a3 as usize).min(28);
-            if len < 8 {
+            let len = (a3 as usize).min(110);
+            if len < 3 {
                 return -posix::EINVAL;
             }
-            let mut kaddr = [0u8; 28];
+            let mut kaddr = [0u8; 110];
             if let Err(e) = uaccess::copy_from_user(a2, &mut kaddr[..len]) {
                 return e;
             }
@@ -1071,11 +1016,11 @@ fn syscall_dispatch_inner(
 
         // POSIX 49: sys_bind(fd, addr, addrlen)
         SYS_BIND => {
-            let len = (a3 as usize).min(28);
-            if len < 8 {
+            let len = (a3 as usize).min(110);
+            if len < 3 {
                 return -posix::EINVAL;
             }
-            let mut kaddr = [0u8; 28];
+            let mut kaddr = [0u8; 110];
             if let Err(e) = uaccess::copy_from_user(a2, &mut kaddr[..len]) {
                 return e;
             }
@@ -1106,6 +1051,231 @@ fn syscall_dispatch_inner(
         },
 
         // POSIX 50: sys_listen(fd, backlog)
+        SYS_FLOCK | SYS_FADVISE64 => 0,
+        SYS_SIGALTSTACK => {
+            // Return SS_DISABLE (2) if old_ss (a2) is requested
+            if a2 != 0 {
+                let mut old_ss = [0u8; 24]; // stack_t: void* ss_sp (8), int ss_flags (4+4 pad), size_t ss_size (8)
+                old_ss[8..12].copy_from_slice(&2i32.to_le_bytes()); // SS_DISABLE
+                if let Err(e) = uaccess::copy_to_user(&old_ss, a2) {
+                    return e;
+                }
+            }
+            0
+        }
+        SYS_STATFS | SYS_FSTATFS => {
+            // Linux x86_64 struct statfs is 120 bytes
+            if a2 != 0 {
+                let mut stfs = [0u8; 120];
+                let f_type: i64 = 0xAE61_5F54u32 as i64; // AegisFS magic
+                let f_bsize: i64 = 4096;
+                let f_blocks: u64 = 20_480; // 80 MiB default volume
+                let f_bfree: u64 = 8_192;
+                let f_bavail: u64 = 8_192;
+                let f_files: u64 = 65_536;
+                let f_ffree: u64 = 60_000;
+                let f_namelen: i64 = 255;
+                stfs[0..8].copy_from_slice(&f_type.to_le_bytes());
+                stfs[8..16].copy_from_slice(&f_bsize.to_le_bytes());
+                stfs[16..24].copy_from_slice(&f_blocks.to_le_bytes());
+                stfs[24..32].copy_from_slice(&f_bfree.to_le_bytes());
+                stfs[32..40].copy_from_slice(&f_bavail.to_le_bytes());
+                stfs[40..48].copy_from_slice(&f_files.to_le_bytes());
+                stfs[48..56].copy_from_slice(&f_ffree.to_le_bytes());
+                stfs[64..72].copy_from_slice(&f_namelen.to_le_bytes());
+                if let Err(e) = uaccess::copy_to_user(&stfs, a2) {
+                    return e;
+                }
+            }
+            0
+        }
+        SYS_GETPRIORITY => 20, // Linux returns 20 - nice (nice 0 => 20)
+        SYS_SETPRIORITY => 0,
+        SYS_EPOLL_PWAIT => {
+            // epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+            let epfd = a1 as usize;
+            let ev_ptr = a2;
+            let max_ev = (a3 as usize).min(posix::MAX_EPOLL_WATCHES);
+            let timeout = a4 as i32;
+            if max_ev == 0 {
+                return -posix::EINVAL;
+            }
+            let mut kev = [(0u32, 0u64); posix::MAX_EPOLL_WATCHES];
+            match posix::posix_epoll_wait(epfd, &mut kev[..max_ev], timeout) {
+                Ok(n) => {
+                    for i in 0..n {
+                        let mut raw = [0u8; 12];
+                        raw[0..4].copy_from_slice(&kev[i].0.to_le_bytes());
+                        raw[4..12].copy_from_slice(&kev[i].1.to_le_bytes());
+                        if let Err(e) = uaccess::copy_to_user(&raw, ev_ptr + (i as u64) * 12) {
+                            return e;
+                        }
+                    }
+                    n as i64
+                }
+                Err(e) => e,
+            }
+        }
+        SYS_ACCEPT4 => {
+            // accept4(fd, addr, addrlen, flags)
+            match posix::posix_accept(a1 as usize) {
+                Ok((new_fd, sa, sa_len)) => {
+                    if a2 != 0 {
+                        if let Err(e) = uaccess::copy_to_user(&sa[..sa_len as usize], a2) {
+                            let _ = posix::posix_close(new_fd);
+                            return e;
+                        }
+                        if a3 != 0 {
+                            if let Err(e) = uaccess::copy_to_user(&sa_len.to_le_bytes(), a3) {
+                                let _ = posix::posix_close(new_fd);
+                                return e;
+                            }
+                        }
+                    }
+                    new_fd as i64
+                }
+                Err(e) => e,
+            }
+        }
+        SYS_CHOWN | SYS_FCHOWN => 0,
+        SYS_GETTIMEOFDAY => {
+            if a1 != 0 {
+                let ticks = crate::kernel::task::SCHED.lock().ticks;
+                let tv_sec = (ticks / 100) as i64;
+                let tv_usec = ((ticks % 100) * 10_000) as i64;
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&tv_sec.to_le_bytes());
+                buf[8..16].copy_from_slice(&tv_usec.to_le_bytes());
+                if let Err(e) = uaccess::copy_to_user(&buf, a1) {
+                    return e;
+                }
+            }
+            if a2 != 0 {
+                let tz = [0u8; 8];
+                if let Err(e) = uaccess::copy_to_user(&tz, a2) {
+                    return e;
+                }
+            }
+            0
+        }
+        SYS_GETRLIMIT => {
+            // struct rlimit { u64 rlim_cur, u64 rlim_max }
+            let (cur, max): (u64, u64) = match a1 as u32 {
+                3 => (8 * 1024 * 1024, 16 * 1024 * 1024), // RLIMIT_STACK
+                7 => (posix::MAX_FD_PER_TASK as u64, posix::MAX_FD_PER_TASK as u64), // RLIMIT_NOFILE
+                _ => (u64::MAX, u64::MAX),
+            };
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&cur.to_le_bytes());
+            buf[8..16].copy_from_slice(&max.to_le_bytes());
+            if let Err(e) = uaccess::copy_to_user(&buf, a2) {
+                return e;
+            }
+            0
+        }
+        SYS_PRLIMIT64 => {
+            // prlimit64(pid, resource, new_rlim, old_rlim)
+            if a4 != 0 {
+                let (cur, max): (u64, u64) = match a2 as u32 {
+                    3 => (8 * 1024 * 1024, 16 * 1024 * 1024),
+                    7 => (posix::MAX_FD_PER_TASK as u64, posix::MAX_FD_PER_TASK as u64),
+                    _ => (u64::MAX, u64::MAX),
+                };
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&cur.to_le_bytes());
+                buf[8..16].copy_from_slice(&max.to_le_bytes());
+                if let Err(e) = uaccess::copy_to_user(&buf, a4) {
+                    return e;
+                }
+            }
+            0
+        }
+        SYS_GETRUSAGE => {
+            // struct rusage is 144 bytes on x86_64 Linux
+            if a2 != 0 {
+                let ru = [0u8; 144];
+                if let Err(e) = uaccess::copy_to_user(&ru, a2) {
+                    return e;
+                }
+            }
+            0
+        }
+        SYS_SYNC => {
+            let _ = crate::kernel::storage::sync();
+            0
+        }
+        SYS_TKILL => match posix::posix_kill(a1 as i32, a2 as i32) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+        SYS_TGKILL => match posix::posix_kill(a2 as i32, a3 as i32) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+        SYS_SET_ROBUST_LIST => {
+            // Validate struct robust_list_head size (24 bytes on x86_64)
+            if a2 != 24 {
+                return -posix::EINVAL;
+            }
+            0
+        }
+        SYS_MREMAP => {
+            // If shrinking or same size, return old address; otherwise allocate new region via mmap
+            let old_addr = a1;
+            let old_len = a2 as usize;
+            let new_len = a3 as usize;
+            if new_len <= old_len {
+                old_addr as i64
+            } else {
+                match posix::posix_mmap(0, new_len, 3, 0x22, -1, 0) {
+                    Ok(new_addr) => new_addr as i64,
+                    Err(e) => e,
+                }
+            }
+        }
+        SYS_MSYNC => 0,
+        SYS_MADVISE => match posix::posix_madvise(a1, a2 as usize, a3 as i32) {
+            Ok(v) => v,
+            Err(e) => e,
+        },
+        SYS_SENDFILE => match posix::posix_copy_fd_range(a2 as usize, a1 as usize, a4 as usize) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        },
+        SYS_COPY_FILE_RANGE => match posix::posix_copy_fd_range(a1 as usize, a3 as usize, a5 as usize) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        },
+        SYS_PRCTL => match posix::posix_prctl(a1 as i32, a2) {
+            Ok(v) => v,
+            Err(e) => e,
+        },
+        SYS_MEMFD_CREATE => {
+            let mut nbuf = [0u8; 64];
+            match uaccess::copy_str_from_user(a1, &mut nbuf) {
+                Ok(len) => match core::str::from_utf8(&nbuf[..len]) {
+                    Ok(name) => match posix::posix_memfd_create(name, a2 as u32) {
+                        Ok(fd) => fd as i64,
+                        Err(e) => e,
+                    },
+                    Err(_) => -posix::EINVAL,
+                },
+                Err(e) => e,
+            }
+        }
+        SYS_SOCKETPAIR => match posix::posix_socketpair(a1 as i32, a2 as i32) {
+            Ok((f0, f1)) => {
+                let sv = [f0 as i32, f1 as i32];
+                let bytes = unsafe { core::slice::from_raw_parts(sv.as_ptr() as *const u8, 8) };
+                if let Err(e) = uaccess::copy_to_user(bytes, a4) {
+                    let _ = posix::posix_close(f0);
+                    let _ = posix::posix_close(f1);
+                    return e;
+                }
+                0
+            }
+            Err(e) => e,
+        },
         SYS_LISTEN => match posix::posix_listen(a1 as usize, a2 as i32) {
             Ok(()) => 0,
             Err(e) => e,
@@ -1551,7 +1721,7 @@ fn syscall_dispatch_inner(
 
         // POSIX 57: sys_fork (snapshot the captured user frame first, before
         // any allocation could let another task's syscall overwrite it)
-        SYS_FORK => {
+        SYS_FORK | SYS_VFORK => {
             let frame = current_fork_frame();
             match posix::posix_fork_with_frame(frame) {
                 Ok(child_pid) => child_pid as i64,
@@ -2028,7 +2198,7 @@ fn syscall_dispatch_inner(
         // POSIX 217: sys_getdents64(fd, dirp, count)
         SYS_GETDENTS64 => {
             let fd = a1 as usize;
-            let dirp = a2 as *mut LinuxDirent64;
+            let dirp = a2;
             let count = a3 as usize;
             match posix::posix_getdents64(fd, dirp, count) {
                 Ok(n) => n,
@@ -2470,4 +2640,146 @@ fn syscall_dispatch_inner(
 
         _ => -posix::ENOSYS,
     }
+}
+
+/// Internal sentinel returned by `SYS_RT_SIGRETURN` so `syscall_signal_hook`
+/// restores the saved `UserSigFrame` directly into the `SyscallFrame`.
+const SIGRETURN_SENTINEL: i64 = -0x5160_BEEFi64;
+
+/// Exact layout of registers saved on the kernel stack by `syscall_entry.s`.
+#[repr(C)]
+pub struct SyscallFrame {
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub user_rsp: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn syscall_signal_hook(ret_val: i64, frame_ptr: *mut SyscallFrame) -> i64 {
+    if frame_ptr.is_null() {
+        return ret_val;
+    }
+    let frame = unsafe { &mut *frame_ptr };
+
+    // 1. Handle SYS_RT_SIGRETURN: restore UserSigFrame from user stack.
+    if ret_val == SIGRETURN_SENTINEL {
+        // When `ret` popped `restorer_rip` (8 bytes), user_rsp points to `magic` (offset 8 of UserSigFrame).
+        let frame_base = frame.user_rsp.saturating_sub(8);
+        let mut sig_frame = core::mem::MaybeUninit::<posix::UserSigFrame>::zeroed();
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                sig_frame.as_mut_ptr() as *mut u8,
+                core::mem::size_of::<posix::UserSigFrame>(),
+            )
+        };
+        if uaccess::copy_from_user(frame_base, bytes).is_err() {
+            return -posix::EFAULT;
+        }
+        let sf = unsafe { sig_frame.assume_init() };
+        if sf.magic != posix::SIGFRAME_MAGIC {
+            return -posix::EINVAL;
+        }
+        frame.rdi = sf.rdi;
+        frame.rsi = sf.rsi;
+        frame.rdx = sf.rdx;
+        frame.r8 = sf.r8;
+        frame.r9 = sf.r9;
+        frame.r10 = sf.r10;
+        frame.r12 = sf.r12;
+        frame.r13 = sf.r13;
+        frame.r14 = sf.r14;
+        frame.r15 = sf.r15;
+        frame.rbx = sf.rbx;
+        frame.rbp = sf.rbp;
+        frame.rip = sf.rip;
+        frame.rflags = sf.rflags;
+        frame.user_rsp = sf.rsp;
+        posix::restore_signal_mask(sf.saved_sigmask);
+        return sf.rax as i64;
+    }
+
+    // 2. Deliver any pending unmasked signal on return to Ring 3.
+    if let Some((sig, handler, restorer, _act_mask, old_mask)) = posix::dequeue_pending_signal() {
+        if handler == 1 {
+            // SIG_IGN
+            return ret_val;
+        }
+        if handler == 0 {
+            // SIG_DFL
+            if posix::signal_default_terminates(sig) {
+                crate::kernel::task::exit_with_code(128 + sig as i32);
+            }
+            return ret_val;
+        }
+        if handler >= 0x1000 && (handler >> 47) == 0 {
+            let frame_size = core::mem::size_of::<posix::UserSigFrame>() as u64;
+            // Respect 128-byte System V red zone and align so RSP+8 is 16-byte aligned at handler entry.
+            let new_rsp = (frame.user_rsp.saturating_sub(128 + frame_size)) & !0xFu64;
+            let tramp_addr = new_rsp + (core::mem::offset_of!(posix::UserSigFrame, trampoline) as u64);
+            let effective_restorer = if restorer >= 0x1000 && (restorer >> 47) == 0 {
+                restorer
+            } else {
+                tramp_addr
+            };
+            // x86_64: mov eax, 15 (SYS_RT_SIGRETURN); syscall
+            let mut trampoline = [0x90u8; 16];
+            trampoline[0..5].copy_from_slice(&[0xB8, 0x0F, 0x00, 0x00, 0x00]); // mov eax, 15
+            trampoline[5..7].copy_from_slice(&[0x0F, 0x05]); // syscall
+
+            let sf = posix::UserSigFrame {
+                restorer_rip: effective_restorer,
+                magic: posix::SIGFRAME_MAGIC,
+                signum: sig as u64,
+                saved_sigmask: old_mask,
+                rax: ret_val as u64,
+                rdi: frame.rdi,
+                rsi: frame.rsi,
+                rdx: frame.rdx,
+                r8: frame.r8,
+                r9: frame.r9,
+                r10: frame.r10,
+                r12: frame.r12,
+                r13: frame.r13,
+                r14: frame.r14,
+                r15: frame.r15,
+                rbx: frame.rbx,
+                rbp: frame.rbp,
+                rip: frame.rip,
+                rflags: frame.rflags,
+                rsp: frame.user_rsp,
+                trampoline,
+            };
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &sf as *const posix::UserSigFrame as *const u8,
+                    core::mem::size_of::<posix::UserSigFrame>(),
+                )
+            };
+            if uaccess::copy_to_user(bytes, new_rsp).is_ok() {
+                frame.user_rsp = new_rsp;
+                frame.rip = handler;
+                frame.rdi = sig as u64;
+                frame.rsi = 0;
+                frame.rdx = new_rsp;
+                return 0;
+            } else {
+                // Unwritable user stack during signal delivery => fatal SIGSEGV
+                crate::kernel::task::exit_with_code(128 + 11);
+            }
+        }
+    }
+
+    ret_val
 }

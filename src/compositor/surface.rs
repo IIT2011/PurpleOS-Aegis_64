@@ -204,8 +204,8 @@ fn heap_alloc_zeroed(byte_size: usize) -> Option<*mut u32> {
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
-pub const MAX_SURFACE_DIM: usize = 4096;
-pub const MAX_SURFACE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SURFACE_DIM: usize = 8192;
+pub const MAX_SURFACE_BYTES: usize = 160 * 1024 * 1024;
 
 impl Surface {
     fn checked_bytes(width: usize, height: usize) -> Option<usize> {

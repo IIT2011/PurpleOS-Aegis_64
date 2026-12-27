@@ -1,3 +1,4 @@
+pub const SYS_AUDIO_PCM: u64 = 0x1124;
 use crate::compositor::COMPOSITOR;
 use crate::kernel::{apapplication, apexec, posix, task, uaccess};
 use crate::mm::pmm::PageBuffer;

@@ -1946,3 +1946,21 @@ mod tests {
         assert_eq!(der_time_to_unix(0x18, b"20240101000000Z"), Some(1704067200));
     }
 }
+
+/// Volatile memory scrub + compiler fence to prevent dead-store elimination of secret keys.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// 32-byte cryptographic key wrapper that automatically scrubs itself on drop.
+pub struct ZeroizingKey(pub [u8; 32]);
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}

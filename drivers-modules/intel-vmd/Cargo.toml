@@ -1,0 +1,19 @@
+[package]
+name = "aegis64-driver-intel-vmd"
+version = "0.1.0"
+edition = "2021"
+description = "Intel Volume Management Device (VMD) PCIe bridge driver (11th-15th Gen) (APDRV ABI v2)"
+license = "MPL-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

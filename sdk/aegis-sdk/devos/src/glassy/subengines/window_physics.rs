@@ -94,11 +94,14 @@ pub struct WindowPhysicsEngine {
 impl WindowPhysicsEngine {
     /// Creates an empty model sized for the fallback display. The real display
     /// is supplied by the first frame.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             bodies: [None; MAX_TRACKED_WINDOWS],
             count: 0,
-            display: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            display: {
+                let d = crate::glassy::frame::DisplayInfo::live();
+                Rect::new(0.0, 0.0, d.width as f32, d.height as f32)
+            },
             last_pointer: Vec2::ZERO,
             momentum: 0.25,
         }

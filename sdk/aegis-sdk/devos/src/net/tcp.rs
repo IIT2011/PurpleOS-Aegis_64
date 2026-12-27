@@ -185,19 +185,55 @@ struct ActiveTcpSession {
     /// TIME_WAIT (tick deadline). Such a session is not usable by its
     /// (already closed) handle.
     time_wait_until: u64,
-    rx_buf: [u8; 4096],
+    rx_buf: alloc::vec::Vec<u8>,
     rx_len: usize,
+    ooo: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)>,
+    srtt_ms: u64,
+    rttvar_ms: u64,
+    cwnd: u32,
+    ssthresh: u32,
+    dup_acks: u8,
 }
 
-pub const MAX_TCP_SESSIONS: usize = 4;
+impl ActiveTcpSession {
+    #[allow(dead_code)]
+    fn adaptive_rto_ms(&self) -> u64 {
+        self.srtt_ms.saturating_add(4 * self.rttvar_ms).clamp(25, 2000)
+    }
+
+    fn drain_ooo(&mut self) {
+        loop {
+            let mut progressed = false;
+            if let Some(pos) = self.ooo.iter().position(|(seq, _)| *seq == self.rcv_nxt) {
+                let (_, data) = self.ooo.remove(pos);
+                let space = self.rx_buf.len().saturating_sub(self.rx_len);
+                if data.len() <= space {
+                    self.rx_buf[self.rx_len..self.rx_len + data.len()].copy_from_slice(&data);
+                    self.rx_len += data.len();
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
+                    TCP_TOTAL_RX.fetch_add(data.len() as u64, core::sync::atomic::Ordering::Relaxed);
+                    progressed = true;
+                } else {
+                    self.ooo.push((self.rcv_nxt, data));
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+}
+
+pub const MAX_TCP_SESSIONS: usize = 16;
 /// Initial retransmission timeout (ms) for SYN and outstanding data.
-const TCP_RTO_MS: u64 = 500;
+const TCP_RTO_MS: u64 = 180;
 /// Retransmission attempts per segment before giving up (best effort).
 const TCP_MAX_RETRIES: u32 = 3;
 /// How long a closed stream keeps its 4-tuple reserved (2 s at 100 Hz).
 const TCP_TIME_WAIT_TICKS: u64 = 200;
 static TCP_SESSIONS: crate::sync::Spinlock<[Option<ActiveTcpSession>; MAX_TCP_SESSIONS]> =
-    crate::sync::Spinlock::new([None, None, None, None]);
+    crate::sync::Spinlock::new([const { None }; MAX_TCP_SESSIONS]);
 static TCP_SESSION_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 fn next_session_id() -> u64 {
@@ -264,8 +300,14 @@ fn alloc_session(
         rst_received: false,
         fin_received: false,
         time_wait_until: 0,
-        rx_buf: [0; 4096],
+        rx_buf: alloc::vec![0u8; 32768],
         rx_len: 0,
+        ooo: alloc::vec::Vec::new(),
+        srtt_ms: 80,
+        rttvar_ms: 40,
+        cwnd: 14_600,
+        ssthresh: 65_535,
+        dup_acks: 0,
     });
     Ok((slot, id))
 }
@@ -418,10 +460,26 @@ pub(super) fn receive(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
         && !matches!(sess.state, TcpState::SynSent)
         && !sess.rst_received
         && sess.time_wait_until == 0
-        && hdr.ack_num.wrapping_sub(sess.snd_una) as i32 > 0
+        && hdr.ack_num.wrapping_sub(sess.snd_una) as i32 >= 0
         && hdr.ack_num.wrapping_sub(sess.snd_nxt) as i32 <= 0
     {
-        sess.snd_una = hdr.ack_num;
+        let advance = hdr.ack_num.wrapping_sub(sess.snd_una);
+        if advance > 0 {
+            sess.snd_una = hdr.ack_num;
+            sess.dup_acks = 0;
+            if sess.cwnd < sess.ssthresh {
+                sess.cwnd = sess.cwnd.saturating_add(advance).min(65_535);
+            } else {
+                let inc = (1460u32.saturating_mul(advance) / sess.cwnd.max(1)).max(1);
+                sess.cwnd = sess.cwnd.saturating_add(inc).min(65_535);
+            }
+        } else if sess.snd_nxt != sess.snd_una {
+            sess.dup_acks = sess.dup_acks.saturating_add(1);
+            if sess.dup_acks == 3 {
+                sess.ssthresh = (sess.cwnd / 2).max(2920);
+                sess.cwnd = sess.ssthresh;
+            }
+        }
     }
     if (flags & TCP_FLAG_RST) != 0 {
         let valid_rst = match sess.state {
@@ -447,7 +505,13 @@ pub(super) fn receive(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
         }
         TcpState::Established | TcpState::FinWait => {
             if hdr.seq_num != sess.rcv_nxt {
-                return; // duplicate or out-of-order: let the peer retransmit
+                let ahead = hdr.seq_num.wrapping_sub(sess.rcv_nxt);
+                if !payload.is_empty() && ahead > 0 && (ahead as usize) < 32768 && sess.ooo.len() < 16 {
+                    if !sess.ooo.iter().any(|(sq, _)| *sq == hdr.seq_num) {
+                        sess.ooo.push((hdr.seq_num, payload.to_vec()));
+                    }
+                }
+                return;
             }
             // Accept a segment only when it fits entirely. Copying just the
             // fitting part would advance rcv_nxt past the dropped tail while
@@ -462,6 +526,7 @@ pub(super) fn receive(src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
                 sess.rx_len += payload.len();
                 sess.rcv_nxt = sess.rcv_nxt.wrapping_add(payload.len() as u32);
                 TCP_TOTAL_RX.fetch_add(payload.len() as u64, core::sync::atomic::Ordering::Relaxed);
+                sess.drain_ooo();
             }
             // FIN occupies the sequence number after the payload, so it is
             // checked/consumed relative to the advanced rcv_nxt.

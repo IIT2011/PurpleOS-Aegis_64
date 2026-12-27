@@ -57,6 +57,51 @@ pub fn damage_rect(rect: Rect) -> DamageRect {
     }
 }
 
+
+const AEGIS3D_CONF_PATH: &str = "/System/Core/Aegis3D/architecture.conf";
+const DEFAULT_AEGIS3D_CONF: &[u8] = b"# Purple OS Aegis3D 3D Architecture Configuration\n\
+version = 0.2\n\
+render_graph = dag_culling_barriers_aliasing\n\
+pbr_brdf = cook_torrance_ggx_aces\n\
+spatial_accel = sah_bvh_frustum6\n\
+deferred_tiles = 16x16_forward_plus\n\
+max_resolution = 8192x4320\n\
+ring3_gate = CAP_GPU_SUBMIT\n\
+glassy_bridge = enabled\n";
+
+/// Seeds `/System/Core/Aegis3D/architecture.conf` in the OS root VFS if absent.
+pub fn seed_aegis3d_root_config() {
+    let _ = crate::fs::vfs::mkdir("/System/Core");
+    let _ = crate::fs::vfs::mkdir("/System/Core/Aegis3D");
+    let mut probe = [0u8; 16];
+    if crate::fs::vfs::read(AEGIS3D_CONF_PATH, &mut probe).is_err() {
+        let _ = crate::fs::vfs::write(AEGIS3D_CONF_PATH, DEFAULT_AEGIS3D_CONF);
+    }
+}
+
+/// Builds the active display's Aegis3D + Glassy 3D composite pass descriptor.
+pub fn active_3d_composite_pass() -> ::aegis3d::deferred::Glassy3dCompositePass {
+    let w = crate::drivers::video::get_width().max(1) as u32;
+    let h = crate::drivers::video::get_height().max(1) as u32;
+    ::aegis3d::deferred::Glassy3dCompositePass::for_display(
+        w,
+        h,
+        crate::kernel::preferences::glassy_enabled(),
+    )
+}
+
+/// Validates a Ring-3 process's `CAP_GPU_SUBMIT` isolation boundary before accepting
+/// an encoded Aegis3D command buffer.
+pub fn submit_isolated_3d_commands(
+    encoder: ::aegis3d::pipeline3d::CommandEncoder3D,
+) -> Result<usize, i64> {
+    crate::kernel::isolation::enforce_gpu_submit(encoder.owner_pid)?;
+    let cmds = encoder
+        .finish()
+        .map_err(|_| -crate::kernel::posix::EINVAL)?;
+    Ok(cmds.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

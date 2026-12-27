@@ -245,3 +245,170 @@ impl ExtDriver {
         Some(t)
     }
 }
+
+
+/// Parsed ext2 directory entry returned by `ExtDriver::list_root`.
+#[derive(Clone, Debug)]
+pub struct ExtEntry {
+    pub name: alloc::string::String,
+    pub inode: u32,
+    pub file_type: u8,
+}
+
+impl ExtDriver {
+    fn read_ext_block(&self, dev: &mut dyn BlockDevice, block_size: u32, block_no: u32, out: &mut [u8]) -> bool {
+        let spb = (block_size / 512) as u32;
+        let lba = self.start_lba + (block_no as u64) * (spb as u64);
+        dev.read_blocks(lba, spb, out) == crate::drivers::block_dev::BLOCK_DEV_OK
+    }
+
+    fn write_ext_block(&self, dev: &mut dyn BlockDevice, block_size: u32, block_no: u32, data: &[u8]) -> bool {
+        let spb = (block_size / 512) as u32;
+        let lba = self.start_lba + (block_no as u64) * (spb as u64);
+        dev.write_blocks(lba, spb, data) == crate::drivers::block_dev::BLOCK_DEV_OK
+    }
+
+    pub fn read_inode(&self, dev: &mut dyn BlockDevice, ino: u32) -> Option<ExtInode> {
+        let info = self.info.as_ref()?;
+        if ino == 0 || info.inodes_per_group == 0 {
+            return None;
+        }
+        let bs = info.block_size;
+        let bgdt_block = if bs == 1024 { 2 } else { 1 };
+        let group = (ino - 1) / info.inodes_per_group;
+        let index = (ino - 1) % info.inodes_per_group;
+
+        let mut blk = alloc::vec![0u8; bs as usize];
+        if !self.read_ext_block(dev, bs, bgdt_block, &mut blk) {
+            return None;
+        }
+        let gd_off = (group as usize) * core::mem::size_of::<ExtBlockGroupDesc>();
+        if gd_off + core::mem::size_of::<ExtBlockGroupDesc>() > blk.len() {
+            return None;
+        }
+        let gd: ExtBlockGroupDesc = unsafe {
+            core::ptr::read_unaligned(blk.as_ptr().add(gd_off) as *const ExtBlockGroupDesc)
+        };
+        let inode_sz = info.inode_size.max(128) as usize;
+        let byte_off = (index as usize) * inode_sz;
+        let tbl_blk = gd.bg_inode_table + (byte_off / (bs as usize)) as u32;
+        let in_blk_off = byte_off % (bs as usize);
+        if !self.read_ext_block(dev, bs, tbl_blk, &mut blk) {
+            return None;
+        }
+        if in_blk_off + core::mem::size_of::<ExtInode>() > blk.len() {
+            return None;
+        }
+        let inode: ExtInode = unsafe {
+            core::ptr::read_unaligned(blk.as_ptr().add(in_blk_off) as *const ExtInode)
+        };
+        Some(inode)
+    }
+
+    /// List entries in the ext2 root directory (inode 2).
+    pub fn list_root(&self, dev: &mut dyn BlockDevice) -> alloc::vec::Vec<ExtEntry> {
+        let mut out = alloc::vec::Vec::new();
+        let Some(info) = self.info.as_ref() else {
+            return out;
+        };
+        let Some(root) = self.read_inode(dev, 2) else {
+            return out;
+        };
+        let bs = info.block_size as usize;
+        let mut blk = alloc::vec![0u8; bs];
+        for i in 0..12 {
+            let bno = root.i_block[i];
+            if bno == 0 {
+                break;
+            }
+            if !self.read_ext_block(dev, info.block_size, bno, &mut blk) {
+                break;
+            }
+            let mut off = 0usize;
+            while off + 8 <= bs {
+                let inode = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+                let rec_len = u16::from_le_bytes([blk[off + 4], blk[off + 5]]) as usize;
+                let name_len = blk[off + 6] as usize;
+                let file_type = blk[off + 7];
+                if rec_len < 8 || off + rec_len > bs {
+                    break;
+                }
+                if inode != 0 && name_len > 0 && off + 8 + name_len <= bs {
+                    if let Ok(s) = core::str::from_utf8(&blk[off + 8..off + 8 + name_len]) {
+                        out.push(ExtEntry {
+                            name: alloc::string::String::from(s),
+                            inode,
+                            file_type,
+                        });
+                    }
+                }
+                off += rec_len;
+            }
+        }
+        out
+    }
+
+    /// Read a regular file from the ext2 root directory by name (up to 12 direct blocks).
+    pub fn read_file(&self, dev: &mut dyn BlockDevice, name: &str) -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let info = self.info.as_ref().ok_or("ext2 not probed")?;
+        let entry = self
+            .list_root(dev)
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or("file not found")?;
+        let inode = self.read_inode(dev, entry.inode).ok_or("inode read failed")?;
+        let size = inode.i_size as usize;
+        let bs = info.block_size as usize;
+        let mut out = alloc::vec::Vec::with_capacity(size);
+        let mut blk = alloc::vec![0u8; bs];
+        let mut rem = size;
+        for i in 0..12 {
+            if rem == 0 {
+                break;
+            }
+            let bno = inode.i_block[i];
+            if bno == 0 {
+                break;
+            }
+            if !self.read_ext_block(dev, info.block_size, bno, &mut blk) {
+                return Err("ext2 block read failed");
+            }
+            let take = rem.min(bs);
+            out.extend_from_slice(&blk[..take]);
+            rem -= take;
+        }
+        Ok(out)
+    }
+
+    /// Overwrite an existing file's direct blocks in place on ext2.
+    pub fn write_file(&self, dev: &mut dyn BlockDevice, name: &str, data: &[u8]) -> Result<usize, &'static str> {
+        let info = self.info.as_ref().ok_or("ext2 not probed")?;
+        let entry = self
+            .list_root(dev)
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or("file not found")?;
+        let inode = self.read_inode(dev, entry.inode).ok_or("inode read failed")?;
+        let bs = info.block_size as usize;
+        let mut blk = alloc::vec![0u8; bs];
+        let mut written = 0usize;
+        for i in 0..12 {
+            if written >= data.len() {
+                break;
+            }
+            let bno = inode.i_block[i];
+            if bno == 0 {
+                break;
+            }
+            blk.fill(0);
+            let take = (data.len() - written).min(bs);
+            blk[..take].copy_from_slice(&data[written..written + take]);
+            if !self.write_ext_block(dev, info.block_size, bno, &blk) {
+                return Err("ext2 block write failed");
+            }
+            written += take;
+        }
+        let _ = dev.flush();
+        Ok(written)
+    }
+}

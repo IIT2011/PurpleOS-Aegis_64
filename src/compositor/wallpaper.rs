@@ -97,34 +97,50 @@ impl Wallpaper {
         }
 
         if variant != 0 {
-            let (top, bottom, accent) = if variant == 1 {
-                (0xFF080F2B, 0xFF1E3D66, 0xFF5E71C9)
+            // Smooth multi-orb organic mesh gradient (flagship Aurora / Velvet Obsidian look).
+            let (base_top, base_bot, orb1_c, orb2_c, orb3_c) = if variant == 1 {
+                // Midnight Sapphire & Aurora Cyan-Violet
+                (0xFF05060A, 0xFF0E1018, 0xFF334155, 0xFF475569, 0xFF1E293B)
             } else {
-                (0xFF170A2D, 0xFF4A1643, 0xFFE45F8B)
+                // Obsidian Amethyst & Rose-Magenta Nebula
+                (0xFF0B0616, 0xFF1E0B2E, 0xFF8B5CF6, 0xFFEC4899, 0xFF3B82F6)
             };
-            let denom = target.height.saturating_sub(1).max(1);
-            for y in 0..target.height {
+            let w = target.width.max(1);
+            let h = target.height.max(1);
+            let denom = h.saturating_sub(1).max(1);
+            let (o1x, o1y) = (w / 4, h / 3);
+            let (o2x, o2y) = (w * 3 / 4, h / 4);
+            let (o3x, o3y) = (w / 2, h * 4 / 5);
+            let r2 = ((w * w + h * h) / 5).max(1) as u64;
+
+            for y in 0..h {
                 let t = y * 255 / denom;
-                for x in 0..target.width {
-                    let mut color = Self::mix(top, bottom, t);
-                    let wave = if variant == 1 {
-                        let phase = (x / 3 + y * 2 + (x / 17) * (y / 19)) % 256;
-                        phase.abs_diff(128)
-                    } else {
-                        let dx = x.abs_diff(target.width * 2 / 3);
-                        let dy = y.abs_diff(target.height / 3);
-                        255usize.saturating_sub(
-                            (dx + dy * 2).saturating_mul(255)
-                                / (target.width + target.height * 2).max(1),
-                        )
-                    };
-                    let strength = if variant == 1 {
-                        54usize.saturating_sub(wave / 3)
-                    } else {
-                        wave / 5
-                    };
-                    if strength > 0 {
-                        color = Self::mix(color, accent, strength.min(100) * 255 / 100);
+                let dy1 = y.abs_diff(o1y) as u64;
+                let dy2 = y.abs_diff(o2y) as u64;
+                let dy3 = y.abs_diff(o3y) as u64;
+                let dy1_sq = dy1 * dy1;
+                let dy2_sq = dy2 * dy2;
+                let dy3_sq = dy3 * dy3;
+                let row_base = Self::mix(base_top, base_bot, t);
+                for x in 0..w {
+                    let mut color = row_base;
+                    let dx1 = x.abs_diff(o1x) as u64;
+                    let d1 = dx1 * dx1 + dy1_sq;
+                    if d1 < r2 {
+                        let s = ((r2 - d1) * 140 / r2) as usize;
+                        color = Self::mix(color, orb1_c, s);
+                    }
+                    let dx2 = x.abs_diff(o2x) as u64;
+                    let d2 = dx2 * dx2 + dy2_sq;
+                    if d2 < r2 {
+                        let s = ((r2 - d2) * 125 / r2) as usize;
+                        color = Self::mix(color, orb2_c, s);
+                    }
+                    let dx3 = x.abs_diff(o3x) as u64;
+                    let d3 = dx3 * dx3 + dy3_sq;
+                    if d3 < r2 {
+                        let s = ((r2 - d3) * 110 / r2) as usize;
+                        color = Self::mix(color, orb3_c, s);
                     }
                     target.set_pixel(x, y, color);
                 }
@@ -141,10 +157,82 @@ impl Wallpaper {
 
         let target_width = target.width;
         let target_height = target.height;
+
+        // Exact 1:1 native fast-path: zero resampling blur when framebuffer matches asset size.
+        if target_width == source_width && target_height == source_height {
+            for y in 0..target_height {
+                for x in 0..target_width {
+                    let i = (y * source_width + x) * BYTES_PER_PIXEL;
+                    let color = 0xFF00_0000
+                        | ((pixels[i] as u32) << 16)
+                        | ((pixels[i + 1] as u32) << 8)
+                        | (pixels[i + 2] as u32);
+                    target.set_pixel(x, y, color);
+                }
+            }
+            return true;
+        }
+
         let (crop_x, crop_y, crop_width, crop_height) =
             Self::center_crop(source_width, source_height, target_width, target_height);
         let max_x = source_width - 1;
         let max_y = source_height - 1;
+        let upscaling = target_width > source_width || target_height > source_height;
+
+        // Catmull-Rom bicubic weights (fixed-point x256) for razor-sharp upscaling up to 8K.
+        #[inline]
+        fn cr_weights(t: i32) -> [i32; 4] {
+            let t2 = (t * t) >> 8;
+            let t3 = (t2 * t) >> 8;
+            [
+                (-t + 2 * t2 - t3) >> 1,
+                (512 - 5 * t2 + 3 * t3) >> 1,
+                (t + 4 * t2 - 3 * t3) >> 1,
+                (-t2 + t3) >> 1,
+            ]
+        }
+
+        if upscaling {
+            for y in 0..target_height {
+                let sy_fp = Self::map_axis(y, target_height, crop_y, crop_height);
+                let y1 = ((sy_fp >> 16) as isize).clamp(0, max_y as isize);
+                let wy = cr_weights(((sy_fp & 0xFFFF) >> 8) as i32);
+                let ys = [
+                    (y1 - 1).clamp(0, max_y as isize) as usize,
+                    y1 as usize,
+                    (y1 + 1).clamp(0, max_y as isize) as usize,
+                    (y1 + 2).clamp(0, max_y as isize) as usize,
+                ];
+                for x in 0..target_width {
+                    let sx_fp = Self::map_axis(x, target_width, crop_x, crop_width);
+                    let x1 = ((sx_fp >> 16) as isize).clamp(0, max_x as isize);
+                    let wx = cr_weights(((sx_fp & 0xFFFF) >> 8) as i32);
+                    let xs = [
+                        (x1 - 1).clamp(0, max_x as isize) as usize,
+                        x1 as usize,
+                        (x1 + 1).clamp(0, max_x as isize) as usize,
+                        (x1 + 2).clamp(0, max_x as isize) as usize,
+                    ];
+                    let mut rgb = [0i32; 3];
+                    for ry in 0..4 {
+                        let row_off = ys[ry] * source_width;
+                        let wy_r = wy[ry];
+                        for rx in 0..4 {
+                            let idx = (row_off + xs[rx]) * BYTES_PER_PIXEL;
+                            let w = (wx[rx] * wy_r) >> 8;
+                            rgb[0] += (pixels[idx] as i32) * w;
+                            rgb[1] += (pixels[idx + 1] as i32) * w;
+                            rgb[2] += (pixels[idx + 2] as i32) * w;
+                        }
+                    }
+                    let r = (rgb[0] >> 8).clamp(0, 255) as u32;
+                    let g = (rgb[1] >> 8).clamp(0, 255) as u32;
+                    let b = (rgb[2] >> 8).clamp(0, 255) as u32;
+                    target.set_pixel(x, y, 0xFF00_0000 | (r << 16) | (g << 8) | b);
+                }
+            }
+            return true;
+        }
 
         for y in 0..target_height {
             let source_y_fp = Self::map_axis(y, target_height, crop_y, crop_height);

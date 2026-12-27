@@ -10,3 +10,4 @@ crate-type = ["rlib"]
 test = true
 
 [dependencies]
+voidgate-abi = { path = "../voidgate-abi" }

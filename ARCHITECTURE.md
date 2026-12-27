@@ -50,7 +50,7 @@ A native L2/L3/L4 protocol stack (`src/net/`) is integrated directly with hardwa
 - **Layer 2:** Ethernet II framing (`eth.rs`) and dynamic ARP resolution cache (`arp.rs`).
 - **Layer 3:** IPv4 packet framing with 16-bit Internet Checksum validation (`ipv4.rs`) and ICMP echo responder (`icmp.rs`).
 - **Layer 4:** UDP datagram multiplexing (`udp.rs`) and TCP segment processing (`tcp.rs`).
-- **Hardware Binding:** DMA descriptor ring interfacing with Intel 82540EM (`e1000.rs`) and Realtek RTL8139 (`rtl8139.rs`).
+- **Hardware Binding:** DMA descriptor ring interfacing with APDRV modules (`e1000`, `rtl8139`, `r8169`, `igc`, `virtio-net`, `vmware-vmxnet3`, `usb-net`), wireless facade (`src/drivers/wlan.rs` + 90 `iwlwifi`/`rtlwifi` modules), and compiled-in fallback NICs. Includes built-in VoidGate fallback (`src/net/voidgate_builtin.rs`, `src/net/firewall.rs`) alongside signed `.apsvc` service modules.
 
 ## 5. Per-Process Virtual Address Spaces
 

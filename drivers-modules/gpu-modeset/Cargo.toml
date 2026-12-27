@@ -1,0 +1,19 @@
+[package]
+name = "aegis64-driver-gpu-modeset"
+version = "0.1.0"
+edition = "2021"
+description = "Intel (Gen5-Xe2) & AMD (GCN/RDNA 1-3.5) GPU Display Modesetting & Backlight driver (APDRV ABI v2)"
+license = "MPL-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

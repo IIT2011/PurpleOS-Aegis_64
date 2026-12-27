@@ -656,3 +656,476 @@ mod tests {
         assert!(!restored);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent Gen12 (Xe-LP) Command Ring (BCS0 & RCS0) + 3D Packet Encoder
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+/// Render Command Streamer (RCS0) MMIO base on Gen12 / Alder Lake-P.
+pub const RCS0_BASE: u64 = 0x02000;
+#[allow(dead_code)]
+/// Blitter Command Streamer (BCS0) MMIO base on Gen12 / Alder Lake-P.
+pub const GEN12_BCS0_BASE: u64 = BCS0_BASE;
+
+/// Gen12 MI / 3D opcodes (Intel PRM Vol 2b / i915 `intel_gpu_commands.h`).
+#[allow(dead_code)]
+pub mod gen12_cmd {
+    pub const MI_NOOP: u32 = 0x0000_0000;
+    pub const MI_BATCH_BUFFER_END: u32 = 0x0A << 23;
+    /// `MI_BATCH_BUFFER_START` (Gen8+, 3 dwords: cmd, addr_lo, addr_hi).
+    pub const MI_BATCH_BUFFER_START_GGTT: u32 = (0x31 << 23) | (1 << 8) | 1;
+    pub const MI_BATCH_BUFFER_START_PPGTT: u32 = (0x31 << 23) | 1;
+    /// `MI_STORE_DWORD_IMM` to GGTT (4 dwords: cmd, addr_lo, addr_hi, value).
+    pub const MI_STORE_DWORD_IMM_GGTT: u32 = (0x20 << 23) | (1 << 22) | 2;
+    /// `MI_FLUSH_DW` (4 dwords) for BCS0 completion/invalidation.
+    pub const MI_FLUSH_DW_4DW: u32 = (0x26 << 23) | 2;
+
+    /// `PIPE_CONTROL` (6 dwords on Gen8+, opcode 0x7A00) for RCS0.
+    pub const PIPE_CONTROL_6DW: u32 = (0x7A00 << 16) | 4;
+    pub const PC_CS_STALL: u32 = 1 << 20;
+    pub const PC_RENDER_TARGET_CACHE_FLUSH: u32 = 1 << 12;
+    pub const PC_DEPTH_CACHE_FLUSH: u32 = 1 << 0;
+    pub const PC_DC_FLUSH_ENABLE: u32 = 1 << 5;
+    pub const PC_POST_SYNC_WRITE_IMM: u32 = 1 << 14;
+    pub const PC_GLOBAL_GTT_IVB: u32 = 1 << 24;
+    pub const PC_STATE_CACHE_INV: u32 = 1 << 2;
+    pub const PC_CONST_CACHE_INV: u32 = 1 << 3;
+    pub const PC_VF_CACHE_INV: u32 = 1 << 4;
+    pub const PC_INST_CACHE_INV: u32 = 1 << 11;
+    pub const PC_TEX_CACHE_INV: u32 = 1 << 10;
+
+    /// `PIPELINE_SELECT` (1 dword, Gen9+ mask in bits 15:8).
+    pub const PIPELINE_SELECT_3D: u32 = (0x6904 << 16) | (0x03 << 8) | 0x00;
+
+    /// `STATE_BASE_ADDRESS` (Gen12, 16 dwords -> len = 14).
+    pub const STATE_BASE_ADDRESS_16DW: u32 = (0x6101 << 16) | 14;
+
+    /// `3DSTATE_VERTEX_BUFFERS` header (`len = count * 4 - 1`).
+    pub const CMD_3DSTATE_VERTEX_BUFFERS: u32 = 0x7808 << 16;
+    /// `3DSTATE_VERTEX_ELEMENTS` header (`len = count * 2 - 1`).
+    pub const CMD_3DSTATE_VERTEX_ELEMENTS: u32 = 0x7809 << 16;
+    /// `3DSTATE_WM` (2 dwords).
+    pub const CMD_3DSTATE_WM: u32 = (0x7814 << 16) | 0;
+    /// `3DSTATE_PS` (12 dwords on Gen12).
+    pub const CMD_3DSTATE_PS: u32 = (0x7820 << 16) | 10;
+    /// `3DSTATE_PS_EXTRA` (2 dwords).
+    pub const CMD_3DSTATE_PS_EXTRA: u32 = (0x784F << 16) | 0;
+    /// `3DSTATE_VS` (9 dwords on Gen12).
+    pub const CMD_3DSTATE_VS: u32 = (0x7810 << 16) | 7;
+    /// `3DPRIMITIVE` (7 dwords on Gen12).
+    pub const CMD_3DPRIMITIVE_7DW: u32 = (0x7B00 << 16) | 5;
+
+    /// Primitive topologies for `3DPRIMITIVE`.
+    pub const TOPO_POINTLIST: u32 = 0x01;
+    pub const TOPO_LINELIST: u32 = 0x02;
+    pub const TOPO_TRILIST: u32 = 0x04;
+    pub const TOPO_TRISTRIP: u32 = 0x05;
+    pub const TOPO_TRIFAN: u32 = 0x06;
+
+    /// `XY_FAST_COPY_BLT` (10 dwords on Gen12 BCS0).
+    pub const XY_FAST_COPY_BLT_10DW: u32 = (0x02 << 29) | (0x42 << 22) | 8;
+}
+
+/// Which Intel command streamer engine a ring targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum IntelEngine {
+    /// Render Command Streamer (`0x02000`) — executes 3D/compute batches.
+    Rcs0,
+    /// Blitter Command Streamer (`0x22000`) — executes 2D copies/fills.
+    Bcs0,
+}
+
+#[allow(dead_code)]
+impl IntelEngine {
+    pub const fn mmio_base(self) -> u64 {
+        match self {
+            Self::Rcs0 => RCS0_BASE,
+            Self::Bcs0 => BCS0_BASE,
+        }
+    }
+}
+
+/// Persistent Gen12 hardware command ring mapped through GGTT.
+///
+/// Manages a 4 KiB coherent DMA ring buffer and a 4 KiB Hardware Status Page
+/// (HWSP) with monotonic fence `seqno` tracking and wraparound handling.
+#[allow(dead_code)]
+pub struct IntelCommandRing {
+    engine: IntelEngine,
+    mmio: u64,
+    ring_page: *mut u8,
+    ring_phys: u64,
+    ring_gpu_va: u32,
+    hwsp_page: *mut u8,
+    hwsp_phys: u64,
+    hwsp_gpu_va: u32,
+    ring_bytes: u32,
+    tail: u32,
+    seqno: u32,
+    initialized: bool,
+}
+
+// SAFETY: Access to the hardware ring must be externally serialized by the caller.
+unsafe impl Send for IntelCommandRing {}
+
+#[allow(dead_code)]
+impl IntelCommandRing {
+    /// Sequence number offset inside the HWSP (bytes).
+    const SEQNO_OFFSET: u32 = 0x40;
+    /// Default ring size (one 4 KiB GPU page = 1024 dwords).
+    const RING_SIZE_BYTES: u32 = GPU_PAGE_BYTES as u32;
+
+    /// Allocate, GGTT-map, and start a persistent command ring on `engine`.
+    pub fn init(
+        engine: IntelEngine,
+        mmio: u64,
+        ggtt_table: u64,
+        table_bytes: u64,
+    ) -> Result<Self, &'static str> {
+        if crate::arch::x86_64::cpu::cpuid(1, 0).edx & (1 << 19) == 0 {
+            return Err("CPU does not expose CLFLUSH");
+        }
+        let offsets = scratch_pte_range(table_bytes).ok_or("GGTT too small for command ring")?;
+        crate::mm::vmm::map_mmio_range(ggtt_table + offsets.start, GPU_PAGE_BYTES as usize)?;
+        crate::mm::vmm::map_mmio_range(mmio + engine.mmio_base(), 0x3000)?;
+        crate::mm::vmm::map_mmio_range(mmio + GGTT_INVALIDATE, 4)?;
+
+        let mut ring_off = None;
+        let mut hwsp_off = None;
+        for index in 0..GPU_PAGE_BYTES / GGTT_ENTRY_BYTES {
+            let offset = offsets.start + index * GGTT_ENTRY_BYTES;
+            let entry = unsafe { core::ptr::read_volatile((ggtt_table + offset) as *const u64) };
+            if entry == u64::MAX || (entry & GGTT_PRESENT) != 0 {
+                continue;
+            }
+            if ring_off.is_none() {
+                ring_off = Some(offset);
+            } else {
+                hwsp_off = Some(offset);
+                break;
+            }
+        }
+        let (Some(ring_off), Some(hwsp_off)) = (ring_off, hwsp_off) else {
+            return Err("insufficient vacant GGTT PTEs for command ring");
+        };
+
+        let (ring_page, ring_phys) =
+            unsafe { crate::drivers::dma::alloc_coherent(GPU_PAGE_BYTES as usize) }
+                .ok_or("failed to allocate command ring DMA page")?;
+        let Some((hwsp_page, hwsp_phys)) =
+            (unsafe { crate::drivers::dma::alloc_coherent(GPU_PAGE_BYTES as usize) })
+        else {
+            unsafe { crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize) };
+            return Err("failed to allocate HWSP DMA page");
+        };
+
+        if ring_phys & !GGTT_ADDRESS_MASK != 0 || hwsp_phys & !GGTT_ADDRESS_MASK != 0 {
+            unsafe {
+                crate::drivers::dma::free_coherent(ring_page, GPU_PAGE_BYTES as usize);
+                crate::drivers::dma::free_coherent(hwsp_page, GPU_PAGE_BYTES as usize);
+            }
+            return Err("DMA page address out of GGTT range");
+        }
+
+        unsafe {
+            ring_page.write_bytes(0, GPU_PAGE_BYTES as usize);
+            hwsp_page.write_bytes(0, GPU_PAGE_BYTES as usize);
+        }
+        flush_cache_lines(ring_page as u64, GPU_PAGE_BYTES as usize);
+        flush_cache_lines(hwsp_page as u64, GPU_PAGE_BYTES as usize);
+
+        let ring_gpu_va = (ring_off / GGTT_ENTRY_BYTES * GPU_PAGE_BYTES) as u32;
+        let hwsp_gpu_va = (hwsp_off / GGTT_ENTRY_BYTES * GPU_PAGE_BYTES) as u32;
+        let ring_entry = (ggtt_table + ring_off) as *mut u64;
+        let hwsp_entry = (ggtt_table + hwsp_off) as *mut u64;
+        unsafe {
+            core::ptr::write_volatile(ring_entry, ring_phys | GGTT_PRESENT);
+            core::ptr::write_volatile(hwsp_entry, hwsp_phys | GGTT_PRESENT);
+        }
+        flush_cache_lines(ring_entry as u64, GGTT_ENTRY_BYTES as usize);
+        flush_cache_lines(hwsp_entry as u64, GGTT_ENTRY_BYTES as usize);
+        ggtt_invalidate(mmio)?;
+
+        let base = mmio + engine.mmio_base();
+        unsafe {
+            let ctl = (base + RING_CTL_OFF) as *mut u32;
+            let head = (base + RING_HEAD_OFF) as *mut u32;
+            let tail = (base + RING_TAIL_OFF) as *mut u32;
+            let start = (base + RING_START_OFF) as *mut u32;
+            let hws = (base + RING_HWS_PGA_GEN6_OFF) as *mut u32;
+            core::ptr::write_volatile(ctl, 0);
+            core::ptr::write_volatile(hws, hwsp_gpu_va);
+            core::ptr::write_volatile(head, 0);
+            core::ptr::write_volatile(tail, 0);
+            core::ptr::write_volatile(start, ring_gpu_va);
+            // Enable ring with 4 KiB length field (0 => 1 page per PRM).
+            core::ptr::write_volatile(ctl, 1);
+            let _ = core::ptr::read_volatile(ctl);
+        }
+
+        Ok(Self {
+            engine,
+            mmio,
+            ring_page,
+            ring_phys,
+            ring_gpu_va,
+            hwsp_page,
+            hwsp_phys,
+            hwsp_gpu_va,
+            ring_bytes: Self::RING_SIZE_BYTES,
+            tail: 0,
+            seqno: 0,
+            initialized: true,
+        })
+    }
+
+    pub fn engine(&self) -> IntelEngine {
+        self.engine
+    }
+
+    pub fn current_seqno(&self) -> u32 {
+        self.seqno
+    }
+
+    pub fn ring_gpu_va(&self) -> u32 {
+        self.ring_gpu_va
+    }
+
+    pub fn hwsp_gpu_va(&self) -> u32 {
+        self.hwsp_gpu_va
+    }
+
+    /// Submit raw dwords followed by an engine-appropriate flush and seqno
+    /// fence write into the HWSP. Returns the assigned fence `seqno`.
+    pub fn submit_dwords(&mut self, words: &[u32]) -> Result<u32, &'static str> {
+        if !self.initialized {
+            return Err("command ring not initialized");
+        }
+        // Keep the total emission qword-aligned (even dword count).
+        let fence_words: usize = match self.engine {
+            IntelEngine::Rcs0 => 6, // PIPE_CONTROL post-sync write imm
+            IntelEngine::Bcs0 => 8, // MI_STORE_DWORD_IMM + MI_FLUSH_DW
+        };
+        let total_words = words.len() + fence_words;
+        let pad_word = total_words & 1;
+        let emit_bytes = ((total_words + pad_word) * 4) as u32;
+        if emit_bytes >= self.ring_bytes {
+            return Err("command packet exceeds ring buffer capacity");
+        }
+
+        // Wrap to offset 0 with MI_NOOPs if the packet won't fit at the end.
+        if self.tail + emit_bytes > self.ring_bytes {
+            let rem = self.ring_bytes - self.tail;
+            unsafe {
+                self.ring_page.add(self.tail as usize).write_bytes(0, rem as usize);
+            }
+            flush_cache_lines(self.ring_page as u64 + self.tail as u64, rem as usize);
+            self.tail = 0;
+        }
+
+        let seqno = self.seqno.wrapping_add(1);
+        let fence_addr = self.hwsp_gpu_va.wrapping_add(Self::SEQNO_OFFSET);
+        let start_tail = self.tail as usize;
+        let mut cursor = start_tail;
+
+        unsafe {
+            let mut write_dw = |w: u32| {
+                core::ptr::write_volatile(self.ring_page.add(cursor) as *mut u32, w);
+                cursor += 4;
+            };
+            for &w in words {
+                write_dw(w);
+            }
+            if pad_word != 0 {
+                write_dw(gen12_cmd::MI_NOOP);
+            }
+            match self.engine {
+                IntelEngine::Rcs0 => {
+                    write_dw(gen12_cmd::PIPE_CONTROL_6DW);
+                    write_dw(
+                        gen12_cmd::PC_CS_STALL
+                            | gen12_cmd::PC_RENDER_TARGET_CACHE_FLUSH
+                            | gen12_cmd::PC_DEPTH_CACHE_FLUSH
+                            | gen12_cmd::PC_DC_FLUSH_ENABLE
+                            | gen12_cmd::PC_POST_SYNC_WRITE_IMM
+                            | gen12_cmd::PC_GLOBAL_GTT_IVB,
+                    );
+                    write_dw(fence_addr);
+                    write_dw(0);
+                    write_dw(seqno);
+                    write_dw(0);
+                }
+                IntelEngine::Bcs0 => {
+                    write_dw(gen12_cmd::MI_STORE_DWORD_IMM_GGTT);
+                    write_dw(fence_addr);
+                    write_dw(0);
+                    write_dw(seqno);
+                    write_dw(gen12_cmd::MI_FLUSH_DW_4DW);
+                    write_dw(0);
+                    write_dw(0);
+                    write_dw(0);
+                }
+            }
+        }
+
+        flush_cache_lines(self.ring_page as u64 + start_tail as u64, emit_bytes as usize);
+        self.tail = (self.tail + emit_bytes) % self.ring_bytes;
+        self.seqno = seqno;
+
+        // Ring the hardware tail doorbell.
+        let tail_reg = (self.mmio + self.engine.mmio_base() + RING_TAIL_OFF) as *mut u32;
+        unsafe {
+            core::ptr::write_volatile(tail_reg, self.tail);
+            let _ = core::ptr::read_volatile(tail_reg);
+        }
+        Ok(seqno)
+    }
+
+    /// Submit a secondary batch buffer at `batch_gpu_va` via `MI_BATCH_BUFFER_START`.
+    pub fn submit_batch(&mut self, batch_gpu_va: u64, is_ppgtt: bool) -> Result<u32, &'static str> {
+        let cmd = if is_ppgtt {
+            gen12_cmd::MI_BATCH_BUFFER_START_PPGTT
+        } else {
+            gen12_cmd::MI_BATCH_BUFFER_START_GGTT
+        };
+        let packet = [cmd, batch_gpu_va as u32, (batch_gpu_va >> 32) as u32, gen12_cmd::MI_NOOP];
+        self.submit_dwords(&packet)
+    }
+
+    /// Poll the HWSP fence until the GPU writes `>= target` (or timeout).
+    pub fn wait_seqno(&self, target: u32, max_polls: usize) -> Result<(), &'static str> {
+        if !self.initialized {
+            return Err("command ring not initialized");
+        }
+        let slot = unsafe { self.hwsp_page.add(Self::SEQNO_OFFSET as usize) as *const u32 };
+        for _ in 0..max_polls {
+            flush_cache_lines(slot as u64, 4);
+            let completed = unsafe { core::ptr::read_volatile(slot) };
+            if completed.wrapping_sub(target) < (1u32 << 31) {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("Intel GPU command ring fence timeout")
+    }
+
+    /// Submit a 2D hardware blitter copy (`XY_FAST_COPY_BLT`) on BCS0.
+    pub fn submit_blit_copy(
+        &mut self,
+        src_gpu_va: u64,
+        src_pitch: u32,
+        dst_gpu_va: u64,
+        dst_pitch: u32,
+        width_px: u16,
+        height_px: u16,
+    ) -> Result<u32, &'static str> {
+        if self.engine != IntelEngine::Bcs0 {
+            return Err("XY_FAST_COPY_BLT requires BCS0 engine");
+        }
+        let pkt = [
+            gen12_cmd::XY_FAST_COPY_BLT_10DW,
+            // 32 bpp linear copy (bits 25:24 = 0b11 for 32bpp, tiling = 0 linear).
+            (0b11 << 24) | (dst_pitch & 0xFFFF),
+            0, // dst (x1, y1)
+            (u32::from(height_px) << 16) | u32::from(width_px),
+            dst_gpu_va as u32,
+            (dst_gpu_va >> 32) as u32,
+            0, // src (x1, y1)
+            src_pitch & 0xFFFF,
+            src_gpu_va as u32,
+            (src_gpu_va >> 32) as u32,
+        ];
+        self.submit_dwords(&pkt)
+    }
+
+    /// Emit a minimal Gen12 3D pipeline state + draw batch into `batch_buf`
+    /// (for RCS0 submission via `submit_batch`). Returns dword count written.
+    pub fn encode_3d_draw_batch(
+        batch_buf: &mut [u32],
+        general_state_base: u64,
+        surface_state_base: u64,
+        dynamic_state_base: u64,
+        instruction_state_base: u64,
+        topology: u32,
+        vertex_count: u32,
+        start_vertex: u32,
+        instance_count: u32,
+    ) -> Result<usize, &'static str> {
+        // 1 (PIPELINE_SELECT) + 16 (STATE_BASE_ADDRESS) + 7 (3DPRIMITIVE)
+        // + 6 (PIPE_CONTROL full flush) + 1 (MI_BATCH_BUFFER_END) + 1 (NOOP) = 32 dwords.
+        const NEEDED: usize = 32;
+        if batch_buf.len() < NEEDED {
+            return Err("3D batch buffer too small");
+        }
+        let mut i = 0usize;
+        let mut push = |w: u32| {
+            batch_buf[i] = w;
+            i += 1;
+        };
+
+        // Select 3D pipeline.
+        push(gen12_cmd::PIPELINE_SELECT_3D);
+
+        // STATE_BASE_ADDRESS (Gen12, 16 dwords) with modify-enable bit (bit 0).
+        push(gen12_cmd::STATE_BASE_ADDRESS_16DW);
+        push((general_state_base as u32 & !0xFFF) | 1);
+        push((general_state_base >> 32) as u32);
+        push(0); // stateless data port access control
+        push((surface_state_base as u32 & !0xFFF) | 1);
+        push((surface_state_base >> 32) as u32);
+        push((dynamic_state_base as u32 & !0xFFF) | 1);
+        push((dynamic_state_base >> 32) as u32);
+        push(0); // indirect object base lo
+        push(0); // indirect object base hi
+        push((instruction_state_base as u32 & !0xFFF) | 1);
+        push((instruction_state_base >> 32) as u32);
+        push(1); // general state buffer size (modify enable)
+        push(1); // dynamic state buffer size (modify enable)
+        push(0); // indirect object buffer size
+        push(1); // instruction buffer size (modify enable)
+
+        // 3DPRIMITIVE (7 dwords).
+        push(gen12_cmd::CMD_3DPRIMITIVE_7DW);
+        push(topology & 0x3F);
+        push(vertex_count);
+        push(start_vertex);
+        push(instance_count.max(1));
+        push(0); // start instance location
+        push(0); // base vertex location
+
+        // Full render/depth/texture cache flush + CS stall.
+        push(gen12_cmd::PIPE_CONTROL_6DW);
+        push(
+            gen12_cmd::PC_CS_STALL
+                | gen12_cmd::PC_RENDER_TARGET_CACHE_FLUSH
+                | gen12_cmd::PC_DEPTH_CACHE_FLUSH
+                | gen12_cmd::PC_DC_FLUSH_ENABLE
+                | gen12_cmd::PC_STATE_CACHE_INV
+                | gen12_cmd::PC_CONST_CACHE_INV
+                | gen12_cmd::PC_VF_CACHE_INV
+                | gen12_cmd::PC_INST_CACHE_INV
+                | gen12_cmd::PC_TEX_CACHE_INV,
+        );
+        push(0);
+        push(0);
+        push(0);
+        push(0);
+
+        // End batch (qword-aligned with NOOP).
+        push(gen12_cmd::MI_BATCH_BUFFER_END);
+        push(gen12_cmd::MI_NOOP);
+        Ok(i)
+    }
+
+    /// Physical address of the ring buffer (for diagnostics).
+    pub fn ring_phys(&self) -> u64 {
+        self.ring_phys
+    }
+
+    /// Physical address of the HWSP (for diagnostics).
+    pub fn hwsp_phys(&self) -> u64 {
+        self.hwsp_phys
+    }
+}

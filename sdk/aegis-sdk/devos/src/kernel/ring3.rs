@@ -5100,3 +5100,121 @@ pub fn run_fault_pagefault() -> Option<u32> {
     serial::println("; IDT will intercept without kernel crash.");
     Some(tid)
 }
+
+
+// ============================================================================
+// Dynamic ELF (PT_INTERP / PT_DYNAMIC) & x86_64 Relocation Support
+// ============================================================================
+
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
+pub const R_X86_64_RELATIVE: u32 = 8;
+pub const R_X86_64_GLOB_DAT: u32 = 6;
+pub const R_X86_64_JUMP_SLOT: u32 = 7;
+
+#[derive(Clone, Debug, Default)]
+pub struct DynamicElfInfo {
+    pub interp: Option<alloc::string::String>,
+    pub dynamic_vaddr: u64,
+    pub dynamic_memsz: u64,
+    pub is_pie_or_dyn: bool,
+}
+
+/// Inspect an ELF64 image for `ET_DYN` (type 3), `PT_INTERP`, and `PT_DYNAMIC`.
+pub fn parse_dynamic_elf_info(elf: &[u8]) -> Option<DynamicElfInfo> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 {
+        return None;
+    }
+    let e_type = u16::from_le_bytes([elf[16], elf[17]]);
+    let phoff = u64::from_le_bytes(elf[32..40].try_into().ok()?) as usize;
+    let phentsize = u16::from_le_bytes([elf[54], elf[55]]) as usize;
+    let phnum = u16::from_le_bytes([elf[56], elf[57]]) as usize;
+    if phentsize < 56 {
+        return None;
+    }
+    let mut info = DynamicElfInfo {
+        interp: None,
+        dynamic_vaddr: 0,
+        dynamic_memsz: 0,
+        is_pie_or_dyn: e_type == 3,
+    };
+    for i in 0..phnum {
+        let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        if off + 56 > elf.len() {
+            break;
+        }
+        let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().ok()?);
+        let p_offset = u64::from_le_bytes(elf[off + 8..off + 16].try_into().ok()?) as usize;
+        let p_vaddr = u64::from_le_bytes(elf[off + 16..off + 24].try_into().ok()?);
+        let p_filesz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().ok()?) as usize;
+        let p_memsz = u64::from_le_bytes(elf[off + 40..off + 48].try_into().ok()?);
+        if p_type == PT_INTERP && p_offset + p_filesz <= elf.len() {
+            let raw = &elf[p_offset..p_offset + p_filesz];
+            let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            if let Ok(s) = core::str::from_utf8(&raw[..end]) {
+                info.interp = Some(alloc::string::String::from(s));
+            }
+        } else if p_type == PT_DYNAMIC {
+            info.dynamic_vaddr = p_vaddr;
+            info.dynamic_memsz = p_memsz;
+        }
+    }
+    Some(info)
+}
+
+/// Apply `R_X86_64_RELATIVE` relocations in a loaded PIE/shared-object buffer.
+/// Each Rela entry is 24 bytes: `(r_offset: u64, r_info: u64, r_addend: i64)`.
+pub fn apply_x86_64_rela(image: &mut [u8], base_addr: u64, rela_bytes: &[u8]) -> usize {
+    let mut applied = 0usize;
+    for ent in rela_bytes.chunks_exact(24) {
+        let r_offset = u64::from_le_bytes([ent[0], ent[1], ent[2], ent[3], ent[4], ent[5], ent[6], ent[7]]) as usize;
+        let r_info = u64::from_le_bytes([ent[8], ent[9], ent[10], ent[11], ent[12], ent[13], ent[14], ent[15]]);
+        let r_addend = i64::from_le_bytes([ent[16], ent[17], ent[18], ent[19], ent[20], ent[21], ent[22], ent[23]]);
+        let r_type = (r_info & 0xFFFF_FFFF) as u32;
+        if r_type == R_X86_64_RELATIVE && r_offset + 8 <= image.len() {
+            let val = (base_addr as i64).wrapping_add(r_addend) as u64;
+            image[r_offset..r_offset + 8].copy_from_slice(&val.to_le_bytes());
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// Apply x86_64 `R_X86_64_RELATIVE (8)`, `R_X86_64_GLOB_DAT (6)`, and
+/// `R_X86_64_JUMP_SLOT (7)` relocations against a symbol-address resolver closure.
+pub fn apply_x86_64_plt_got_rela<F>(
+    image: &mut [u8],
+    base_addr: u64,
+    rela_bytes: &[u8],
+    mut resolve_sym: F,
+) -> usize
+where
+    F: FnMut(u32) -> Option<u64>,
+{
+    const R_X86_64_GLOB_DAT: u32 = 6;
+    const R_X86_64_JUMP_SLOT: u32 = 7;
+    const R_X86_64_RELATIVE: u32 = 8;
+    let mut applied = 0usize;
+    let mut off = 0usize;
+    while off + 24 <= rela_bytes.len() {
+        let r_offset = u64::from_le_bytes(rela_bytes[off..off + 8].try_into().unwrap_or([0; 8]));
+        let r_info = u64::from_le_bytes(rela_bytes[off + 8..off + 16].try_into().unwrap_or([0; 8]));
+        let r_addend = i64::from_le_bytes(rela_bytes[off + 16..off + 24].try_into().unwrap_or([0; 8]));
+        let r_type = (r_info & 0xFFFF_FFFF) as u32;
+        let r_sym = (r_info >> 32) as u32;
+        let dst = r_offset as usize;
+        if dst + 8 <= image.len() {
+            let val = match r_type {
+                R_X86_64_RELATIVE => Some(base_addr.wrapping_add(r_addend as u64)),
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => resolve_sym(r_sym),
+                _ => None,
+            };
+            if let Some(v) = val {
+                image[dst..dst + 8].copy_from_slice(&v.to_le_bytes());
+                applied += 1;
+            }
+        }
+        off += 24;
+    }
+    applied
+}

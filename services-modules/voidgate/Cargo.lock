@@ -5,10 +5,16 @@ version = 4
 [[package]]
 name = "vg-appolicy"
 version = "0.1.0"
+dependencies = [
+ "voidgate-abi",
+]
 
 [[package]]
 name = "vg-arp"
 version = "0.1.0"
+dependencies = [
+ "voidgate-abi",
+]
 
 [[package]]
 name = "vg-bootstrap"

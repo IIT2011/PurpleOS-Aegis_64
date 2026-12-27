@@ -152,6 +152,9 @@ pub enum FdType {
     Epoll(usize),
     EventFd,
     TimerFd(usize),
+    PtyMaster(usize),
+    PtySlave(usize),
+    MemFd(usize),
 }
 
 /// Open File Description (Shared between duplicated file descriptors across dup/fork)
@@ -491,6 +494,9 @@ pub struct Vma {
     pub prot: i32,
     pub flags: i32,
     pub in_use: bool,
+    pub file_path: [u8; 64],
+    pub file_path_len: usize,
+    pub file_offset: u64,
 }
 
 impl Vma {
@@ -501,6 +507,9 @@ impl Vma {
             prot: 0,
             flags: 0,
             in_use: false,
+            file_path: [0; 64],
+            file_path_len: 0,
+            file_offset: 0,
         }
     }
 }
@@ -699,9 +708,22 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 // 7. Core POSIX System Call Implementations
 // ============================================================================
 
-pub fn posix_open(path: &str, flags: u32, _mode: u32) -> Result<usize, i64> {
+pub fn posix_open(raw_path: &str, flags: u32, _mode: u32) -> Result<usize, i64> {
+    let _jailed_path = crate::kernel::containers::clamp_path_for_cgroup(
+        crate::kernel::task::current_cgroup_id(),
+        raw_path,
+    );
+    let path = _jailed_path.as_str();
     let mut resolved = [0; 128];
     let clean = resolve_task_path(path, &mut resolved)?;
+    if clean == "/dev/ptmx" {
+        return open_pty_master(flags);
+    }
+    if let Some(num_str) = clean.strip_prefix("/dev/pts/") {
+        if let Ok(pty_id) = num_str.parse::<usize>() {
+            return open_pty_slave(pty_id, flags);
+        }
+    }
     if (flags & 3) != O_RDONLY || flags & (O_CREAT | O_TRUNC) != 0 {
         require_writable_path(clean)?;
     }
@@ -882,6 +904,9 @@ fn epoll_forget_desc(desc_idx: usize) {
 pub(crate) fn dispatch_fd_close(final_type: Option<FdType>) {
     match final_type {
         Some(FdType::PipeRead(id)) => crate::kernel::ipc::pipe_close_reader(id),
+        Some(FdType::PtyMaster(id)) => pty_close_master(id),
+        Some(FdType::PtySlave(id)) => pty_close_slave(id),
+        Some(FdType::MemFd(id)) => memfd_close(id),
         Some(FdType::PipeWrite(id)) => crate::kernel::ipc::pipe_close_writer(id),
         Some(FdType::Socket(sid)) => crate::net::socket::close(sid),
         Some(FdType::Epoll(id)) => {
@@ -960,6 +985,9 @@ pub fn posix_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
                 Err(_) => Err(-ENOENT),
             }
         }
+        FdType::PtyMaster(id) => pty_read_from_slave(id, buf),
+        FdType::PtySlave(id) => pty_read_from_master(id, buf),
+        FdType::MemFd(id) => memfd_read(id, desc_idx, buf),
         FdType::PipeRead(id) => loop {
             match crate::kernel::ipc::pipe_read(id, buf) {
                 // The pipe registry cannot sleep, so a blocking read polls
@@ -1076,6 +1104,9 @@ pub fn posix_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
                 Err(_) => Err(-EIO),
             }
         }
+        FdType::PtyMaster(id) => pty_write_to_slave(id, data),
+        FdType::PtySlave(id) => pty_write_to_master(id, data),
+        FdType::MemFd(id) => memfd_write(id, desc_idx, data),
         FdType::PipeWrite(id) => loop {
             match crate::kernel::ipc::pipe_write(id, data) {
                 Ok(n) => return Ok(n),
@@ -1165,7 +1196,28 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
             desc.offset = target as usize;
             Ok(target)
         }
-        FdType::PipeRead(_)
+        FdType::MemFd(id) => {
+            let cur = snap.offset as i64;
+            let sz = memfd_size(id) as i64;
+            let target = match whence {
+                SEEK_SET => offset,
+                SEEK_CUR => cur.checked_add(offset).ok_or(-EOVERFLOW)?,
+                SEEK_END => sz.checked_add(offset).ok_or(-EOVERFLOW)?,
+                _ => return Err(-EINVAL),
+            };
+            if target < 0 {
+                return Err(-EINVAL);
+            }
+            let mut oft = OPEN_FILE_TABLE.lock();
+            if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
+                return Err(-EBADF);
+            }
+            oft[desc_idx].offset = target as usize;
+            Ok(target)
+        }
+        FdType::PtyMaster(_)
+        | FdType::PtySlave(_)
+        | FdType::PipeRead(_)
         | FdType::PipeWrite(_)
         | FdType::ConsoleStdin
         | FdType::ConsoleStdout
@@ -1293,6 +1345,19 @@ pub fn posix_fstat(fd: usize, statbuf: &mut PosixStat) -> Result<(), i64> {
         FdType::ConsoleStdin | FdType::ConsoleStdout | FdType::ConsoleStderr => {
             *statbuf = PosixStat::default();
             statbuf.st_mode = S_IFCHR | 0o666;
+            statbuf.st_nlink = 1;
+            Ok(())
+        }
+        FdType::MemFd(id) => {
+            *statbuf = PosixStat::default();
+            statbuf.st_mode = S_IFREG | 0o600;
+            statbuf.st_size = memfd_size(id) as i64;
+            statbuf.st_nlink = 1;
+            Ok(())
+        }
+        FdType::PtyMaster(_) | FdType::PtySlave(_) => {
+            *statbuf = PosixStat::default();
+            statbuf.st_mode = S_IFCHR | 0o620;
             statbuf.st_nlink = 1;
             Ok(())
         }
@@ -1521,16 +1586,60 @@ fn socket_id_for_fd(fd: usize) -> Result<usize, i64> {
     }
 }
 
+fn parse_unix_path(addr: &[u8]) -> Result<&[u8], i64> {
+    if addr.len() < 3 {
+        return Err(-EINVAL);
+    }
+    let raw = &addr[2..];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if end == 0 {
+        return Err(-EINVAL);
+    }
+    Ok(&raw[..end])
+}
+
 pub fn posix_bind(fd: usize, addr: &[u8]) -> Result<(), i64> {
+    if addr.len() >= 2 && u16::from_le_bytes([addr[0], addr[1]]) == crate::net::socket::AF_UNIX as u16 {
+        let path = parse_unix_path(addr)?;
+        let sid = socket_id_for_fd(fd)?;
+        return crate::net::socket::unix_bind(sid, path);
+    }
     let (ip, port) = parse_sockaddr(addr)?;
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::bind(sid, ip, port)
 }
 
 pub fn posix_connect(fd: usize, addr: &[u8]) -> Result<(), i64> {
+    if addr.len() >= 2 && u16::from_le_bytes([addr[0], addr[1]]) == crate::net::socket::AF_UNIX as u16 {
+        let path = parse_unix_path(addr)?;
+        let sid = socket_id_for_fd(fd)?;
+        return crate::net::socket::unix_connect(sid, path);
+    }
     let (ip, port) = parse_sockaddr(addr)?;
     let sid = socket_id_for_fd(fd)?;
     crate::net::socket::connect(sid, ip, port)
+}
+
+pub fn posix_socketpair(domain: i32, sock_type: i32) -> Result<(usize, usize), i64> {
+    if domain != crate::net::socket::AF_UNIX {
+        return Err(-97); // EAFNOSUPPORT
+    }
+    let fd0 = posix_socket(domain, sock_type)?;
+    let fd1 = match posix_socket(domain, sock_type) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = posix_close(fd0);
+            return Err(e);
+        }
+    };
+    let s0 = socket_id_for_fd(fd0)?;
+    let s1 = socket_id_for_fd(fd1)?;
+    if let Err(e) = crate::net::socket::unix_pair(s0, s1) {
+        let _ = posix_close(fd0);
+        let _ = posix_close(fd1);
+        return Err(e);
+    }
+    Ok((fd0, fd1))
 }
 
 pub fn posix_listen(fd: usize, backlog: i32) -> Result<(), i64> {
@@ -2102,6 +2211,11 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
                 _ => Err(-EINVAL),
             }
         }
+        FdType::PtyMaster(id) | FdType::PtySlave(id) => {
+            let is_master = matches!(oft[desc_idx].fd_type, FdType::PtyMaster(_));
+            drop(oft);
+            pty_ioctl(id, is_master, req, arg)
+        }
         FdType::PipeRead(id) => {
             const FIONREAD: u64 = 0x541B;
             if req == FIONREAD {
@@ -2555,13 +2669,16 @@ pub fn posix_rt_sigaction(
 
     if let Some(old) = oldact {
         old.sa_handler = task.sig_handlers[idx];
-        old.sa_mask = task.sig_mask;
-        old.sa_flags = 0;
-        old.sa_restorer = 0;
+        old.sa_mask = task.sig_action_masks[idx];
+        old.sa_flags = task.sig_action_flags[idx];
+        old.sa_restorer = task.sig_restorers[idx];
     }
 
     if let Some(new) = act {
         task.sig_handlers[idx] = new.sa_handler;
+        task.sig_action_masks[idx] = new.sa_mask;
+        task.sig_action_flags[idx] = new.sa_flags;
+        task.sig_restorers[idx] = new.sa_restorer;
     }
 
     Ok(())
@@ -2980,7 +3097,7 @@ pub fn posix_mmap(
             prot,
             flags,
             in_use: true,
-        },
+         ..Vma::empty() },
     );
 
     if !recorded {
@@ -3054,7 +3171,7 @@ pub fn posix_munmap(addr: u64, len: usize) -> Result<(), i64> {
                 prot: vma.prot,
                 flags: vma.flags,
                 in_use: true,
-            };
+             ..Vma::empty() };
             vma.end = addr;
             split_tails[tail_count] = tail;
             tail_count += 1;
@@ -3170,7 +3287,7 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
                 prot,
                 flags: orig.flags,
                 in_use: true,
-            };
+             ..Vma::empty() };
             new_count += 1;
             new_vmas[new_count] = Vma {
                 start: end,
@@ -3178,7 +3295,7 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
                 prot: orig.prot,
                 flags: orig.flags,
                 in_use: true,
-            };
+             ..Vma::empty() };
             new_count += 1;
         } else if orig.start < addr {
             vma.end = addr;
@@ -3188,7 +3305,7 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
                 prot,
                 flags: orig.flags,
                 in_use: true,
-            };
+             ..Vma::empty() };
             new_count += 1;
         } else {
             vma.start = end;
@@ -3198,7 +3315,7 @@ pub fn posix_mprotect(addr: u64, len: usize, prot: i32) -> Result<(), i64> {
                 prot,
                 flags: orig.flags,
                 in_use: true,
-            };
+             ..Vma::empty() };
             new_count += 1;
         }
     }
@@ -4363,6 +4480,7 @@ pub fn posix_pread64(fd: usize, buf: &mut [u8], offset: i64) -> Result<usize, i6
             let path_str = core::str::from_utf8(&snap.path[..snap.path_len]).unwrap_or("");
             crate::fs::vfs::read_at(path_str, offset as usize, buf).map_err(|_| -ENOENT)
         }
+        FdType::PtyMaster(_) | FdType::PtySlave(_) => Err(-ESPIPE),
         FdType::PipeRead(_) => Err(-ESPIPE),
         _ => Err(-ESPIPE),
     }
@@ -4639,6 +4757,20 @@ pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
                         rev |= POLLOUT;
                     }
                 }
+                FdType::PtyMaster(id) => {
+                    rev |= pty_poll(id, true, pfd.events);
+                }
+                FdType::PtySlave(id) => {
+                    rev |= pty_poll(id, false, pfd.events);
+                }
+                FdType::MemFd(_) => {
+                    if (pfd.events & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    }
+                    if (pfd.events & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                }
                 FdType::PipeRead(id) => {
                     let (r, _, hup, err) = crate::kernel::ipc::pipe_poll_state(id);
                     if err { rev |= POLLERR; }
@@ -4704,12 +4836,15 @@ pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<i64, i64> {
     }
 }
 
-pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Result<i64, i64> {
+pub fn posix_getdents64(fd: usize, dirp: u64, count: usize) -> Result<i64, i64> {
     if fd >= MAX_FD_PER_TASK {
         return Err(-EBADF);
     }
-    if dirp.is_null() || count < core::mem::size_of::<LinuxDirent64>() {
-        return Err(-EINVAL);
+    if dirp < crate::kernel::uaccess::USER_SPACE_MIN
+        || dirp >= crate::kernel::uaccess::USER_SPACE_MAX
+        || count < core::mem::size_of::<LinuxDirent64>()
+    {
+        return Err(-EFAULT);
     }
 
     let desc_idx = {
@@ -4742,7 +4877,7 @@ pub fn posix_getdents64(fd: usize, dirp: *mut LinuxDirent64, count: usize) -> Re
         return Err(-ENOTDIR);
     }
 
-    crate::kernel::uaccess::validate_user_range(dirp as u64, count, true)?;
+    crate::kernel::uaccess::validate_user_range(dirp, count, true)?;
 
     let mut written_bytes = 0usize;
     let mut current_dirp = dirp as *mut u8;
@@ -6381,4 +6516,677 @@ pub fn run_posix_self_test() {
     }
 
     crate::drivers::serial::println("POSIX self-test sequence complete; review each result above. fork and execve are implemented.\n");
+}
+
+
+/// Magic marker for validating Ring-3 signal frames on SYS_RT_SIGRETURN.
+pub const SIGFRAME_MAGIC: u64 = 0x5055_5250_5349_4731; // "PURPSIG1"
+
+/// Signal delivery frame pushed onto the Ring-3 user stack when dispatching a
+/// user signal handler. Offset 0 holds `restorer_rip` so `ret` from the handler
+/// transfers control directly to `sa_restorer` (which invokes `SYS_RT_SIGRETURN`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct UserSigFrame {
+    pub restorer_rip: u64,
+    pub magic: u64,
+    pub signum: u64,
+    pub saved_sigmask: u64,
+    pub rax: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    /// Inline restorer trampoline: `mov $15, %eax; syscall` (7 bytes + pad)
+    /// Used when user registered a handler without `SA_RESTORER` (`sa_restorer == 0`).
+    pub trampoline: [u8; 16],
+}
+
+/// Returns true if the default action for `sig` is to terminate the process.
+pub fn signal_default_terminates(sig: u32) -> bool {
+    match sig {
+        // SIGCHLD (17), SIGCONT (18), SIGURG (23), SIGWINCH (28) are ignored by default
+        17 | 18 | 23 | 28 => false,
+        _ => true,
+    }
+}
+
+/// Pop the next deliverable (unmasked) pending signal for the current task.
+/// Returns `Some((signum, handler, restorer, action_mask, old_sigmask))`.
+pub fn dequeue_pending_signal() -> Option<(u32, u64, u64, u64, u64)> {
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu]?;
+    let task = &mut s.tasks[cur_idx];
+    if task.state == crate::kernel::task::TaskState::Unused || !task.is_user {
+        return None;
+    }
+    // SIGKILL (9) and SIGSTOP (19) cannot be masked.
+    let unmasked = task.sig_pending & !(task.sig_mask & !((1u64 << 8) | (1u64 << 18)));
+    if unmasked == 0 {
+        return None;
+    }
+    let bit = unmasked.trailing_zeros();
+    let sig = bit + 1;
+    task.sig_pending &= !(1u64 << bit);
+    let idx = bit as usize;
+    let handler = task.sig_handlers[idx];
+    let restorer = task.sig_restorers[idx];
+    let act_mask = task.sig_action_masks[idx];
+    let old_mask = task.sig_mask;
+    // Block the signal itself plus sa_mask during handler execution (unless SIG_DFL/SIG_IGN)
+    if handler >= 0x1000 {
+        task.sig_mask |= act_mask | (1u64 << bit);
+    }
+    Some((sig, handler, restorer, act_mask, old_mask))
+}
+
+/// Restore `sig_mask` on `SYS_RT_SIGRETURN`.
+pub fn restore_signal_mask(saved_mask: u64) {
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    if let Some(cur_idx) = s.current[cpu] {
+        // SIGKILL and SIGSTOP remain unmasked.
+        s.tasks[cur_idx].sig_mask = saved_mask & !((1u64 << 8) | (1u64 << 18));
+    }
+}
+
+
+// ============================================================================
+// Pseudo-Terminal (PTY) Subsystem: /dev/ptmx + /dev/pts/0..7
+// ============================================================================
+
+const MAX_PTYS: usize = 8;
+const PTY_BUF_CAP: usize = 2048;
+
+struct PtyRing {
+    buf: [u8; PTY_BUF_CAP],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl PtyRing {
+    const fn new() -> Self {
+        Self {
+            buf: [0; PTY_BUF_CAP],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> usize {
+        let mut n = 0;
+        for &b in data {
+            if self.len >= PTY_BUF_CAP {
+                break;
+            }
+            self.buf[self.tail] = b;
+            self.tail = (self.tail + 1) % PTY_BUF_CAP;
+            self.len += 1;
+            n += 1;
+        }
+        n
+    }
+
+    fn pop(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() && self.len > 0 {
+            out[n] = self.buf[self.head];
+            self.head = (self.head + 1) % PTY_BUF_CAP;
+            self.len -= 1;
+            n += 1;
+        }
+        n
+    }
+}
+
+struct PtySlot {
+    allocated: bool,
+    locked: bool,
+    master_refs: usize,
+    slave_refs: usize,
+    ws_row: u16,
+    ws_col: u16,
+    echo: bool,
+    m2s: PtyRing,
+    s2m: PtyRing,
+}
+
+impl PtySlot {
+    const fn empty() -> Self {
+        Self {
+            allocated: false,
+            locked: true,
+            master_refs: 0,
+            slave_refs: 0,
+            ws_row: 25,
+            ws_col: 80,
+            echo: true,
+            m2s: PtyRing::new(),
+            s2m: PtyRing::new(),
+        }
+    }
+}
+
+static PTY_TABLE: crate::sync::Spinlock<[PtySlot; MAX_PTYS]> =
+    crate::sync::Spinlock::new([const { PtySlot::empty() }; MAX_PTYS]);
+
+fn install_pty_fd(fd_type: FdType, path_str: &str, flags: u32) -> Result<usize, i64> {
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let task = &mut s.tasks[cur_idx];
+    let Some(fd) = (3..MAX_FD_PER_TASK).find(|&i| task.fd_table[i].desc_idx.is_none()) else {
+        return Err(-EMFILE);
+    };
+    let mut oft = OPEN_FILE_TABLE.lock();
+    let Some(d_slot) = (3..MAX_OPEN_FILES).find(|&i| oft[i].ref_count == 0) else {
+        return Err(-ENFILE);
+    };
+    let mut path_arr = [0u8; 128];
+    let b = path_str.as_bytes();
+    let n = b.len().min(127);
+    path_arr[..n].copy_from_slice(&b[..n]);
+    oft[d_slot] = OpenFileDescription {
+        fd_type,
+        path: path_arr,
+        path_len: n,
+        flags,
+        offset: 0,
+        ref_count: 1,
+    };
+    task.fd_table[fd].desc_idx = Some(d_slot);
+    task.fd_table[fd].flags = if (flags & O_CLOEXEC) != 0 { 1 } else { 0 };
+    Ok(fd)
+}
+
+pub fn open_pty_master(flags: u32) -> Result<usize, i64> {
+    let id = {
+        let mut ptys = PTY_TABLE.lock();
+        let Some(idx) = ptys.iter().position(|p| !p.allocated) else {
+            return Err(-ENOSPC);
+        };
+        ptys[idx] = PtySlot::empty();
+        ptys[idx].allocated = true;
+        ptys[idx].locked = false;
+        ptys[idx].master_refs = 1;
+        idx
+    };
+    match install_pty_fd(FdType::PtyMaster(id), "/dev/ptmx", flags) {
+        Ok(fd) => Ok(fd),
+        Err(e) => {
+            pty_close_master(id);
+            Err(e)
+        }
+    }
+}
+
+pub fn open_pty_slave(id: usize, flags: u32) -> Result<usize, i64> {
+    if id >= MAX_PTYS {
+        return Err(-ENOENT);
+    }
+    {
+        let mut ptys = PTY_TABLE.lock();
+        if !ptys[id].allocated || ptys[id].locked {
+            return Err(-EIO);
+        }
+        ptys[id].slave_refs += 1;
+    }
+    let mut path_buf = [0u8; 16];
+    let prefix = b"/dev/pts/";
+    path_buf[..prefix.len()].copy_from_slice(prefix);
+    path_buf[prefix.len()] = b'0' + (id as u8);
+    let path_str = core::str::from_utf8(&path_buf[..prefix.len() + 1]).unwrap_or("/dev/pts/0");
+    match install_pty_fd(FdType::PtySlave(id), path_str, flags) {
+        Ok(fd) => Ok(fd),
+        Err(e) => {
+            pty_close_slave(id);
+            Err(e)
+        }
+    }
+}
+
+fn pty_close_master(id: usize) {
+    if id >= MAX_PTYS {
+        return;
+    }
+    let mut ptys = PTY_TABLE.lock();
+    ptys[id].master_refs = ptys[id].master_refs.saturating_sub(1);
+    if ptys[id].master_refs == 0 && ptys[id].slave_refs == 0 {
+        ptys[id].allocated = false;
+    }
+}
+
+fn pty_close_slave(id: usize) {
+    if id >= MAX_PTYS {
+        return;
+    }
+    let mut ptys = PTY_TABLE.lock();
+    ptys[id].slave_refs = ptys[id].slave_refs.saturating_sub(1);
+    if ptys[id].master_refs == 0 && ptys[id].slave_refs == 0 {
+        ptys[id].allocated = false;
+    }
+}
+
+fn pty_write_to_slave(id: usize, data: &[u8]) -> Result<usize, i64> {
+    if id >= MAX_PTYS {
+        return Err(-EBADF);
+    }
+    let mut ptys = PTY_TABLE.lock();
+    if !ptys[id].allocated {
+        return Err(-EIO);
+    }
+    let n = ptys[id].m2s.push(data);
+    if ptys[id].echo && n > 0 {
+        let _ = ptys[id].s2m.push(&data[..n]);
+    }
+    Ok(n)
+}
+
+fn pty_write_to_master(id: usize, data: &[u8]) -> Result<usize, i64> {
+    if id >= MAX_PTYS {
+        return Err(-EBADF);
+    }
+    let mut ptys = PTY_TABLE.lock();
+    if !ptys[id].allocated || ptys[id].master_refs == 0 {
+        return Err(-EIO);
+    }
+    Ok(ptys[id].s2m.push(data))
+}
+
+fn pty_read_from_slave(id: usize, out: &mut [u8]) -> Result<usize, i64> {
+    if id >= MAX_PTYS {
+        return Err(-EBADF);
+    }
+    let mut ptys = PTY_TABLE.lock();
+    if !ptys[id].allocated {
+        return Err(-EIO);
+    }
+    let n = ptys[id].s2m.pop(out);
+    if n == 0 && ptys[id].slave_refs == 0 {
+        return Ok(0);
+    }
+    Ok(n)
+}
+
+fn pty_read_from_master(id: usize, out: &mut [u8]) -> Result<usize, i64> {
+    if id >= MAX_PTYS {
+        return Err(-EBADF);
+    }
+    let mut ptys = PTY_TABLE.lock();
+    if !ptys[id].allocated {
+        return Err(-EIO);
+    }
+    let n = ptys[id].m2s.pop(out);
+    if n == 0 && ptys[id].master_refs == 0 {
+        return Ok(0);
+    }
+    Ok(n)
+}
+
+fn pty_poll(id: usize, is_master: bool, events: i16) -> i16 {
+    if id >= MAX_PTYS {
+        return 0x0020; // POLLNVAL
+    }
+    let ptys = PTY_TABLE.lock();
+    let mut rev = 0i16;
+    if is_master {
+        if (events & 1) != 0 && ptys[id].s2m.len > 0 {
+            rev |= 1;
+        }
+        if (events & 4) != 0 && ptys[id].m2s.len < PTY_BUF_CAP {
+            rev |= 4;
+        }
+    } else {
+        if (events & 1) != 0 && ptys[id].m2s.len > 0 {
+            rev |= 1;
+        }
+        if (events & 4) != 0 && ptys[id].s2m.len < PTY_BUF_CAP {
+            rev |= 4;
+        }
+    }
+    rev
+}
+
+fn pty_ioctl(id: usize, is_master: bool, req: u64, arg: u64) -> Result<i64, i64> {
+    if id >= MAX_PTYS {
+        return Err(-EBADF);
+    }
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const FIONREAD: u64 = 0x541B;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+
+    match req {
+        TIOCGPTN => {
+            let n = id as u32;
+            crate::kernel::uaccess::copy_to_user(&n.to_le_bytes(), arg)?;
+            Ok(0)
+        }
+        TIOCSPTLCK => {
+            let mut buf = [0u8; 4];
+            crate::kernel::uaccess::copy_from_user(arg, &mut buf)?;
+            let lock_val = i32::from_le_bytes(buf);
+            PTY_TABLE.lock()[id].locked = lock_val != 0;
+            Ok(0)
+        }
+        TIOCGWINSZ => {
+            let ptys = PTY_TABLE.lock();
+            let ws = Winsize {
+                ws_row: ptys[id].ws_row,
+                ws_col: ptys[id].ws_col,
+                ws_xpixel: ptys[id].ws_col * 8,
+                ws_ypixel: ptys[id].ws_row * 16,
+            };
+            drop(ptys);
+            let slice = unsafe {
+                core::slice::from_raw_parts(
+                    &ws as *const Winsize as *const u8,
+                    core::mem::size_of::<Winsize>(),
+                )
+            };
+            crate::kernel::uaccess::copy_to_user(slice, arg)?;
+            Ok(0)
+        }
+        TIOCSWINSZ => {
+            let mut ws = Winsize { ws_row: 25, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+            let slice = unsafe {
+                core::slice::from_raw_parts_mut(
+                    &mut ws as *mut Winsize as *mut u8,
+                    core::mem::size_of::<Winsize>(),
+                )
+            };
+            crate::kernel::uaccess::copy_from_user(arg, slice)?;
+            let mut ptys = PTY_TABLE.lock();
+            ptys[id].ws_row = ws.ws_row.max(1);
+            ptys[id].ws_col = ws.ws_col.max(1);
+            Ok(0)
+        }
+        TCGETS => {
+            let mut term = Termios::default();
+            term.c_cflag = 0o000060;
+            term.c_lflag = if PTY_TABLE.lock()[id].echo { 0o000012 } else { 0o000002 };
+            let slice = unsafe {
+                core::slice::from_raw_parts(
+                    &term as *const Termios as *const u8,
+                    core::mem::size_of::<Termios>(),
+                )
+            };
+            crate::kernel::uaccess::copy_to_user(slice, arg)?;
+            Ok(0)
+        }
+        TCSETS => {
+            let mut term = Termios::default();
+            let slice = unsafe {
+                core::slice::from_raw_parts_mut(
+                    &mut term as *mut Termios as *mut u8,
+                    core::mem::size_of::<Termios>(),
+                )
+            };
+            crate::kernel::uaccess::copy_from_user(arg, slice)?;
+            PTY_TABLE.lock()[id].echo = (term.c_lflag & 0o000010) != 0;
+            Ok(0)
+        }
+        FIONREAD => {
+            let ptys = PTY_TABLE.lock();
+            let avail = if is_master { ptys[id].s2m.len } else { ptys[id].m2s.len } as i32;
+            drop(ptys);
+            crate::kernel::uaccess::copy_to_user(&avail.to_le_bytes(), arg)?;
+            Ok(0)
+        }
+        _ => Err(-ENOTTY),
+    }
+}
+
+
+// ============================================================================
+// Anonymous In-Memory Files (SYS_MEMFD_CREATE) + prctl / madvise / copy_fd
+// ============================================================================
+
+const MAX_MEMFDS: usize = 16;
+const MAX_MEMFD_BYTES: usize = 256 * 1024;
+
+struct MemFdSlot {
+    in_use: bool,
+    refs: usize,
+    data: alloc::vec::Vec<u8>,
+}
+
+impl MemFdSlot {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            refs: 0,
+            data: alloc::vec::Vec::new(),
+        }
+    }
+}
+
+static MEMFD_TABLE: crate::sync::Spinlock<[MemFdSlot; MAX_MEMFDS]> =
+    crate::sync::Spinlock::new([const { MemFdSlot::empty() }; MAX_MEMFDS]);
+
+pub fn posix_memfd_create(name: &str, flags: u32) -> Result<usize, i64> {
+    let id = {
+        let mut tbl = MEMFD_TABLE.lock();
+        let Some(idx) = tbl.iter().position(|m| !m.in_use) else {
+            return Err(-ENFILE);
+        };
+        tbl[idx].in_use = true;
+        tbl[idx].refs = 1;
+        tbl[idx].data.clear();
+        idx
+    };
+    let mut s = crate::kernel::task::SCHED.lock();
+    let cpu = crate::kernel::smp::get_current_cpu();
+    let cur_idx = s.current[cpu].unwrap_or(0);
+    let task = &mut s.tasks[cur_idx];
+    let Some(fd) = (3..MAX_FD_PER_TASK).find(|&i| task.fd_table[i].desc_idx.is_none()) else {
+        drop(s);
+        memfd_close(id);
+        return Err(-EMFILE);
+    };
+    let mut oft = OPEN_FILE_TABLE.lock();
+    let Some(d_slot) = (3..MAX_OPEN_FILES).find(|&i| oft[i].ref_count == 0) else {
+        drop(oft);
+        drop(s);
+        memfd_close(id);
+        return Err(-ENFILE);
+    };
+    let mut path_arr = [0u8; 128];
+    let nb = name.as_bytes();
+    let n = nb.len().min(120);
+    path_arr[..6].copy_from_slice(b"memfd:");
+    path_arr[6..6 + n].copy_from_slice(&nb[..n]);
+    oft[d_slot] = OpenFileDescription {
+        fd_type: FdType::MemFd(id),
+        path: path_arr,
+        path_len: 6 + n,
+        flags: O_RDWR | flags,
+        offset: 0,
+        ref_count: 1,
+    };
+    task.fd_table[fd].desc_idx = Some(d_slot);
+    task.fd_table[fd].flags = if (flags & 1) != 0 { 1 } else { 0 };
+    Ok(fd)
+}
+
+fn memfd_close(id: usize) {
+    if id >= MAX_MEMFDS {
+        return;
+    }
+    let mut tbl = MEMFD_TABLE.lock();
+    tbl[id].refs = tbl[id].refs.saturating_sub(1);
+    if tbl[id].refs == 0 {
+        tbl[id].in_use = false;
+        tbl[id].data.clear();
+    }
+}
+
+fn memfd_size(id: usize) -> usize {
+    if id >= MAX_MEMFDS {
+        return 0;
+    }
+    MEMFD_TABLE.lock()[id].data.len()
+}
+
+fn memfd_read(id: usize, desc_idx: usize, out: &mut [u8]) -> Result<usize, i64> {
+    if id >= MAX_MEMFDS {
+        return Err(-EBADF);
+    }
+    let off = OPEN_FILE_TABLE.lock()[desc_idx].offset;
+    let tbl = MEMFD_TABLE.lock();
+    if !tbl[id].in_use {
+        return Err(-EBADF);
+    }
+    if off >= tbl[id].data.len() {
+        return Ok(0);
+    }
+    let take = (tbl[id].data.len() - off).min(out.len());
+    out[..take].copy_from_slice(&tbl[id].data[off..off + take]);
+    drop(tbl);
+    OPEN_FILE_TABLE.lock()[desc_idx].offset = off + take;
+    Ok(take)
+}
+
+fn memfd_write(id: usize, desc_idx: usize, data: &[u8]) -> Result<usize, i64> {
+    if id >= MAX_MEMFDS {
+        return Err(-EBADF);
+    }
+    let off = OPEN_FILE_TABLE.lock()[desc_idx].offset;
+    let mut tbl = MEMFD_TABLE.lock();
+    if !tbl[id].in_use {
+        return Err(-EBADF);
+    }
+    let end = off.checked_add(data.len()).ok_or(-EFBIG)?;
+    if end > MAX_MEMFD_BYTES {
+        return Err(-ENOSPC);
+    }
+    if tbl[id].data.len() < end {
+        tbl[id].data.resize(end, 0);
+    }
+    tbl[id].data[off..end].copy_from_slice(data);
+    drop(tbl);
+    OPEN_FILE_TABLE.lock()[desc_idx].offset = end;
+    Ok(data.len())
+}
+
+pub fn posix_prctl(option: i32, arg2: u64) -> Result<i64, i64> {
+    const PR_SET_NAME: i32 = 15;
+    const PR_GET_NAME: i32 = 16;
+    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const PR_GET_NO_NEW_PRIVS: i32 = 39;
+    match option {
+        PR_SET_NAME => {
+            let mut buf = [0u8; 16];
+            let _ = crate::kernel::uaccess::copy_str_from_user(arg2, &mut buf)?;
+            let mut s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            if let Some(idx) = s.current[cpu] {
+                let n = buf.len().min(s.tasks[idx].name.len());
+                s.tasks[idx].name[..n].copy_from_slice(&buf[..n]);
+            }
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let mut out = [0u8; 16];
+            {
+                let s = crate::kernel::task::SCHED.lock();
+                let cpu = crate::kernel::smp::get_current_cpu();
+                if let Some(idx) = s.current[cpu] {
+                    let n = out.len().min(s.tasks[idx].name.len());
+                    out[..n].copy_from_slice(&s.tasks[idx].name[..n]);
+                }
+            }
+            crate::kernel::uaccess::copy_to_user(&out, arg2)?;
+            Ok(0)
+        }
+        PR_SET_NO_NEW_PRIVS => Ok(0),
+        PR_GET_NO_NEW_PRIVS => Ok(1),
+        _ => Err(-EINVAL),
+    }
+}
+
+pub fn posix_madvise(addr: u64, len: usize, advice: i32) -> Result<i64, i64> {
+    const MADV_DONTNEED: i32 = 4;
+    if (addr & 0xFFF) != 0 {
+        return Err(-EINVAL);
+    }
+    if advice == MADV_DONTNEED && len > 0 {
+        let cr3: u64;
+        unsafe {
+            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        }
+        let pml4 = (cr3 & !0xFFF) as *mut crate::mm::vmm::PageTable;
+        let end = addr.saturating_add(((len as u64) + 0xFFF) & !0xFFF);
+        let mut cur = addr;
+        while cur < end {
+            if let Some((phys, flags)) = crate::mm::vmm::get_mapping(pml4, cur) {
+                if (flags & crate::mm::vmm::PAGE_USER) != 0 {
+                    let _ = crate::mm::vmm::unmap_page(pml4, cur);
+                    if (flags & crate::mm::vmm::PAGE_SW_OWNED) != 0
+                        && crate::mm::pmm::frame_ref_count(phys as usize) <= 1
+                    {
+                        let _ = crate::mm::pmm::free_frame(phys as usize);
+                    }
+                }
+            }
+            cur += 4096;
+        }
+    }
+    Ok(0)
+}
+
+pub fn posix_copy_fd_range(in_fd: usize, out_fd: usize, count: usize) -> Result<usize, i64> {
+    let mut total = 0usize;
+    let mut chunk = [0u8; 4096];
+    let mut rem = count;
+    while rem > 0 {
+        let want = rem.min(chunk.len());
+        let n = posix_read(in_fd, &mut chunk[..want])?;
+        if n == 0 {
+            break;
+        }
+        let w = posix_write(out_fd, &chunk[..n])?;
+        total += w;
+        rem -= w;
+        if w < n {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Parse `#!<interpreter> [arg]` header for script `execve` support.
+pub fn parse_shebang_interpreter(bytes: &[u8]) -> Option<(alloc::string::String, Option<alloc::string::String>)> {
+    if bytes.len() < 3 || &bytes[0..2] != b"#!" {
+        return None;
+    }
+    let end = bytes.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(bytes.len().min(128));
+    let line = core::str::from_utf8(&bytes[2..end]).ok()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.splitn(2, |c: char| c == ' ' || c == '\t');
+    let interp = parts.next()?.trim();
+    if interp.is_empty() {
+        return None;
+    }
+    let arg = parts.next().map(|a| a.trim()).filter(|a| !a.is_empty()).map(alloc::string::String::from);
+    Some((alloc::string::String::from(interp), arg))
 }

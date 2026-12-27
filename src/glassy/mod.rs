@@ -449,7 +449,7 @@ impl GlassyEngine {
             frame_index: 0,
             render_enabled: true,
             degraded: [false; SUBENGINE_COUNT],
-            display: DisplayInfo::FALLBACK,
+            display: DisplayInfo::live(),
             reduced_motion: false,
             high_contrast: false,
             last_active_window: None,

@@ -1,4 +1,4 @@
-//! Intel HWP power policy where the CPU explicitly advertises the interface.
+//! Intel HWP power policy & CPU C-state/MWAIT capability reporting.
 //! Policies are hints to hardware and remain subject to firmware/thermal limits.
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -22,8 +22,7 @@ fn supported() -> bool {
     crate::arch::x86_64::cpu::cpuid(6, 0).eax & (1 << 7) != 0
 }
 
-/// Request a profile on every online CPU. Each remote CPU writes its own MSR
-/// from the reschedule IPI handler.
+/// Request a profile on every online CPU (`0 = PowerSaver`, `1 = Balanced`, `2 = Performance`).
 pub fn apply(profile: u8) -> bool {
     if !supported() || profile > 2 { return false; }
     REQUESTED_PROFILE.store(profile, Ordering::Release);
@@ -59,3 +58,20 @@ pub fn apply_current() {
 }
 
 pub fn available() -> bool { supported() }
+
+pub fn current_profile() -> u8 {
+    REQUESTED_PROFILE.load(Ordering::Acquire)
+}
+
+pub fn current_profile_name() -> &'static str {
+    match current_profile() {
+        0 => "Power Saver",
+        1 => "Balanced",
+        _ => "Performance",
+    }
+}
+
+/// Returns true if CPU advertises MONITOR/MWAIT deep C-state instructions (CPUID.01H:ECX[3]).
+pub fn mwait_supported() -> bool {
+    (crate::arch::x86_64::cpu::cpuid(1, 0).ecx & (1 << 3)) != 0
+}

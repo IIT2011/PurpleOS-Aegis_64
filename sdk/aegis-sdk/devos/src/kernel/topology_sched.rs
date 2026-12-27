@@ -8,7 +8,7 @@ use crate::kernel::task::TaskPriority;
 use crate::sync::Spinlock;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-pub const MAX_TOPO_CPUS: usize = 8;
+pub const MAX_TOPO_CPUS: usize = crate::kernel::task::MAX_CPUS;
 
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

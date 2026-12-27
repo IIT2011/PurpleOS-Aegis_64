@@ -34,7 +34,10 @@ enum purple_gui_call {
     PURPLE_GUI_DESKTOP_PIN_SET = 0x1115,
     PURPLE_GUI_ACCOUNT_PROFILE_INFO = 0x1116,
     PURPLE_GUI_ACCOUNT_PROFILE_SWITCH = 0x1117,
-    PURPLE_GUI_GLASSY_QUERY = 0x1120
+    PURPLE_GUI_GLASSY_QUERY = 0x1120,
+    PURPLE_GUI_APP_MENU_EXPORT = 0x1121,
+    PURPLE_GUI_FILE_PICKER = 0x1122,
+    PURPLE_GUI_CLIPBOARD_TYPED = 0x1123
 };
 
 /* Glassy Engine read-only query operations (PURPLE_GUI_GLASSY_QUERY).
@@ -70,7 +73,8 @@ enum purple_gui_event_kind {
     PURPLE_GUI_FOCUS = 3,
     PURPLE_GUI_CLOSE_REQUEST = 4,
     PURPLE_GUI_RESIZE = 5,
-    PURPLE_GUI_OVERFLOW = 6
+    PURPLE_GUI_OVERFLOW = 6,
+    PURPLE_GUI_MENU_ACTION = 7
 };
 
 struct purple_gui_startup {
@@ -202,6 +206,11 @@ static inline int64_t purple_gui_glassy_query(uint32_t op, uint32_t arg,
 static inline void purple_gui_yield(void)
 {
     (void)purple_gui_syscall(24, 0, 0, 0);
+}
+
+static inline int64_t purple_gui_export_menus(uint64_t window, const char *spec, size_t len)
+{
+    return purple_gui_syscall(PURPLE_GUI_APP_MENU_EXPORT, window, (uintptr_t)spec, len);
 }
 
 #endif

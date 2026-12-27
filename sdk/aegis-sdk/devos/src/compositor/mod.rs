@@ -51,8 +51,8 @@ fn desktop_card_region(width: usize, height: usize) -> Option<Rect> {
         return None;
     }
     Some(Rect::new(
-        18,
-        (desktop::BAR_HEIGHT + 16) as i32,
+        width.saturating_sub(crate::ui::card::CARD_W + 14) as i32,
+        (desktop::BAR_HEIGHT + 12) as i32,
         crate::ui::card::CARD_W,
         crate::ui::card::CARD_H,
     ))
@@ -147,6 +147,7 @@ pub struct CompositorEngine {
     pub mouse_buttons: u8,
     pub last_mouse_buttons: u8,
     pub dragging_window_id: Option<usize>,
+    drag_snap_preview: Option<Rect>,
     pub drag_offset_x: i32,
     pub drag_offset_y: i32,
     resize_gesture: Option<ResizeGesture>,
@@ -217,6 +218,7 @@ impl CompositorEngine {
             mouse_buttons: 0,
             last_mouse_buttons: 0,
             dragging_window_id: None,
+            drag_snap_preview: None,
             drag_offset_x: 0,
             drag_offset_y: 0,
             resize_gesture: None,
@@ -259,13 +261,31 @@ impl CompositorEngine {
 
     /// Initialize the compositor engine and display resolution
     pub fn init(&mut self) {
-        let display = {
+        // Prefer the larger of VirtIO-GPU's reported mode and OVMF's GOP mode:
+        // e.g. `1918x1003` beats GOP's `1280x800`, while GOP's `1280x800` beats
+        // GTK's initial `640x480` window placeholder.
+        let virtio_display = crate::drivers::virtio_gpu::dimensions()
+            .filter(|&(w, h)| w >= 320 && h >= 200)
+            .map(|(w, h)| (w as usize, h as usize, w as usize));
+        let gop_display = {
             let v = VIDEO.lock();
             if v.available && v.width > 0 && v.height > 0 {
                 Some((v.width, v.height, v.pitch))
             } else {
                 None
             }
+        };
+        let display = match (virtio_display, gop_display) {
+            (Some(vt), Some(gop)) => {
+                if vt.0 * vt.1 >= gop.0 * gop.1 {
+                    Some(vt)
+                } else {
+                    Some(gop)
+                }
+            }
+            (Some(vt), None) => Some(vt),
+            (None, Some(gop)) => Some(gop),
+            (None, None) => None,
         };
 
         let Some((w, h, pitch)) = display else {
@@ -520,6 +540,7 @@ impl CompositorEngine {
 
     /// Close and destroy a window by ID
     pub fn close_window(&mut self, id: usize) -> bool {
+        crate::ui::bar::clear_window_menus(id);
         let mut closed = false;
         for slot in self.windows.iter_mut() {
             if let Some(win) = slot {
@@ -614,30 +635,30 @@ impl CompositorEngine {
         }
         for i in 1..n {
             let k = order[i];
-            let z = self.windows[k].as_ref().unwrap().z_order;
+            let z = self.windows[k].as_ref().map_or(0, |w| w.z_order);
             let mut j = i;
-            while j > 0 && self.windows[order[j - 1]].as_ref().unwrap().z_order > z {
+            while j > 0 && self.windows[order[j - 1]].as_ref().map_or(0, |w| w.z_order) > z {
                 order[j] = order[j - 1];
                 j -= 1;
             }
             order[j] = k;
         }
         for (z, slot) in order[..n].iter().enumerate() {
-            self.windows[*slot].as_mut().unwrap().z_order = z + 1;
+            if let Some(w) = self.windows[*slot].as_mut() {
+                w.z_order = z + 1;
+            }
         }
         self.highest_z = n;
     }
 
     fn work_area(&self) -> (i32, i32, usize, usize) {
+        let left = 72usize.min(self.width / 4);
         let y = desktop::BAR_HEIGHT as i32;
-        let bottom = (desktop::DOCK_HEIGHT + 24).min(self.height);
         (
-            0,
+            left as i32,
             y,
-            self.width,
-            self.height
-                .saturating_sub(y as usize)
-                .saturating_sub(bottom),
+            self.width.saturating_sub(left + 8),
+            self.height.saturating_sub(y as usize + 10),
         )
     }
 
@@ -793,6 +814,187 @@ impl CompositorEngine {
         self.render_frame();
     }
 
+    fn compute_snap_zone(&self, x: i32, y: i32) -> Option<(u8, Rect)> {
+        let (ax, ay, aw, ah) = self.work_area();
+        let edge = 18;
+        let left = x <= ax + edge;
+        let right = x >= ax + aw as i32 - edge;
+        let top = y <= ay + edge;
+        let bottom = y >= ay + ah as i32 - edge;
+        if !left && !right && !top && !bottom {
+            return None;
+        }
+        let state = if top && !left && !right {
+            1
+        } else if left && top {
+            2
+        } else if right && top {
+            3
+        } else if left && bottom {
+            4
+        } else if right && bottom {
+            5
+        } else if left {
+            6
+        } else if right {
+            7
+        } else {
+            return None;
+        };
+        let (cols, rows, col, row) = match state {
+            1 => (1, 1, 0, 0),
+            2 => (2, 2, 0, 0),
+            3 => (2, 2, 1, 0),
+            4 => (2, 2, 0, 1),
+            5 => (2, 2, 1, 1),
+            6 => (2, 1, 0, 0),
+            _ => (2, 1, 1, 0),
+        };
+        let cell_w = aw / cols;
+        let cell_h = ah / rows;
+        Some((
+            state,
+            Rect::new(ax + (col * cell_w) as i32, ay + (row * cell_h) as i32, cell_w, cell_h),
+        ))
+    }
+
+    pub fn tile_all_windows(&mut self) -> usize {
+        let (ax, ay, aw, ah) = self.work_area();
+        let mut ids = [0usize; MAX_WINDOWS];
+        let mut count = 0usize;
+        for w in self.windows.iter().flatten() {
+            if w.is_visible && !w.is_minimized {
+                ids[count] = w.id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let cols = if count <= 2 { count } else if count <= 4 { 2 } else { 3 };
+        let rows = (count + cols - 1) / cols;
+        let gap: usize = 8;
+        let cell_w = aw.saturating_sub(gap * (cols + 1)) / cols;
+        let cell_h = ah.saturating_sub(gap * (rows + 1)) / rows;
+        for (idx, &id) in ids[..count].iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            if let Some(w) = self.get_window_mut(id) {
+                let titlebar = w.titlebar_height();
+                let cw = cell_w.saturating_sub(2);
+                let ch = cell_h.saturating_sub(titlebar + 2);
+                if cw >= window::MIN_CLIENT_WIDTH && ch >= window::MIN_CLIENT_HEIGHT {
+                    if w.snap_state == 0 && !w.is_maximized {
+                        w.prev_x = w.x;
+                        w.prev_y = w.y;
+                        w.prev_w = w.client_w;
+                        w.prev_h = w.client_h;
+                    }
+                    if w.resize_surface(cw, ch) {
+                        let (old_x, old_y) = (w.x, w.y);
+                        w.x = ax + (gap + col * (cell_w + gap)) as i32;
+                        w.y = ay + (gap + row * (cell_h + gap)) as i32;
+                        w.is_maximized = false;
+                        w.snap_state = 8;
+                        w.trigger_glide(old_x, old_y);
+                        w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
+                    }
+                }
+            }
+        }
+        self.scene_dirty = true;
+        self.render_frame();
+        count
+    }
+
+    pub fn cascade_windows(&mut self) -> usize {
+        let (ax, ay, aw, ah) = self.work_area();
+        let mut ids = [0usize; MAX_WINDOWS];
+        let mut count = 0usize;
+        for w in self.windows.iter().flatten() {
+            if w.is_visible && !w.is_minimized {
+                ids[count] = w.id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let step: i32 = 28;
+        let base_w = (aw * 2 / 3).max(window::MIN_CLIENT_WIDTH + 64).min(aw.saturating_sub(48));
+        let base_h = (ah * 2 / 3).max(window::MIN_CLIENT_HEIGHT + 64).min(ah.saturating_sub(48));
+        for (idx, &id) in ids[..count].iter().enumerate() {
+            if let Some(w) = self.get_window_mut(id) {
+                let titlebar = w.titlebar_height();
+                let cw = base_w.saturating_sub(2);
+                let ch = base_h.saturating_sub(titlebar + 2);
+                if cw >= window::MIN_CLIENT_WIDTH && ch >= window::MIN_CLIENT_HEIGHT && w.resize_surface(cw, ch) {
+                    let (old_x, old_y) = (w.x, w.y);
+                    let off = (idx as i32 % 8) * step;
+                    w.x = ax + 16 + off;
+                    w.y = ay + 12 + off;
+                    w.is_maximized = false;
+                    w.snap_state = 0;
+                    w.trigger_glide(old_x, old_y);
+                    w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
+                }
+            }
+        }
+        self.scene_dirty = true;
+        self.render_frame();
+        count
+    }
+
+    pub fn toggle_show_desktop(&mut self) -> bool {
+        let any_open = self.windows.iter().flatten().any(|w| w.is_visible && !w.is_minimized);
+        if any_open {
+            for w in self.windows.iter_mut().flatten() {
+                if w.is_visible && !w.is_minimized {
+                    w.is_minimized = true;
+                    w.is_focused = false;
+                    w.minimizing = false;
+                }
+            }
+            self.focused_window_id = None;
+        } else {
+            let mut last_id = None;
+            let restore_y = (self.height as i32 - 80).max(0);
+            for w in self.windows.iter_mut().flatten() {
+                if w.is_visible && w.is_minimized {
+                    w.is_minimized = false;
+                    w.minimizing = false;
+                    w.trigger_glide(w.x, restore_y);
+                    last_id = Some(w.id);
+                }
+            }
+            if let Some(id) = last_id {
+                self.focus_window(id);
+            }
+        }
+        self.scene_dirty = true;
+        self.render_frame();
+        any_open
+    }
+
+    pub fn snap_focused_half(&mut self, left: bool) -> bool {
+        let Some(id) = self.focused_window_id else {
+            return false;
+        };
+        let (ax, ay, aw, ah) = self.work_area();
+        let target_x = if left { ax + 4 } else { ax + aw as i32 - 4 };
+        let target_y = ay + (ah / 2) as i32;
+        self.snap_window_at(id, target_x, target_y);
+        true
+    }
+
+    pub fn toggle_maximize_focused(&mut self) -> bool {
+        let Some(id) = self.focused_window_id else {
+            return false;
+        };
+        self.toggle_maximize(id);
+        true
+    }
+
     fn snap_window_at(&mut self, id: usize, x: i32, y: i32) {
         let (ax, ay, aw, ah) = self.work_area();
         let edge = 18;
@@ -846,11 +1048,14 @@ impl CompositorEngine {
                 && w.resize_surface(cw, ch)
             {
                 let (old_x, old_y) = (w.x, w.y);
-                w.x = ax + (col * cell_w) as i32;
-                w.y = ay + (row * cell_h) as i32;
+                let tx = ax + (col * cell_w) as i32;
+                let ty = ay + (row * cell_h) as i32;
                 w.is_maximized = state == 1;
                 w.snap_state = state;
                 w.trigger_glide(old_x, old_y);
+                crate::glassy::subengines::snap_fluid::begin_snap(
+                    id, old_x, old_y, w.prev_w.max(320), w.prev_h.max(240), tx, ty, cw, ch, state,
+                );
                 w.client_event([client::EVENT_RESIZE, cw as u32, ch as u32, 0]);
             }
         }
@@ -949,6 +1154,39 @@ impl CompositorEngine {
         if crate::kernel::desktop_lock::is_locked() {
             let left_clicked = (buttons & 0x01) != 0 && (self.last_mouse_buttons & 0x01) == 0;
             self.last_mouse_buttons = buttons;
+            let mode = crate::kernel::desktop_lock::ui_snapshot().mode;
+            if mode == crate::kernel::desktop_lock::AuthMode::ChooseType {
+                let on_r = lock_screen::glassy_on_button_rect(self.width, self.height);
+                let off_r = lock_screen::glassy_off_button_rect(self.width, self.height);
+                if left_clicked && on_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_secret_kind(
+                        crate::kernel::desktop_lock::SecretKind::Pin,
+                    );
+                    self.mark_scene_dirty();
+                } else if left_clicked && off_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_secret_kind(
+                        crate::kernel::desktop_lock::SecretKind::Password,
+                    );
+                    self.mark_scene_dirty();
+                } else if on_r.contains(x, y) || off_r.contains(x, y) {
+                    self.mark_scene_dirty();
+                }
+                return;
+            }
+            if mode == crate::kernel::desktop_lock::AuthMode::GlassySetup {
+                let on_r = lock_screen::glassy_on_button_rect(self.width, self.height);
+                let off_r = lock_screen::glassy_off_button_rect(self.width, self.height);
+                if left_clicked && on_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_glassy(true);
+                    self.mark_scene_dirty();
+                } else if left_clicked && off_r.contains(x, y) {
+                    let _ = crate::kernel::desktop_lock::choose_glassy(false);
+                    self.mark_scene_dirty();
+                } else if on_r.contains(x, y) || off_r.contains(x, y) {
+                    self.mark_scene_dirty();
+                }
+                return;
+            }
             if left_clicked
                 && lock_screen::unlock_button_rect(self.width, self.height).contains(x, y)
             {
@@ -965,8 +1203,16 @@ impl CompositorEngine {
         let right_clicked = (buttons & 0x02) != 0 && (self.last_mouse_buttons & 0x02) == 0;
         self.last_mouse_buttons = buttons;
 
+        if left_clicked
+            && desktop::handle_voidgate_prompt_click(x, y, self.width, self.height)
+        {
+            self.mark_scene_dirty();
+            return;
+        }
+
         if left_released {
             if let Some(id) = self.dragging_window_id.take() {
+                self.drag_snap_preview = None;
                 if let Some(glassy) = self.glassy.as_mut() {
                     glassy.window_drag_end(id);
                 }
@@ -1035,11 +1281,15 @@ impl CompositorEngine {
                         &self.dock_lift,
                         item,
                     ) {
-                        self.panel = if matches!(self.panel, desktop::Panel::DockMenu(open, _) if open == item)
-                        {
-                            desktop::Panel::Closed
+                        let closing = matches!(self.panel, desktop::Panel::DockMenu(open, _) if open == item);
+                        if closing {
+                            desktop::release_dock_compress();
+                            self.panel = desktop::Panel::Closed;
                         } else {
-                            desktop::Panel::DockMenu(item, anchor)
+                            if let Some(pos) = self.dock.items[..self.dock.len].iter().position(|&d| d == item) {
+                                desktop::trigger_dock_right_click_compress(pos);
+                            }
+                            self.panel = desktop::Panel::DockMenu(item, anchor);
                         };
                         self.scene_dirty = true;
                         return;
@@ -1141,14 +1391,16 @@ impl CompositorEngine {
             } else {
                 let mut new_x = x - self.drag_offset_x;
                 let mut new_y = y - self.drag_offset_y;
-                if let Some(glassy) = self.glassy.as_mut() {
-                    let now_ms =
-                        crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
-                    if let Some((glassy_x, glassy_y)) =
-                        glassy.window_drag_update(drag_id, (x, y), now_ms)
-                    {
-                        new_x = glassy_x;
-                        new_y = glassy_y;
+                if crate::kernel::preferences::glassy_enabled() {
+                    if let Some(glassy) = self.glassy.as_mut() {
+                        let now_ms =
+                            crate::drivers::pit::ticks_to_millis(crate::drivers::pit::get_ticks());
+                        if let Some((glassy_x, glassy_y)) =
+                            glassy.window_drag_update(drag_id, (x, y), now_ms)
+                        {
+                            new_x = glassy_x;
+                            new_y = glassy_y;
+                        }
                     }
                 }
                 let (ax, ay, aw, ah) = self.work_area();
@@ -1167,6 +1419,23 @@ impl CompositorEngine {
                         }
                         break;
                     }
+                }
+                let new_preview = self.compute_snap_zone(x, y).map(|(_, r)| r);
+                if new_preview != self.drag_snap_preview {
+                    if let Some(old_r) = self.drag_snap_preview {
+                        drag_damage = Some(match drag_damage {
+                            Some(d) => d.union(&old_r),
+                            None => old_r,
+                        });
+                    }
+                    if let Some(new_r) = new_preview {
+                        drag_damage = Some(match drag_damage {
+                            Some(d) => d.union(&new_r),
+                            None => new_r,
+                        });
+                    }
+                    self.drag_snap_preview = new_preview;
+                    self.scene_dirty = true;
                 }
                 if let Some(damage) = drag_damage {
                     self.present_damage = Some(match self.present_damage {
@@ -1200,6 +1469,24 @@ impl CompositorEngine {
             } else {
                 desktop::hit_test(x, y, self.width, self.height, &self.dock, &self.dock_lift)
             };
+            motion::trigger_liquid_press(x, y);
+            let active_title_opt = self.focused_window_id.and_then(|fid| {
+                self.windows.iter().flatten().find(|w| w.id == fid).map(|w| w.title_str())
+            });
+            match crate::ui::bar::handle_click(x, y, self.focused_window_id, active_title_opt, self.width) {
+                crate::ui::bar::GlobalMenuClick::None => {}
+                crate::ui::bar::GlobalMenuClick::Consumed => {
+                    self.scene_dirty = true;
+                    return;
+                }
+                crate::ui::bar::GlobalMenuClick::AppAction { window_id, action_id } => {
+                    if let Some(win) = self.windows.iter_mut().flatten().find(|w| w.id == window_id) {
+                        win.client_event([client::EVENT_MENU_ACTION, 0, 0, action_id]);
+                    }
+                    self.scene_dirty = true;
+                    return;
+                }
+            }
             let next = match action {
                 DesktopAction::PurpleLogoClick => {
                     crate::drivers::serial::println("Compositor: Purple logo clicked");
@@ -1213,7 +1500,31 @@ impl CompositorEngine {
                     Panel::QuickSettings | Panel::Detail(_) => Panel::Closed,
                     _ => Panel::QuickSettings,
                 }),
+                DesktopAction::DockTileWindows => {
+                    let n = self.tile_all_windows();
+                    if n > 0 {
+                        let _ = crate::kernel::desktop_services::notify(
+                            "Windows tiled",
+                            "Grid layout applied from dock",
+                            crate::kernel::desktop_services::NotificationLevel::Info,
+                        );
+                    }
+                    Some(Panel::Closed)
+                }
+                DesktopAction::DockOverview => Some(if matches!(self.panel, Panel::Overview) {
+                    Panel::Closed
+                } else {
+                    Panel::Overview
+                }),
+                DesktopAction::DockAppMenu => Some(if matches!(self.panel, Panel::Applications(_)) {
+                    Panel::Closed
+                } else {
+                    Panel::Applications(desktop::Launcher::NEW)
+                }),
                 DesktopAction::DockIconClick(item) => {
+                    if let Some(pos) = self.dock.items[..self.dock.len].iter().position(|&d| d == item) {
+                        desktop::trigger_dock_left_click_pulse(pos);
+                    }
                     let (first, multiple) = {
                         let mut windows = item.windows(&self.windows);
                         (
@@ -1241,8 +1552,12 @@ impl CompositorEngine {
                             .iter()
                             .position(|&d| d == item)
                         {
-                            if let Some(glassy) = self.glassy.as_mut() {
-                                glassy.dock_launch(pos);
+                            if crate::kernel::preferences::glassy_enabled() {
+                                if let Some(glassy) = self.glassy.as_mut() {
+                                    glassy.dock_launch(pos);
+                                } else {
+                                    self.dock_bounce[pos] = 14;
+                                }
                             } else {
                                 self.dock_bounce[pos] = 14;
                             }
@@ -1404,14 +1719,16 @@ impl CompositorEngine {
                                 .find(|window| window.id == win_id)
                                 .map(|window| (window.total_w(), window.total_h()))
                                 .unwrap_or((1, 1));
-                            if let Some(glassy) = self.glassy.as_mut() {
-                                glassy.window_drag_begin(
-                                    win_id,
-                                    (x, y),
-                                    (win_x, win_y),
-                                    size,
-                                    crate::drivers::pit::ticks_to_millis(now),
-                                );
+                            if crate::kernel::preferences::glassy_enabled() {
+                                if let Some(glassy) = self.glassy.as_mut() {
+                                    glassy.window_drag_begin(
+                                        win_id,
+                                        (x, y),
+                                        (win_x, win_y),
+                                        size,
+                                        crate::drivers::pit::ticks_to_millis(now),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1534,37 +1851,53 @@ impl CompositorEngine {
                 .glassy
                 .as_ref()
                 .is_some_and(|glassy| glassy.dock_is_bouncing());
-        let glassy_needed = pointer_near_dock
-            || lift_settling
-            || self.dragging_window_id.is_some()
-            || dock_layout_changed
-            || accessibility_changed;
-        if let Some(glassy) = self.glassy.as_mut() {
-            if glassy_needed {
-                if let Some(lift) = glassy.frame(
-                    self.width,
-                    self.height,
-                    &self.cursor,
-                    &self.dock,
-                    &self.windows,
-                    &self.dock_pins[..self.dock_pin_count],
-                    self.focused_window_id,
-                    self.mouse_buttons,
-                    now_ms,
-                    reduce_motion,
-                    high_contrast,
-                ) {
-                    self.dock_lift.copy_from_slice(lift);
-                } else {
-                    desktop::update_dock_lift(
+        let glassy_enabled = crate::kernel::preferences::glassy_enabled();
+        if !glassy_enabled {
+            glassy_bridge::clear_dock_chrome();
+        }
+        let glassy_needed = glassy_enabled
+            && (pointer_near_dock
+                || lift_settling
+                || self.dragging_window_id.is_some()
+                || dock_layout_changed
+                || accessibility_changed);
+        if glassy_enabled {
+            if let Some(glassy) = self.glassy.as_mut() {
+                if glassy_needed {
+                    if let Some(lift) = glassy.frame(
                         self.width,
                         self.height,
                         &self.cursor,
                         &self.dock,
-                        &mut self.dock_lift,
-                        elapsed,
-                    );
+                        &self.windows,
+                        &self.dock_pins[..self.dock_pin_count],
+                        self.focused_window_id,
+                        self.mouse_buttons,
+                        now_ms,
+                        reduce_motion,
+                        high_contrast,
+                    ) {
+                        self.dock_lift.copy_from_slice(lift);
+                    } else {
+                        desktop::update_dock_lift(
+                            self.width,
+                            self.height,
+                            &self.cursor,
+                            &self.dock,
+                            &mut self.dock_lift,
+                            elapsed,
+                        );
+                    }
                 }
+            } else {
+                desktop::update_dock_lift(
+                    self.width,
+                    self.height,
+                    &self.cursor,
+                    &self.dock,
+                    &mut self.dock_lift,
+                    elapsed,
+                );
             }
         } else {
             desktop::update_dock_lift(
@@ -1624,11 +1957,13 @@ impl CompositorEngine {
         if restore_focus {
             self.focus_highest_window();
         }
-        let mut dock_bouncing = false;
+        let mut dock_bouncing = desktop::step_dock_squish(matches!(self.panel, desktop::Panel::DockMenu(_, _)));
         let mut effective_lift = self.dock_lift;
-        if let Some(glassy) = self.glassy.as_ref() {
-            // The launch bounce lives in the Glassy dock spring now.
-            dock_bouncing = glassy.dock_is_bouncing();
+        if glassy_enabled {
+            if let Some(glassy) = self.glassy.as_ref() {
+                // The launch bounce lives in the Glassy dock spring now.
+                dock_bouncing = glassy.dock_is_bouncing();
+            }
         } else {
             for i in 0..self.dock.len {
                 let b = self.dock_bounce[i];
@@ -1678,10 +2013,26 @@ impl CompositorEngine {
             }
         }
         desktop::set_panel_anim(self.panel_anim_step, self.panel_closing);
+        if let Some((wid, sx, sy, sw, sh, sstate, finished)) = crate::glassy::subengines::snap_fluid::step_snap_spring() {
+            if let Some(win) = self.windows.iter_mut().flatten().find(|w| w.id == wid) {
+                win.x = sx;
+                win.y = sy;
+                win.client_w = sw;
+                win.client_h = sh;
+                win.snap_state = sstate;
+                if finished {
+                    win.client_event([client::EVENT_RESIZE, sw as u32, sh as u32, 0]);
+                }
+            }
+            self.scene_dirty = true;
+        }
         let force_scene = !desktop_only
             || self.scene_dirty
             || window_animating
             || panel_animating
+            || crate::ui::bar::has_active_animation()
+            || crate::glassy::subengines::snap_fluid::has_active_animation()
+            || crate::glassy::subengines::tray_fluid::has_active_animation()
             || dock_bouncing
             || dock_layout_changed
             || self.client_frame_pending
@@ -1730,6 +2081,9 @@ impl CompositorEngine {
             return;
         }
 
+        if crate::ui::card::needs_refresh() {
+            self.scene_dirty = true;
+        }
         let [bar, dock] = desktop::animated_regions(self.width, self.height, &self.dock);
 
         if desktop_only
@@ -1872,7 +2226,7 @@ impl CompositorEngine {
                 .flatten()
                 .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
                 .map(|w| w.title_str());
-            desktop::render_top_bar(&mut self.back_buffer, tick, active_title);
+            desktop::render_top_bar(&mut self.back_buffer, tick, self.focused_window_id, active_title);
             self.cursor.draw(&mut self.back_buffer);
             self.present_frame(&[bar, previous_pointer, self.cursor.bounds()]);
         } else if desktop_only
@@ -1904,6 +2258,7 @@ impl CompositorEngine {
                 &effective_lift,
                 &self.windows,
                 &self.cursor,
+                self.focused_window_id,
                 active_title,
                 self.panel,
             );
@@ -1938,8 +2293,15 @@ impl CompositorEngine {
                 #[cfg(feature = "dev-os")]
                 pipeline::CompositorPipeline::render_dev_watermark(&mut self.back_buffer);
                 self.cursor.draw(&mut self.back_buffer);
-            } else if alt_tab_active || toast_active {
+            } else if self.drag_snap_preview.is_some()
+                || alt_tab_active
+                || toast_active
+                || crate::net::voidgate_builtin::pending_prompt().is_some()
+            {
                 self.cursor.restore(&mut self.back_buffer);
+                if let Some(zone) = self.drag_snap_preview {
+                    desktop::render_snap_preview(&mut self.back_buffer, zone, tick);
+                }
                 if alt_tab_active {
                     desktop::render_alt_tab_strip(
                         &mut self.back_buffer,
@@ -1950,6 +2312,13 @@ impl CompositorEngine {
                 if toast_active {
                     desktop::render_toast_overlay(&mut self.back_buffer, now_pit);
                 }
+                if crate::net::voidgate_builtin::pending_prompt().is_some() {
+                    desktop::render_voidgate_prompt_modal(
+                        &mut self.back_buffer,
+                        self.mouse_x,
+                        self.mouse_y,
+                    );
+                }
                 self.cursor.draw(&mut self.back_buffer);
             }
             // Present only the regions this frame can have changed when the
@@ -1958,6 +2327,7 @@ impl CompositorEngine {
             // twinkling stars and overlays are covered by their own regions.
             let partial = desktop_only
                 && !crate::kernel::desktop_lock::is_locked()
+                && crate::net::voidgate_builtin::pending_prompt().is_none()
                 && !window_animating
                 && !self.scene_dirty
                 && !was_client_pending
@@ -2405,4 +2775,53 @@ pub fn setup_demo_windows() {
 
 pub fn format_status(buf: &mut [u8]) -> usize {
     COMPOSITOR.lock().format_status(buf)
+}
+
+
+/// Cycle keyboard focus to the next visible non-minimized window (Alt+Tab).
+pub fn cycle_focus_next_window() -> bool {
+    let mut engine = COMPOSITOR.lock();
+    let mut ids = alloc::vec::Vec::new();
+    for win in engine.windows.iter().flatten() {
+        if win.is_visible && !win.is_minimized {
+            ids.push(win.id);
+        }
+    }
+    if ids.len() < 2 {
+        return false;
+    }
+    let next_id = match engine.focused_window_id.and_then(|fid| ids.iter().position(|&id| id == fid)) {
+        Some(pos) => ids[(pos + 1) % ids.len()],
+        None => ids[0],
+    };
+    let next_idx = ids.iter().position(|&id| id == next_id).unwrap_or(0);
+    crate::glassy::subengines::snap_fluid::trigger_switcher_glide(next_idx);
+    engine.focus_window(next_id);
+    engine.scene_dirty = true;
+    true
+}
+
+/// Snap a window to left-half (`edge = -1`), right-half (`edge = 1`), or maximized (`edge = 0`).
+pub fn snap_window_to_edge(window_id: usize, edge: i8) -> bool {
+    let mut engine = COMPOSITOR.lock();
+    let sw = engine.width;
+    let sh = engine.height;
+    let top = desktop::BAR_HEIGHT as i32;
+    let avail_h = sh.saturating_sub(desktop::BAR_HEIGHT);
+    if let Some(win) = engine.windows.iter_mut().flatten().find(|w| w.id == window_id) {
+        let (nx, ny, nw, nh) = match edge {
+            -1 => (0, top, sw / 2, avail_h),
+            1 => ((sw / 2) as i32, top, sw - sw / 2, avail_h),
+            _ => (0, top, sw, avail_h),
+        };
+        let cw = nw.max(320);
+        let ch = nh.max(240);
+        let sstate = match edge { -1 => 1, 1 => 2, _ => 3 };
+        crate::glassy::subengines::snap_fluid::begin_snap(
+            window_id, win.x, win.y, win.client_w, win.client_h, nx, ny, cw, ch, sstate,
+        );
+        engine.scene_dirty = true;
+        return true;
+    }
+    false
 }

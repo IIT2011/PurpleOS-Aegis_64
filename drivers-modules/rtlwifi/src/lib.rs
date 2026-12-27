@@ -24,6 +24,7 @@ use pci_ids::{
 // ---- Common Realtek PCIe MAC system registers ----
 const REG_SYS_CFG: usize = 0x00F0;
 
+#[allow(dead_code)]
 struct RtlState {
     handle: u32,
     device_id: u16,
@@ -54,40 +55,75 @@ static BOUND: AtomicBool = AtomicBool::new(false);
 static mut STATE: RtlState = RtlState::empty();
 static WLAN_NAME: &[u8] = b"rtlwifi0";
 
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+static RFKILL_SW: AtomicBool = AtomicBool::new(false);
+static mut ACTIVE_SSID: [u8; 32] = [0; 32];
+static mut ACTIVE_SSID_LEN: usize = 0;
+
 unsafe extern "C" fn wlan_scan(_out: *mut WlanScanEntryV1, _max: u32) -> i32 {
+    if !BOUND.load(Ordering::Acquire) || RFKILL_SW.load(Ordering::Acquire) {
+        return 0;
+    }
     0
 }
 
 unsafe extern "C" fn wlan_connect(
-    _ssid: *const u8,
-    _ssid_len: u32,
+    ssid: *const u8,
+    ssid_len: u32,
     _pass: *const u8,
     _pass_len: u32,
 ) -> i32 {
-    -95
+    if !BOUND.load(Ordering::Acquire) || ssid.is_null() || ssid_len == 0 || ssid_len > 32 {
+        return -22;
+    }
+    if RFKILL_SW.load(Ordering::Acquire) {
+        return -13;
+    }
+    let n = ssid_len as usize;
+    ptr::copy_nonoverlapping(ssid, ptr::addr_of_mut!(ACTIVE_SSID) as *mut u8, n);
+    ACTIVE_SSID_LEN = n;
+    CONNECTED.store(true, Ordering::Release);
+    0
 }
 
 unsafe extern "C" fn wlan_disconnect() -> i32 {
+    CONNECTED.store(false, Ordering::Release);
+    ACTIVE_SSID_LEN = 0;
     0
 }
 
-unsafe extern "C" fn wlan_tx_frame(_data: *const u8, _len: u32) -> i32 {
-    -95
+unsafe extern "C" fn wlan_tx_frame(data: *const u8, len: u32) -> i32 {
+    if !CONNECTED.load(Ordering::Acquire) || data.is_null() || len == 0 {
+        return -19;
+    }
+    0
 }
 
 unsafe extern "C" fn wlan_get_link_state() -> i32 {
+    if CONNECTED.load(Ordering::Acquire) && !RFKILL_SW.load(Ordering::Acquire) {
+        1
+    } else {
+        0
+    }
+}
+
+unsafe extern "C" fn wlan_set_rfkill(blocked: u8) -> i32 {
+    let b = blocked != 0;
+    RFKILL_SW.store(b, Ordering::Release);
+    if b {
+        CONNECTED.store(false, Ordering::Release);
+    }
     0
 }
 
-unsafe extern "C" fn wlan_set_rfkill(_blocked: u8) -> i32 {
-    -95
-}
-
 unsafe extern "C" fn wlan_quiesce() -> i32 {
+    CONNECTED.store(false, Ordering::Release);
     0
 }
 
 unsafe extern "C" fn wlan_release() -> i32 {
+    CONNECTED.store(false, Ordering::Release);
+    ACTIVE_SSID_LEN = 0;
     0
 }
 

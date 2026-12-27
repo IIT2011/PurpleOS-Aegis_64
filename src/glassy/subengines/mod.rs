@@ -5,6 +5,7 @@
 //! [`crate::glassy::frame::FrameContext`]; none of them imports another.
 
 pub mod accessibility;
+pub mod action_fluid;
 pub mod dock;
 pub mod focus;
 pub mod idle;
@@ -18,7 +19,10 @@ pub mod pointer;
 pub mod reflection;
 pub mod refraction;
 pub mod spring;
+pub mod surface_glass;
 pub mod transition;
+pub mod snap_fluid;
+pub mod tray_fluid;
 pub mod window_physics;
 
 pub use accessibility::AccessibilityEngine;
@@ -36,4 +40,6 @@ pub use reflection::ReflectionEngine;
 pub use refraction::RefractionEngine;
 pub use spring::SpringEngine;
 pub use transition::TransitionEngine;
+pub use snap_fluid::SnapFluidEngine;
+pub use tray_fluid::TrayFluidEngine;
 pub use window_physics::WindowPhysicsEngine;

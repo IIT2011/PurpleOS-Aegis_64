@@ -32,15 +32,15 @@ const DEFAULT_PROFILE: AppProfile = AppProfile {
     title_strip: false,
 };
 
-const APPS: [(&str, AppProfile); 5] = [
+const APPS: [(&str, AppProfile); 6] = [
     (
         "terminal",
         AppProfile {
             label: "Purple Terminal",
             icon: TablerAppIcon::Terminal,
             accent: 0xFF63DFC9,
-            csd: false,
-            title_strip: false,
+            csd: true,
+            title_strip: true,
         },
     ),
     (
@@ -50,7 +50,7 @@ const APPS: [(&str, AppProfile); 5] = [
             icon: TablerAppIcon::Files,
             accent: 0xFFFFC078,
             csd: true,
-            title_strip: false,
+            title_strip: true,
         },
     ),
     (
@@ -70,7 +70,17 @@ const APPS: [(&str, AppProfile); 5] = [
             icon: TablerAppIcon::Monitor,
             accent: 0xFF38BDF8,
             csd: true,
-            title_strip: false,
+            title_strip: true,
+        },
+    ),
+    (
+        "purple.edit",
+        AppProfile {
+            label: "Purple Edit",
+            icon: TablerAppIcon::Code,
+            accent: 0xFFA855F7,
+            csd: true,
+            title_strip: true,
         },
     ),
     (

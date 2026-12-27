@@ -126,6 +126,122 @@ pub fn local_smep_smap() -> (bool, bool) {
 /// Enable CR0.WP plus SMEP/SMAP when detected (K-01). Idempotent.
 /// Must run on the BSP at VMM init and on every AP before sti().
 /// Callers must ensure uaccess uses STAC/CLAC (see kernel::uaccess).
+/// Speculation-serializing barrier (Spectre v1 / SWAPGS mitigation).
+#[inline]
+pub fn lfence() {
+    unsafe { asm!("lfence", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Read the 64-bit hardware timestamp counter.
+#[inline]
+pub fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Read 64 bits of hardware entropy via RDRAND if supported by CPUID.
+pub fn rdrand64() -> Option<u64> {
+    if (cpuid(1, 0).ecx & (1 << 30)) == 0 {
+        return None;
+    }
+    for _ in 0..8 {
+        let val: u64;
+        let ok: u8;
+        unsafe {
+            asm!(
+                "rdrand {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack)
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Detected hardware speculation & isolation features on the local CPU.
+#[derive(Copy, Clone, Default)]
+pub struct SpecFeatures {
+    pub ibrs_ibpb: bool,
+    pub stibp: bool,
+    pub pcid: bool,
+    pub rdrand: bool,
+    pub nx: bool,
+}
+
+pub const MSR_IA32_EFER: u32 = 0xC000_0080;
+pub const MSR_IA32_SPEC_CTRL: u32 = 0x0000_0048;
+pub const MSR_IA32_PRED_CMD: u32 = 0x0000_0049;
+const SPEC_CTRL_IBRS: u64 = 1 << 0;
+const SPEC_CTRL_STIBP: u64 = 1 << 1;
+
+/// Query hardware speculation control & isolation bits on the local CPU.
+pub fn local_spec_features() -> SpecFeatures {
+    let mut f = SpecFeatures::default();
+    let r1 = cpuid(1, 0);
+    f.pcid = (r1.ecx & (1 << 17)) != 0;
+    f.rdrand = (r1.ecx & (1 << 30)) != 0;
+    if cpuid(0, 0).eax >= 7 {
+        let r7 = cpuid(7, 0);
+        f.ibrs_ibpb = (r7.edx & (1 << 26)) != 0;
+        f.stibp = (r7.edx & (1 << 27)) != 0;
+    }
+    if cpuid(0x8000_0000, 0).eax >= 0x8000_0001 {
+        let rext = cpuid(0x8000_0001, 0);
+        f.nx = (rext.edx & (1 << 20)) != 0;
+    }
+    f
+}
+
+/// Issue an Indirect Branch Prediction Barrier (IBPB) across privilege/address-space boundaries.
+#[inline]
+pub fn issue_ibpb() {
+    if local_spec_features().ibrs_ibpb {
+        wrmsr(MSR_IA32_PRED_CMD, 1);
+    }
+    lfence();
+}
+
+static KASLR_SLIDE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static STACK_CANARY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Initialize boot-time hardware entropy for KASLR slide and kernel stack canaries.
+pub fn init_hardening_entropy() {
+    use core::sync::atomic::Ordering;
+    let hw = rdrand64().unwrap_or(0) ^ rdtsc().rotate_left(17) ^ 0xA361_5E64_9F1C_2B7Du64;
+    // Mix via SplitMix64 finalizer
+    let mut z = hw.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mixed = z ^ (z >> 31);
+    // Page-aligned slide up to 512 MiB (131,072 pages)
+    let slide = ((mixed & 0x1_FFFF) << 12).max(0x1000);
+    KASLR_SLIDE.store(slide, Ordering::Release);
+    // Stack canary always embeds a zero terminator byte in LSB to stop C-string overflows
+    let canary = (mixed.rotate_left(23) ^ rdtsc()) & !0xFFu64;
+    STACK_CANARY.store(canary, Ordering::Release);
+}
+
+#[inline]
+pub fn kaslr_boot_slide() -> u64 {
+    KASLR_SLIDE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub fn kernel_stack_canary() -> u64 {
+    STACK_CANARY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Enable CR0.WP, EFER.NXE, CR4.SMEP/SMAP, and hardware Spectre mitigations (IBRS/STIBP).
+/// Idempotent: runs on BSP at VMM init and on every SMP AP before sti().
 pub fn init_cpu_protections() {
     write_cr0(read_cr0() | (1 << 16)); // CR0.WP
     let (smep, smap) = local_smep_smap();
@@ -137,6 +253,28 @@ pub fn init_cpu_protections() {
         cr4 |= 1 << 21;
     }
     write_cr4(cr4);
+
+    let spec = local_spec_features();
+    if spec.nx {
+        let efer = rdmsr(MSR_IA32_EFER);
+        if (efer & (1 << 11)) == 0 {
+            wrmsr(MSR_IA32_EFER, efer | (1 << 11));
+        }
+    }
+    if spec.ibrs_ibpb || spec.stibp {
+        let mut val = 0u64;
+        if spec.ibrs_ibpb {
+            val |= SPEC_CTRL_IBRS;
+        }
+        if spec.stibp {
+            val |= SPEC_CTRL_STIBP;
+        }
+        wrmsr(MSR_IA32_SPEC_CTRL, val);
+    }
+    if STACK_CANARY.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        init_hardening_entropy();
+    }
+    lfence();
 }
 
 #[inline]

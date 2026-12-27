@@ -270,7 +270,10 @@ pub fn desktop_minimal_theme() -> bool {
 
 pub fn desktop_widgets_enabled() -> bool {
     let mut value = [0; 1];
-    matches!(get(b"desktop.widgets", &mut value), Ok(Some(1))) && value[0] == b'1'
+    match get(b"desktop.widgets", &mut value) {
+        Ok(Some(1)) => value[0] != b'0',
+        _ => true,
+    }
 }
 
 /// Whether the native Glassy Engine (dock springs, chrome materials, drag physics)
@@ -367,4 +370,28 @@ pub fn set_batch(entries: &[(&[u8], &[u8])]) -> Result<bool, &'static str> {
 
 pub fn set(key: &[u8], value: &[u8]) -> Result<bool, &'static str> {
     set_batch(&[(key, value)])
+}
+
+/// Local timezone offset from UTC in minutes (e.g. +330 for IST UTC+5:30).
+/// Configurable via preference key `time.tz_offset_min`.
+pub fn timezone_offset_minutes() -> i32 {
+    let mut value = [0u8; 8];
+    if let Ok(Some(len)) = get(b"time.tz_offset_min", &mut value) {
+        if let Ok(text) = core::str::from_utf8(&value[..len]) {
+            if let Ok(mins) = text.trim().parse::<i32>() {
+                return mins.clamp(-720, 840);
+            }
+        }
+    }
+    330 // Default: IST (UTC+5:30)
+}
+
+/// Whether the desktop clock displays 12-hour time with AM/PM.
+/// Configurable via preference key `time.clock_12h` (defaults to true).
+pub fn clock_12h_enabled() -> bool {
+    let mut value = [0u8; 1];
+    match get(b"time.clock_12h", &mut value) {
+        Ok(Some(1)) => value[0] != b'0',
+        _ => true,
+    }
 }

@@ -104,8 +104,25 @@ pub fn calibrate_timer() -> u32 {
         // Load maximum count
         write_reg(LAPIC_TIMER_INIT, 0xFFFFFFFF);
 
-        // Precise 10 ms delay via PIT Channel 2
-        crate::drivers::pit::delay_ms(10);
+        // Prefer HPET for the 10 ms gate on real hardware; fall back to PIT Channel 2.
+        let used_hpet = if crate::drivers::hpet::is_available() {
+            let start_ns = crate::drivers::hpet::ns_since_boot();
+            let mut spins = 0u64;
+            while crate::drivers::hpet::ns_since_boot().saturating_sub(start_ns) < 10_000_000 {
+                core::hint::spin_loop();
+                spins += 1;
+                if spins > 200_000_000 {
+                    break;
+                }
+            }
+            crate::drivers::hpet::ns_since_boot().saturating_sub(start_ns) >= 10_000_000
+        } else {
+            false
+        };
+        if !used_hpet {
+            write_reg(LAPIC_TIMER_INIT, 0xFFFFFFFF);
+            crate::drivers::pit::delay_ms(10);
+        }
 
         let curr = read_reg(LAPIC_TIMER_CURR);
         let ticks_10ms = 0xFFFFFFFFu32.saturating_sub(curr);
@@ -132,7 +149,11 @@ pub fn calibrate_timer() -> u32 {
             write_reg(LAPIC_LVT_TIMER, (1 << 16) | 48);
         }
 
-        crate::drivers::serial::print("Local APIC Timer: Calibrated via PIT (");
+        if used_hpet {
+            crate::drivers::serial::print("Local APIC Timer: Calibrated via HPET (");
+        } else {
+            crate::drivers::serial::print("Local APIC Timer: Calibrated via PIT (");
+        }
         crate::drivers::serial::print_u64((ticks as u64) * 100);
         if calibrated {
             crate::drivers::serial::println(" Hz base, 100 Hz periodic tick active)");

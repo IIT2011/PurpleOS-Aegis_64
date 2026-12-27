@@ -23,7 +23,7 @@ const LIGHT_FADE_RATE: f32 = 9.0;
 /// Intensity below which a removed light is dropped from the pool.
 const LIGHT_MIN_INTENSITY: f32 = 0.002;
 /// Largest accepted light radius in pixels.
-const MAX_LIGHT_RADIUS: f32 = 4096.0;
+const MAX_LIGHT_RADIUS: f32 = 16_384.0;
 /// Direction used when neither a light nor the pointer provides one.
 const DEFAULT_DIRECTION: Vec2 = Vec2::new(-0.35, -1.0);
 

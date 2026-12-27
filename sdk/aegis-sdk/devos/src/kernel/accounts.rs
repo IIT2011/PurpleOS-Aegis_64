@@ -62,6 +62,7 @@ pub(crate) fn local() -> Account {
 }
 
 /// Looks up a registered profile by UID (registry bounded to MAX_ACCOUNTS).
+#[allow(dead_code)]
 pub(crate) fn account_by_uid(uid: u16) -> Option<Account> {
     let set = LOCAL.lock();
     set.entries[..set.len]

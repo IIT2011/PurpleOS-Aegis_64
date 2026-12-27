@@ -37,7 +37,7 @@ struct IrqSlot {
     release_pending: bool,
 }
 
-const IRQ_MAX_CPUS: usize = 8;
+const IRQ_MAX_CPUS: usize = crate::kernel::task::MAX_CPUS;
 
 /// Vector currently being serviced by each CPU, used to detect a release
 /// issued from inside its own handler (where waiting would deadlock).

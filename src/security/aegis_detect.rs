@@ -200,6 +200,78 @@ pub fn verify_bundle_signature(binary: &[u8]) -> bool {
     verify_signature(&binary[..payload_end], &binary[payload_end..])
 }
 
+/// Stream-verify an `.apdrvb` bundle directly from VFS using a fixed 4 KiB
+/// buffer — never loading the full bundle into kernel RAM.
+///
+/// Computes SHA-256 (for the trailing 512-byte RSA-2048 Creator signature) and
+/// IEEE CRC-32 (zeroing the 4-byte header checksum field at `crc_offset`) in a
+/// single pass over `0..payload_len`.
+pub fn verify_bundle_file_streaming(
+    path: &str,
+    payload_len: usize,
+    crc_offset: usize,
+    expected_crc32: u32,
+) -> Result<(), &'static str> {
+    if payload_len < crate::kernel::apdrv::APDRVB_HEADER_SIZE {
+        return Err("Bundle smaller than header");
+    }
+
+    // Read trailing 512-byte ASCII hex RSA-2048 signature at payload_len.
+    let mut sig_hex = [0u8; APDRV_SIGNATURE_HEX_SIZE];
+    if crate::fs::vfs::read_at(path, payload_len, &mut sig_hex)
+        .map_err(|_| "Failed to read bundle signature")?
+        != APDRV_SIGNATURE_HEX_SIZE
+    {
+        return Err("Bundle signature truncated");
+    }
+
+    let mut sig_bytes = [0u8; 256];
+    for i in 0..256 {
+        let hi = hex_val(sig_hex[i * 2]).ok_or("Bundle signature invalid hex")?;
+        let lo = hex_val(sig_hex[i * 2 + 1]).ok_or("Bundle signature invalid hex")?;
+        sig_bytes[i] = (hi << 4) | lo;
+    }
+
+    // Stream 0..payload_len in 4 KiB chunks through SHA-256 + CRC-32.
+    let mut hasher = crate::crypto::sha256::Sha256::new();
+    let mut crc = u32::MAX;
+    let mut chunk = [0u8; 4096];
+    let mut pos = 0usize;
+
+    while pos < payload_len {
+        let want = (payload_len - pos).min(chunk.len());
+        let got = crate::fs::vfs::read_at(path, pos, &mut chunk[..want])
+            .map_err(|_| "Failed to stream bundle payload")?;
+        if got == 0 {
+            return Err("Bundle payload truncated during streaming verification");
+        }
+        hasher.update(&chunk[..got]);
+        for (i, &byte) in chunk[..got].iter().enumerate() {
+            let abs = pos + i;
+            let value = if (crc_offset..crc_offset + 4).contains(&abs) {
+                0
+            } else {
+                byte
+            };
+            crc ^= value as u32;
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        pos += got;
+    }
+
+    let digest = hasher.finalize();
+    if !rsa::verify_rsa_2048_sha256_digest(&CREATOR_RSA_MODULUS, &digest, &sig_bytes) {
+        return Err("Bundle signature verification failed");
+    }
+    if (!crc) != expected_crc32 {
+        return Err("Bundle integrity failure (CRC mismatch)");
+    }
+    Ok(())
+}
+
 /// Verify a ZYRIX repository index: Creator RSA-2048 signature (512
 /// ASCII hex chars) over `PurpleOS/ZYRIX-REPO/v1\0` || index bytes.
 /// This authenticates metadata provenance only; package trust remains

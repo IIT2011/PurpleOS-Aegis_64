@@ -33,6 +33,9 @@ development-sudo = []
 # every enumerated PCI master). Off by default until a QEMU hardware run
 # proves the full device inventory is covered.
 iommu-enforce = []
+fs-selftest = []
+fs-verify-boot = []
+fs-battle-boot = ["fs-selftest"]
 
 [dependencies]
 aegis3d = { path = "drivers-modules/aegis3d" }

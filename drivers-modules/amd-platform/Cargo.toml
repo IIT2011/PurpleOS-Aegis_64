@@ -1,0 +1,19 @@
+[package]
+name = "aegis64-driver-amd-platform"
+version = "0.1.0"
+edition = "2021"
+description = "AMD Platform Pack (Zen 1-5: AMD-Vi IOMMU, FCH SMBus, OHCI, CPPC/P-State) (APDRV ABI v2)"
+license = "MPL-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

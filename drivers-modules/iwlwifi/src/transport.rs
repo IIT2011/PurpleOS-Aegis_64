@@ -33,7 +33,8 @@ pub const FH_MEM_CBBC_QUEUE0: usize = 0x19D0;
 
 // ---- Intel TLV firmware header & section tags ----
 pub const IWL_TLV_UCODE_MAGIC: u32 = 0x0A4C_5749;
-pub const IWL_UCODE_TLV_HEADER_BYTES: usize = 64;
+pub const IWL_UCODE_TLV_HEADER_BYTES: usize = 88;
+pub const IWL_UCODE_TLV_IML: u32 = 52;
 pub const IWL_UCODE_TLV_SEC_RT: u32 = 19;
 pub const IWL_UCODE_TLV_SEC_INIT: u32 = 20;
 pub const IWL_UCODE_TLV_SEC_WOWLAN: u32 = 21;
@@ -96,6 +97,9 @@ pub struct FirmwareImageInfo {
     pub init_sec_count: u32,
     pub rt_sec_count: u32,
     pub wowlan_sec_count: u32,
+    pub iml_sec_count: u32,
+    pub fw_version: u32,
+    pub fw_build: u32,
     pub total_fw_bytes: u32,
 }
 
@@ -108,7 +112,7 @@ pub struct FirmwareSection<'a> {
 
 /// Walk Intel TLV entries in `fw` safely with strict bounds checks.
 #[inline(always)]
-fn read_le_u32(buf: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn read_le_u32(buf: &[u8], off: usize) -> Option<u32> {
     let s = buf.get(off..off.checked_add(4)?)?;
     if let [a, b, c, d] = *s {
         Some(u32::from_le_bytes([a, b, c, d]))
@@ -129,6 +133,8 @@ pub fn parse_tlv_summary(fw: &[u8]) -> FirmwareImageInfo {
         return info;
     }
     info.tlv_valid = true;
+    info.fw_version = read_le_u32(fw, 72).unwrap_or(0);
+    info.fw_build = read_le_u32(fw, 76).unwrap_or(0);
     info.total_fw_bytes = fw.len() as u32;
 
     let mut off = IWL_UCODE_TLV_HEADER_BYTES;
@@ -144,6 +150,7 @@ pub fn parse_tlv_summary(fw: &[u8]) -> FirmwareImageInfo {
             IWL_UCODE_TLV_SEC_INIT => info.init_sec_count += 1,
             IWL_UCODE_TLV_SEC_RT => info.rt_sec_count += 1,
             IWL_UCODE_TLV_SEC_WOWLAN => info.wowlan_sec_count += 1,
+            IWL_UCODE_TLV_IML => info.iml_sec_count += 1,
             _ => {}
         }
         let aligned = (tlv_len + 3) & !3;

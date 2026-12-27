@@ -121,10 +121,10 @@ impl Request {
         };
         let version = match cur.u8()? {
             0 => None,
-            1 => Some(Version::from_bytes(cur.take(16)?.try_into().unwrap())),
+            1 => Some(Version::from_bytes(cur.take(16)?.try_into().map_err(|_| ZyrixError::MetadataTooLarge)?)),
             _ => return Err(ZyrixError::Malformed("abi ver flag")),
         };
-        let digest: [u8; 32] = cur.take(32)?.try_into().unwrap();
+        let digest: [u8; 32] = cur.take(32)?.try_into().map_err(|_| ZyrixError::MetadataTooLarge)?;
         if !cur.is_done() {
             return Err(ZyrixError::TrailingBytes);
         }

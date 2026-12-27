@@ -370,7 +370,7 @@ impl DockEngine {
         if index >= self.len || index >= MAX_DOCK_ITEMS {
             return;
         }
-        let impulse = clamp(self.base_size.max(8.0) * LAUNCH_IMPULSE, 4.0, 4096.0);
+        let impulse = clamp(self.base_size.max(8.0) * LAUNCH_IMPULSE, 4.0, MAX_SURFACE_DIMENSION);
         self.press_bounce[index] = clamp(self.press_bounce[index] + impulse, -8192.0, 8192.0);
         self.pending_launches |= 1u32 << index;
     }
@@ -663,7 +663,7 @@ impl Subengine for DockEngine {
         if let Some(activated) = self.pending_activated.take() {
             if activated < count {
                 ctx.emit(EngineEvent::DockActivated(activated));
-                let impulse = clamp(self.base_size.max(8.0) * LAUNCH_IMPULSE, 4.0, 4096.0);
+                let impulse = clamp(self.base_size.max(8.0) * LAUNCH_IMPULSE, 4.0, MAX_SURFACE_DIMENSION);
                 self.press_bounce[activated] =
                     clamp(self.press_bounce[activated] + impulse, -8192.0, 8192.0);
             }

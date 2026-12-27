@@ -134,6 +134,43 @@ pub fn receive(src_ip: [u8; 4], src_port: u16, payload: &[u8]) {
 /// Non-blocking across calls: starts one exchange, subsequent calls
 /// reap the result or time out. Blocking itself happens only inside
 /// the short poll waits of the exchange (same pattern as DNS).
+
+/// Perform an immediate on-demand SNTP clock synchronization (for terminal `timesync`
+/// and Ring-3 Settings). Returns the applied offset in seconds on success.
+pub fn sync_now() -> Result<i64, &'static str> {
+    let cfg_ip = super::get_ip();
+    if cfg_ip == [0; 4] {
+        return Err("No IPv4 address configured (run dhcp or connect to a network first)");
+    }
+    *PENDING.lock() = None;
+    let _ = RESULT.lock().take();
+    let mut last_err = "NTP exchange failed";
+    for host in SERVERS {
+        let server = match super::dns::resolve_auto(host) {
+            Ok(ip) => ip,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        match exchange(cfg_ip, server) {
+            Ok(()) => {
+                if let Some(offset) = RESULT.lock().take() {
+                    OFFSET_SECS.fetch_add(offset, Ordering::Relaxed);
+                    let now_tick = crate::drivers::pit::get_ticks() as i64;
+                    LAST_SYNC_TICK.store(now_tick, Ordering::Relaxed);
+                    LAST_ATTEMPT_TICK.store(now_tick, Ordering::Relaxed);
+                    return Ok(offset);
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 pub fn maybe_sync() {
     if PENDING.lock().is_some() {
         return;
@@ -272,4 +309,39 @@ fn exchange(_cfg_ip: [u8; 4], server: [u8; 4]) -> Result<(), &'static str> {
         }
         crate::drivers::pit::delay_ms(2);
     }
+}
+
+pub fn unix_to_wall_time(unix_secs: i64) -> crate::drivers::rtc::WallTime {
+    let secs = unix_secs.max(0);
+    let mut days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u8;
+    let minute = ((rem % 3600) / 60) as u8;
+    let second = (rem % 60) as u8;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    days += 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    crate::drivers::rtc::WallTime {
+        year: y as u16,
+        month: m as u8,
+        day: d as u8,
+        hour,
+        minute,
+        second,
+    }
+}
+
+pub fn local_wall_time() -> crate::drivers::rtc::WallTime {
+    let tz_mins = crate::kernel::preferences::timezone_offset_minutes() as i64;
+    unix_to_wall_time(unix_now() + tz_mins * 60)
 }

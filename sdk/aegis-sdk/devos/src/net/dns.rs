@@ -5,7 +5,7 @@ const DNS_PORT: u16 = 53;
 const HEADER: usize = 12;
 const MAX_NAME: usize = 255;
 const TIMEOUT_MS: u64 = 1500;
-const CACHE_SIZE: usize = 16;
+const CACHE_SIZE: usize = 64;
 const CACHE_TTL_MS: u64 = 60_000;
 static QUERY: Spinlock<Option<Query>> = Spinlock::new(None);
 static DNS_CACHE: Spinlock<[Option<DnsCacheEntry>; CACHE_SIZE]> = Spinlock::new([None; CACHE_SIZE]);
@@ -126,10 +126,23 @@ fn cache_store(host: &str, ip: [u8; 4]) {
             return;
         }
     }
-    cache[0] = Some(new_entry);
+    let mut oldest_idx = 0usize;
+    let mut oldest_tick = u64::MAX;
+    for (idx, slot) in cache.iter().enumerate() {
+        if let Some(e) = slot {
+            if e.ticks < oldest_tick {
+                oldest_tick = e.ticks;
+                oldest_idx = idx;
+            }
+        }
+    }
+    cache[oldest_idx] = Some(new_entry);
 }
 
 pub fn resolve_auto(host: &str) -> Result<[u8; 4], &'static str> {
+    if crate::net::voidgate_builtin::dns_should_block(host) {
+        return Err("Blocked by VoidGate DNS filter");
+    }
     if let Some(ip) = super::parse_ipv4(host) {
         return Ok(ip);
     }
@@ -145,6 +158,9 @@ pub fn resolve_auto(host: &str) -> Result<[u8; 4], &'static str> {
 }
 
 pub fn resolve(host: &str, server: [u8; 4]) -> Result<[u8; 4], &'static str> {
+    if crate::net::voidgate_builtin::dns_should_block(host) {
+        return Err("Blocked by VoidGate DNS filter");
+    }
     match resolve_query(host, server, 1)? {
         DnsAnswer::A(ip) => Ok(ip),
         _ => Err("Unexpected DNS answer type"),
@@ -153,6 +169,9 @@ pub fn resolve(host: &str, server: [u8; 4]) -> Result<[u8; 4], &'static str> {
 
 /// Resolve an AAAA (IPv6) record using the configured DNS server.
 pub fn resolve_aaaa_auto(host: &str) -> Option<[u8; 16]> {
+    if crate::net::voidgate_builtin::dns_should_block(host) {
+        return None;
+    }
     if let Some(addr) = super::ipv6::parse_addr(host) {
         return Some(addr);
     }
@@ -284,6 +303,7 @@ fn exchange(
     .write_to(&mut frame[eth_len..eth_len + ip_len]);
     {
         let mut ctx = crate::kernel::sys_services::PacketCtx::new(crate::kernel::sys_services::HOOK_LOCAL_OUT);
+        ctx.family = 4;
         ctx.proto = super::ipv4::IP_PROTO_UDP;
         ctx.src_ip = config.ip;
         ctx.dst_ip = server;

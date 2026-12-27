@@ -121,3 +121,43 @@ pub fn tabler_app_icon(
         }
     }
 }
+
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub enum ToastIcon {
+    Warning,
+    Error,
+    Success,
+    Info,
+}
+
+/// Draw a 24x24 Lucide (ISC license) notification icon tinted with `color`.
+pub fn toast_icon(dst: &mut Surface, icon: ToastIcon, x: i32, y: i32, size: usize, color: u32) {
+    const EDGE: usize = 24;
+    const MASK_SIZE: usize = EDGE * EDGE;
+    const MASKS: &[u8; 4 * MASK_SIZE] = include_bytes!("../../assets/icons/toast-icons.alpha");
+    if size == 0 || !dst.is_valid() {
+        return;
+    }
+    let start = icon as usize * MASK_SIZE;
+    for row in 0..size {
+        let py = y + row as i32;
+        if py < 0 || py as usize >= dst.height {
+            continue;
+        }
+        let mask_row = start + (row * EDGE / size) * EDGE;
+        for col in 0..size {
+            let px = x + col as i32;
+            if px >= 0 && (px as usize) < dst.width {
+                let alpha = MASKS[mask_row + col * EDGE / size];
+                if alpha != 0 {
+                    dst.blend_pixel_coverage(
+                        px as usize,
+                        py as usize,
+                        super::blend::scale_alpha(color, alpha),
+                    );
+                }
+            }
+        }
+    }
+}

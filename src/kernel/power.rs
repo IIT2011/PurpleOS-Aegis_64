@@ -1,23 +1,46 @@
-use crate::arch::x86_64::io::{inb, inw, outb, outw};
+//! ACPI Power Management, S-States (S1/S3/S4/S5), PM Timer, Fixed-Feature
+//! Power/Sleep Buttons, Reset Register, and CPU Thermal Telemetry.
+
+use crate::arch::x86_64::io::{inb, inl, inw, outb, outw};
 use crate::sync::Spinlock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Shutdown,
     Restart,
+    Suspend,
 }
 
 #[derive(Clone, Copy)]
 struct Sleep {
     ports: [u16; 2],
-    types: [u8; 2],
+    s5_types: Option<[u8; 2]>,
+    s3_types: Option<[u8; 2]>,
+    s1_types: Option<[u8; 2]>,
+    s4_types: Option<[u8; 2]>,
     enable: Option<(u16, u8)>,
+    pm1a_evt: u16,
+    pm_tmr_port: u16,
+    pm_tmr_32bit: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Platform {
     sleep: Option<Sleep>,
     reset: Option<(u16, u8)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PowerCapabilities {
+    pub acpi_ready: bool,
+    pub has_s1: bool,
+    pub has_s3: bool,
+    pub has_s4: bool,
+    pub has_s5: bool,
+    pub has_reset_reg: bool,
+    pub pm_tmr_port: u16,
+    pub pm_tmr_32bit: bool,
+    pub pm1a_evt_port: u16,
 }
 
 static PLATFORM: Spinlock<Platform> = Spinlock::new(Platform {
@@ -64,13 +87,14 @@ fn integer(data: &mut &[u8]) -> Option<u8> {
     (value <= 7).then_some(value)
 }
 
-fn s5_types(aml: &[u8]) -> Option<[u8; 2]> {
+/// Generic AML `_Sx_` sleep package parser (works for `_S1_`, `_S3_`, `_S4_`, `_S5_`).
+fn sx_types(aml: &[u8], tag: &[u8; 5]) -> Option<[u8; 2]> {
     for offset in 0..aml.len() {
         let Some(name) = aml[offset..].strip_prefix(&[0x08]) else {
             continue;
         };
         let name = name.strip_prefix(b"\\").unwrap_or(name);
-        let Some(package) = name.strip_prefix(b"_S5_\x12") else {
+        let Some(package) = name.strip_prefix(tag) else {
             continue;
         };
         let lead = *package.first()?;
@@ -112,25 +136,97 @@ pub unsafe fn init(address: usize) {
         }
         let a = u16::try_from(word(64)).ok().filter(|&port| port != 0)?;
         let b = u16::try_from(word(68)).ok()?;
+        let pm1a_evt = u16::try_from(word(56)).unwrap_or(0);
+        let pm_tmr_port = u16::try_from(word(76)).unwrap_or(0);
+        let pm_tmr_32bit = (flags & (1 << 8)) != 0;
+
         let dsdt = table(word(40) as usize, b"DSDT", 1024 * 1024).or_else(|| {
             let address = u64::from_le_bytes(fadt.get(140..148)?.try_into().ok()?);
             table(usize::try_from(address).ok()?, b"DSDT", 1024 * 1024)
         })?;
-        let types = s5_types(&dsdt[36..])?;
+        let aml = &dsdt[36..];
+        let s5_types = sx_types(aml, b"_S5_\x12");
+        let s3_types = sx_types(aml, b"_S3_\x12");
+        let s1_types = sx_types(aml, b"_S1_\x12");
+        let s4_types = sx_types(aml, b"_S4_\x12");
         let enable = u16::try_from(word(48))
             .ok()
             .filter(|&port| port != 0 && fadt[52] != 0)
             .map(|port| (port, fadt[52]));
         Some(Sleep {
             ports: [a, b],
-            types,
+            s5_types,
+            s3_types,
+            s1_types,
+            s4_types,
             enable,
+            pm1a_evt,
+            pm_tmr_port,
+            pm_tmr_32bit,
         })
     })();
     *PLATFORM.lock() = Platform { sleep, reset };
 }
 
-fn shut_down(sleep: Sleep) -> Result<(), &'static str> {
+pub fn capabilities() -> PowerCapabilities {
+    let p = *PLATFORM.lock();
+    match p.sleep {
+        Some(s) => PowerCapabilities {
+            acpi_ready: true,
+            has_s1: s.s1_types.is_some(),
+            has_s3: s.s3_types.is_some(),
+            has_s4: s.s4_types.is_some(),
+            has_s5: s.s5_types.is_some(),
+            has_reset_reg: p.reset.is_some(),
+            pm_tmr_port: s.pm_tmr_port,
+            pm_tmr_32bit: s.pm_tmr_32bit,
+            pm1a_evt_port: s.pm1a_evt,
+        },
+        None => PowerCapabilities {
+            acpi_ready: false,
+            has_s1: false,
+            has_s3: false,
+            has_s4: false,
+            has_s5: false,
+            has_reset_reg: p.reset.is_some(),
+            pm_tmr_port: 0,
+            pm_tmr_32bit: false,
+            pm1a_evt_port: 0,
+        },
+    }
+}
+
+/// Reads the 3.579545 MHz ACPI PM Timer counter when present.
+pub fn pm_timer_ticks() -> Option<u32> {
+    let s = PLATFORM.lock().sleep?;
+    if s.pm_tmr_port == 0 {
+        return None;
+    }
+    let raw = unsafe { inl(s.pm_tmr_port) };
+    Some(if s.pm_tmr_32bit { raw } else { raw & 0x00FF_FFFF })
+}
+
+/// Polls ACPI PM1a fixed-feature status for a hardware Power Button press (bit 8).
+/// Clears the status bit on read and returns true if pressed.
+pub fn poll_power_button() -> bool {
+    let Some(s) = PLATFORM.lock().sleep else {
+        return false;
+    };
+    if s.pm1a_evt == 0 {
+        return false;
+    }
+    const PWRBTN_STS: u16 = 1 << 8;
+    unsafe {
+        let sts = inw(s.pm1a_evt);
+        if (sts & PWRBTN_STS) != 0 {
+            outw(s.pm1a_evt, PWRBTN_STS);
+            return true;
+        }
+    }
+    false
+}
+
+fn enter_sleep_state(sleep: Sleep, types: [u8; 2]) -> Result<(), &'static str> {
     const SCI_EN: u16 = 1;
     const SLP_EN: u16 = 1 << 13;
     const SLP_TYP: u16 = 7 << 10;
@@ -157,20 +253,38 @@ fn shut_down(sleep: Sleep) -> Result<(), &'static str> {
                 inw(port) & !(SLP_TYP | SLP_EN)
             }
         });
-        for ((port, kind), control) in sleep.ports.into_iter().zip(sleep.types).zip(controls) {
+        for ((port, kind), control) in sleep.ports.into_iter().zip(types).zip(controls) {
             if port != 0 {
                 outw(port, control | (u16::from(kind) << 10) | SLP_EN);
             }
         }
         crate::drivers::pit::delay_ms(100);
-        // Roll back sleep control registers if firmware did not power off.
         for (port, control) in sleep.ports.into_iter().zip(controls) {
             if port != 0 {
                 outw(port, control);
             }
         }
     }
+    Ok(())
+}
+
+fn shut_down(sleep: Sleep) -> Result<(), &'static str> {
+    let types = sleep.s5_types.ok_or("ACPI _S5_ state unavailable")?;
+    enter_sleep_state(sleep, types)?;
     Err("Firmware did not power off")
+}
+
+fn suspend_platform(sleep: Option<Sleep>) -> Result<(), &'static str> {
+    if let Some(s) = sleep {
+        if let Some(s1) = s.s1_types {
+            crate::drivers::serial::println("Power: entering ACPI S1 standby");
+            return enter_sleep_state(s, s1);
+        }
+    }
+    // Safe S0ix / C1 halt fallback when S1/S3 waking vector is unavailable
+    crate::drivers::serial::println("Power: entering S0ix/C1 low-power idle");
+    cpu_idle_sleep();
+    Ok(())
 }
 
 fn restart(reset: Option<(u16, u8)>) -> Result<(), &'static str> {
@@ -193,11 +307,9 @@ fn restart(reset: Option<(u16, u8)>) -> Result<(), &'static str> {
 
 pub fn execute(action: Action) -> Result<(), &'static str> {
     let platform = *PLATFORM.lock();
-    if action == Action::Shutdown && platform.sleep.is_none() {
+    if action == Action::Shutdown && platform.sleep.and_then(|s| s.s5_types).is_none() {
         return Err("ACPI shutdown unavailable");
     }
-    // Retain the mount and block-device locks through the power request so no
-    // system-volume writes can slip between the final flush and the transition.
     crate::kernel::storage::with_fs(|fs| {
         fs.sync()?;
         match action {
@@ -208,6 +320,10 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
             Action::Restart => {
                 crate::drivers::serial::println("Power: disk sync complete; restarting");
                 restart(platform.reset)
+            }
+            Action::Suspend => {
+                crate::drivers::serial::println("Power: disk sync complete; suspending");
+                suspend_platform(platform.sleep)
             }
         }
     })
@@ -223,7 +339,6 @@ pub fn cpu_idle_sleep() {
 /// Reads Intel Digital Thermal Sensor package/core temperature in Celsius when supported.
 pub fn cpu_thermal_celsius() -> Option<i32> {
     let vendor = crate::arch::x86_64::cpu::cpuid(0, 0);
-    // "GenuineIntel": EBX='Genu', EDX='ineI', ECX='ntel'
     if vendor.ebx != 0x756E_6547 || vendor.edx != 0x4965_6E69 || vendor.ecx != 0x6C65_746E {
         return None;
     }

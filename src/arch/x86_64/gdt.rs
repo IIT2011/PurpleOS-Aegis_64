@@ -8,7 +8,7 @@ pub const GDT_USER_DS: u16 = 0x1B; // 0x18 | 3
 pub const GDT_USER_CS: u16 = 0x23; // 0x20 | 3
 pub const GDT_TSS_BASE: u16 = 0x28;
 
-pub const MAX_GDT_CPUS: usize = 8;
+pub const MAX_GDT_CPUS: usize = crate::kernel::task::MAX_CPUS;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Default)]

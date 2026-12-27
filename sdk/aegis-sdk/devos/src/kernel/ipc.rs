@@ -479,6 +479,7 @@ pub fn shm_unmap(
     // tables: an unrecorded (fork-inherited) mapping is refused without
     // unmapping, and two concurrent unmaps cannot double-decrement (record
     // removal is serialized by the registry lock).
+    #[allow(unused_assignments)]
     let mut destroy_candidate = false;
     {
         let mut reg = SHM_REGISTRY.lock();

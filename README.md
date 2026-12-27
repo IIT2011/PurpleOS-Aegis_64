@@ -1,4 +1,8 @@
-# Purple OS / Aegis64
+<p align="center">
+  <img src="assets/branding/1797158454175~2.jpg" alt="Purple OS Logo" width="260" />
+</p>
+
+<h1 align="center">Purple OS / Aegis64</h1>
 
 > 3D GPU acceleration is difficult to implement and is progressing slowly because I’m developing Purple OS on my own, though vibe-coded, it's slow.
 
@@ -16,7 +20,21 @@ Its core kernel is **Aegis64**, its multi-core scheduler is **AegisSched_64**, i
 
 **Current status:** AegisFS v4 — Locked In (see [AegisFS contract](docs/AEGISFS_V3_CONTRACT.md)). Application sources live in the dedicated sibling repository **Aegis_Purple-Applications**; this repo holds the OS, interfaces, and packaged artifacts only (see [Repository layout](docs/APP_REPOSITORY_SEPARATION.md)). The Firefox/Gecko port is canonical in the applications repo and remains frozen at the FreeType font-list wall — it does not build end-to-end yet. **ZYRIX** (the package manager) kernel implementation has landed (`src/zyrix/`, behind the default-on `zyrix-kernel` feature; AegisDetect remains sole trust authority). The network stack gained TCP streams and a TLS client implementation (`src/net/tcp.rs`, `tls*.rs`, `sha512.rs`). APDRV drivers now stage as category bundles (`.apdrvb`) when present, with individual `.apdrv` fallback.
 
-The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics substrate with a verified software backend, Virtio-GPU 2D, and Intel/Adreno bring-up primitives), the **rust-glass** kernel desktop toolkit (the top bar, desktop card, lock-screen foreground and shared glass primitive render through it), the **`purple-net` userspace networking engine** (TLS 1.2/1.3, HTTP/1.1, HTTP/2, HTTP/3/QUIC, WebSocket), kernel **IPv6/NDP**, the **Voidgate** service firewall, and the first **Virtio block/network** APDRV modules. See [STATUS.md](STATUS.md) for the dated record and the new documents linked below.
+The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics substrate with a verified software backend, Virtio-GPU 2D, and Intel/Adreno bring-up primitives), the **rust-glass** kernel desktop toolkit and **Glassy Engine** fluid subengines (`action_fluid`, `snap_fluid`, `surface_glass`, `tray_fluid`), the **`purple-net` userspace networking engine** (TLS 1.2/1.3, HTTP/1.1, HTTP/2, HTTP/3/QUIC, WebSocket), kernel **IPv6/NDP**, the **Voidgate** firewall with built-in fallback (`src/net/voidgate_builtin.rs`, `src/net/firewall.rs`), **AegisFS v4** extensions (block read cache, CRC32 block checksums, FDE/filename encryption, billion-scale sparse inode tree, xattr/ACLs), **boot mode & hardware environment detection** (`src/kernel/boot_mode.rs`), **VMware Guest Tools / backdoor** (`src/drivers/vmware_tools.rs` + 4 APDRV modules), expanded **Wi-Fi (90 modules) / Ethernet (`r8169`, `igc`, `usb-net`) / Platform (`amd-platform`, `intel-vmd`, `i2c-hid`, `hda-codecs`, `gpu-modeset`) / Bluetooth** driver modules, a **Live USB ISO builder** (`scripts/build_live_usb_iso.py`), and the **kernel stress-testing suite** (`src/kernel/stress.rs`). See [STATUS.md](STATUS.md) for the dated record.
+
+## Screenshots
+
+| Purple OS Desktop | Dock Hover Magnification |
+| :---: | :---: |
+| ![Purple OS Desktop](build/screenshots/purple-desktop.png) | ![Purple OS Dock Hover](build/screenshots/purple-desktop-hover.png) |
+
+| First-Run Setup & Session PIN Lock Screen | Desktop with Global Menu Bar & Dock |
+| :---: | :---: |
+| ![Purple OS First-Run PIN Lock Screen](screenshots/aegis3d_virtio_desktop_final.png) | ![Purple OS Desktop with Global Menu Bar](screenshots/stdprobe_launch.png) |
+
+| Purple VLC Media Player |
+| :---: |
+| ![Purple VLC Media Player on Purple OS](build/screenshots/purple_vlc_player.png) |
 
 ---
 
@@ -59,7 +77,7 @@ The December 2026 working tree adds **Aegis3D** (a hardware-independent graphics
 - **Aegis3D Graphics Substrate:** Hardware-independent GPU resource/command/fence model (`drivers-modules/aegis3d`, kernel adapter `src/drivers/aegis3d.rs`), deterministic software rasterizer, shader IR + validator, Vulkan-free native ABI (`docs/AEGIS3D_ABI.md`), compositor contract, and Intel GGTT/Adreno PM4/Virtio-GPU transport primitives. Ring-3 clients use the native GPU syscall `0x1008` (Aegis3D opcodes `0x20..0x2d`). See [Aegis3D Architecture](docs/AEGIS3D_ARCHITECTURE.md).
 - **Kernel Desktop UI (rust-glass):** The vendored `third_party/rust-glass` toolkit and `purple-glass` Aegis64 adapter render the top bar, desktop information card, lock-screen foreground and shared rounded-glass primitive into the compositor back buffer (`src/ui/`). It is `no_std` + `alloc`, uses a software ARGB8888 renderer with damage tracking, and embeds Inter for text. See `KERNEL_UI_GUIDE.md` in that tree.
 - **Userspace Networking (`purple-net`):** Ring-3-ready networking engine in `sdk/aegis-sdk/libraries/purple-net/` with TLS 1.2/1.3, HTTP/1.1, HTTP/2 + HPACK, HTTP/3 + QUIC v1 + QPACK, WebSocket and a service core with caller identity, session ownership and quotas. The `netd` example exposes it over POSIX sockets. See [Userspace networking](docs/USERSPACE_NETWORKING.md).
-- **Voidgate Service Firewall:** Policy/conntrack/ratelimit/logging/persistence engine built as signed `.apsvc` service modules (`services-modules/voidgate/`), dispatched by the kernel service registry (`src/kernel/sys_services.rs`), with Category-12 control syscalls under `PURPLE_CAP_NET_ADMIN`. The legacy compiled-in `src/net/firewall.rs` is gone. See [Voidgate design](docs/VOIDGATE_FIREWALL_DESIGN.md).
+- **Voidgate Service Firewall:** Policy/conntrack/ratelimit/logging/persistence engine built as signed `.apsvc` service modules (`services-modules/voidgate/`), dispatched by the kernel service registry (`src/kernel/sys_services.rs`) with Category-12 control syscalls under `PURPLE_CAP_NET_ADMIN`. Includes the built-in stateful fallback (`src/net/voidgate_builtin.rs`) and packet filter (`src/net/firewall.rs`) when no external signed `.apsvc` overrides `voidgate.core`. See [Voidgate design](docs/VOIDGATE_FIREWALL_DESIGN.md).
 - **Driver Model v3:** ABI v3 metadata/match tables, device handles, IRQ/MSI-X, DMA mapping, signed firmware, block operations vtable and a driver SDK (`drivers-modules/sdk/`), plus the first Wave 1 drivers `virtio-blk` and `virtio-net`. See [Driver expansion plan](docs/DRIVER_EXPANSION_PLAN.md) and [Driver ABI](docs/DRIVER_ABI.md).
 - **Integrity Checks (AegisDetect):** RSA-2048 signature verification for supported signed payloads and SHA-256 checks for the configured storage manifest. After boot verification passes, `src/main.rs` promotes AegisFS to writable mode for persistent PIN enrollment and user preferences.
 - **UEFI Loader (`boot/uefi/main.rs`):** Verifies the signed kernel on AegisFS and loads ELF segments at `0x101000`, with automatic high-memory staging and post-`ExitBootServices` relocation if Boot Services occupy `0x800000+`.
@@ -80,6 +98,10 @@ See [Testing](TESTING.md) for the matching test.
 - **Intel 82540EM Gigabit Ethernet (`drivers-modules/e1000/`):** APDRV module (the compiled-in copy is gone) with the MMIO register map (`CTRL`, `STATUS`, `EERD`, `RCTL`, `TCTL`, `TIPG`), EEPROM MAC address reading via `EERD`, and coherent DMA ring buffers (32 RX / 32 TX descriptors).
 - **Realtek RTL8139 Fast Ethernet (`src/drivers/rtl8139.rs`, `drivers-modules/rtl8139/`):** Port I/O register architecture (`CR`, `CAPR`, `CBA`, `TSD`), 8 KiB continuous RX DMA ring buffer, 4 TX descriptor ring, and CAPR erratum compensation. The compiled-in driver remains as fallback; the APDRV module is the genuine migration.
 - **Virtio-Net (`drivers-modules/virtio-net/`):** Modern Virtio-PCI network driver packaged as an APDRV module and exercised by `scripts/test_qemu_virtio_drivers.py`.
+- **Realtek `r8169` & Intel `igc` (`drivers-modules/r8169/`, `drivers-modules/igc/`):** APDRV ABI v2 PCIe Ethernet drivers for RTL8111/8168 (1GbE), RTL8125 (2.5GbE), RTL8126 (5GbE), Intel I225/I226, and Killer E3100/E3100G (2.5GbE), plus USB Ethernet (`drivers-modules/usb-net/`).
+- **Wi-Fi & Bluetooth:** Kernel 802.11 facade (`src/drivers/wlan.rs`) with **56 Intel/Killer `iwlwifi`** and **34 Realtek `rtlwifi`** APDRV modules packaged in `build/drivers_apdrv/WiFi.apdrvb`, plus **32 USB Bluetooth** scaffolds (`drivers-modules/btintel/`, `drivers-modules/btrtl/`).
+- **VMware Integration (`src/drivers/vmware_tools.rs`, `drivers-modules/vmware-*/`):** Pure-Rust VMware I/O backdoor (`0x5658`, magic `0x564D5868`), `vmmouse` absolute pointer, `RPCI`/`TCLO` guest RPC (host time sync, clipboard, auto-resize), and 4 APDRV modules: `vmware-vmmouse`, `vmware-pvscsi`, `vmware-vmxnet3`, and `vmware-guest`.
+- **Platform & Laptop Support:** `amd-platform` (AMD-Vi IOMMU, FCH SMBus, OHCI, CPPC), `intel-vmd` (VMD PCIe NVMe bridge), `i2c-hid` (DesignWare I2C Precision Touchpads), `hda-codecs` (Intel HDA / AMD Azalia codec routing), `gpu-modeset` (Intel Gen5–Xe2 & AMD GCN/RDNA backlight/modesetting), and `intel-gpu-3d`.
 
 ### Audio & USB Subsystems
 - **Audio (`src/drivers/audio*.rs`):** One PCM facade over native backends - Intel HDA (full controller state machine, CORB/RIRB DMA rings, codec verb dispatch), AC'97 (ICH/SiS/nForce/AMD/Ali/VIA), Virtio-Sound, Ensoniq ES1370 and Sound Blaster 16 with 8237 DMA. Each backend probes its controller, registers it with PurpleDetect and falls back in priority order; see [Audio drivers](docs/AUDIO_DRIVERS.md).
@@ -148,13 +170,22 @@ available over serial. The system disk builder stages the bundled fonts on
 AegisFS. The desktop uses compiled Inter Regular and Bold glyph coverage.
 Regenerate the coverage with `python scripts/generate_inter_font.py`.
 
+To build a UEFI-bootable Live USB ISO and raw GPT USB image:
+```bash
+python3 scripts/build_live_usb_iso.py
+```
+
+Boot environment detection (`src/kernel/boot_mode.rs`) automatically distinguishes
+`LiveUsb` vs. `InstalledSystem` and `RealHardware` vs. `VMware` / `Qemu` /
+`VirtualMachine`.
+
 
 ### Repository layout (OS vs. Applications)
 
 | Repository | Contents |
 |---|---|
 | **This repo** (`PurpleOS-Aegis_64`, branch `Aegis_Purple`) | Kernel, bootloader, drivers, filesystems, security/trust, GUI ABI/SDK interfaces, build/packaging infrastructure, packaged `.apapplication` artifacts |
-| **Aegis_Purple-Applications** (sibling checkout, branch `main`) | Canonical source for every non-essential application: Purple Files, Terminal, Purple Settings, System Monitor, VLC, Firefox/Gecko port |
+| **Aegis_Purple-Applications** (sibling checkout) | Canonical source for native applications and UI kit: `purple-ui-kit`, Purple Terminal, Purple Files, Purple Settings, Purple Monitor, Purple Edit, and Purple Viewer |
 
 Supported layout is two sibling checkouts. Build/sign/stage scripts resolve application sources from `$PURPLE_APPS_DIR` (default `../Aegis_Purple-Applications/applications`). Full policy, classification, and contributor workflow: [APP_REPOSITORY_SEPARATION.md](docs/APP_REPOSITORY_SEPARATION.md). Never reintroduce application source trees into this repository.
 
@@ -281,7 +312,7 @@ Aegis64 contains a Rust POSIX compatibility layer for future applications. The k
   - FD 2: `stderr` (serial/video framebuffer)
   - FD 3..31: Dynamically mapped to VFS file descriptors and anonymous IPC pipes.
 - **Signal Handling:** POSIX.1-1990 signals 1..31 (`SIGHUP`, `SIGINT`, `SIGKILL`, `SIGTERM`, `SIGCHLD`, etc.) with atomic signal masks and pending vectors.
-- **In-Kernel Verification:** Run `posix test` in the AegisShell to validate all 8 core subsystems in real time.
+- **In-Kernel Verification:** Run `posix test` in AegisShell to validate all 8 core subsystems in real time, and use `src/kernel/stress.rs` for PMM, heap, DMA, atomic/spinlock, timer monotonicity, and malformed network-parser stress checks.
 
 ---
 

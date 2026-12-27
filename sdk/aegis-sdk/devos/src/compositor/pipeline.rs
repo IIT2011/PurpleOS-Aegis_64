@@ -40,11 +40,12 @@ impl CompositorPipeline {
         Self::render_windows(target, windows);
 
         // Pass 3: Desktop Shell Layers (Purple Bar & Purple Dock with mirror reflection)
-        let active_title = windows
+        let active_win = windows
             .iter()
             .flatten()
-            .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
-            .map(|w| w.title_str());
+            .find(|w| w.is_focused && w.is_visible && !w.is_minimized);
+        let active_id = active_win.map(|w| w.id);
+        let active_title = active_win.map(|w| w.title_str());
         super::desktop::render_desktop_shell(
             target,
             animation_tick,
@@ -52,6 +53,7 @@ impl CompositorPipeline {
             dock_lift,
             windows,
             cursor,
+            active_id,
             active_title,
             panel,
         );
@@ -66,31 +68,6 @@ impl CompositorPipeline {
                 .min(u32::MAX as u64) as u32;
         super::motion::record_frame_time_us(elapsed_us);
         crate::ui::metrics::SCENE.end(metric_start);
-    }
-
-    /// DEV-OS ONLY: permanent bottom-right watermark. Draw-only — it
-    /// is not a window, has no hit-test entry, and cannot block clicks
-    /// or be removed by any guest-app/setting. Compiled out entirely
-    /// of production kernels (no `dev-os` feature).
-    #[cfg(feature = "dev-os")]
-    pub fn render_dev_watermark(target: &mut Surface) {
-        const TEXT: &str = "PurpleOS-Dev Build - For Dev use only";
-        const MARGIN: usize = 10;
-        let tw = crate::drivers::font::text_width(
-            TEXT,
-            crate::drivers::font::FontWeight::Regular,
-        );
-        let th = crate::drivers::font::DESKTOP_HEIGHT;
-        if target.width <= tw + MARGIN * 2 || target.height <= th + MARGIN * 2 {
-            return;
-        }
-        let x = target.width - tw - MARGIN * 2;
-        let y = target.height - th - MARGIN * 2;
-        target.fill_rect(
-            super::surface::Rect::new(x as i32, y as i32, tw + MARGIN * 2, th + MARGIN * 2),
-            0xC0141024,
-        );
-        target.draw_text(x + MARGIN, y + MARGIN, TEXT, 0xFFCDBCF5, 0, true);
     }
 
     /// Sort and render visible windows in ascending Z-order
@@ -131,5 +108,26 @@ impl CompositorPipeline {
                 win.render_content(target);
             }
         }
+    }
+
+    #[cfg(feature = "dev-os")]
+    pub fn render_dev_watermark(target: &mut Surface) {
+        const TEXT: &str = "PurpleOS-Dev Build - For Dev use only";
+        const MARGIN: usize = 10;
+        let tw = crate::drivers::font::text_width(
+            TEXT,
+            crate::drivers::font::FontWeight::Regular,
+        );
+        let th = crate::drivers::font::DESKTOP_HEIGHT;
+        if target.width <= tw + MARGIN * 2 || target.height <= th + MARGIN * 2 {
+            return;
+        }
+        let x = target.width - tw - MARGIN * 2;
+        let y = target.height - th - MARGIN * 2;
+        target.fill_rect(
+            super::surface::Rect::new(x as i32, y as i32, tw + MARGIN * 2, th + MARGIN * 2),
+            0xC0141024,
+        );
+        target.draw_text(x + MARGIN, y + MARGIN, TEXT, 0xFFCDBCF5, 0, true);
     }
 }

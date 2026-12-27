@@ -45,7 +45,7 @@ pub static VIDEO: Spinlock<VideoState> = Spinlock::new(VideoState {
 });
 
 pub const VIDEO_MAX_FB_DIM: usize = 8192;
-pub const VIDEO_MAX_FB_BYTES: usize = 128 * 1024 * 1024;
+pub const VIDEO_MAX_FB_BYTES: usize = 160 * 1024 * 1024;
 
 pub fn has_boot_framebuffer(info: &MultibootInfo) -> bool {
     if info.flags & MULTIBOOT_INFO_FRAMEBUFFER == 0
@@ -70,6 +70,32 @@ pub fn has_boot_framebuffer(info: &MultibootInfo) -> bool {
 
 pub fn init(mbi: Option<&MultibootInfo>) {
     let mut v = VIDEO.lock();
+
+    // If VMware SVGA II reprogrammed the scanout mode, bind directly to its
+    // live framebuffer geometry/pitch so video never writes with a stale GOP stride.
+    if let Some((fb_ptr, width, height, pitch_bytes)) = crate::drivers::vmware_svga::framebuffer() {
+        if pitch_bytes > 0 && pitch_bytes % 4 == 0 {
+            v.fb_ptr = fb_ptr as *mut u32;
+            v.width = width as usize;
+            v.height = height as usize;
+            v.pitch = (pitch_bytes / 4) as usize;
+            v.bpp = 32;
+            v.cursor_col = 0;
+            v.cursor_row = 0;
+            v.fg_color = COLOR_WHITE;
+            v.bg_color = COLOR_PURPLE_BG;
+            v.available = true;
+
+            crate::drivers::serial::print("Video: VMware SVGA II framebuffer synced: ");
+            crate::drivers::serial::print_u64(v.width as u64);
+            crate::drivers::serial::print("x");
+            crate::drivers::serial::print_u64(v.height as u64);
+            crate::drivers::serial::print("@32bpp (pitch ");
+            crate::drivers::serial::print_u64(pitch_bytes as u64);
+            crate::drivers::serial::println(" bytes/line)");
+            return;
+        }
+    }
 
     if let Some(info) = mbi.filter(|info| has_boot_framebuffer(info)) {
         if let Some(fb_bytes) = (info.framebuffer_pitch as usize).checked_mul(info.framebuffer_height as usize) {

@@ -40,11 +40,12 @@ impl CompositorPipeline {
         Self::render_windows(target, windows);
 
         // Pass 3: Desktop Shell Layers (Purple Bar & Purple Dock with mirror reflection)
-        let active_title = windows
+        let active_win = windows
             .iter()
             .flatten()
-            .find(|w| w.is_focused && w.is_visible && !w.is_minimized)
-            .map(|w| w.title_str());
+            .find(|w| w.is_focused && w.is_visible && !w.is_minimized);
+        let active_id = active_win.map(|w| w.id);
+        let active_title = active_win.map(|w| w.title_str());
         super::desktop::render_desktop_shell(
             target,
             animation_tick,
@@ -52,6 +53,7 @@ impl CompositorPipeline {
             dock_lift,
             windows,
             cursor,
+            active_id,
             active_title,
             panel,
         );

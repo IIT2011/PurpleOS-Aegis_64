@@ -185,7 +185,21 @@ pub extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) {
         if (frame.cs & 3) == 3 {
             // User mode exception - terminate task safely
             crate::drivers::serial::print("[SECURITY] User Process Exception: ");
-            crate::drivers::serial::print(EXCEPTION_MESSAGES[int_no]);
+            if int_no == 14 {
+            let cr2 = crate::arch::x86_64::cpu::read_cr2();
+            if crate::mm::vmm::handle_page_fault(cr2, frame.err_code) {
+                return;
+            }
+            // Isolate unrecoverable Ring-3 page faults: terminate only the offending task
+            // instead of halting the entire kernel.
+            if (frame.err_code & 4) != 0 {
+                crate::drivers::serial::print("IDT: User-mode #PF (SIGSEGV) at CR2=0x");
+                crate::drivers::serial::print_hex(cr2);
+                crate::drivers::serial::println(" — terminating Ring-3 task");
+                crate::kernel::task::exit_with_code(128 + 11);
+            }
+        }
+        crate::drivers::serial::print(EXCEPTION_MESSAGES[int_no]);
             crate::drivers::serial::print(" at RIP 0x");
             crate::drivers::serial::print_hex(frame.rip);
             crate::drivers::serial::print(" ERR 0x");
@@ -235,6 +249,9 @@ pub extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) {
         crate::drivers::serial::println("");
         crate::drivers::serial::println("=================================================");
         if int_no == 14 {
+        if crate::kernel::uaccess::check_and_record_uaccess_pf() {
+            crate::drivers::serial::println("IDT: #PF trapped inside active uaccess copy");
+        }
             let cr2 = crate::arch::x86_64::cpu::read_cr2();
             let err = frame.err_code;
             crate::drivers::serial::print("CR2 (Faulting Address): 0x");

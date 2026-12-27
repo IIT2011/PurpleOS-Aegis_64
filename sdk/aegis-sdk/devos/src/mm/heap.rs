@@ -19,6 +19,22 @@ struct FreeListNode {
 }
 
 const ALLOC_MAGIC: usize = 0xAE61_54EA_D000_BEEF;
+const FREED_MAGIC: usize = 0xDEAD_F2EE_AE61_5000;
+const POISON_BYTE: u8 = 0xDE;
+
+static DOUBLE_FREE_BLOCKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CORRUPT_HEADER_BLOCKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static POISONED_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(double_free_blocked, corrupt_header_blocked, poisoned_bytes)`.
+pub fn security_counters() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering;
+    (
+        DOUBLE_FREE_BLOCKED.load(Ordering::Relaxed),
+        CORRUPT_HEADER_BLOCKED.load(Ordering::Relaxed),
+        POISONED_BYTES.load(Ordering::Relaxed),
+    )
+}
 
 #[repr(C, align(16))]
 struct AllocHeader {
@@ -201,6 +217,11 @@ impl Heap {
             }
             let hdr = (ptr_addr - header_size) as *mut AllocHeader;
             if (*hdr).magic != ALLOC_MAGIC {
+                if (*hdr).magic == FREED_MAGIC {
+                    DOUBLE_FREE_BLOCKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                } else {
+                    CORRUPT_HEADER_BLOCKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
                 return;
             }
             let block_start = (*hdr).block_start;
@@ -209,9 +230,19 @@ impl Heap {
                 || block_size < MIN_ALLOC_SIZE
                 || block_start.saturating_add(block_size) > self.heap_end
             {
+                CORRUPT_HEADER_BLOCKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            (*hdr).magic = 0;
+            (*hdr).magic = FREED_MAGIC;
+
+            // Deterministic poison-on-free: scrub freed payload after FreeListNode header
+            // to kill UAF information leaks and make stale reads immediately obvious.
+            let node_sz = core::mem::size_of::<FreeListNode>();
+            if block_size > node_sz {
+                let scrub_len = block_size - node_sz;
+                core::ptr::write_bytes((block_start + node_sz) as *mut u8, POISON_BYTE, scrub_len);
+                POISONED_BYTES.fetch_add(scrub_len as u64, core::sync::atomic::Ordering::Relaxed);
+            }
 
             self.allocated_bytes = self.allocated_bytes.saturating_sub(block_size);
             self.free_count = self.free_count.saturating_add(1);

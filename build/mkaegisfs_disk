@@ -520,6 +520,14 @@ Library = libcompositor.a
         if os.path.exists(v3_path):
             files[f"System/Drivers/{v3_name}"] = open(v3_path, "rb").read()
 
+    # Seed signed hardware firmware blobs under /System/Firmware/
+    fw_dir = "build/firmware"
+    if os.path.isdir(fw_dir):
+        for fw_name in sorted(os.listdir(fw_dir)):
+            fw_path = os.path.join(fw_dir, fw_name)
+            if os.path.isfile(fw_path):
+                files[f"System/Firmware/{fw_name}"] = open(fw_path, "rb").read()
+
     # Seed System Fonts from assets/fonts/Inter
     font_files = [
         "Inter-Regular.ttf",

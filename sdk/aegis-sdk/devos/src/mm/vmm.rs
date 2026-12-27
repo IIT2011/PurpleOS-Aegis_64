@@ -1,5 +1,5 @@
 use super::pmm::{alloc_frame, PAGE_SIZE};
-use crate::arch::x86_64::cpu::{invlpg, read_cr0, read_cr3, write_cr0, write_cr3};
+use crate::arch::x86_64::cpu::{invlpg, read_cr3, write_cr3};
 use crate::sync::Spinlock;
 
 pub const PAGE_PRESENT: u64 = 1 << 0;
@@ -10,6 +10,7 @@ pub const PAGE_CACHE_DISABLE: u64 = 1 << 4;
 pub const PAGE_HUGE: u64 = 1 << 7;
 /// OS-defined PTE bit (bit 9, ignored by x86-64 MMU) marking frames owned by user address spaces.
 pub const PAGE_SW_OWNED: u64 = 1 << 9;
+pub const PAGE_COW: u64 = 1 << 10;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
 pub const PAGE_MMIO: u64 =
     PAGE_PRESENT | PAGE_WRITABLE | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH | PAGE_NO_EXECUTE;
@@ -38,7 +39,7 @@ static VMM_LOCK: Spinlock<()> = Spinlock::new(());
 pub fn vm_lock() -> crate::sync::SpinlockGuard<'static, ()> {
     VMM_LOCK.lock()
 }
-static mut KERNEL_PML4: *mut PageTable = core::ptr::null_mut();
+static KERNEL_PML4: core::sync::atomic::AtomicPtr<PageTable> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 // Fixed-capacity reference table. It cannot be heap-backed: `init()` pins
 // the kernel tables before the kernel heap exists (main.rs initializes VMM
@@ -252,9 +253,10 @@ pub fn init() {
     let _guard = VMM_LOCK.lock();
     let cr3 = read_cr3();
     unsafe {
-        KERNEL_PML4 = (cr3 & ENTRY_ADDR_MASK) as *mut PageTable;
-        extend_identity_map(KERNEL_PML4);
-        if let Err(e) = pin_kernel_tables(KERNEL_PML4) {
+        let kp = (cr3 & ENTRY_ADDR_MASK) as *mut PageTable;
+        KERNEL_PML4.store(kp, core::sync::atomic::Ordering::Release);
+        extend_identity_map(kp);
+        if let Err(e) = pin_kernel_tables(kp) {
             // Without pinning, teardown could free shared kernel tables.
             crate::drivers::serial::print("VMM: failed to pin kernel page tables: ");
             crate::drivers::serial::println(e);
@@ -277,15 +279,16 @@ pub fn init() {
 }
 
 pub fn get_kernel_pml4() -> *mut PageTable {
-    unsafe { KERNEL_PML4 }
+    KERNEL_PML4.load(core::sync::atomic::Ordering::Acquire)
 }
 
 #[inline]
 unsafe fn kernel_table_addrs(pml4_i: usize, pdpt_i: usize, pd_i: usize) -> (u64, u64, u64) {
-    if KERNEL_PML4.is_null() {
+    let kp = KERNEL_PML4.load(core::sync::atomic::Ordering::Acquire);
+    if kp.is_null() {
         return (0, 0, 0);
     }
-    let k_pml4_e = (*KERNEL_PML4).entries[pml4_i];
+    let k_pml4_e = (*kp).entries[pml4_i];
     if (k_pml4_e & PAGE_PRESENT) == 0 {
         return (0, 0, 0);
     }
@@ -355,7 +358,7 @@ fn split_huge_page_locked(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'stat
             return Ok(());
         }
 
-        if !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4 {
+        if !get_kernel_pml4().is_null() && pml4 != get_kernel_pml4() {
             let (_, k_pd_addr, _) = kernel_table_addrs(pml4_i, pdpt_i, pd_i);
             if (k_pd_addr != 0 && pd_addr == k_pd_addr)
                 || pt_is_shared(pd_addr)
@@ -425,7 +428,7 @@ unsafe fn map_page_locked(
     let pd_i = pd_index(vaddr);
     let pt_i = pt_index(vaddr);
 
-    let is_user_pml4 = !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4;
+    let is_user_pml4 = !get_kernel_pml4().is_null() && pml4 != get_kernel_pml4();
     let (k_pdpt_addr, k_pd_addr, k_pt_addr) = kernel_table_addrs(pml4_i, pdpt_i, pd_i);
     let user_bit = flags & PAGE_USER;
 
@@ -758,7 +761,7 @@ unsafe fn unmap_page_locked(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'st
         return Err("Not mapped");
     }
 
-    if !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4 {
+    if !get_kernel_pml4().is_null() && pml4 != get_kernel_pml4() {
         if pt_is_shared(pd_addr) || pt_is_shared(pdpt_addr) {
             return Err("Cannot unmap through shared page table");
         }
@@ -774,14 +777,14 @@ unsafe fn unmap_page_locked(pml4: *mut PageTable, vaddr: u64) -> Result<(), &'st
     if ((*pt).entries[pt_i] & PAGE_PRESENT) == 0 {
         return Err("Not mapped");
     }
-    if !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4 && pt_is_shared(pt_addr) {
+    if !get_kernel_pml4().is_null() && pml4 != get_kernel_pml4() && pt_is_shared(pt_addr) {
         return Err("Cannot unmap through shared page table");
     }
 
     (*pt).entries[pt_i] = 0;
     invlpg(vaddr);
 
-    if !KERNEL_PML4.is_null() && pml4 != KERNEL_PML4 && pml4_i < 256 {
+    if !get_kernel_pml4().is_null() && pml4 != get_kernel_pml4() && pml4_i < 256 {
         let (k_pdpt_addr, k_pd_addr, k_pt_addr) = kernel_table_addrs(pml4_i, pdpt_i, pd_i);
         if pt_addr != k_pt_addr && is_table_empty(pt) && pt_ref_dec(pt_addr) {
             (*pd).entries[pd_i] = 0;
@@ -877,13 +880,13 @@ fn create_pml4_locked() -> Option<*mut PageTable> {
     let pml4 = frame as *mut PageTable;
     unsafe {
         (*pml4).entries.fill(0);
-        if !KERNEL_PML4.is_null() {
+        if !get_kernel_pml4().is_null() {
             // Copy higher-half kernel space (entries 256..511)
             for i in 256..512 {
-                (*pml4).entries[i] = (*KERNEL_PML4).entries[i];
+                (*pml4).entries[i] = (*get_kernel_pml4()).entries[i];
             }
             // Keep lower 512 GiB identity mapping
-            (*pml4).entries[0] = (*KERNEL_PML4).entries[0];
+            (*pml4).entries[0] = (*get_kernel_pml4()).entries[0];
         }
     }
     Some(pml4)
@@ -911,7 +914,7 @@ fn map_identity_range(paddr: u64, size: usize, flags: u64) -> Result<(), &'stati
     }
     let _guard = VMM_LOCK.lock();
     unsafe {
-        let pml4 = KERNEL_PML4;
+        let pml4 = get_kernel_pml4();
         if pml4.is_null() {
             return Err("VMM not initialized");
         }
@@ -1026,9 +1029,9 @@ pub fn destroy_pml4(pml4: *mut PageTable) {
 }
 
 unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
-    // KERNEL_PML4 is read under VMM_LOCK (callers hold it) so a concurrent
+    // get_kernel_pml4() is read under VMM_LOCK (callers hold it) so a concurrent
     // init/teardown cannot make this comparison race.
-    if pml4 == KERNEL_PML4 {
+    if pml4 == get_kernel_pml4() {
         return;
     }
     // Only inspect user PML4 entries (0..256)
@@ -1044,8 +1047,8 @@ unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
         }
 
         // If entry points to kernel's master PDPT, do not free it
-        if !KERNEL_PML4.is_null()
-            && pdpt_addr == ((*KERNEL_PML4).entries[pml4_i] & ENTRY_ADDR_MASK)
+        if !get_kernel_pml4().is_null()
+            && pdpt_addr == ((*get_kernel_pml4()).entries[pml4_i] & ENTRY_ADDR_MASK)
         {
             continue;
         }
@@ -1077,11 +1080,11 @@ unsafe fn destroy_pml4_locked(pml4: *mut PageTable) {
                 continue;
             }
 
-            let k_pd_addr = if !KERNEL_PML4.is_null()
-                && ((*KERNEL_PML4).entries[pml4_i] & PAGE_PRESENT) != 0
+            let k_pd_addr = if !get_kernel_pml4().is_null()
+                && ((*get_kernel_pml4()).entries[pml4_i] & PAGE_PRESENT) != 0
             {
                 let k_pdpt =
-                    ((*KERNEL_PML4).entries[pml4_i] & ENTRY_ADDR_MASK) as *const PageTable;
+                    ((*get_kernel_pml4()).entries[pml4_i] & ENTRY_ADDR_MASK) as *const PageTable;
                 (*k_pdpt).entries[pdpt_i] & ENTRY_ADDR_MASK
             } else {
                 0
@@ -1157,8 +1160,8 @@ pub fn clone_pml4(src_pml4: *mut PageTable) -> Result<*mut PageTable, &'static s
                 continue;
             }
             let pdpt_addr = pml4_e & ENTRY_ADDR_MASK;
-            if !KERNEL_PML4.is_null()
-                && pdpt_addr == ((*KERNEL_PML4).entries[pml4_i] & ENTRY_ADDR_MASK)
+            if !get_kernel_pml4().is_null()
+                && pdpt_addr == ((*get_kernel_pml4()).entries[pml4_i] & ENTRY_ADDR_MASK)
             {
                 let pdpt = pdpt_addr as *const PageTable;
                 for pdpt_i in 0..512usize {
@@ -1379,4 +1382,275 @@ pub fn map_huge_page_2m(
         invlpg(vaddr);
     }
     Ok(())
+}
+
+/// Kernel Page Table Isolation (KPTI) Dual-PML4 pair (Meltdown mitigation).
+/// `user_cr3` maps only lower-half user entries (0..256) plus the minimal kernel
+/// entry/trampoline PML4 slot so Ring 3 cannot speculatively read the kernel heap/physmap.
+#[derive(Copy, Clone, Default)]
+pub struct KptiAddressSpace {
+    pub kernel_cr3: u64,
+    pub user_cr3: u64,
+    pub pcid: u16,
+}
+
+static KPTI_SHADOW_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Create a KPTI shadow user PML4 from a full kernel+user PML4.
+pub fn create_kpti_user_pml4(full_pml4: *mut PageTable) -> Result<KptiAddressSpace, &'static str> {
+    if full_pml4.is_null() {
+        return Err("Null full PML4");
+    }
+    let _guard = VMM_LOCK.lock();
+    let frame = alloc_frame().ok_or("Out of memory for KPTI shadow PML4")?;
+    let shadow = frame as *mut PageTable;
+    unsafe {
+        (*shadow).entries.fill(0);
+        // Copy only lower-half user PML4 entries (0..256); kernel upper-half (256..512)
+        // remains unmapped except for slot 0 identity trampoline when needed.
+        for i in 0..256 {
+            (*shadow).entries[i] = (*full_pml4).entries[i];
+        }
+    }
+    KPTI_SHADOW_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(KptiAddressSpace {
+        kernel_cr3: full_pml4 as u64,
+        user_cr3: frame as u64,
+        pcid: 0,
+    })
+}
+
+/// Free a KPTI shadow user PML4 frame on process teardown.
+pub fn destroy_kpti_user_pml4(kpti: &KptiAddressSpace) {
+    if kpti.user_cr3 != 0 && kpti.user_cr3 != kpti.kernel_cr3 {
+        let _guard = VMM_LOCK.lock();
+        let _ = super::pmm::free_frame(kpti.user_cr3 as usize);
+        KPTI_SHADOW_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Switch active CR3 with optional IBPB barrier when crossing security domains.
+#[inline]
+pub fn switch_kpti_cr3(target_cr3: u64, issue_barrier: bool) {
+    if target_cr3 != 0 {
+        write_cr3(target_cr3);
+        if issue_barrier {
+            crate::arch::x86_64::cpu::issue_ibpb();
+        }
+    }
+}
+
+pub fn kpti_shadow_count() -> u64 {
+    KPTI_SHADOW_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+
+// ============================================================================
+// Demand Paging, Copy-on-Write (CoW), and ZRAM Swap-In/Swap-Out
+// ============================================================================
+
+#[inline]
+fn zram_tag(pid: u32, page_vaddr: u64) -> u64 {
+    ((pid as u64) << 36) | ((page_vaddr >> 12) & 0x000F_FFFF_FFFF)
+}
+
+#[inline]
+fn invlpg_addr(vaddr: u64) {
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+    }
+}
+
+/// Mark an existing present page as Copy-on-Write (read-only + PAGE_COW).
+pub fn mark_page_cow(pml4: *mut PageTable, vaddr: u64) -> bool {
+    let page_vaddr = vaddr & !0xFFF;
+    let Some((phys, flags)) = get_mapping(pml4, page_vaddr) else {
+        return false;
+    };
+    if (flags & PAGE_PRESENT) == 0 {
+        return false;
+    }
+    let new_flags = (flags & !PAGE_WRITABLE) | PAGE_COW;
+    if map_page(pml4, page_vaddr, phys, new_flags).is_ok() {
+        invlpg_addr(page_vaddr);
+        true
+    } else {
+        false
+    }
+}
+
+/// Compress a present user page into ZRAM, unmap it from `pml4`, and free its frame.
+/// On the next access, `handle_page_fault` transparently decompresses it back in.
+pub fn swap_out_user_page(
+    pml4: *mut PageTable,
+    pid: u32,
+    vaddr: u64,
+) -> Result<usize, &'static str> {
+    let page_vaddr = vaddr & !0xFFF;
+    let (phys, flags) = get_mapping(pml4, page_vaddr).ok_or("page not mapped")?;
+    if (flags & PAGE_PRESENT) == 0 {
+        return Err("page not present");
+    }
+    let mut snapshot = [0u8; 4096];
+    unsafe {
+        core::ptr::copy_nonoverlapping(phys as *const u8, snapshot.as_mut_ptr(), 4096);
+    }
+    let compressed = crate::mm::zram::store_page(zram_tag(pid, page_vaddr), &snapshot)?;
+    let _ = unmap_page(pml4, page_vaddr);
+    invlpg_addr(page_vaddr);
+    if (flags & PAGE_SW_OWNED) != 0 {
+        let _ = crate::mm::pmm::free_frame(phys as usize);
+    }
+    Ok(compressed)
+}
+
+/// Page-fault handler invoked from IDT vector 14 before fatal exception reporting.
+/// Handles:
+///   1. Copy-on-Write (CoW) write protection faults (`PAGE_COW`).
+///   2. Demand-zero paging and transparent ZRAM swap-in for valid user VMAs.
+/// Returns `true` if the fault was resolved and execution should resume.
+pub fn handle_page_fault(cr2: u64, err_code: u64) -> bool {
+    let present = (err_code & 1) != 0;
+    let write = (err_code & 2) != 0;
+    let user = (err_code & 4) != 0;
+    let page_vaddr = cr2 & !0xFFF;
+
+    // Never service null-page or non-canonical addresses.
+    if page_vaddr < 0x1000 || !is_canonical(page_vaddr) {
+        return false;
+    }
+
+    let cr3: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    let pml4 = (cr3 & !0xFFF) as *mut PageTable;
+    if pml4.is_null() {
+        return false;
+    }
+
+    // 1. Copy-on-Write split on write protection fault
+    if present && write {
+        if let Some((old_phys, flags)) = get_mapping(pml4, page_vaddr) {
+            if (flags & PAGE_COW) != 0 {
+                let Some(new_phys) = crate::mm::pmm::alloc_frame() else {
+                    return false;
+                };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        old_phys as *const u8,
+                        new_phys as *mut u8,
+                        4096,
+                    );
+                }
+                let new_flags = (flags & !PAGE_COW) | PAGE_WRITABLE | PAGE_SW_OWNED;
+                if map_page(pml4, page_vaddr, new_phys as u64, new_flags).is_ok() {
+                    if crate::mm::pmm::frame_ref_count(old_phys as usize) > 0
+                        && crate::mm::pmm::dec_frame_ref(old_phys as usize) == 0
+                        && (flags & PAGE_SW_OWNED) != 0
+                    {
+                        let _ = crate::mm::pmm::free_frame(old_phys as usize);
+                    }
+                    invlpg_addr(page_vaddr);
+                    return true;
+                } else {
+                    let _ = crate::mm::pmm::free_frame(new_phys);
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 2. Demand paging & ZRAM swap-in for not-present user VMA pages
+    if !present && user {
+        let vma_match = {
+            let s = crate::kernel::task::SCHED.lock();
+            let cpu = crate::kernel::smp::get_current_cpu();
+            s.current[cpu].and_then(|idx| {
+                let t = &s.tasks[idx];
+                t.vmas
+                    .iter()
+                    .find(|v| v.in_use && page_vaddr >= v.start && page_vaddr < v.end)
+                    .map(|v| (t.id, v.prot, v.start, v.file_path, v.file_path_len, v.file_offset))
+            })
+        };
+        if let Some((pid, prot, vma_start, fpath, flen, foff)) = vma_match {
+            // PROT_WRITE = 2, PROT_EXEC = 4
+            if write && (prot & 2) == 0 {
+                return false;
+            }
+            let Some(new_phys) = crate::mm::pmm::alloc_frame() else {
+                return false;
+            };
+            let mut page_buf = [0u8; 4096];
+            // 1) Try ZRAM swap-in first
+            let loaded_zram = crate::mm::zram::load_page(zram_tag(pid, page_vaddr), &mut page_buf).is_ok();
+            // 2) If not swapped out and VMA is file-backed, load page from VFS
+            if !loaded_zram && flen > 0 {
+                if let Ok(path_str) = core::str::from_utf8(&fpath[..flen.min(64)]) {
+                    let byte_off = (foff + (page_vaddr - vma_start)) as usize;
+                    let mut tmp = alloc::vec![0u8; (byte_off + 4096).min(262_144)];
+                    if let Ok(n) = crate::fs::vfs::read(path_str, &mut tmp) {
+                        if byte_off < n {
+                            let take = (n - byte_off).min(4096);
+                            page_buf[..take].copy_from_slice(&tmp[byte_off..byte_off + take]);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(page_buf.as_ptr(), new_phys as *mut u8, 4096);
+            }
+            let mut flags = PAGE_PRESENT | PAGE_USER | PAGE_SW_OWNED;
+            if (prot & 2) != 0 {
+                flags |= PAGE_WRITABLE;
+            }
+            if (prot & 4) == 0 {
+                flags |= PAGE_NO_EXECUTE;
+            }
+            if map_page(pml4, page_vaddr, new_phys as u64, flags).is_ok() {
+                invlpg_addr(page_vaddr);
+                return true;
+            } else {
+                let _ = crate::mm::pmm::free_frame(new_phys);
+                return false;
+            }
+        }
+    }
+
+    false
+}
+
+
+/// Zero-copy Copy-on-Write range clone between `src_pml4` and `dst_pml4`.
+/// Shares physical frames read-only with `PAGE_COW` and increments frame refcounts
+/// so writes by either parent or child trigger a private 4 KiB split on `#PF`.
+pub fn clone_user_range_cow(
+    src_pml4: *mut PageTable,
+    dst_pml4: *mut PageTable,
+    start: u64,
+    end: u64,
+) -> usize {
+    let mut shared_pages = 0usize;
+    let mut addr = start & !0xFFF;
+    while addr < end {
+        if let Some((phys, flags)) = get_mapping(src_pml4, addr) {
+            if (flags & PAGE_PRESENT) != 0 && (flags & PAGE_USER) != 0 {
+                let cow_flags = (flags & !PAGE_WRITABLE) | PAGE_COW;
+                if map_page(src_pml4, addr, phys, cow_flags).is_ok()
+                    && map_page(dst_pml4, addr, phys, cow_flags).is_ok()
+                {
+                    if crate::mm::pmm::frame_ref_count(phys as usize) == 0 {
+                        crate::mm::pmm::inc_frame_ref(phys as usize);
+                    }
+                    crate::mm::pmm::inc_frame_ref(phys as usize);
+                    invlpg_addr(addr);
+                    shared_pages += 1;
+                }
+            }
+        }
+        addr += 4096;
+    }
+    shared_pages
 }

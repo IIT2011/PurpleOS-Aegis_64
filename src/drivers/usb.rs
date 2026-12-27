@@ -700,39 +700,81 @@ impl XhciController {
                 core::ptr::read_volatile((self.cap_base + XHCI_CAP_HCCPARAMS1) as *const u32);
             self.ctx_size = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
 
-            // 1. Wait until Controller is Ready (CNR == 0)
-            let mut timeout = 50_000;
-            while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0 && timeout > 0 {
-                core::hint::spin_loop();
-                timeout -= 1;
+            // 0. Perform USBLEGSUP BIOS/OS ownership handoff (xHCI §4.22.1)
+            // so UEFI/SMM releases the controller before we halt or reset it.
+            let mut ext_off = ((hccparams1 >> 16) as usize) * 4;
+            let mut ext_hops = 0u32;
+            while ext_off != 0 && ext_off + 8 <= 65536 && ext_hops < 64 {
+                let cap_val = core::ptr::read_volatile((self.cap_base + ext_off) as *const u32);
+                let cap_id = (cap_val & 0xFF) as u8;
+                if cap_id == 1 {
+                    // USBLEGSUP: set OS Owned Semaphore (bit 24) and wait for
+                    // BIOS Owned Semaphore (bit 16) to clear (up to 500 ms).
+                    let os_owned = 1u32 << 24;
+                    let bios_owned = 1u32 << 16;
+                    core::ptr::write_volatile(
+                        (self.cap_base + ext_off) as *mut u32,
+                        cap_val | os_owned,
+                    );
+                    let mut wait_ms = 0u32;
+                    while (core::ptr::read_volatile((self.cap_base + ext_off) as *const u32)
+                        & bios_owned)
+                        != 0
+                        && wait_ms < 500
+                    {
+                        crate::drivers::pit::delay_ms(1);
+                        wait_ms += 1;
+                    }
+                    // Clear legacy SMI enable bits in USBLEGCTLSTS (+4) and preserve RW1C status.
+                    core::ptr::write_volatile(
+                        (self.cap_base + ext_off + 4) as *mut u32,
+                        0xE000_0000,
+                    );
+                    break;
+                }
+                let next = ((cap_val >> 8) & 0xFF) as usize;
+                if next == 0 {
+                    break;
+                }
+                ext_off = ext_off.saturating_add(next * 4);
+                ext_hops += 1;
             }
-            if timeout == 0 {
+
+            // 1. Wait until Controller is Ready (CNR == 0, up to 500 ms)
+            let mut wait_ms = 0u32;
+            while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0 && wait_ms < 500 {
+                crate::drivers::pit::delay_ms(1);
+                wait_ms += 1;
+            }
+            if (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0 {
                 return Err("xHCI CNR timeout");
             }
 
-            // 2. Halt the controller (RS = 0)
+            // 2. Halt the controller (RS = 0, wait up to 100 ms for HCH == 1)
             let cmd = self.read_op32(XHCI_OP_USBCMD);
             self.write_op32(XHCI_OP_USBCMD, cmd & !XHCI_CMD_RS);
-            timeout = 50_000;
-            while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0 && timeout > 0 {
-                core::hint::spin_loop();
-                timeout -= 1;
+            wait_ms = 0;
+            while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0 && wait_ms < 100 {
+                crate::drivers::pit::delay_ms(1);
+                wait_ms += 1;
             }
-            if timeout == 0 {
+            if (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0 {
                 return Err("xHCI HCH timeout");
             }
 
-            // 3. Reset the controller (HCRST = 1)
+            // 3. Reset the controller (HCRST = 1, wait up to 1000 ms for HCRST=0 && CNR=0)
             self.write_op32(XHCI_OP_USBCMD, XHCI_CMD_HCRST);
-            timeout = 100_000;
+            wait_ms = 0;
             while ((self.read_op32(XHCI_OP_USBCMD) & XHCI_CMD_HCRST) != 0
                 || (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0)
-                && timeout > 0
+                && wait_ms < 1000
             {
-                core::hint::spin_loop();
-                timeout -= 1;
+                crate::drivers::pit::delay_ms(1);
+                wait_ms += 1;
             }
-            if timeout == 0 {
+            if (self.read_op32(XHCI_OP_USBCMD) & XHCI_CMD_HCRST) != 0
+                || (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_CNR) != 0
+            {
                 return Err("xHCI HCRST timeout");
             }
 
@@ -779,12 +821,12 @@ impl XhciController {
             // 8. Start the Host Controller (RS = 1)
             let current_cmd = self.read_op32(XHCI_OP_USBCMD);
             self.write_op32(XHCI_OP_USBCMD, current_cmd | XHCI_CMD_RS);
-            timeout = 50_000;
-            while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0 && timeout > 0 {
-                core::hint::spin_loop();
-                timeout -= 1;
+            let mut run_ms = 0u32;
+            while (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0 && run_ms < 100 {
+                crate::drivers::pit::delay_ms(1);
+                run_ms += 1;
             }
-            if timeout == 0 {
+            if (self.read_op32(XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0 {
                 return Err("xHCI RS timeout");
             }
 
@@ -1262,16 +1304,26 @@ impl XhciController {
             return Err("No device");
         }
 
-        // Reset port if not already enabled
+        // Reset port if not already enabled.
+        // USB 2.0 spec requires >= 50ms reset signaling + >= 10ms recovery.
+        // Port 0x80 I/O reads take ~1 us on all x86 hardware regardless of CPU GHz.
         if (portsc & XHCI_PORT_PED) == 0 {
             let reset_val = (portsc & XHCI_PORT_PP) | XHCI_PORT_PR;
             core::ptr::write_volatile(port_reg as *mut u32, reset_val);
-            for _ in 0..200_000 {
+            for _ in 0..150_000u32 {
                 portsc = core::ptr::read_volatile(port_reg as *const u32);
                 if (portsc & XHCI_PORT_PR) == 0 && (portsc & XHCI_PORT_PED) != 0 {
                     break;
                 }
-                core::hint::spin_loop();
+                crate::arch::x86_64::io::io_wait();
+            }
+            // Clear Port Reset Change (PRC, bit 21) RW1C while preserving PP, then wait ~15ms recovery
+            const XHCI_PORT_PRC: u32 = 1 << 21;
+            const XHCI_PORT_RW1C: u32 = 0x00FE_0000;
+            let ack = (portsc & !XHCI_PORT_RW1C) | XHCI_PORT_PRC;
+            core::ptr::write_volatile(port_reg as *mut u32, ack);
+            for _ in 0..15_000u32 {
+                crate::arch::x86_64::io::io_wait();
             }
         }
         portsc = core::ptr::read_volatile(port_reg as *const u32);
@@ -1466,7 +1518,7 @@ impl XhciController {
                                     iface_num,
                                     proto,
                                     ep_addr,
-                                    mps.max(8),
+                                    mps.clamp(1, 64),
                                     current_report_len,
                                 ));
                             }
@@ -2478,35 +2530,62 @@ fn hid_usage_to_bytes(usage: u8, modifiers: u8, caps: bool) -> &'static [u8] {
 }
 
 pub static XHCI: Spinlock<XhciController> = Spinlock::new(XhciController::new());
+static XHCI_EXTRA: [Spinlock<XhciController>; 3] = [
+    Spinlock::new(XhciController::new()),
+    Spinlock::new(XhciController::new()),
+    Spinlock::new(XhciController::new()),
+];
+static XHCI_HOTPLUG_DIV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 pub fn init() {
-    let mut xhci_pci = None;
+    let mut xhci_devs: [Option<crate::drivers::pci::PciDevice>; 4] = [None; 4];
+    let mut xhci_count = 0usize;
     crate::drivers::pci::for_each_device(|dev| {
-        if dev.class_id == 0x0C && dev.subclass_id == 0x03 && dev.prog_if == 0x30 {
-            xhci_pci = Some(*dev);
+        if dev.class_id == 0x0C && dev.subclass_id == 0x03 && dev.prog_if == 0x30 && xhci_count < 4 {
+            xhci_devs[xhci_count] = Some(*dev);
+            xhci_count += 1;
         }
     });
 
-    if let Some(dev) = xhci_pci {
-        crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
-        let bar0 = if (dev.bar0 & 0x6) == 0x4 {
-            ((dev.bar1 as u64) << 32) | ((dev.bar0 & !0xF) as u64)
-        } else {
-            (dev.bar0 & !0xF) as u64
-        };
-        if crate::mm::vmm::map_mmio_range(bar0, 65536).is_err() {
-            crate::drivers::serial::println("USB: failed to map xHCI MMIO BAR");
-            return;
+    if xhci_count > 0 {
+        let mut online_count = 0usize;
+        for idx in 0..xhci_count {
+            let dev = match xhci_devs[idx] {
+                Some(d) => d,
+                None => continue,
+            };
+            crate::drivers::pci::enable_bus_mastering(dev.bus, dev.slot, dev.func);
+            let bar0 = if (dev.bar0 & 0x6) == 0x4 {
+                ((dev.bar1 as u64) << 32) | ((dev.bar0 & !0xF) as u64)
+            } else {
+                (dev.bar0 & !0xF) as u64
+            };
+            if bar0 == 0 || crate::mm::vmm::map_mmio_range(bar0, 65536).is_err() {
+                continue;
+            }
+            let target: &Spinlock<XhciController> = if online_count == 0 {
+                &XHCI
+            } else if online_count <= XHCI_EXTRA.len() {
+                &XHCI_EXTRA[online_count - 1]
+            } else {
+                break;
+            };
+            let mut xhci = target.lock();
+            if xhci.init_hw(bar0).is_ok() {
+                crate::drivers::serial::print("USB: xHCI Host Controller #");
+                crate::drivers::serial::print_u64(online_count as u64);
+                crate::drivers::serial::print(" online (Slots: ");
+                crate::drivers::serial::print_u64(u64::from(xhci.max_slots));
+                crate::drivers::serial::print(", Root Ports: ");
+                crate::drivers::serial::print_u64(u64::from(xhci.max_ports));
+                crate::drivers::serial::print(", Active Devices: ");
+                crate::drivers::serial::print_u64(u64::from(xhci.active_ports));
+                crate::drivers::serial::println(", Command Ring Online)");
+                online_count += 1;
+            }
         }
-        let mut xhci = XHCI.lock();
-        if xhci.init_hw(bar0).is_ok() {
-            crate::drivers::serial::print("USB: xHCI USB 3.0 Host Controller online (Slots: ");
-            crate::drivers::serial::print_u64(u64::from(xhci.max_slots));
-            crate::drivers::serial::print(", Root Ports: ");
-            crate::drivers::serial::print_u64(u64::from(xhci.max_ports));
-            crate::drivers::serial::print(", Active Devices: ");
-            crate::drivers::serial::print_u64(u64::from(xhci.active_ports));
-            crate::drivers::serial::println(", Command Ring Online)");
+        if online_count == 0 {
+            crate::drivers::serial::println("USB: failed to initialize any discovered xHCI controller");
         }
     } else {
         crate::drivers::serial::println(
@@ -2531,6 +2610,17 @@ pub fn init() {
 pub fn poll_keyboard() {
     if let Some(mut xhci) = XHCI.try_lock() {
         xhci.poll_keyboard_events();
+    }
+    for extra in &XHCI_EXTRA {
+        if let Some(mut xhci) = extra.try_lock() {
+            xhci.poll_keyboard_events();
+        }
+    }
+    // Periodic non-blocking hotplug scan (~every 128 polls) so USB mice/keyboards
+    // plugged in after boot (or slow-enumerating ports) attach automatically.
+    let tick = XHCI_HOTPLUG_DIV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if (tick & 0x7F) == 0 {
+        let _ = poll_hotplug_nonblocking();
     }
 }
 
@@ -2810,4 +2900,84 @@ pub fn audio_control(
         }
     }
     true
+}
+
+
+/// Poll xHCI root-hub PORTSC registers for Connect Status Change (CSC, bit 17).
+/// Returns `(attached_events, detached_events)` detected since the previous poll.
+fn poll_controller_hotplug(ctrl: &mut XhciController) -> (u32, u32) {
+    if !ctrl.is_ready || ctrl.op_base == 0 || ctrl.max_ports == 0 {
+        return (0, 0);
+    }
+    let mut attached = 0u32;
+    let mut detached = 0u32;
+    for port in 0..ctrl.max_ports {
+        let portsc_addr = ctrl.op_base + 0x400 + (port as usize) * 0x10;
+        let val = unsafe { core::ptr::read_volatile(portsc_addr as *const u32) };
+        const PORTSC_CCS: u32 = 1 << 0;
+        const PORTSC_CSC: u32 = 1 << 17;
+        const PORTSC_RW1C_MASK: u32 = 0x00FE_0000;
+        if (val & PORTSC_CSC) != 0 {
+            // Acknowledge CSC (RW1C) while preserving PP (bit 9)
+            let ack = (val & !PORTSC_RW1C_MASK) | PORTSC_CSC;
+            unsafe { core::ptr::write_volatile(portsc_addr as *mut u32, ack) };
+            if (val & PORTSC_CCS) != 0 {
+                attached += 1;
+                let _ = unsafe { ctrl.probe_port(port) };
+            } else {
+                detached += 1;
+            }
+        }
+    }
+    (attached, detached)
+}
+
+fn poll_hotplug_nonblocking() -> (u32, u32) {
+    let mut att = 0u32;
+    let mut det = 0u32;
+    if let Some(mut ctrl) = XHCI.try_lock() {
+        let (a, d) = poll_controller_hotplug(&mut ctrl);
+        att += a;
+        det += d;
+    }
+    for extra in &XHCI_EXTRA {
+        if let Some(mut ctrl) = extra.try_lock() {
+            let (a, d) = poll_controller_hotplug(&mut ctrl);
+            att += a;
+            det += d;
+        }
+    }
+    (att, det)
+}
+
+pub fn poll_hotplug() -> (u32, u32) {
+    let mut att = 0u32;
+    let mut det = 0u32;
+    {
+        let mut ctrl = XHCI.lock();
+        let (a, d) = poll_controller_hotplug(&mut ctrl);
+        att += a;
+        det += d;
+    }
+    for extra in &XHCI_EXTRA {
+        let mut ctrl = extra.lock();
+        let (a, d) = poll_controller_hotplug(&mut ctrl);
+        att += a;
+        det += d;
+    }
+    (att, det)
+}
+
+/// Hotplug-mount a discovered USB Mass Storage device at `/Volumes/usb<port>`.
+pub fn automount_usb_mass_storage(port: u8, fs_type: &str) -> bool {
+    let mp = alloc::format!("/Volumes/usb{}", port);
+    let dev = alloc::format!("/dev/usb-msc{}", port);
+    let _ = crate::fs::vfs::mkdir("/Volumes");
+    let kind = if fs_type.eq_ignore_ascii_case("ext2") { crate::fs::vfs::DynamicMountKind::Ext2 } else { crate::fs::vfs::DynamicMountKind::Fat32 }; crate::fs::vfs::mount_dynamic(&mp, kind, &dev, 0).is_ok()
+}
+
+/// Unmount a hot-removed USB Mass Storage device from `/Volumes/usb<port>`.
+pub fn unmount_usb_mass_storage(port: u8) -> bool {
+    let mp = alloc::format!("/Volumes/usb{}", port);
+    crate::fs::vfs::umount_dynamic(&mp).is_ok()
 }

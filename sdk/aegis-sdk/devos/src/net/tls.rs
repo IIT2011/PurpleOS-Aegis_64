@@ -13,6 +13,19 @@
 //! TLS authenticates only the endpoint. Package trust remains
 //! AegisDetect `verify_application` in the ZYRIX coordinator.
 
+
+#[inline(never)]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -163,7 +176,7 @@ fn pkcs1_em_valid(em: &[u8], msg_hash: &[u8; 32]) -> bool {
     if digest_info.len() != rsa::SHA256_ASN1_PREFIX.len() + 32 {
         return false;
     }
-    digest_info[..19] == rsa::SHA256_ASN1_PREFIX && digest_info[19..] == msg_hash[..]
+    ct_eq(&digest_info[..19], &rsa::SHA256_ASN1_PREFIX) && ct_eq(&digest_info[19..], &msg_hash[..])
 }
 
 fn mgf1_sha256(seed: &[u8], len: usize) -> Vec<u8> {
@@ -245,8 +258,8 @@ fn verify_pkcs1_sha384(modulus: &[u8], exp: u32, msg: &[u8], sig: &[u8]) -> bool
     if digest_info.len() != PREFIX384.len() + 48 {
         return false;
     }
-    digest_info[..19] == PREFIX384
-        && digest_info[19..] == crate::net::sha512::sha384(msg)[..]
+    ct_eq(&digest_info[..19], &PREFIX384)
+        && ct_eq(&digest_info[19..], &crate::net::sha512::sha384(msg)[..])
 }
 
 fn verify_signed_by(child: &CertInfo, issuer: &CertInfo) -> bool {
@@ -682,6 +695,9 @@ fn parse_u24(data: &[u8], off: usize) -> Result<usize, &'static str> {
 fn connect(host: &str, port: u16, timeout_ms: u64) -> Result<Client, &'static str> {
     if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err("invalid TLS hostname");
+    }
+    if crate::net::voidgate_builtin::sni_should_block(host) {
+        return Err("Blocked by VoidGate TLS SNI filter");
     }
     let host_ip = match super::parse_ipv4(host) {
         Some(ip) => ip,
@@ -1306,4 +1322,17 @@ pub fn https_get_vec(
         timeout_ms,
     )?;
     Ok(out)
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        tls_prim::zeroize_bytes(&mut self.hs_tx_key);
+        tls_prim::zeroize_bytes(&mut self.hs_tx_iv);
+        tls_prim::zeroize_bytes(&mut self.hs_rx_key);
+        tls_prim::zeroize_bytes(&mut self.hs_rx_iv);
+        tls_prim::zeroize_bytes(&mut self.app_tx_key);
+        tls_prim::zeroize_bytes(&mut self.app_tx_iv);
+        tls_prim::zeroize_bytes(&mut self.app_rx_key);
+        tls_prim::zeroize_bytes(&mut self.app_rx_iv);
+    }
 }

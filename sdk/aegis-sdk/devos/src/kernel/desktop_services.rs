@@ -21,6 +21,12 @@ pub enum DesktopAction {
     SystemMonitor,
     FileSearch,
     LockSession,
+    TileWindows,
+    CascadeWindows,
+    ShowDesktop,
+    SnapLeft,
+    SnapRight,
+    ToggleMaximize,
 }
 
 #[derive(Clone, Copy)]
@@ -36,7 +42,7 @@ const MOD_SHIFT: u8 = crate::drivers::keyboard::KBD_MOD_SHIFT;
 
 /// Built-in actions share one binding table so the shortcut editor can later
 /// replace defaults without adding feature-specific keyboard branches.
-pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 10] = [
+pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 16] = [
     ShortcutBinding {
         action: DesktopAction::Launcher,
         key: b' ',
@@ -85,6 +91,36 @@ pub const DEFAULT_SHORTCUTS: [ShortcutBinding; 10] = [
     ShortcutBinding {
         action: DesktopAction::QuickSettings,
         key: b'q',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::TileWindows,
+        key: b't',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::CascadeWindows,
+        key: b'c',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::ShowDesktop,
+        key: b'd',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::SnapLeft,
+        key: b'h',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::SnapRight,
+        key: b'j',
+        modifiers: MOD_CTRL | MOD_ALT,
+    },
+    ShortcutBinding {
+        action: DesktopAction::ToggleMaximize,
+        key: b'm',
         modifiers: MOD_CTRL | MOD_ALT,
     },
 ];
@@ -391,4 +427,210 @@ pub fn reset_user_session() {
     *NOTIFICATIONS.lock() = NotificationQueue::EMPTY;
     *CLIPBOARD.lock() = Clipboard::EMPTY;
     FOCUS_MODE.store(false, Ordering::Release);
+}
+
+/// Typed clipboard categories separating plain text, generic files,
+/// documents, images, and audio/video media.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClipboardKind {
+    Text = 0,
+    File = 1,
+    Document = 2,
+    Image = 3,
+    Media = 4,
+}
+
+impl ClipboardKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Text),
+            1 => Some(Self::File),
+            2 => Some(Self::Document),
+            3 => Some(Self::Image),
+            4 => Some(Self::Media),
+            _ => None,
+        }
+    }
+
+    /// Classify a copied path or raw binary payload into Image, Media, Document, File, or Text.
+    pub fn classify(payload: &[u8]) -> Self {
+        // Binary magic-byte detection for Images
+        if payload.len() >= 4
+            && (&payload[..4] == b"\x89PNG"
+                || &payload[..2] == b"BM"
+                || &payload[..3] == b"\xFF\xD8\xFF"
+                || &payload[..4] == b"GIF8"
+                || &payload[..4] == b"qoif"
+                || &payload[..4] == b"ARGB"
+                || (payload.len() >= 12 && &payload[..4] == b"RIFF" && &payload[8..12] == b"WEBP"))
+        {
+            return Self::Image;
+        }
+        // Binary magic-byte detection for Audio/Video Media
+        if payload.len() >= 4
+            && (&payload[..4] == b"fLaC"
+                || &payload[..4] == b"OggS"
+                || &payload[..3] == b"ID3"
+                || &payload[..4] == b"\x1A\x45\xDF\xA3"
+                || (payload.len() >= 12 && &payload[..4] == b"RIFF" && (&payload[8..12] == b"WAVE" || &payload[8..12] == b"AVI "))
+                || (payload.len() >= 8 && &payload[4..8] == b"ftyp"))
+        {
+            return Self::Media;
+        }
+        // Binary magic-byte detection for PDF Document
+        if payload.len() >= 5 && &payload[..5] == b"%PDF-" {
+            return Self::Document;
+        }
+
+        if let Ok(s) = core::str::from_utf8(payload) {
+            let t = s.trim();
+            if t.starts_with('/') && !t.contains('\n') && t.len() <= 256 {
+                let ext = t.rsplit('.').next().unwrap_or("");
+                if is_image_ext(ext) {
+                    return Self::Image;
+                }
+                if is_media_ext(ext) {
+                    return Self::Media;
+                }
+                if is_document_ext(ext) {
+                    return Self::Document;
+                }
+                return Self::File;
+            }
+        }
+        Self::Text
+    }
+}
+
+fn eq_any_ci(ext: &str, list: &[&str]) -> bool {
+    list.iter().any(|&c| ext.eq_ignore_ascii_case(c))
+}
+
+pub fn is_image_ext(ext: &str) -> bool {
+    eq_any_ci(
+        ext,
+        &[
+            // Raster & Web
+            "png", "jpg", "jpeg", "webp", "avif", "gif", "heic", "heif",
+            "bmp", "tif", "tiff", "ppm", "pgm", "pbm", "tga", "ico", "cur", "qoi", "jxl",
+            // Camera RAW
+            "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2",
+            // Layered / Design
+            "psd", "xcf", "kra", "afphoto",
+            // Vector
+            "svg", "svgz", "eps", "ai", "cdr", "wmf", "emf",
+        ],
+    )
+}
+
+pub fn is_media_ext(ext: &str) -> bool {
+    eq_any_ci(
+        ext,
+        &[
+            // Audio
+            "mp3", "aac", "m4a", "ogg", "oga", "opus", "wma",
+            "wav", "flac", "alac", "aiff", "aif", "pcm", "ape", "wv",
+            "mid", "midi", "mod", "xm", "it", "s3m",
+            // Video
+            "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "flv", "ts", "m2ts", "3gp", "ogv",
+            "h264", "264", "h265", "hevc", "ivf", "y4m", "mpeg", "mpg",
+            // Subtitles & Playlists
+            "srt", "vtt", "ass", "ssa", "sub", "m3u", "m3u8", "pls", "xspf",
+        ],
+    )
+}
+
+pub fn is_document_ext(ext: &str) -> bool {
+    eq_any_ci(
+        ext,
+        &[
+            // Fixed-Layout & Publishing
+            "pdf", "ps", "xps", "djvu", "epub", "mobi", "azw3", "fb2",
+            // Word Processing & Rich Text
+            "docx", "odt", "rtf", "pages", "doc", "wps", "wpd",
+            // Spreadsheets & Tabular
+            "xlsx", "xls", "ods", "csv", "tsv", "numbers", "parquet",
+            // Presentations
+            "pptx", "ppt", "odp", "key",
+            // Plain Text, Notes & Markup
+            "txt", "md", "markdown", "rst", "adoc", "org", "tex", "latex", "log", "nfo",
+            // Structured Data & Configs
+            "json", "jsonl", "yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "env", "sql",
+            // Source Code & Scripts
+            "rs", "c", "h", "cpp", "cc", "hpp", "s", "asm", "zig", "go",
+            "html", "htm", "css", "js", "mjs", "ts", "tsx", "py", "sh", "bash", "java", "kt", "rb", "php", "lua",
+        ],
+    )
+}
+
+struct TypedClipboardStore {
+    slots: [alloc::vec::Vec<u8>; 5],
+    latest: ClipboardKind,
+}
+
+impl TypedClipboardStore {
+    const fn new() -> Self {
+        Self {
+            slots: [
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+            ],
+            latest: ClipboardKind::Text,
+        }
+    }
+}
+
+static TYPED_CLIPBOARD: crate::sync::Spinlock<TypedClipboardStore> =
+    crate::sync::Spinlock::new(TypedClipboardStore::new());
+
+/// Push a typed payload (<= 64 KiB) into its dedicated category slot.
+/// Pass `kind = None` (0xFF) to auto-classify into Text / File / Document / Image / Media.
+pub fn clipboard_push_typed(kind: Option<ClipboardKind>, data: &[u8]) -> ClipboardKind {
+    let resolved = kind.unwrap_or_else(|| ClipboardKind::classify(data));
+    let mut store = TYPED_CLIPBOARD.lock();
+    let cap = data.len().min(65536);
+    store.slots[resolved as usize].clear();
+    store.slots[resolved as usize].extend_from_slice(&data[..cap]);
+    store.latest = resolved;
+    resolved
+}
+
+/// Retrieve the latest payload for a specific category (`Some(kind)`),
+/// or the most recently copied category (`None`).
+pub fn clipboard_get_typed(kind: Option<ClipboardKind>) -> (ClipboardKind, alloc::vec::Vec<u8>) {
+    let store = TYPED_CLIPBOARD.lock();
+    let k = kind.unwrap_or(store.latest);
+    (k, store.slots[k as usize].clone())
+}
+
+/// Return `(bitmask_of_non_empty_categories, latest_kind_u8)`.
+pub fn clipboard_kinds_mask() -> (u8, u8) {
+    let store = TYPED_CLIPBOARD.lock();
+    let mut mask = 0u8;
+    for i in 0..5 {
+        if !store.slots[i].is_empty() {
+            mask |= 1 << i;
+        }
+    }
+    (mask, store.latest as u8)
+}
+
+static VIEWER_OPEN_PATH: crate::sync::Spinlock<alloc::string::String> =
+    crate::sync::Spinlock::new(alloc::string::String::new());
+
+pub fn set_viewer_open_path(path: &str) {
+    let mut p = VIEWER_OPEN_PATH.lock();
+    p.clear();
+    p.push_str(&path[..path.len().min(256)]);
+}
+
+pub fn take_viewer_open_path() -> alloc::string::String {
+    let mut p = VIEWER_OPEN_PATH.lock();
+    let out = p.clone();
+    p.clear();
+    out
 }

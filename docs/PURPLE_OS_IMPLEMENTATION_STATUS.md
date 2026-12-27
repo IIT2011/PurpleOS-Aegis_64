@@ -1,6 +1,6 @@
 # Purple OS / Aegis64 — Kernel Implementation Status
 
-> **Current as of 2026-12-16:** see `STATUS.md` (Dec 12–16 entries),
+> **Current as of 2026-12-27:** see `STATUS.md` (Dec 12–16 entries),
 > `docs/SYSTEM_OVERVIEW.md` §11 (known limitations), and
 > `docs/SECURITY_MODEL.md`. Corrections to §1 below: compiled-in
 > `src/drivers/e1000.rs` is **deleted** (genuine APDRV module in

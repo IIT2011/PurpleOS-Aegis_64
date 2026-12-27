@@ -73,6 +73,76 @@ impl BlockDevice for ReadOnlyBlockDevice<'_> {
     }
 }
 
+
+struct RamdiskDevice {
+    base: u64,
+    sectors: u64,
+}
+
+impl BlockDevice for RamdiskDevice {
+    fn name(&self) -> &str {
+        "ramdisk0"
+    }
+    fn block_size(&self) -> u32 {
+        512
+    }
+    fn total_blocks(&self) -> u64 {
+        self.sectors
+    }
+    fn read_blocks(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        let n = count as u64;
+        let bytes = (n as usize).saturating_mul(512);
+        if self.base == 0 || lba.saturating_add(n) > self.sectors || buf.len() < bytes {
+            return BLOCK_DEV_ERR_IO;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.base + lba * 512) as *const u8,
+                buf.as_mut_ptr(),
+                bytes,
+            );
+        }
+        BLOCK_DEV_OK
+    }
+    fn write_blocks(&mut self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        let n = count as u64;
+        let bytes = (n as usize).saturating_mul(512);
+        if self.base == 0 || lba.saturating_add(n) > self.sectors || buf.len() < bytes {
+            return BLOCK_DEV_ERR_IO;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                buf.as_ptr(),
+                (self.base + lba * 512) as *mut u8,
+                bytes,
+            );
+        }
+        BLOCK_DEV_OK
+    }
+    fn flush(&mut self) -> i32 {
+        BLOCK_DEV_OK
+    }
+    fn flush_is_durable(&self) -> bool {
+        true
+    }
+    fn category(&self) -> StorageCategory {
+        StorageCategory::Usb
+    }
+}
+
+static mut UEFI_RAMDISK: RamdiskDevice = RamdiskDevice { base: 0, sectors: 0 };
+
+pub fn set_uefi_ramdisk(base: u64, size_bytes: u64) {
+    let sectors = size_bytes / 512;
+    if base != 0 && sectors > 0 {
+        unsafe {
+            let ptr = core::ptr::addr_of_mut!(UEFI_RAMDISK);
+            (*ptr).base = base;
+            (*ptr).sectors = sectors;
+        }
+    }
+}
+
 pub fn init() {
     #[cfg(target_arch = "x86_64")]
     {
@@ -107,7 +177,17 @@ pub fn init() {
                 crate::drivers::serial::println(error);
             }
         });
-        crate::drivers::serial::println("Storage: USB mass storage and SD block I/O unavailable");
+        unsafe {
+            let rd = &mut *core::ptr::addr_of_mut!(UEFI_RAMDISK);
+            if rd.base != 0 && rd.sectors > 0 {
+                crate::drivers::serial::print("Storage: Registering UEFI live USB ramdisk (");
+                crate::drivers::serial::print_u64((rd.sectors * 512) / (1024 * 1024));
+                crate::drivers::serial::println(" MiB)");
+                crate::drivers::block_dev::register(rd);
+            } else {
+                crate::drivers::serial::println("Storage: USB mass storage and SD block I/O unavailable");
+            }
+        }
     }
 
     // Dynamic GPT Scan & AegisFS Auto-Mount across registered block devices
@@ -149,6 +229,27 @@ pub fn init() {
                         }
                         Err(reason) => {
                             crate::drivers::serial::print("AegisFS: mount failed: ");
+                            crate::drivers::serial::println(reason);
+                        }
+                    }
+                }
+            } else {
+                let mut sb = [0u8; 512];
+                if dev.read_blocks(0, 1, &mut sb) == BLOCK_DEV_OK && &sb[0..8] == b"AEGISFS\0" {
+                    let secs = dev.total_blocks();
+                    crate::drivers::serial::println("Storage: Found raw AegisFS v4 volume at LBA 0");
+                    match AegisFsV4::mount(dev, 0, secs) {
+                        Ok(fs) => {
+                            return Some((
+                                fs.volume_label,
+                                fs.total_blocks,
+                                fs.free_blocks,
+                                0,
+                                secs,
+                            ))
+                        }
+                        Err(reason) => {
+                            crate::drivers::serial::print("AegisFS: raw mount failed: ");
                             crate::drivers::serial::println(reason);
                         }
                     }

@@ -21,11 +21,33 @@ use rust_glass::text::{TextStyle, Weight};
 
 use crate::compositor::lock_screen;
 use crate::compositor::surface::Surface;
-use crate::kernel::desktop_lock::{ui_snapshot, AuthMode};
+use crate::kernel::desktop_lock::{ui_snapshot, AuthMode, SecretKind};
 use crate::sync::Spinlock;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LockCacheKey {
+    width: usize,
+    height: usize,
+    minute: u8,
+    hour: u8,
+    input_len: usize,
+    mode: u8,
+    secret_kind: u8,
+    failures: u8,
+    blocked_secs: u64,
+    error_active: bool,
+    high_contrast: bool,
+    slide_y: i32,
+    shake_x: i32,
+    entrance_pct: u32,
+    glassy_on: bool,
+    hover_mask: u8,
+}
 
 struct LockHost {
     host: PurpleGlass,
+    cache_key: Option<LockCacheKey>,
+    cache_pixels: alloc::vec::Vec<u32>,
 }
 
 // Only touched from the compositor path, which holds the compositor lock
@@ -98,6 +120,7 @@ fn draw_lock(
     ctx: &mut Context,
     input_len: usize,
     mode: AuthMode,
+    secret_kind: SecretKind,
     failures: u8,
     blocked_secs: u64,
     error_tick: u64,
@@ -117,7 +140,7 @@ fn draw_lock(
 
     // Layouts are built before the painter borrows the text engine.
     let brand = ctx.text.layout("PurpleOS / Aegis64", &TextStyle::new(12.0).weight(Weight::Bold));
-    let hint = ctx.text.layout("Ctrl+Alt+L  Lock", &TextStyle::new(11.0));
+    let hint = ctx.text.layout("Aegis64 Secure Session", &TextStyle::new(11.0));
     let clock = crate::drivers::rtc::get_time();
     let wd = lock_screen::weekday_name(clock.year, clock.month, clock.day);
     let mo = lock_screen::month_name(clock.month);
@@ -130,24 +153,49 @@ fn draw_lock(
     let initial_l = ctx.text.layout(&initial_s, &TextStyle::new(18.0).weight(Weight::Bold));
     let user_l = ctx.text.layout(uname, &TextStyle::new(14.0).weight(Weight::Bold));
     let subtitle = match mode {
+        AuthMode::ChooseType => "First-Run Setup - Choose Lock Method",
+        AuthMode::EnrollingNew if secret_kind == SecretKind::Password => {
+            "First-Run Setup - Create Text Password"
+        }
         AuthMode::EnrollingNew => "First-Run Setup - Create Session PIN",
+        AuthMode::EnrollingConfirm if secret_kind == SecretKind::Password => {
+            "First-Run Setup - Confirm Text Password"
+        }
         AuthMode::EnrollingConfirm => "First-Run Setup - Confirm Session PIN",
+        AuthMode::GlassySetup => "First-Run Setup - Glassy Engine",
         AuthMode::StorageRecovery => "Storage Read-Only - Enrollment Blocked",
+        AuthMode::Enrolled if secret_kind == SecretKind::Password => {
+            "Local Session - Password Required"
+        }
         AuthMode::Enrolled => "Local Session - PIN Required",
     };
     let subtitle_l = ctx.text.layout(subtitle, &TextStyle::new(11.0));
-    let (status, status_color, status_bold) = status_line(mode, failures, blocked_secs, error_tick, muted_fg);
+    let (status, status_color, status_bold) = status_line(mode, secret_kind, failures, blocked_secs, error_tick, muted_fg);
     let status_l = ctx.text.layout(
         &status,
         &TextStyle::new(11.0).weight(if status_bold { Weight::Bold } else { Weight::Regular }),
     );
     let btn_label = match mode {
+        AuthMode::ChooseType => "PIN (1)",
         AuthMode::EnrollingNew => "Next",
         AuthMode::EnrollingConfirm => "Save",
+        AuthMode::GlassySetup => "Enable",
         AuthMode::StorageRecovery => "Locked",
         AuthMode::Enrolled => "Unlock",
     };
     let btn_l = ctx.text.layout(btn_label, &TextStyle::new(12.0).weight(Weight::Bold));
+    let glassy_prompt_l = ctx.text.layout(
+        "Enable frosted glass & spring animations?",
+        &TextStyle::new(13.0).weight(Weight::Bold),
+    );
+    let glassy_on_l = ctx.text.layout("Enable (1)", &TextStyle::new(12.0).weight(Weight::Bold));
+    let glassy_off_l = ctx.text.layout("Disable (2)", &TextStyle::new(12.0).weight(Weight::Bold));
+    let type_prompt_l = ctx.text.layout(
+        "Choose a PIN or text password",
+        &TextStyle::new(13.0).weight(Weight::Bold),
+    );
+    let type_pin_l = ctx.text.layout("PIN (1)", &TextStyle::new(12.0).weight(Weight::Bold));
+    let type_pw_l = ctx.text.layout("Password (2)", &TextStyle::new(12.0).weight(Weight::Bold));
 
     let layer = ctx.layer(Id::new("lock screen"), Order::Content);
     let mut p = ctx.painter(layer, screen);
@@ -170,11 +218,12 @@ fn draw_lock(
     plate_mat.blur = 0.0;
     // A light plate: the backdrop stays visible and the wide bright rim
     // carries the caustic.
-    plate_mat.tint_follow = 0.35;
+    plate_mat.tint_follow = 0.48;
     plate_mat.rim = 1.0;
-    plate_mat.rim_width = 1.6;
-    plate_mat.tint = Some(argb(0x14B48CFF));
+    plate_mat.rim_width = 1.9;
+    plate_mat.tint = Some(argb(0x28C084FC));
     p.glass(&Glass::new(plate, Corner::Radius(30.0), plate_mat));
+    p.stroke(plate, Corner::Radius(30.0), 1.0, argb(0x55C4A0FF));
     let mut dx = cx - total / 2.0;
     let clock_color = argb(if high_contrast { 0xFFFFFFFF } else { 0xFFF3ECFF });
     let colon = argb(0xFFBA8CFF);
@@ -207,19 +256,25 @@ fn draw_lock(
     } else {
         argb(0xC8A072FF)
     };
+    let _glassy_on = crate::kernel::preferences::glassy_enabled();
     let mut card_mat = Material::REGULAR;
-    card_mat.tint = Some(argb(0xDF1B112E));
-    card_mat.blur = 18.0;
-    p.glass(&Glass::new(card_r, Corner::Radius(20.0), card_mat));
-    p.stroke(card_r, Corner::Radius(20.0), 1.0, border);
+    card_mat.tint_follow = 0.46;
+    card_mat.rim = 1.0;
+    card_mat.rim_width = 1.6;
+    card_mat.tint = Some(argb(0xA61A1030));
+    card_mat.blur = 0.0; // Frosted via fast compositor frost_backdrop instead of nested Gaussian blur
+    p.glass(&Glass::new(card_r, Corner::Radius(24.0), card_mat));
+    p.stroke(card_r, Corner::Radius(24.0), 1.2, border);
 
     // Avatar and identity.
     let card_cx = card.x as f32 + card.w as f32 / 2.0;
     let avatar_cy = card.y as f32 + 42.0;
     let av = GRect::from_min_size(vec2(card_cx - 22.0, avatar_cy - 22.0), vec2(44.0, 44.0));
     p.fill(av, circle(av), argb(0xFF6B3FD6));
+    let halo = GRect::from_min_size(vec2(card_cx - 27.0, avatar_cy - 27.0), vec2(54.0, 54.0));
+    p.stroke(halo, circle(halo), 1.0, argb(0x50C084FC));
     let ring = GRect::from_min_size(vec2(card_cx - 23.0, avatar_cy - 23.0), vec2(46.0, 46.0));
-    p.stroke(ring, circle(ring), 1.5, argb(0xFFB894FF));
+    p.stroke(ring, circle(ring), 1.6, argb(0xFFD0B2FF));
     p.text_centered(
         GRect::from_min_size(vec2(card_cx - 22.0, avatar_cy - 12.0), vec2(44.0, 24.0)),
         &initial_l,
@@ -239,17 +294,67 @@ fn draw_lock(
         1.0,
     );
 
+    if mode == AuthMode::ChooseType || mode == AuthMode::GlassySetup {
+        let is_choose = mode == AuthMode::ChooseType;
+        let prompt_l = if is_choose { &type_prompt_l } else { &glassy_prompt_l };
+        let left_l = if is_choose { &type_pin_l } else { &glassy_on_l };
+        let right_l = if is_choose { &type_pw_l } else { &glassy_off_l };
+        p.text_centered(
+            GRect::from_min_size(vec2(card.x as f32, card.y as f32 + 128.0), vec2(card.w as f32, 24.0)),
+            prompt_l,
+            primary,
+            1.0,
+        );
+        p.text_centered(
+            GRect::from_min_size(vec2(card.x as f32, card.y as f32 + 162.0), vec2(card.w as f32, 18.0)),
+            &status_l,
+            muted_fg,
+            1.0,
+        );
+        let on_rect = lock_screen::glassy_on_button_rect(width as usize, height as usize);
+        let off_rect = lock_screen::glassy_off_button_rect(width as usize, height as usize);
+        let on_g = GRect::from_min_size(
+            vec2(on_rect.x as f32 + shake_x as f32, on_rect.y as f32 + slide_y as f32),
+            vec2(on_rect.w as f32, on_rect.h as f32),
+        );
+        let off_g = GRect::from_min_size(
+            vec2(off_rect.x as f32 + shake_x as f32, off_rect.y as f32 + slide_y as f32),
+            vec2(off_rect.w as f32, off_rect.h as f32),
+        );
+        let ptr = vec2(mouse_x as f32, mouse_y as f32);
+        let on_fill = if on_g.contains(ptr) { argb(0xFF7D50E8) } else { argb(0xFF6139BF) };
+        let off_fill = if off_g.contains(ptr) { argb(0xFF473766) } else { argb(0xFF2D2144) };
+        let mut on_mat = Material::blur(0.0);
+        on_mat.tint = Some(on_fill);
+        p.glass(&Glass::new(on_g, Corner::Radius(18.0), on_mat));
+        p.stroke(on_g, Corner::Radius(18.0), 1.0, argb(0xFFB894FF));
+        p.text_centered(on_g, left_l, Color::WHITE, 1.0);
+
+        let mut off_mat = Material::blur(0.0);
+        off_mat.tint = Some(off_fill);
+        p.glass(&Glass::new(off_g, Corner::Radius(18.0), off_mat));
+        p.stroke(off_g, Corner::Radius(18.0), 1.0, argb(0x888B68CC));
+        p.text_centered(off_g, right_l, primary, 1.0);
+        return;
+    }
+
     // PIN pill with masked dots.
     let pill_w = 248.0f32.min(card.w as f32 - 48.0);
     let (pill_h, pill_y) = (38.0, card.y as f32 + 126.0);
     let pill = GRect::from_min_size(vec2(card_cx - pill_w / 2.0, pill_y), vec2(pill_w, pill_h));
-    let mut pill_mat = Material::blur(10.0);
-    pill_mat.tint = Some(argb(0xA8110A20));
+    let mut pill_mat = Material::blur(0.0);
+    pill_mat.rim = 0.85;
+    pill_mat.tint = Some(argb(0x74120A24));
     p.glass(&Glass::new(pill, Corner::Radius(19.0), pill_mat));
-    p.stroke(pill, Corner::Radius(19.0), 1.0, argb(0x888B68CC));
+    p.stroke(pill, Corner::Radius(19.0), 1.0, argb(0x9CB48CFF));
 
-    let slots = input_len.max(4).min(12);
-    let spacing = 18.0;
+    let max_slots = secret_kind.max_len();
+    let slots = input_len.max(4).min(max_slots);
+    let spacing = if slots > 12 {
+        ((pill_w - 28.0) / (slots as f32 - 1.0)).clamp(6.5, 18.0)
+    } else {
+        18.0
+    };
     let start = card_cx - (slots as f32 - 1.0) * spacing / 2.0;
     let dot_y = pill_y + pill_h / 2.0;
     for i in 0..slots {
@@ -285,7 +390,7 @@ fn draw_lock(
     } else {
         (argb(0xFF6139BF), argb(0xFF9B72F2))
     };
-    let mut btn_mat = Material::blur(6.0);
+    let mut btn_mat = Material::blur(0.0);
     btn_mat.tint = Some(btn_fill);
     p.glass(&Glass::new(btn, Corner::Radius(17.0), btn_mat));
     p.stroke(btn, Corner::Radius(17.0), 1.0, btn_border);
@@ -294,6 +399,7 @@ fn draw_lock(
 
 fn status_line(
     mode: AuthMode,
+    secret_kind: SecretKind,
     failures: u8,
     blocked_secs: u64,
     error_tick: u64,
@@ -306,17 +412,36 @@ fn status_line(
         return (format!("Too many attempts - wait {blocked_secs}s"), argb(0xFFFF9DB2), true);
     }
     if failures > 0 && error_tick != 0 {
-        let msg = match mode {
-            AuthMode::EnrollingNew => "PINs did not match or invalid (4-12 digits)",
-            _ => "Incorrect PIN - try again",
+        let msg = match (mode, secret_kind) {
+            (AuthMode::EnrollingNew, SecretKind::Password) => {
+                "Passwords did not match or invalid (4-32 chars)"
+            }
+            (AuthMode::EnrollingNew, SecretKind::Pin) => {
+                "PINs did not match or invalid (4-12 digits)"
+            }
+            (_, SecretKind::Password) => "Incorrect password - try again",
+            (_, SecretKind::Pin) => "Incorrect PIN - try again",
         };
         return (alloc::string::String::from(msg), argb(0xFFFF9DB2), true);
     }
-    let msg = match mode {
-        AuthMode::EnrollingNew => "Choose 4-12 digits, then press Enter",
-        AuthMode::EnrollingConfirm => "Re-enter PIN and press Enter (Esc to reset)",
-        AuthMode::StorageRecovery => "Writable storage required",
-        AuthMode::Enrolled => "Type PIN and press Enter",
+    let msg = match (mode, secret_kind) {
+        (AuthMode::ChooseType, _) => "Choose how you'll unlock and run sudo",
+        (AuthMode::EnrollingNew, SecretKind::Password) => {
+            "Choose 4-32 characters, Enter (Esc: change type)"
+        }
+        (AuthMode::EnrollingNew, SecretKind::Pin) => {
+            "Choose 4-12 digits, Enter (Esc: change type)"
+        }
+        (AuthMode::EnrollingConfirm, SecretKind::Password) => {
+            "Re-enter password and press Enter (Esc to reset)"
+        }
+        (AuthMode::EnrollingConfirm, SecretKind::Pin) => {
+            "Re-enter PIN and press Enter (Esc to reset)"
+        }
+        (AuthMode::GlassySetup, _) => "Change anytime in Purple Settings -> Appearance",
+        (AuthMode::StorageRecovery, _) => "Writable storage required",
+        (AuthMode::Enrolled, SecretKind::Password) => "Type password and press Enter",
+        (AuthMode::Enrolled, SecretKind::Pin) => "Type PIN and press Enter",
     };
     (alloc::string::String::from(msg), muted, false)
 }
@@ -379,6 +504,7 @@ fn render_compact(
 
     let (status, status_color, status_bold) = status_line(
         snap.mode,
+        snap.secret_kind,
         snap.failures,
         snap.blocked_secs,
         snap.error_tick,
@@ -466,21 +592,73 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
         }
     };
 
+    let width = target.width;
+    let height = target.height;
+    let stride = target.stride;
+    let rtc = crate::drivers::rtc::get_time();
+    let glassy_on = crate::kernel::preferences::glassy_enabled();
+    let error_active = snap.error_tick != 0 && now.saturating_sub(snap.error_tick) < 150;
+    let mut hover_mask = 0u8;
+    let btn_r = lock_screen::unlock_button_rect(width, height);
+    if btn_r.contains(mouse_x, mouse_y) {
+        hover_mask |= 1;
+    }
+    if snap.mode == AuthMode::ChooseType || snap.mode == AuthMode::GlassySetup {
+        if lock_screen::glassy_on_button_rect(width, height).contains(mouse_x, mouse_y) {
+            hover_mask |= 2;
+        }
+        if lock_screen::glassy_off_button_rect(width, height).contains(mouse_x, mouse_y) {
+            hover_mask |= 4;
+        }
+    }
+    let key = LockCacheKey {
+        width,
+        height,
+        minute: rtc.minute,
+        hour: rtc.hour,
+        input_len: snap.input_len,
+        mode: snap.mode as u8,
+        secret_kind: snap.secret_kind as u8,
+        failures: snap.failures as u8,
+        blocked_secs: snap.blocked_secs,
+        error_active,
+        high_contrast,
+        slide_y,
+        shake_x,
+        entrance_pct,
+        glassy_on,
+        hover_mask,
+    };
+
+    let mut guard = LOCK_HOST.lock();
+    let entry = guard.get_or_insert_with(|| {
+        let mut host = PurpleGlass::new(width, height);
+        host.renderer_mut().set_overlay(true);
+        host.renderer_mut().set_full_redraw(false);
+        LockHost {
+            host,
+            cache_key: None,
+            cache_pixels: alloc::vec::Vec::new(),
+        }
+    });
+
+    // Fast path: static lock screen frame cache avoids re-running the full 1280x800
+    // software backdrop + rust-glass pipeline when nothing visual changed.
+    if entry.cache_key == Some(key) && entry.cache_pixels.len() == width * height {
+        unsafe {
+            for y in 0..height {
+                let src = &entry.cache_pixels[y * width..(y + 1) * width];
+                let dst = core::slice::from_raw_parts_mut(target.pixels.add(y * stride), width);
+                dst.copy_from_slice(src);
+            }
+        }
+        return;
+    }
+
     // The backdrop stays the compositor's atmospheric drawing; the toolkit
     // paints the foreground over it in overlay mode.
     lock_screen::draw_atmospheric_backdrop(target, entrance_pct);
 
-    let width = target.width;
-    let height = target.height;
-    let stride = target.stride;
-    let mut guard = LOCK_HOST.lock();
-    let entry = guard.get_or_insert_with(|| {
-        let mut host = PurpleGlass::new(width, height);
-        // The backdrop is live, so every overlay tile is repainted.
-        host.renderer_mut().set_overlay(true);
-        host.renderer_mut().set_full_redraw(true);
-        LockHost { host }
-    });
     let pixels = unsafe { core::slice::from_raw_parts_mut(target.pixels, stride * height) };
     let mut soft = SoftTarget { pixels, width, height, stride };
     entry.host.frame(&mut soft, now as f64 / 1000.0, |ctx| {
@@ -488,6 +666,7 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
             ctx,
             snap.input_len,
             snap.mode,
+            snap.secret_kind,
             snap.failures,
             snap.blocked_secs,
             snap.error_tick,
@@ -498,4 +677,15 @@ pub(crate) fn render(target: &mut Surface, mouse_x: i32, mouse_y: i32) {
             shake_x,
         );
     });
+
+    if entry.cache_pixels.len() != width * height {
+        entry.cache_pixels.resize(width * height, 0);
+    }
+    unsafe {
+        for y in 0..height {
+            let src = core::slice::from_raw_parts(target.pixels.add(y * stride), width);
+            entry.cache_pixels[y * width..(y + 1) * width].copy_from_slice(src);
+        }
+    }
+    entry.cache_key = Some(key);
 }

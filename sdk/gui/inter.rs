@@ -152,7 +152,15 @@ impl Outline {
                 }
             }
             for (pixel, count) in pixels.iter_mut().zip(hits) {
-                *pixel = (u16::from(count) * 255 / (SAMPLE * SAMPLE) as u16) as u8;
+                // Apply gentle light-on-dark gamma boost so thin stems stay crisp on dark glass
+                let lin = u16::from(count) * 255 / (SAMPLE * SAMPLE) as u16;
+                let boosted = if lin == 0 {
+                    0
+                } else {
+                    // Approximate gamma ~0.82 using integer quadratic curve: lin + lin*(255-lin)/640
+                    (lin + (lin * (255 - lin)) / 640).min(255)
+                };
+                *pixel = boosted as u8;
             }
         }
     }

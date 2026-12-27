@@ -23,6 +23,18 @@ pub struct DisplayInfo {
 impl DisplayInfo {
     pub const FALLBACK: Self = Self { width: 1280, height: 800, scale: 1.0, refresh_hz: 60 };
 
+    /// Returns live display dimensions from the active video driver (up to 8K+),
+    /// falling back to `FALLBACK` only if video has not initialized yet.
+    pub fn live() -> Self {
+        let w = crate::drivers::video::get_width() as u32;
+        let h = crate::drivers::video::get_height() as u32;
+        if w > 0 && h > 0 {
+            Self { width: w, height: h, scale: 1.0, refresh_hz: 60 }
+        } else {
+            Self::FALLBACK
+        }
+    }
+
     pub fn validate(&mut self) {
         self.width = self.width.clamp(1, 16_384);
         self.height = self.height.clamp(1, 16_384);

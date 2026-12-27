@@ -141,6 +141,14 @@ pub fn set_position(x: i32, y: i32) {
     state.y = y;
 }
 
+/// Inject an absolute pointer update (e.g. from VMware `vmmouse` backdoor).
+pub fn inject_absolute(x: i32, y: i32, buttons: u8) {
+    let mut state = MOUSE.lock();
+    state.x = x;
+    state.y = y;
+    state.buttons = buttons;
+}
+
 unsafe fn wait_status(mask: u8, expected: u8) -> bool {
     (0..100_000).any(|_| inb(MOUSE_CMD) & mask == expected)
 }

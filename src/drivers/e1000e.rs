@@ -38,10 +38,41 @@ pub const E1000E_DEV_ID_82583V: u16 = 0x150C;
 /// 82578/82579 are deliberately absent: they are ICH8-family parts whose
 /// NVM is reached through the flash access registers, not EERD, so they
 /// would need a different driver core.
-const SUPPORTED_DEVICE_IDS: [u16; 3] = [
-    E1000E_DEV_ID_82574L,
-    E1000E_DEV_ID_82574LA,
-    E1000E_DEV_ID_82583V,
+const SUPPORTED_DEVICE_IDS: &[(u16, &str)] = &[
+    // Discrete PCIe (EERD NVM)
+    (E1000E_DEV_ID_82574L, "Intel 82574L GbE"),
+    (E1000E_DEV_ID_82574LA, "Intel 82574LA GbE"),
+    (E1000E_DEV_ID_82583V, "Intel 82583V GbE"),
+    // Intel PCH LOM I217 / I218 / I219 (uses RAR0 fallback when EERD is absent)
+    (0x153A, "Intel I217-LM GbE"),
+    (0x153B, "Intel I217-V GbE"),
+    (0x1559, "Intel I218-V GbE"),
+    (0x155A, "Intel I218-LM GbE"),
+    (0x156F, "Intel I219-LM (Skylake)"),
+    (0x1570, "Intel I219-V (Skylake)"),
+    (0x15B7, "Intel I219-LM (2)"),
+    (0x15B8, "Intel I219-V (2)"),
+    (0x15B9, "Intel I219-LM (3)"),
+    (0x15BB, "Intel I219-LM (7)"),
+    (0x15BC, "Intel I219-V (7)"),
+    (0x15BD, "Intel I219-LM (6)"),
+    (0x15BE, "Intel I219-V (6)"),
+    (0x15D6, "Intel I219-V (4)"),
+    (0x15D7, "Intel I219-LM (4)"),
+    (0x15D8, "Intel I219-V (5)"),
+    (0x15E3, "Intel I219-LM (5)"),
+    (0x0D4C, "Intel I219-LM (10)"),
+    (0x0D4D, "Intel I219-V (10)"),
+    (0x0D4E, "Intel I219-LM (11)"),
+    (0x0D4F, "Intel I219-V (11)"),
+    (0x0D53, "Intel I219-LM (12)"),
+    (0x0D55, "Intel I219-V (12)"),
+    (0x1A1C, "Intel I219-LM (17)"),
+    (0x1A1D, "Intel I219-V (17)"),
+    (0x1A1E, "Intel I219-LM (16)"),
+    (0x1A1F, "Intel I219-V (16)"),
+    (0x550A, "Intel I219-LM (18)"),
+    (0x550B, "Intel I219-V (18)"),
 ];
 
 // ---- Register map (82574 datasheet, offsets from BAR0) ----
@@ -596,17 +627,19 @@ fn valid_mac(mac: [u8; 6]) -> bool {
     mac != [0u8; 6] && mac != [0xFFu8; 6] && mac[0] & 0x01 == 0
 }
 
-fn supported_device() -> Option<PciDevice> {
-    for id in SUPPORTED_DEVICE_IDS {
+fn supported_device() -> Option<(PciDevice, &'static str)> {
+    for &(id, name) in SUPPORTED_DEVICE_IDS {
         if let Some(dev) = find_device(E1000E_VENDOR, id) {
-            return Some(dev);
+            return Some((dev, name));
         }
     }
     None
 }
 
-fn log_mac(mac: [u8; 6], link_up: bool) {
-    serial::print("e1000e: Intel 82574L Gigabit Ethernet online, MAC ");
+fn log_mac(model: &str, mac: [u8; 6], link_up: bool) {
+    serial::print("e1000e: ");
+    serial::print(model);
+    serial::print(" online, MAC ");
     for (index, byte) in mac.iter().enumerate() {
         if index != 0 {
             serial::print(":");
@@ -628,7 +661,7 @@ fn log_mac(mac: [u8; 6], link_up: bool) {
 /// Does nothing when no supported device is present. Safe to call once at
 /// boot; a second call is a no-op once the device is ready.
 pub fn init() {
-    let Some(pci) = supported_device() else {
+    let Some((pci, model)) = supported_device() else {
         return;
     };
     if pci.bar0 & 1 != 0 {
@@ -655,12 +688,12 @@ pub fn init() {
             let mac = dev.mac;
             let link_up = dev.link_up();
             drop(dev);
-            log_mac(mac, link_up);
+            log_mac(model, mac, link_up);
             let _ = purple_detect::register(
                 DeviceCategory::Network,
-                "Intel 82574L",
+                "e1000e",
                 "Intel",
-                "82574L Gigabit Ethernet",
+                model,
                 "PCI",
                 bar0,
                 pci.irq_line,

@@ -1,6 +1,6 @@
 # Purple OS Driver Support Matrix
 
-Current as of December 16, 2026. Hardware support and test coverage are listed separately where they differ. Driver *loading* is dynamic (APDRVB bundles + standalone `.apdrv`, data-driven discovery, specificity-ordered probing — `docs/DRIVER_ABI.md`); "compiled-in" below means the fallback/core implementation in `src/drivers/`.
+Current as of December 27, 2026. Hardware support and test coverage are listed separately where they differ. Driver *loading* is dynamic (APDRVB bundles + standalone `.apdrv`, data-driven discovery, specificity-ordered probing — `docs/DRIVER_ABI.md`); "compiled-in" below means the fallback/core implementation in `src/drivers/`.
 
 | Area | Current support | Source or verification |
 | --- | --- | --- |
@@ -24,5 +24,10 @@ Current as of December 16, 2026. Hardware support and test coverage are listed s
 | Filesystems | AegisFS (unified v2/v3/v4 driver; current format v4) is the system filesystem | `src/fs/`, [AegisFS contract](AEGISFS_V3_CONTRACT.md), [v2 design](AEGISFS_DESIGN.md) |
 | Driver authentication | AegisDetect verifies APDRV + APDRVB bundle/member RSA-2048 signatures (fail-closed, ABI/caps checked). The module loader applies W^X to mapped sections. ABI v3 adds a validated metadata/match-table descriptor, capability-gated imports, device handles and signed firmware loading. Other category bundles (CPU/RAM/Storage/Input/Audio/USB/Filesystems) are loader fixtures — real work is compiled-in | `src/security/aegis_detect.rs`, `src/kernel/apdrv.rs`, `drivers-modules/sdk/`, [DRIVER_ABI](DRIVER_ABI.md) |
 | Driver SDK and ABI v3 modules | `drivers-modules/sdk` (metadata macro, MMIO, DMA, IRQ, block ops, PCI helpers), `virtio-blk` and `virtio-net` drivers. QEMU runtime test: `scripts/test_qemu_virtio_drivers.py` (10/10 checks) | `drivers-modules/`, `docs/DRIVER_EXPANSION_PLAN.md` |
+| Wi-Fi (802.11) | Kernel facade (`src/drivers/wlan.rs`, `CAP_WIRELESS`) with **56 Intel/Killer `iwlwifi`** and **34 Realtek `rtlwifi`** APDRV modules staged in `build/drivers_apdrv/WiFi.apdrvb` | `drivers-modules/{iwlwifi,rtlwifi}/`, `src/drivers/wlan.rs` |
+| Ethernet expansion | APDRV ABI v2 drivers for Realtek RTL8111/8168/8125/8126 (`r8169`), Intel I225/I226 & Killer E3100 (`igc`), and USB Ethernet (`usb-net`, CDC-ECM/NCM/r8152/AX88179) | `drivers-modules/{r8169,igc,usb-net}/` |
+| USB Bluetooth | **32 USB Bluetooth** scaffolds (19 Intel `0x8087`, 13 Realtek `0x0BDA`) wired into PurpleDetect/AegisDetect; live HCI transport pending | `drivers-modules/{btintel,btrtl}/`, `src/drivers/bluetooth.rs` |
+| VMware integration | Pure-Rust backdoor (`0x5658`), `vmmouse` absolute pointer, `RPCI`/`TCLO` Guest RPC, and 4 APDRV modules (`vmware-vmmouse`, `vmware-pvscsi`, `vmware-vmxnet3`, `vmware-guest`) | `src/drivers/vmware_tools.rs`, `drivers-modules/vmware-*/` |
+| Laptop & platform | `amd-platform` (AMD-Vi, FCH SMBus, OHCI, CPPC), `intel-vmd` (VMD NVMe bridge), `i2c-hid` (DesignWare I2C touchpads), `hda-codecs` (HDA/Azalia routing), `gpu-modeset` (Intel Gen5–Xe2 & AMD GCN/RDNA backlight), `intel-gpu-3d` | `drivers-modules/{amd-platform,intel-vmd,i2c-hid,hda-codecs,gpu-modeset,intel-gpu-3d}/` |
 
 See [Testing](../TESTING.md) for commands and [Status](../STATUS.md) for the verification record.

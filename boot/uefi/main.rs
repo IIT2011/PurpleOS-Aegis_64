@@ -234,10 +234,12 @@ unsafe fn graphics(services: &BootServices, info: &mut MultibootInfo) {
     let Some(gop) = (interface as *const GraphicsOutput).as_ref() else { return };
     let Some(mode) = gop.mode.as_ref() else { return };
     let Some(geometry) = mode.info.as_ref() else { return };
-    // The kernel writes XRGB8888 words, which match GOP's BGR byte order.
+    // Allow 64-bit PCIe GOP framebuffers (>4 GiB, common on modern Dell/Intel/AMD laptops)
+    // and 32-bpp RGB/BGR/BitMask pixel formats (0, 1, 2).
+    const MAX_FB_PHYS: u64 = 0x0001_0000_0000_0000;
     let Some(pitch) = geometry.stride.checked_mul(4) else { return };
-    if geometry.pixel_format != 1 || mode.framebuffer == 0
-        || mode.framebuffer.checked_add(mode.framebuffer_size as u64).is_none_or(|end| end > LIMIT)
+    if geometry.pixel_format > 2 || mode.framebuffer == 0
+        || mode.framebuffer.checked_add(mode.framebuffer_size as u64).is_none_or(|end| end > MAX_FB_PHYS)
         || geometry.stride < geometry.width || geometry.height == 0
         || (pitch as u64) * u64::from(geometry.height) > mode.framebuffer_size as u64
     {
@@ -259,6 +261,7 @@ unsafe fn handoff(
     entry: u64,
     secure_boot: bool,
     kernel_copy: (u64, u64, usize),
+    ramdisk: Option<(u64, u64)>,
 ) -> Status {
     let mut buffer = LIMIT - 1;
     if (services.allocate_pages)(1, 2, BUFFER_PAGES, &mut buffer) != 0 {
@@ -268,6 +271,11 @@ unsafe fn handoff(
     info.flags |= boot::AEGIS_UEFI_DISK_KERNEL;
     if secure_boot {
         info.flags |= boot::AEGIS_UEFI_SECURE_BOOT;
+    }
+    if let Some((rd_addr, rd_len)) = ramdisk {
+        info.flags |= boot::AEGIS_UEFI_RAMDISK;
+        info.drives_addr = rd_addr as u32;
+        info.drives_length = rd_len as u32;
     }
     graphics(services, &mut info);
     const ACPI_2: Guid = Guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
@@ -379,7 +387,12 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable)
         Err(status) => return status,
     };
     print_status(table, b"AegisX64: verified /System/Kernel/kernel.elf\r\n");
-    handoff(image, table, services, entry, secure_boot, kernel_copy)
+    let ramdisk = disk.load_ramdisk(services);
+    if ramdisk.is_some() {
+        print_status(table, b"AegisX64: staged AegisFS v4 live ramdisk\r\n");
+    }
+    print_status(table, b"AegisX64: exiting UEFI Boot Services and jumping to kernel...\r\n");
+    handoff(image, table, services, entry, secure_boot, kernel_copy, ramdisk)
 }
 
 #[panic_handler]

@@ -51,7 +51,7 @@ pub fn current_force_exit() -> bool {
         .map(|idx| s.tasks[idx].force_exit)
         .unwrap_or(false)
 }
-pub const MAX_CPUS: usize = 8;
+pub const MAX_CPUS: usize = 32;
 // Native GUI tasks can enter the filesystem and shell from a syscall on
 // their kernel stack, including while other application stacks are live.
 // 64 pages (256 KiB): filesystem call chains (e.g. compressed write:
@@ -148,6 +148,7 @@ pub struct Task {
     pub time_slice_ticks: u32,
     pub ticks_remaining: u32,
     pub sleep_until_ticks: u64,
+    pub ready_since_tick: u64,
     pub cpu_affinity: u64,
     pub last_cpu: u32,
     pub is_user: bool,
@@ -155,6 +156,7 @@ pub struct Task {
     pub(crate) gid: u16,
     pub cr3: u64,
     pub owns_cr3: bool,
+    pub kpti: crate::mm::vmm::KptiAddressSpace,
     pub fs_base: u64,
     pub clear_child_tid: u64,
     // POSIX Process Control Block
@@ -177,6 +179,9 @@ pub struct Task {
     pub sig_pending: u64,
     pub sig_mask: u64,
     pub sig_handlers: [u64; 64],
+    pub sig_restorers: [u64; 64],
+    pub sig_action_masks: [u64; 64],
+    pub sig_action_flags: [u64; 64],
     pub cap_mask: u64,
     pub cgroup_id: u16,
     pub cpu_ticks: u64,
@@ -218,6 +223,7 @@ impl Task {
             time_slice_ticks: 10,
             ticks_remaining: 10,
             sleep_until_ticks: 0,
+            ready_since_tick: 0,
             cpu_affinity: !0,
             last_cpu: 0,
             is_user: false,
@@ -225,6 +231,7 @@ impl Task {
             gid: 0,
             cr3: 0,
             owns_cr3: false,
+            kpti: crate::mm::vmm::KptiAddressSpace { kernel_cr3: 0, user_cr3: 0, pcid: 0 },
             fs_base: 0,
             clear_child_tid: 0,
             ppid: 0,
@@ -248,6 +255,9 @@ impl Task {
             sig_pending: 0,
             sig_mask: 0,
             sig_handlers: [0; 64],
+            sig_restorers: [0; 64],
+            sig_action_masks: [0; 64],
+            sig_action_flags: [0; 64],
             cap_mask: 0,
             cgroup_id: 0,
             cpu_ticks: 0,
@@ -402,6 +412,8 @@ pub(crate) fn reclaim_task_at(s: &mut SchedState, idx: usize) {
     } else {
         TASK_STACK_PAGES
     };
+    let kpti_to_free = s.tasks[idx].kpti;
+    s.tasks[idx].kpti = crate::mm::vmm::KptiAddressSpace { kernel_cr3: 0, user_cr3: 0, pcid: 0 };
     let cr3 = s.tasks[idx].cr3;
     let fd_indices = crate::kernel::posix::take_fd_indices(&mut s.tasks[idx].fd_table);
     s.tasks[idx].stack_base = 0;
@@ -418,6 +430,9 @@ pub(crate) fn reclaim_task_at(s: &mut SchedState, idx: usize) {
         crate::kernel::purple_abi::queue_task_release(tid);
     }
     crate::kernel::containers::unregister_task(s.tasks[idx].cgroup_id);
+    #[cfg(target_arch = "x86_64")]
+    crate::kernel::drm_ipc::release_master(s.tasks[idx].id);
+    crate::kernel::isolation::teardown_process_boundary(s.tasks[idx].id);
     crate::kernel::posix::release_fd_indices(&fd_indices);
     if stack_base != 0 {
         let _ = free_frames(stack_base as usize, stack_pages);
@@ -427,7 +442,8 @@ pub(crate) fn reclaim_task_at(s: &mut SchedState, idx: usize) {
             j != idx && !matches!(other.state, TaskState::Unused) && other.cr3 == cr3
         });
         if !still_shared {
-            crate::mm::vmm::destroy_pml4(cr3 as *mut crate::mm::vmm::PageTable);
+            crate::mm::vmm::destroy_kpti_user_pml4(&kpti_to_free);
+        crate::mm::vmm::destroy_pml4(cr3 as *mut crate::mm::vmm::PageTable);
         }
     }
 }
@@ -927,6 +943,7 @@ pub(crate) fn install_user_task_with_parent(
     t.native = native;
     t.cr3 = pml4 as u64;
     t.owns_cr3 = true;
+    t.kpti = crate::mm::vmm::create_kpti_user_pml4(pml4).unwrap_or_default();
 
     unsafe {
         let mut sp = kernel_stack_top as *mut u64;
@@ -1378,6 +1395,9 @@ pub fn spawn_fork_child(
         let parent_fs_base = parent.fs_base;
         let parent_affinity = parent.cpu_affinity;
         let parent_sig_handlers = parent.sig_handlers;
+        let parent_sig_restorers = parent.sig_restorers;
+        let parent_sig_action_masks = parent.sig_action_masks;
+        let parent_sig_action_flags = parent.sig_action_flags;
         let parent_sig_mask = parent.sig_mask;
 
         // U-02: per-user task + memory quotas for fork. The child
@@ -1462,6 +1482,9 @@ pub fn spawn_fork_child(
         // signals, and starts with a clean syscall/cpu accounting slate
         // (Task::empty above already zeroed the counters).
         t.sig_handlers = parent_sig_handlers;
+        t.sig_restorers = parent_sig_restorers;
+        t.sig_action_masks = parent_sig_action_masks;
+        t.sig_action_flags = parent_sig_action_flags;
         t.sig_mask = parent_sig_mask;
         t.sig_pending = 0;
         fork_cgroup = parent_cgroup;
@@ -1724,6 +1747,46 @@ pub fn native_snapshot(output: &mut [NativeTaskInfo]) -> usize {
     count
 }
 
+#[inline]
+fn effective_priority(task: &Task, now: u64) -> TaskPriority {
+    let waited = now.saturating_sub(task.ready_since_tick);
+    match task.priority {
+        TaskPriority::High => TaskPriority::High,
+        TaskPriority::Normal => {
+            if waited >= 40 {
+                TaskPriority::High
+            } else {
+                TaskPriority::Normal
+            }
+        }
+        TaskPriority::Low => {
+            if waited >= 160 {
+                TaskPriority::High
+            } else if waited >= 80 {
+                TaskPriority::Normal
+            } else {
+                TaskPriority::Low
+            }
+        }
+        TaskPriority::Idle => TaskPriority::Idle,
+    }
+}
+
+#[inline]
+fn prio_rank(prio: TaskPriority) -> u8 {
+    match prio {
+        TaskPriority::Idle => 0,
+        TaskPriority::Low => 1,
+        TaskPriority::Normal => 2,
+        TaskPriority::High => 3,
+    }
+}
+
+#[inline]
+fn cpu_allowed(affinity: u64, cpu_id: usize) -> bool {
+    affinity == 0 || (affinity & (1u64 << cpu_id)) != 0
+}
+
 fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
     let now = s.ticks;
 
@@ -1741,10 +1804,12 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
                 continue;
             }
             s.tasks[i].state = TaskState::Ready;
+            s.tasks[i].ready_since_tick = now;
         }
     }
 
-    // Pick highest priority ready task matching affinity (preferring cache-affine last_cpu first)
+    // Pick highest effective-priority ready task (with anti-starvation aging),
+    // preferring cache-affine `last_cpu` first.
     for prio in [
         TaskPriority::High,
         TaskPriority::Normal,
@@ -1755,9 +1820,9 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
         for offset in 0..MAX_TASKS {
             let i = (start + offset) % MAX_TASKS;
             if s.tasks[i].state == TaskState::Ready
-                && s.tasks[i].priority == prio
+                && effective_priority(&s.tasks[i], now) == prio
                 && s.tasks[i].last_cpu as usize == cpu_id
-                && (s.tasks[i].cpu_affinity & (1 << cpu_id)) != 0
+                && cpu_allowed(s.tasks[i].cpu_affinity, cpu_id)
             {
                 return Some(i);
             }
@@ -1765,8 +1830,8 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
         for offset in 0..MAX_TASKS {
             let i = (start + offset) % MAX_TASKS;
             if s.tasks[i].state == TaskState::Ready
-                && s.tasks[i].priority == prio
-                && (s.tasks[i].cpu_affinity & (1 << cpu_id)) != 0
+                && effective_priority(&s.tasks[i], now) == prio
+                && cpu_allowed(s.tasks[i].cpu_affinity, cpu_id)
             {
                 return Some(i);
             }
@@ -1783,7 +1848,12 @@ fn pick_next(s: &mut SchedState, cpu_id: usize) -> Option<usize> {
     None
 }
 
+static SMP_BALANCE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn schedule() {
+    if (SMP_BALANCE_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 63) == 63 {
+        let _ = smp_balance_once();
+    }
     let cpu_id = get_current_cpu();
     crate::sync::rcu_quiescent_state(cpu_id);
     // switch_context abandons the SCHED guard and releases the raw lock word
@@ -1837,14 +1907,19 @@ pub fn schedule() {
     let mut old_rsp_ptr: *mut u64 = core::ptr::null_mut();
     let new_rsp: u64 = s.tasks[next_idx].rsp;
 
+    let now_tick = s.ticks;
     if let Some(cur_idx) = cur_idx_opt {
         if s.tasks[cur_idx].state == TaskState::Running {
             s.tasks[cur_idx].state = TaskState::Ready;
+            s.tasks[cur_idx].ready_since_tick = now_tick;
         }
         old_rsp_ptr = &mut s.tasks[cur_idx].rsp as *mut u64;
     }
 
     s.tasks[next_idx].state = TaskState::Running;
+    s.tasks[next_idx].ready_since_tick = now_tick;
+    let policy_slice = crate::kernel::topology_sched::time_slice_for(s.tasks[next_idx].priority) as u32;
+    s.tasks[next_idx].time_slice_ticks = policy_slice.max(1);
     s.tasks[next_idx].ticks_remaining = s.tasks[next_idx].time_slice_ticks;
     s.tasks[next_idx].last_cpu = cpu_id as u32;
     s.current[cpu_id] = Some(next_idx);
@@ -1917,6 +1992,19 @@ pub fn timer_tick() {
         }
         if s.tasks[cur_idx].ticks_remaining == 0 {
             needs_sched = true;
+        } else {
+            let cur_prio = s.tasks[cur_idx].priority;
+            let now = s.ticks;
+            for t in s.tasks.iter() {
+                if t.state == TaskState::Sleeping
+                    && now >= t.sleep_until_ticks
+                    && prio_rank(t.priority) > prio_rank(cur_prio)
+                    && cpu_allowed(t.cpu_affinity, cpu_id)
+                {
+                    needs_sched = true;
+                    break;
+                }
+            }
         }
     }
     drop(s);
@@ -1931,4 +2019,87 @@ pub fn timer_tick() {
 pub fn active_task_count() -> usize {
     let s = SCHED.lock();
     s.tasks.iter().filter(|t| t.state != TaskState::Unused).count()
+}
+
+/// Return the active cgroup ID of the currently executing task (0 = root cgroup).
+pub fn current_cgroup_id() -> u16 {
+    let s = SCHED.lock();
+    let cpu = crate::kernel::smp::get_cpu_id().min(MAX_CPUS - 1);
+    if let Some(idx) = s.current[cpu] {
+        if idx < MAX_TASKS
+            && s.tasks[idx].state != TaskState::Unused
+            && s.tasks[idx].state != TaskState::Terminated
+        {
+            return s.tasks[idx].cgroup_id;
+        }
+    }
+    0
+}
+
+
+/// Periodic SMP work-stealing / load balancer.
+/// Balances Ready tasks that have no strict single-CPU affinity across online CPUs
+/// by migrating excess ready tasks away from the busiest CPU to idle/light CPUs.
+pub fn smp_balance_once() -> usize {
+    let mut s = SCHED.lock();
+    let online = s.current.iter().filter(|c| c.is_some()).count().max(1).min(MAX_CPUS);
+    if online <= 1 {
+        return 0;
+    }
+    let mut loads = [0usize; MAX_CPUS];
+    for t in s.tasks.iter() {
+        if t.state == TaskState::Ready || t.state == TaskState::Running {
+            let cpu = (t.last_cpu as usize).min(online - 1);
+            loads[cpu] += 1;
+        }
+    }
+    let mut busiest = 0usize;
+    let mut lightest = 0usize;
+    for c in 1..online {
+        if loads[c] > loads[busiest] {
+            busiest = c;
+        }
+        if loads[c] < loads[lightest] {
+            lightest = c;
+        }
+    }
+    if loads[busiest] <= loads[lightest] + 1 {
+        return 0;
+    }
+    let mut topo_loads = [0usize; crate::kernel::topology_sched::MAX_TOPO_CPUS];
+    for c in 0..online.min(crate::kernel::topology_sched::MAX_TOPO_CPUS) {
+        topo_loads[c] = loads[c];
+    }
+    let mut migrated = 0usize;
+    for t in s.tasks.iter_mut() {
+        if t.state != TaskState::Ready {
+            continue;
+        }
+        if (t.last_cpu as usize) != busiest {
+            continue;
+        }
+        let target = crate::kernel::topology_sched::select_best_cpu(
+            t.cpu_affinity,
+            busiest,
+            t.priority,
+            online,
+            &topo_loads,
+        );
+        if target != busiest && cpu_allowed(t.cpu_affinity, target) && loads[busiest] > loads[target] + 1 {
+            t.last_cpu = target as u32;
+            migrated += 1;
+            loads[busiest] -= 1;
+            loads[target] += 1;
+            if target < topo_loads.len() {
+                topo_loads[target] = loads[target];
+            }
+            if busiest < topo_loads.len() {
+                topo_loads[busiest] = loads[busiest];
+            }
+            if loads[busiest] <= loads[lightest] + 1 {
+                break;
+            }
+        }
+    }
+    migrated
 }

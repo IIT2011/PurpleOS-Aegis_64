@@ -5,23 +5,48 @@
 //! before copying data between kernel buffers and userspace virtual addresses.
 //! Zero unchecked raw user pointer dereferencing.
 
-use crate::arch::x86_64::cpu::{clac, read_cr3, stac};
+use crate::arch::x86_64::cpu::{clac, lfence, read_cr3, stac};
 
 /// SMAP guard (K-01): AC is set only for the validated copy itself and
 /// cleared on every exit path, so no other ring-0 code runs with
 /// supervisor user-access enabled. No-op on CPUs without SMAP.
-struct AcGuard;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static UACCESS_ACTIVE: [AtomicBool; crate::kernel::task::MAX_CPUS] = [const { AtomicBool::new(false) }; crate::kernel::task::MAX_CPUS];
+static UACCESS_PF_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Called by the IDT #PF handler: returns `true` if the fault occurred inside an active uaccess copy.
+pub fn check_and_record_uaccess_pf() -> bool {
+    let cpu = crate::kernel::smp::get_cpu_id().min(crate::kernel::task::MAX_CPUS - 1);
+    if UACCESS_ACTIVE[cpu].load(Ordering::Acquire) {
+        UACCESS_PF_COUNT.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn uaccess_pf_count() -> u64 {
+    UACCESS_PF_COUNT.load(Ordering::Relaxed)
+}
+
+struct AcGuard {
+    cpu: usize,
+}
 
 impl AcGuard {
     fn new() -> Self {
+        let cpu = crate::kernel::smp::get_cpu_id().min(crate::kernel::task::MAX_CPUS - 1);
+        UACCESS_ACTIVE[cpu].store(true, Ordering::Release);
         stac();
-        AcGuard
+        AcGuard { cpu }
     }
 }
 
 impl Drop for AcGuard {
     fn drop(&mut self) {
         clac();
+        UACCESS_ACTIVE[self.cpu].store(false, Ordering::Release);
     }
 }
 use crate::kernel::posix::{EFAULT, ENAMETOOLONG};
@@ -134,6 +159,7 @@ pub fn copy_from_user(user_src: u64, kernel_dst: &mut [u8]) -> Result<(), i64> {
     // around the copy, with the fault-safe copy returning EFAULT).
     let _vm_guard = vmm::vm_lock();
     validate_user_range_locked(user_src, kernel_dst.len(), false)?;
+    lfence(); // Spectre v1 bounds-check bypass barrier
     let _ac = AcGuard::new();
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -153,6 +179,7 @@ pub fn copy_to_user(kernel_src: &[u8], user_dst: u64) -> Result<(), i64> {
     // Same lock/TOCTOU/fault analysis as copy_from_user.
     let _vm_guard = vmm::vm_lock();
     validate_user_range_locked(user_dst, kernel_src.len(), true)?;
+    lfence(); // Spectre v1 bounds-check bypass barrier
     let _ac = AcGuard::new();
     unsafe {
         core::ptr::copy_nonoverlapping(kernel_src.as_ptr(), user_dst as *mut u8, kernel_src.len());

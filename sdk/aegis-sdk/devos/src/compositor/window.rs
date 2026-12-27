@@ -7,9 +7,9 @@ use super::blend::{frost_backdrop, render_drop_shadow, scale_alpha};
 use super::surface::{Rect, Surface};
 
 pub const MAX_WINDOWS: usize = 16;
-pub const TITLEBAR_HEIGHT: usize = 32;
+pub const TITLEBAR_HEIGHT: usize = 36;
 pub const BORDER_WIDTH: usize = 1;
-pub const SHADOW_MARGIN: usize = 18;
+pub const SHADOW_MARGIN: usize = 22;
 
 // Modern PurpleOS Dark Desktop Theme Palette
 pub const COLOR_TITLE_ACTIVE_TOP: u32 = 0xFF5D289D;
@@ -24,9 +24,9 @@ pub const COLOR_CLIENT_BG: u32 = 0xFF100B18;
 pub const COLOR_TEXT_WHITE: u32 = 0xFFFFFFFF;
 pub const COLOR_TEXT_MUTED: u32 = 0xFFB3A7C7;
 
-pub const COLOR_BTN_CLOSE: u32 = 0xFFFF4757;
-pub const COLOR_BTN_MIN: u32 = 0xFFFFA502;
-pub const COLOR_BTN_MAX: u32 = 0xFF2ED573;
+pub const COLOR_BTN_CLOSE: u32 = 0xFFFF5F57;
+pub const COLOR_BTN_MIN: u32 = 0xFFFEBC2E;
+pub const COLOR_BTN_MAX: u32 = 0xFF28C840;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ResizeEdge {
@@ -51,7 +51,7 @@ pub enum WindowHitArea {
     ResizeBorder(ResizeEdge),
 }
 
-const RESIZE_GRAB: i32 = 7;
+const RESIZE_GRAB: i32 = 10;
 pub const MIN_CLIENT_WIDTH: usize = 160;
 pub const MIN_CLIENT_HEIGHT: usize = 96;
 
@@ -91,7 +91,7 @@ fn draw_control(
                 let c = if focused {
                     color
                 } else {
-                    super::blend::interpolate_color(color, 0xFF443B52, 2, 3)
+                    0x55B8ACC8
                 };
                 target.blend_pixel(
                     px as usize,
@@ -201,7 +201,7 @@ impl Window {
             is_visible: true,
             anim_step: 0,
             anim_dx: 0,
-            anim_dy: 24,
+            anim_dy: 36,
             focus_pulse: 6,
             minimizing: false,
             surface,
@@ -401,6 +401,7 @@ impl Window {
 
     /// Cubic-bezier ease-out curve (q8: 256 -> 0 over 8 frames).
     #[inline]
+    #[allow(dead_code)]
     fn ease_out_q8(step: u8) -> i32 {
         const EASE_OUT_Q8: [i32; 9] = [256, 176, 114, 70, 38, 18, 7, 2, 0];
         EASE_OUT_Q8[step.min(8) as usize]
@@ -413,23 +414,26 @@ impl Window {
         self.anim_step = 0;
     }
 
-    /// Smoothly interpolate X offset using cubic-bezier ease-out.
+    /// Smoothly interpolate X offset using a liquid elastic settle curve
+    /// (slight overshoot before settling, matching `anim_y_offset`).
     #[inline]
     pub fn anim_x_offset(&self) -> i32 {
-        (self.anim_dx * Self::ease_out_q8(self.anim_step)) / 256
+        const LIQUID_X_Q8: [i32; 9] = [256, 148, 72, 22, -16, -24, -12, -3, 0];
+        let step = self.anim_step.min(8) as usize;
+        (self.anim_dx * LIQUID_X_Q8[step]) / 256
     }
 
-    /// Smoothly interpolate Y offset: liquid on both ends. Minimizing
-    /// anticipates (a few pixels the other way), then accelerates with a
-    /// soft landing; restoring overshoots slightly before settling.
+    /// Smoothly interpolate Y offset: full-liquid elastic spring on both ends.
+    /// Minimizing anticipates upward then accelerates into the dock; opening
+    /// and restoring bloom past target with crisp elastic overshoot and settle.
     #[inline]
     pub fn anim_y_offset(&self) -> i32 {
         let step = self.anim_step.min(8) as usize;
         if self.minimizing {
-            const DROP_Q8: [i32; 9] = [0, -14, 8, 50, 114, 182, 242, 268, 256];
+            const DROP_Q8: [i32; 9] = [0, -24, -6, 52, 128, 204, 262, 282, 256];
             (self.anim_dy * DROP_Q8[step]) / 256
         } else {
-            const RISE_Q8: [i32; 9] = [256, 152, 92, 50, 22, 6, -6, -3, 0];
+            const RISE_Q8: [i32; 9] = [256, 148, 72, 22, -16, -24, -12, -3, 0];
             (self.anim_dy * RISE_Q8[step]) / 256
         }
     }
@@ -444,10 +448,30 @@ impl Window {
         let dy = self.anim_y_offset();
         let mut tot = self.total_rect();
         tot.x += dx;
+        if self.anim_step < 8 && !self.minimizing {
+            let energy = (8 - self.anim_step) as u8;
+            let rim = scale_alpha(0xFFC084FC, energy.saturating_mul(22));
+            super::desktop::render_rounded_glass_rect(
+                dst,
+                tot.x - 1,
+                tot.y + dy - 1,
+                tot.w + 2,
+                tot.h + 2,
+                13,
+                0x00000000,
+                rim,
+            );
+        }
         tot.y += dy;
 
         // 1. Soft Alpha Drop Shadow (+ subtle Aero/Hyprland focus pulse halo)
         render_drop_shadow(dst, tot, SHADOW_MARGIN);
+        // Subtle liquid glass top specular sheen on the focused window.
+        if self.is_focused && tot.w > 24 {
+            let sheen_w = (tot.w / 2).max(24);
+            let sheen_x = tot.x + ((tot.w - sheen_w) / 2) as i32;
+            dst.fill_rect(Rect::new(sheen_x, tot.y, sheen_w, 1), 0x55FFFFFF);
+        }
         if self.is_focused && self.focus_pulse > 0 {
             let glow = scale_alpha(
                 crate::kernel::preferences::desktop_accent(),
@@ -460,43 +484,46 @@ impl Window {
             dst.fill_rect(Rect::new(ring.right() - 1, ring.y, 1, ring.h), glow);
         }
 
-        // 2. Refined Frosted Glass Border & Specular Rim
+        // 2. Modern Translucent Hairline Glass Frame (no clunky opaque borders)
         let light = crate::kernel::preferences::desktop_light_theme();
         let minimal = crate::kernel::preferences::desktop_minimal_theme();
         let accent = crate::kernel::preferences::desktop_accent();
-        let border_color = if self.is_focused {
-            super::blend::interpolate_color(accent, 0xFFFFFFFF, 1, 4)
+        let rim_color = if self.is_focused {
+            scale_alpha(super::blend::interpolate_color(accent, 0xFFFFFFFF, 1, 2), 165)
         } else if light {
-            0xFFB8AFC8
+            0x668C7FA6
         } else if minimal {
-            0xFF38343F
+            0x55484452
         } else {
-            0xFF423654
+            0x44B8A8D8
         };
-        for edge in [
-            Rect::new(tot.x, tot.y, tot.w, BORDER_WIDTH),
-            Rect::new(
-                tot.x,
-                tot.bottom() - BORDER_WIDTH as i32,
-                tot.w,
-                BORDER_WIDTH,
-            ),
-            Rect::new(tot.x, tot.y, BORDER_WIDTH, tot.h),
-            Rect::new(
-                tot.right() - BORDER_WIDTH as i32,
-                tot.y,
-                BORDER_WIDTH,
-                tot.h,
-            ),
-        ] {
-            dst.fill_rect(edge, border_color);
+        // Alpha-blended 1px hairline border around the window perimeter.
+        for x in tot.x.max(0)..tot.right().min(dst.width as i32) {
+            let ux = x as usize;
+            if tot.y >= 0 && (tot.y as usize) < dst.height {
+                dst.blend_pixel(ux, tot.y as usize, rim_color);
+            }
+            let by = tot.bottom() - 1;
+            if by >= 0 && (by as usize) < dst.height {
+                dst.blend_pixel(ux, by as usize, scale_alpha(rim_color, 180));
+            }
+        }
+        for y in (tot.y + 1).max(0)..(tot.bottom() - 1).min(dst.height as i32) {
+            let uy = y as usize;
+            if tot.x >= 0 && (tot.x as usize) < dst.width {
+                dst.blend_pixel(tot.x as usize, uy, scale_alpha(rim_color, 190));
+            }
+            let rx = tot.right() - 1;
+            if rx >= 0 && (rx as usize) < dst.width {
+                dst.blend_pixel(rx as usize, uy, scale_alpha(rim_color, 190));
+            }
         }
 
         if self.is_csd {
             return;
         }
 
-        // 3. Frosted Obsidian-Amethyst Titlebar with Specular Top Highlight & Win7 Aero Diagonal Sheen
+        // 3. Sleek Liquid-Glass Titlebar (rounded top corners, soft vertical sheen, hairline divider)
         let title_rect = Rect::new(
             self.x + dx + BORDER_WIDTH as i32,
             self.y + dy + BORDER_WIDTH as i32,
@@ -505,64 +532,54 @@ impl Window {
         );
 
         let tint = if light {
-            if self.is_focused {
-                0xE6EFE8F8
-            } else {
-                0xDCE3DDEB
-            }
+            if self.is_focused { 0xE8F4EFFB } else { 0xDCE8E2F0 }
         } else if minimal {
-            if self.is_focused {
-                0xF215121A
-            } else {
-                0xE6101014
-            }
+            if self.is_focused { 0xF014111A } else { 0xE60F0D14 }
         } else if self.is_focused {
-            0xCF261B38
+            0xC81C142B
         } else {
-            0xC41A1524
+            0xB814101E
         };
-        frost_backdrop(dst, title_rect, 6);
+        frost_backdrop(dst, title_rect, 10);
         super::desktop::render_rounded_glass_rect(
             dst,
             title_rect.x,
             title_rect.y,
             title_rect.w,
             title_rect.h,
-            0,
+            8,
             tint,
-            0x28FFFFFF,
+            if self.is_focused { 0x38FFFFFF } else { 0x1EFFFFFF },
         );
-        // Win7 Aero-inspired diagonal glass reflection band on focused titlebars
-        if self.is_focused && !minimal && title_rect.w > 120 {
-            let sheen_x0 = title_rect.x + (title_rect.w as i32) / 5;
-            for row in 0..title_rect.h as i32 {
-                let sx = sheen_x0 + row * 2;
-                let span = (title_rect.w as i32 / 6).min(120);
-                let py = title_rect.y + row;
-                if py >= 0 && py < dst.height as i32 {
-                    for ox in 0..span {
-                        let px = sx + ox;
-                        if px > title_rect.x && px < title_rect.right() - 1 && px >= 0 {
-                            let edge = (ox.min(span - 1 - ox)).min(10);
-                            let alpha = ((edge * 18) / 10) as u8;
-                            if alpha > 0 {
-                                dst.blend_pixel(
-                                    px as usize,
-                                    py as usize,
-                                    (alpha as u32) << 24 | 0x00FF_FFFF,
-                                );
-                            }
-                        }
-                    }
+        // Subtle top-half liquid glass luminance fade (modern frosted refraction, no Aero stripe).
+        if !minimal && title_rect.w > 16 {
+            let fade_rows = (title_rect.h / 2).min(16);
+            for row in 0..fade_rows {
+                let py = title_rect.y + row as i32;
+                if py < 0 || (py as usize) >= dst.height {
+                    continue;
+                }
+                let alpha = (((fade_rows - row) * if self.is_focused { 22 } else { 10 }) / fade_rows) as u8;
+                if alpha == 0 {
+                    continue;
+                }
+                let col = ((alpha as u32) << 24) | 0x00FF_FFFF;
+                let x0 = (title_rect.x + 6).max(0) as usize;
+                let x1 = (title_rect.right() - 6).min(dst.width as i32).max(0) as usize;
+                for px in x0..x1 {
+                    dst.blend_pixel(px, py as usize, col);
                 }
             }
         }
-        // Subtle 1px specular sheen across top of titlebar
-        if title_rect.w > 4 {
-            dst.fill_rect(
-                Rect::new(title_rect.x + 1, title_rect.y, title_rect.w - 2, 1),
-                0x36FFFFFF,
-            );
+        // Crisp 1px hairline divider between titlebar and client area.
+        let div_y = title_rect.bottom() - 1;
+        if div_y >= 0 && (div_y as usize) < dst.height {
+            let x0 = title_rect.x.max(0) as usize;
+            let x1 = title_rect.right().min(dst.width as i32).max(0) as usize;
+            let div_col = if light { 0x26000000 } else { 0x22FFFFFF };
+            for px in x0..x1 {
+                dst.blend_pixel(px, div_y as usize, div_col);
+            }
         }
 
         // 4. Titlebar Text
@@ -572,7 +589,16 @@ impl Window {
             COLOR_TEXT_MUTED
         };
         use crate::drivers::font::{self, FontWeight};
-        let text_x = (title_rect.x + 10).max(0) as usize;
+        let title_w = font::text_width(self.title_str(), FontWeight::Bold);
+        let centered_x = title_rect.x + ((title_rect.w as i32 - title_w as i32) / 2);
+        let min_x = title_rect.x + 14;
+        let right_guard = self.control_bounds(CONTROLS.len() - 1).x - CONTROL_GAP - title_w as i32;
+        let text_x = if centered_x >= min_x && centered_x <= right_guard {
+            centered_x
+        } else {
+            min_x
+        }
+        .max(0) as usize;
         let text_y = (title_rect.y
             + (TITLEBAR_HEIGHT.saturating_sub(font::DESKTOP_HEIGHT) / 2) as i32)
             .max(0) as usize;
@@ -608,24 +634,10 @@ impl Window {
         let glass = self.is_glass;
         if glass {
             let area = Rect::new(dst_x, dst_y, self.client_w, self.client_h);
-            frost_backdrop(dst, area, 0);
-            let screen = Rect::new(0, 0, dst.width, dst.height);
-            if let Some(visible) = area.intersection(&screen) {
-                let y0 = visible.y as usize;
-                let y1 = visible.bottom() as usize;
-                let x0 = visible.x as usize;
-                let x1 = visible.right() as usize;
-                unsafe {
-                    for y in y0..y1 {
-                        let row_ptr = dst.pixels.add(y * dst.stride);
-                        for x in x0..x1 {
-                            let p = row_ptr.add(x);
-                            *p = super::blend::blend_pixels(0x76130C1F, *p);
-                        }
-                    }
-                }
-            }
+            super::blend::frost_backdrop_tinted(dst, area, 0, 0x76130C1F);
+            dst.blit_over_opaque(&self.surface, src_rect, dst_x, dst_y);
+        } else {
+            dst.blit(&self.surface, src_rect, dst_x, dst_y, false);
         }
-        dst.blit(&self.surface, src_rect, dst_x, dst_y, glass);
     }
 }

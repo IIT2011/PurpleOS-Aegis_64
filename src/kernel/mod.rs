@@ -1,3 +1,4 @@
+pub mod boot_mode;
 // Kernel subsystems.
 pub(crate) mod accounts;
 #[cfg(target_arch = "x86_64")]
@@ -20,6 +21,8 @@ pub mod desktop_services;
 pub mod desktop_lock;
 pub mod driver_model;
 #[cfg(target_arch = "x86_64")]
+pub mod drm_ipc;
+#[cfg(target_arch = "x86_64")]
 pub mod ebpf;
 pub mod events;
 #[cfg(target_arch = "x86_64")]
@@ -27,16 +30,22 @@ pub mod firmware;
 #[cfg(target_arch = "x86_64")]
 pub mod gaming;
 pub mod health;
+pub mod hw_diag;
+pub mod stress;
 #[cfg(target_arch = "x86_64")]
 pub mod hypervisor;
 #[cfg(target_arch = "x86_64")]
 pub mod io_ring;
 #[cfg(target_arch = "x86_64")]
 pub mod ipc;
+#[cfg(target_arch = "x86_64")]
+pub mod isolation;
 pub mod irq;
 pub mod ksym;
 #[cfg(target_arch = "x86_64")]
 pub mod livepatch;
+#[cfg(target_arch = "x86_64")]
+pub mod modloader;
 pub mod pathdb;
 pub mod posix;
 #[cfg(target_arch = "x86_64")]

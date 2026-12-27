@@ -12,6 +12,10 @@ const LOADED_IMAGE: Guid = Guid(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0, 0xa0
 const DEVICE_PATH: Guid = Guid(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const DISK_IO: Guid = Guid(0xce345171, 0xba0b, 0x11d2, [0x8e, 0x4f, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const BLOCK_IO: Guid = Guid(0x964e5b21, 0x6459, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const SIMPLE_FS: Guid = Guid(0x964e5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const FILE_INFO_ID: Guid = Guid(0x09576e92, 0x6d3f, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const RAMDISK_MAX_BYTES: u64 = 192 * 1024 * 1024;
+const RAMDISK_LIMIT: u64 = 1 << 32;
 const AEGISFS_GUID: [u8; 16] = *b"PURPLE-OS-FS-V20";
 
 #[repr(C)]
@@ -47,11 +51,33 @@ struct Media {
     last_block: u64,
 }
 
+
+#[repr(C)]
+struct SimpleFileSystem {
+    revision: u64,
+    open_volume: unsafe extern "efiapi" fn(*const SimpleFileSystem, *mut *const EfiFile) -> Status,
+}
+
+#[repr(C)]
+struct EfiFile {
+    revision: u64,
+    open: unsafe extern "efiapi" fn(*const EfiFile, *mut *const EfiFile, *const u16, u64, u64) -> Status,
+    close: unsafe extern "efiapi" fn(*const EfiFile) -> Status,
+    delete: usize,
+    read: unsafe extern "efiapi" fn(*const EfiFile, *mut usize, *mut u8) -> Status,
+    write: usize,
+    get_position: usize,
+    set_position: usize,
+    get_info: unsafe extern "efiapi" fn(*const EfiFile, *const Guid, *mut usize, *mut u8) -> Status,
+}
+
 pub(super) struct SystemDisk {
     io: *const DiskIo,
     media_id: u32,
     disk_size: u64,
     start: u64,
+    part_bytes: u64,
+    ramdisk_addr: u64,
     data_end: u32,
     inode_start: u32,
     root_block: u32,
@@ -111,21 +137,115 @@ fn crc32(data: &[u8]) -> u32 {
 
 impl SystemDisk {
     pub(super) unsafe fn open(image: Handle, services: &BootServices) -> Option<Self> {
+        if let Some(disk) = Self::open_gpt_disk(image, services) {
+            return Some(disk);
+        }
+        Self::open_fat_image(image, services)
+    }
+
+    unsafe fn open_fat_image(image: Handle, services: &BootServices) -> Option<Self> {
+        let loaded = &*protocol::<LoadedImage>(services, image, &LOADED_IMAGE)?;
+        let sfs = protocol::<SimpleFileSystem>(services, loaded.device, &SIMPLE_FS)?;
+        let mut root: *const EfiFile = ptr::null();
+        if ((*sfs).open_volume)(sfs, &mut root) != 0 || root.is_null() {
+            return None;
+        }
+        let names: [&[u8]; 2] = [b"aegisfs-v4-system.img", b"AEGISFS-V4-SYSTEM.IMG"];
+        let mut file: *const EfiFile = ptr::null();
+        for name in names {
+            let mut u16buf = [0u16; 64];
+            for (i, &b) in name.iter().enumerate() {
+                u16buf[i] = u16::from(b);
+            }
+            if ((*root).open)(root, &mut file, u16buf.as_ptr(), 1, 0) == 0 && !file.is_null() {
+                break;
+            }
+            file = ptr::null();
+        }
+        if file.is_null() {
+            let _ = ((*root).close)(root);
+            return None;
+        }
+        let mut info_buf = [0u8; 256];
+        let mut info_len = info_buf.len();
+        let ok = ((*file).get_info)(file, &FILE_INFO_ID, &mut info_len, info_buf.as_mut_ptr()) == 0;
+        if !ok || info_len < 16 {
+            let _ = ((*file).close)(file);
+            let _ = ((*root).close)(root);
+            return None;
+        }
+        let file_size = u64_at(&info_buf, 8);
+        if file_size < 4096 || file_size > RAMDISK_MAX_BYTES {
+            let _ = ((*file).close)(file);
+            let _ = ((*root).close)(root);
+            return None;
+        }
+        let pages = (file_size as usize).div_ceil(4096);
+        let mut addr = RAMDISK_LIMIT - 1;
+        if (services.allocate_pages)(1, 2, pages, &mut addr) != 0 {
+            let _ = ((*file).close)(file);
+            let _ = ((*root).close)(root);
+            return None;
+        }
+        let mut done = 0usize;
+        let total = file_size as usize;
+        while done < total {
+            let mut chunk = (total - done).min(1024 * 1024);
+            if ((*file).read)(file, &mut chunk, (addr as *mut u8).add(done)) != 0 || chunk == 0 {
+                let _ = (services.free_pages)(addr, pages);
+                let _ = ((*file).close)(file);
+                let _ = ((*root).close)(root);
+                return None;
+            }
+            done += chunk;
+        }
+        let _ = ((*file).close)(file);
+        let _ = ((*root).close)(root);
+
+        let disk = Self {
+            io: ptr::null(),
+            media_id: 0,
+            disk_size: file_size,
+            start: 0,
+            part_bytes: 0,
+            ramdisk_addr: addr,
+            data_end: 0,
+            inode_start: 2,
+            root_block: 10,
+        };
+        let last_block = (file_size / SECTOR).saturating_sub(1);
+        match disk.parse_gpt_and_superblock(last_block) {
+            Some(parsed) => Some(parsed),
+            None => {
+                let _ = (services.free_pages)(addr, pages);
+                None
+            }
+        }
+    }
+
+    unsafe fn open_gpt_disk(image: Handle, services: &BootServices) -> Option<Self> {
         let handle = whole_disk(services, image)?;
         let block_io = &*protocol::<BlockIo>(services, handle, &BLOCK_IO)?;
         let media = block_io.media.as_ref()?;
         if media.present == 0 || media.logical_partition != 0 || u64::from(media.block_size) != SECTOR {
             return None;
         }
-        let mut disk = Self {
+        let disk = Self {
             io: protocol(services, handle, &DISK_IO)?,
             media_id: media.id,
             disk_size: media.last_block.checked_add(1)?.checked_mul(SECTOR)?,
             start: 0,
+            part_bytes: 0,
+            ramdisk_addr: 0,
             data_end: 0,
             inode_start: 2,
             root_block: 10,
         };
+        disk.parse_gpt_and_superblock(media.last_block)
+    }
+
+    unsafe fn parse_gpt_and_superblock(self, last_block: u64) -> Option<Self> {
+        let mut disk = self;
         let mut header = [0; SECTOR as usize];
         disk.read(SECTOR, &mut header)?;
         let header_size = u32_at(&header, 12) as usize;
@@ -154,11 +274,12 @@ impl SystemDisk {
         let first = u64_at(part, 32);
         let last = u64_at(part, 40);
         if first < u64_at(&header, 40) || last > u64_at(&header, 48) || first > last
-            || last > media.last_block
+            || last > last_block
         {
             return None;
         }
         disk.start = first.checked_mul(SECTOR)?;
+        disk.part_bytes = (last - first + 1).checked_mul(SECTOR)?;
         let mut sb = [0; SECTOR as usize];
         disk.read(disk.start, &mut sb)?;
         let total = u32_at(&sb, 24);
@@ -239,9 +360,45 @@ impl SystemDisk {
         Some(disk)
     }
 
+    pub(super) unsafe fn load_ramdisk(&self, services: &BootServices) -> Option<(u64, u64)> {
+        if self.ramdisk_addr != 0 {
+            return Some((self.ramdisk_addr, self.disk_size));
+        }
+        if self.part_bytes == 0 || self.part_bytes > RAMDISK_MAX_BYTES {
+            return None;
+        }
+        let pages = (self.part_bytes as usize).div_ceil(4096);
+        let mut addr = RAMDISK_LIMIT - 1;
+        if (services.allocate_pages)(1, 2, pages, &mut addr) != 0 {
+            return None;
+        }
+        let total = self.part_bytes as usize;
+        let mut done = 0usize;
+        while done < total {
+            let chunk = (total - done).min(1024 * 1024);
+            let dst = slice::from_raw_parts_mut((addr as *mut u8).add(done), chunk);
+            if self.read(self.start + done as u64, dst).is_none() {
+                let _ = (services.free_pages)(addr, pages);
+                return None;
+            }
+            done += chunk;
+        }
+        Some((addr, self.part_bytes))
+    }
+
     fn read(&self, offset: u64, bytes: &mut [u8]) -> Option<()> {
         if offset.checked_add(bytes.len() as u64)? > self.disk_size {
             return None;
+        }
+        if self.ramdisk_addr != 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    (self.ramdisk_addr + offset) as *const u8,
+                    bytes.as_mut_ptr(),
+                    bytes.len(),
+                );
+            }
+            return Some(());
         }
         (unsafe { ((*self.io).read)(self.io, self.media_id, offset, bytes.len(), bytes.as_mut_ptr()) } == 0)
             .then_some(())

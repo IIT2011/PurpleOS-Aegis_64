@@ -432,9 +432,39 @@ impl Default for GlassyDesktop {
 /// Reads the installed Glassy configuration, falling back to the Balanced
 /// defaults when the file is absent, unreadable or malformed. Called once at
 /// compositor initialization, never in the frame path.
+const GLASSY_CONF_PATH: &str = "/System/Core/GlassyEngine/Configuration/glassy.conf";
+const GLASSY_REGISTRY_PATH: &str = "/System/Core/GlassyEngine/Subengines/registry.conf";
+
+const DEFAULT_GLASSY_CONF: &[u8] = b"# Purple OS Glassy Engine Configuration\n\
+# Interconnected with compositor::glassy_bridge and all Glassy subengines.\n\
+profile = balanced\n\
+max_surface_dimension = 16384\n";
+
+const DEFAULT_SUBENGINE_REGISTRY: &[u8] = b"# Purple OS Glassy Subengine Registry\n\
+subengines = accessibility,action_fluid,dock,focus,idle,lighting,magnification,material_engine,morphing,motion,particle,pointer,reflection,refraction,spring,surface_glass,transition,window_physics\n\
+compositor_bridge = src/compositor/glassy_bridge.rs\n";
+
+fn seed_system_root_layout() {
+    let _ = crate::fs::vfs::mkdir("/System/Core");
+    let _ = crate::fs::vfs::mkdir("/System/Core/GlassyEngine");
+    let _ = crate::fs::vfs::mkdir("/System/Core/GlassyEngine/Configuration");
+    let _ = crate::fs::vfs::mkdir("/System/Core/GlassyEngine/Subengines");
+    let mut probe = [0u8; 16];
+    if crate::fs::vfs::read(GLASSY_CONF_PATH, &mut probe).is_err() {
+        let _ = crate::fs::vfs::write(GLASSY_CONF_PATH, DEFAULT_GLASSY_CONF);
+    }
+    if crate::fs::vfs::read(GLASSY_REGISTRY_PATH, &mut probe).is_err() {
+        let _ = crate::fs::vfs::write(GLASSY_REGISTRY_PATH, DEFAULT_SUBENGINE_REGISTRY);
+    }
+    crate::kernel::isolation::seed_isolation_root_policy();
+    crate::compositor::aegis3d::seed_aegis3d_root_config();
+    crate::kernel::modloader::seed_unsigned_driver_root();
+}
+
 fn load_system_config() -> GlassyConfig {
+    seed_system_root_layout();
     let mut bytes = [0u8; 4096];
-    match crate::fs::vfs::read("System/Core/GlassyEngine/Configuration/glassy.conf", &mut bytes) {
+    match crate::fs::vfs::read(GLASSY_CONF_PATH, &mut bytes) {
         Ok(length) => {
             let text = core::str::from_utf8(&bytes[..length]).unwrap_or("");
             let load = GlassyConfig::parse(text);

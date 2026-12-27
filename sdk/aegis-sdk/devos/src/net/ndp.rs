@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use super::icmpv6::{self, RaInfo};
+use super::icmpv6::RaInfo;
 use super::ipv6;
 use crate::sync::Spinlock;
 
@@ -187,7 +187,6 @@ pub fn insert(addr: [u8; 16], mac: [u8; 6]) {
             }
             None => {
                 victim = Some(i);
-                oldest = 0;
                 break;
             }
         }

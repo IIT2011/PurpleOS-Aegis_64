@@ -103,6 +103,9 @@ impl TtfTableDirectory {
                 data[off + 15],
             ]) as usize;
 
+            if offset.checked_add(length).map_or(true, |end| end > data.len()) {
+                return Err("TTF table offset/length exceeds font buffer");
+            }
             tables[i] = Some(TableRecord {
                 tag,
                 checksum,

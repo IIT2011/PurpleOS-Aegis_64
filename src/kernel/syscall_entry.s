@@ -2,6 +2,7 @@
 .section .text
 .global syscall_entry_asm
 .extern syscall_dispatch
+.extern syscall_signal_hook
 
 /*
  * Hardware SYSCALL entry:
@@ -16,6 +17,7 @@
  */
 syscall_entry_asm:
     swapgs                      /* Swap user GS base with kernel per-CPU GS base */
+    lfence                      /* Mitigate Spectre-SWAPGS (CVE-2019-1125) */
     movq %rsp, %gs:8            /* Save user %rsp in per-CPU bridge */
     movq %rcx, %gs:16           /* Save user %rip (fork resume point) */
     movq %rbx, %gs:32           /* Save user callee-saved registers (fork) */
@@ -68,6 +70,28 @@ syscall_entry_asm:
     call syscall_dispatch
 
     addq $8, %rsp               /* Clean up 7th arg on stack */
+
+    /* Ring-3 signal delivery / rt_sigreturn hook:
+     * rdi = syscall return value (rax), rsi = pointer to saved SyscallFrame (%rsp).
+     * Returns final rax to deliver to Ring 3. */
+    movq %rax, %rdi
+    movq %rsp, %rsi
+    call syscall_signal_hook
+
+    /* Sanitize saved user RFLAGS at 104(%rsp): enforce IF=1, clear IOPL/RF/VM/AC */
+    movq 104(%rsp), %r11
+    andq $~0x00073000, %r11
+    orq  $0x00000202, %r11
+    movq %r11, 104(%rsp)
+
+    /* Canonical lower-half user RIP check (defeats Intel SYSRET #GP CVE-2012-0217) */
+    movq 96(%rsp), %rcx
+    shrq $47, %rcx
+    testq %rcx, %rcx
+    jz .Lsysret_canonical_ok
+    movq $0, 96(%rsp)
+.Lsysret_canonical_ok:
+    lfence                      /* Speculation barrier before returning to Ring 3 */
 
     popq %r10
     popq %r9

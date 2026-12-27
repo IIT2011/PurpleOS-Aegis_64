@@ -978,6 +978,7 @@ fn trust_ceilings(trust: &TrustResult) -> (u32, u32) {
 
 // ---------- plan execution ----------
 
+#[derive(Clone)]
 enum CandSource {
     Imported(Vec<u8>),
     Index(usize),
@@ -1022,42 +1023,58 @@ fn download_to_slot(
         }
         slot_out = slot;
         let clean = blob_path(slot).trim_start_matches('/').to_owned();
-        let mut offset = 0usize;
-        let mut hasher = KernelSha256::new();
         let expected_size = entry.size as usize;
         let fs_ref = fs;
-        let mut sink = |chunk: &[u8]| -> bool {
-            let mut coff = 0usize;
-            while coff < chunk.len() {
-                let take = (chunk.len() - coff).min(4096);
-                match fs_ref.write_file_at_owned(
-                    &clean,
-                    offset,
-                    &chunk[coff..coff + take],
-                    uid,
-                    gid,
-                ) {
-                    Ok(w) if w == take => {}
-                    _ => return false,
-                }
-                offset += take;
-                coff += take;
+        let mut last_err: &'static str = "download failed";
+        for attempt in 0..2u8 {
+            if attempt > 0 {
+                let _ = fs_ref.delete_file(&clean);
             }
-            hasher.update(chunk);
-            offset <= expected_size
-        };
-        let total =
-            crate::net::tls::https_get(&host, port, &art_path, &mut sink, expected_size, 30_000)?;
-        if total != expected_size {
-            return Err("download size mismatch");
+            let mut offset = 0usize;
+            let mut hasher = KernelSha256::new();
+            let mut sink = |chunk: &[u8]| -> bool {
+                let mut coff = 0usize;
+                while coff < chunk.len() {
+                    let take = (chunk.len() - coff).min(4096);
+                    match fs_ref.write_file_at_owned(
+                        &clean,
+                        offset,
+                        &chunk[coff..coff + take],
+                        uid,
+                        gid,
+                    ) {
+                        Ok(w) if w == take => {}
+                        _ => return false,
+                    }
+                    offset += take;
+                    coff += take;
+                }
+                hasher.update(chunk);
+                offset <= expected_size
+            };
+            match crate::net::tls::https_get(&host, port, &art_path, &mut sink, expected_size, 30_000)
+            {
+                Ok(total) => {
+                    if total != expected_size {
+                        let _ = fs_ref.delete_file(&clean);
+                        return Err("download size mismatch");
+                    }
+                    let digest = hasher.finalize();
+                    if digest != entry.sha256 {
+                        let _ = fs_ref.delete_file(&clean);
+                        return Err("download digest mismatch");
+                    }
+                    let _ = fs_ref.set_mode(&clean, 0o644);
+                    fs_ref.sync()?;
+                    return Ok(digest);
+                }
+                Err(e) => {
+                    let _ = fs_ref.delete_file(&clean);
+                    last_err = e;
+                }
+            }
         }
-        let digest = hasher.finalize();
-        if digest != entry.sha256 {
-            return Err("download digest mismatch");
-        }
-        let _ = fs_ref.set_mode(&clean, 0o644);
-        fs_ref.sync()?;
-        Ok(digest)
+        Err(last_err)
     })
     .ok_or("filesystem unavailable")?;
     let digest = result?;
@@ -1941,18 +1958,48 @@ fn repo_refresh_locked(repo_name: Option<&str>, establish: bool) -> Result<Strin
             st.repos.clone()
         }
     };
-    let repo =
-        match repo_name {
-            Some(name) => repos
-                .iter()
-                .find(|r| r.name == name)
-                .cloned()
-                .ok_or("unknown repository")?,
-            None => repos.iter().min_by_key(|r| r.priority).cloned().ok_or(
-                "no repository configured (add one with: zyrix repo add <name> <https-url>)",
-            )?,
-        };
-    let (index, digest, bytes) = fetch_index_for_repo(&repo)?;
+    let candidates: Vec<RepoCfg> = match repo_name {
+        Some(name) => alloc::vec![repos
+            .iter()
+            .find(|r| r.name == name)
+            .cloned()
+            .ok_or("unknown repository")?],
+        None => {
+            if repos.is_empty() {
+                return Err(
+                    "no repository configured (add one with: zyrix repo add <name> <https-url>)",
+                );
+            }
+            let mut sorted = repos.clone();
+            sorted.sort_by_key(|r| r.priority);
+            sorted
+        }
+    };
+    let mut fetched: Option<(RepoCfg, RepoIndex, [u8; 32], Vec<u8>)> = None;
+    let mut last_fetch_err: &'static str = "repository refresh failed";
+    for cand in candidates {
+        match fetch_index_for_repo(&cand) {
+            Ok((idx, dig, raw)) => {
+                fetched = Some((cand, idx, dig, raw));
+                break;
+            }
+            Err(e) => {
+                last_fetch_err = e;
+            }
+        }
+    }
+    let (repo, index, digest, bytes) = fetched.ok_or(last_fetch_err)?;
+    // TUF freeze-attack & clock-skew protection using SNTP/RTC Unix epoch.
+    let now_unix = crate::net::sntp::unix_now();
+    if now_unix > 1_700_000_000 {
+        let now_u = now_unix as u64;
+        if index.header.not_after_unix > 0 && now_u > index.header.not_after_unix {
+            return Err("repository index expired (not_after_unix exceeded)");
+        }
+        if index.header.issued_unix > now_u.saturating_add(86_400) {
+            return Err("repository index issued_unix is in the future");
+        }
+    }
     // HWM / freshness gate.
     let (hwm_epoch, hwm_sha) = {
         let st = STATE.lock();
@@ -2242,6 +2289,67 @@ fn op_install_online(
     )
 }
 
+fn op_upgrade_all(scope: ScopeIntent, caller: &Caller) -> Result<String, String> {
+    require_operational().map_err(|e| e.to_string())?;
+    let refresh_msg = repo_refresh_locked(None, false).map_err(|e| e.to_string())?;
+    let (candidates, sources) = index_candidates().map_err(|e| e.to_string())?;
+    let pending: Vec<(PackageId, Version, Version)> = {
+        let st = STATE.lock();
+        let db = st.active.as_ref().ok_or("no active database".to_string())?;
+        let idx = st.cached_index.as_ref().ok_or("no online index loaded".to_string())?;
+        let mut list = Vec::new();
+        for row in &db.rows {
+            if row.state != STATE_INSTALLED {
+                continue;
+            }
+            if let Some(best) = idx
+                .entries
+                .iter()
+                .filter(|e| e.id() == row.id && e.version() > row.version)
+                .max_by_key(|e| e.version())
+            {
+                list.push((row.id, row.version, best.version()));
+            }
+        }
+        list
+    };
+    let mut out = format!("{refresh_msg}
+");
+    if pending.is_empty() {
+        out.push_str("all installed packages are up to date
+");
+        return Ok(out);
+    }
+    let mut upgraded = 0usize;
+    for (pid, cur, target) in pending {
+        match execute_plan(
+            pid,
+            VersionConstraint::exact(target),
+            ExecContext {
+                candidates: candidates.clone(),
+                sources: sources.clone(),
+                imported_bytes: None,
+            },
+            scope,
+            caller,
+            PROVENANCE_ONLINE,
+        ) {
+            Ok(msg) => {
+                upgraded += 1;
+                out.push_str(&format!("upgraded {pid} {cur} -> {target}: {msg}
+"));
+            }
+            Err(e) => {
+                out.push_str(&format!("skipped {pid} {cur} -> {target}: {e}
+"));
+            }
+        }
+    }
+    out.push_str(&format!("upgrade complete: {upgraded} package(s) updated
+"));
+    Ok(out)
+}
+
 /// True when `path` is a strict descendant of the caller's home directory.
 /// The `Caller` identity is authoritative here (it is captured at entry from
 /// the calling task); this must not re-read ambient task state, so a request
@@ -2395,6 +2503,42 @@ fn op_verify(id: &str) -> Result<String, String> {
         text.push_str("WARNING: installed blob digest mismatch — run repair or quarantine\n");
     }
     Ok(text)
+}
+
+fn op_verify_all() -> Result<String, String> {
+    let ids: Vec<String> = {
+        let st = STATE.lock();
+        let db = st.active.as_ref().ok_or("no active database".to_string())?;
+        db.rows
+            .iter()
+            .filter(|r| r.blob_slot != 0)
+            .map(|r| r.id.to_string())
+            .collect()
+    };
+    if ids.is_empty() {
+        return Ok("no staged packages to verify
+".to_string());
+    }
+    let mut out = String::new();
+    let mut ok_count = 0usize;
+    let total = ids.len();
+    for id in &ids {
+        match op_verify(id) {
+            Ok(line) => {
+                if line.contains("digest_match=true") && line.contains("Verified") {
+                    ok_count += 1;
+                }
+                out.push_str(&line);
+            }
+            Err(e) => {
+                out.push_str(&format!("{id}: ERROR ({e})
+"));
+            }
+        }
+    }
+    out.push_str(&format!("verified {ok_count}/{total} staged package(s)
+"));
+    Ok(out)
 }
 
 fn op_repair(id: &str, caller: &Caller) -> Result<String, String> {
@@ -2867,7 +3011,9 @@ fn run_op(req: &AbiRequest, caller: &Caller) -> Result<String, String> {
             // Refresh advances the replay-protection HWM baseline, so it is
             // a system mutation, not a query.
             require_privileged(caller, "zyrix:repo-refresh")?;
-            repo_refresh_internal(None, false).map_err(|e| e.to_string())
+            let target = req.text.trim();
+            let repo_opt = if target.is_empty() { None } else { Some(target) };
+            repo_refresh_internal(repo_opt, false).map_err(|e| e.to_string())
         }
         abi::OP_REPO_LIST => {
             let repos = {
@@ -2951,14 +3097,18 @@ fn run_op(req: &AbiRequest, caller: &Caller) -> Result<String, String> {
             Ok(s)
         }
         abi::OP_INSTALL | abi::OP_UPGRADE => {
-            let id = req.pkg_id.ok_or("pkg id required".to_string())?.to_string();
             let scope = if req.text.trim() == "system" {
                 ScopeIntent::System
             } else {
                 ScopeIntent::User
             };
             let _flight = FlightGuard::acquire().map_err(|e| e.to_string())?;
-            op_install_online(&id, req.version, scope, caller)
+            if req.op == abi::OP_UPGRADE && req.pkg_id.is_none() {
+                op_upgrade_all(scope, caller)
+            } else {
+                let id = req.pkg_id.ok_or("pkg id required".to_string())?.to_string();
+                op_install_online(&id, req.version, scope, caller)
+            }
         }
         abi::OP_REMOVE => {
             let _flight = FlightGuard::acquire().map_err(|e| e.to_string())?;
@@ -2969,10 +3119,10 @@ fn run_op(req: &AbiRequest, caller: &Caller) -> Result<String, String> {
             let _flight = FlightGuard::acquire().map_err(|e| e.to_string())?;
             op_import(req.text.trim(), caller)
         }
-        abi::OP_VERIFY => {
-            let id = req.pkg_id.ok_or("pkg id required".to_string())?;
-            op_verify(&id.to_string())
-        }
+        abi::OP_VERIFY => match req.pkg_id {
+            Some(id) => op_verify(&id.to_string()),
+            None => op_verify_all(),
+        },
         abi::OP_REPAIR => {
             let _flight = FlightGuard::acquire().map_err(|e| e.to_string())?;
             let id = req.pkg_id.ok_or("pkg id required".to_string())?;
@@ -3161,13 +3311,23 @@ pub fn shell_command_as(args: &str, caller: &Caller) -> String {
             }
             "install" | "upgrade" => {
                 req.op = if verb == "install" { abi::OP_INSTALL } else { abi::OP_UPGRADE };
-                req.pkg_id = Some(PackageId::new(rest.first().copied().unwrap_or("")).map_err(|_| "bad package id".to_string())?);
-                // Optional trailing args: [version] [user|system]
-                for extra in &rest[1..] {
-                    if *extra == "system" || *extra == "user" {
-                        req.text = extra.to_string();
-                    } else if let Ok(v) = Version::parse(extra) {
-                        req.version = Some(v);
+                let first = rest.first().copied().unwrap_or("");
+                if verb == "upgrade" && (first.is_empty() || first == "--all" || first == "system" || first == "user") {
+                    req.pkg_id = None;
+                    for extra in &rest {
+                        if *extra == "system" || *extra == "user" {
+                            req.text = extra.to_string();
+                        }
+                    }
+                } else {
+                    req.pkg_id = Some(PackageId::new(first).map_err(|_| "bad package id".to_string())?);
+                    // Optional trailing args: [version] [user|system]
+                    for extra in &rest[1..] {
+                        if *extra == "system" || *extra == "user" {
+                            req.text = extra.to_string();
+                        } else if let Ok(v) = Version::parse(extra) {
+                            req.version = Some(v);
+                        }
                     }
                 }
                 run_op(&req, &caller)
@@ -3184,7 +3344,10 @@ pub fn shell_command_as(args: &str, caller: &Caller) -> String {
             }
             "verify" => {
                 req.op = abi::OP_VERIFY;
-                req.pkg_id = Some(PackageId::new(rest.first().copied().unwrap_or("")).map_err(|_| "bad package id".to_string())?);
+                let first = rest.first().copied().unwrap_or("");
+                if !first.is_empty() && first != "--all" {
+                    req.pkg_id = Some(PackageId::new(first).map_err(|_| "bad package id".to_string())?);
+                }
                 run_op(&req, &caller)
             }
             "repair" => {
@@ -3199,7 +3362,7 @@ pub fn shell_command_as(args: &str, caller: &Caller) -> String {
                     Some(id) => op_quarantine(id),
                 }
             }
-            "update-check" => {
+            "update" | "update-check" => {
                 req.op = abi::OP_UPDATE_CHECK;
                 run_op(&req, &caller)
             }
@@ -3226,6 +3389,9 @@ pub fn shell_command_as(args: &str, caller: &Caller) -> String {
                 }
                 Some("refresh") => {
                     req.op = abi::OP_REPO_REFRESH;
+                    if let Some(name) = rest.get(1) {
+                        req.text = (*name).to_string();
+                    }
                     run_op(&req, &caller)
                 }
                 Some("add") => {

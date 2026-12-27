@@ -9,14 +9,14 @@ use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::crypto::sha256::Sha256;
+use crate::zyrix::sha256::Sha256;
 
 // ---------- SHA-256 HMAC / HKDF ----------
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = crate::crypto::sha256::hash(key);
+        let hashed = crate::zyrix::sha256::sha256(key);
         key_block[..32].copy_from_slice(&hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
@@ -1072,6 +1072,7 @@ fn u256_from_be(bytes: &[u8]) -> U256 {
     out
 }
 
+#[allow(dead_code)]
 fn u256_to_be(a: &U256) -> [u8; 32] {
     let mut out = [0u8; 32];
     for i in 0..4 {
@@ -1943,5 +1944,23 @@ mod tests {
     fn der_time_parse() {
         assert_eq!(der_time_to_unix(0x17, b"700101000000Z"), Some(0));
         assert_eq!(der_time_to_unix(0x18, b"20240101000000Z"), Some(1704067200));
+    }
+}
+
+/// Volatile memory scrub + compiler fence to prevent dead-store elimination of secret keys.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// 32-byte cryptographic key wrapper that automatically scrubs itself on drop.
+pub struct ZeroizingKey(pub [u8; 32]);
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
     }
 }

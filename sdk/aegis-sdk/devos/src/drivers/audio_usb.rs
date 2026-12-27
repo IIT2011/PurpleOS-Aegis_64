@@ -37,9 +37,11 @@ const UAC_FORMAT_TAG_PCM: u16 = 0x0001;
 const UAC_TERMINAL_STREAMING: u16 = 0x0101;
 
 const UAC_SET_CUR: u8 = 0x01;
+#[allow(dead_code)]
 const UAC_GET_CUR: u8 = 0x81;
 const UAC_GET_MIN: u8 = 0x82;
 const UAC_GET_MAX: u8 = 0x83;
+#[allow(dead_code)]
 const UAC_GET_RES: u8 = 0x84;
 
 const UAC_FU_MUTE: u8 = 0x01;
@@ -379,6 +381,7 @@ fn parse_uac1(config: &[u8]) -> Option<Uac1Info> {
 // ---- Class requests ----
 
 #[derive(Copy, Clone)]
+#[allow(dead_code)]
 struct FeatureUnit {
     device: usize,
     ac_iface: u8,

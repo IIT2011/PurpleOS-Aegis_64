@@ -1,0 +1,19 @@
+[package]
+name = "aegis64-driver-r8169"
+version = "0.1.0"
+edition = "2021"
+description = "Realtek RTL8168/8169/8125 GbE PCIe Ethernet driver (APDRV ABI v2)"
+license = "MPL-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+overflow-checks = false

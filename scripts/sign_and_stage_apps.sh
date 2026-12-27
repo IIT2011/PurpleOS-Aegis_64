@@ -49,11 +49,13 @@ TERM_KEY="$(resolve_key terminal_publisher.pem)"
 FILES_KEY="$(resolve_key purple_files_publisher.pem)"
 SETTINGS_KEY="$(resolve_key purple_settings_publisher.pem)"
 MONITOR_KEY="$(resolve_key purple_monitor_publisher.pem)"
+EDIT_KEY="$(resolve_key purple_edit_publisher.pem || echo "$TERM_KEY")"
 
 TERM_PUB="$(openssl pkey -in "$TERM_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 FILES_PUB="$(openssl pkey -in "$FILES_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 SETTINGS_PUB="$(openssl pkey -in "$SETTINGS_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 MONITOR_PUB="$(openssl pkey -in "$MONITOR_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+EDIT_PUB="$(openssl pkey -in "$EDIT_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
 # Application sources live in the dedicated applications repository
 # (sibling checkout by default; override with PURPLE_APPS_DIR).
 PURPLE_APPS_DIR="${PURPLE_APPS_DIR:-../Aegis_Purple-Applications/applications}"
@@ -63,12 +65,16 @@ cp "$PURPLE_APPS_DIR/purple-settings/build/purple.settings.apapplication" "build
 if [[ -f "$PURPLE_APPS_DIR/purple-monitor/build/purple.monitor.apapplication" ]]; then
     cp "$PURPLE_APPS_DIR/purple-monitor/build/purple.monitor.apapplication" "build/applications/purple.monitor.apapplication"
 fi
+if [[ -f "$PURPLE_APPS_DIR/purple-edit/build/purple.edit.apapplication" ]]; then
+    cp "$PURPLE_APPS_DIR/purple-edit/build/purple.edit.apapplication" "build/applications/purple.edit.apapplication"
+fi
 cat > build/applications/trust.policy <<EOF
 APTRUST1
 terminal $TERM_PUB 6 2
 purple.files $FILES_PUB 6 2
 purple.settings $SETTINGS_PUB 6 2
 purple.monitor $MONITOR_PUB 2 2
+purple.edit $EDIT_PUB 6 2
 EOF
 
 echo "Generating and signing build/cmd.dtbase..."

@@ -13,7 +13,10 @@ pub mod arp;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod firewall;
+pub mod voidgate_builtin;
 pub mod sntp;
+pub mod weather;
 pub mod http;
 pub mod https_roots;
 pub mod icmp;
@@ -263,7 +266,9 @@ pub fn nic_is_module() -> bool {
 }
 
 pub fn nic_ready() -> bool {
-    module_net().is_some() || crate::drivers::rtl8139::is_ready()
+    module_net().is_some()
+        || crate::drivers::e1000e::is_ready()
+        || crate::drivers::rtl8139::is_ready()
 }
 
 pub fn get_my_mac() -> Option<[u8; 6]> {
@@ -273,7 +278,9 @@ pub fn get_my_mac() -> Option<[u8; 6]> {
             return Some(mac);
         }
     }
-    if crate::drivers::rtl8139::is_ready() {
+    if crate::drivers::e1000e::is_ready() {
+        Some(crate::drivers::e1000e::mac())
+    } else if crate::drivers::rtl8139::is_ready() {
         Some(crate::drivers::rtl8139::get_mac())
     } else {
         None
@@ -283,12 +290,17 @@ pub fn get_my_mac() -> Option<[u8; 6]> {
 pub fn poll() {
     let mut rx_buf = [0u8; 2048];
     let module = module_net();
-    if module.is_none() && !crate::drivers::rtl8139::is_ready() {
+    if module.is_none()
+        && !crate::drivers::e1000e::is_ready()
+        && !crate::drivers::rtl8139::is_ready()
+    {
         return;
     }
     for _ in 0..RX_POLL_BUDGET {
         let len = if let Some(ops) = module {
             ops.recv(&mut rx_buf)
+        } else if crate::drivers::e1000e::is_ready() {
+            crate::drivers::e1000e::recv(&mut rx_buf).unwrap_or(0)
         } else {
             crate::drivers::rtl8139::recv(&mut rx_buf)
         };
@@ -385,7 +397,7 @@ pub fn process_packet(data: &[u8]) {
             handle_ipv6_frame(&eth_hdr, payload);
         }
         eth::ETHERTYPE_IPV4 => {
-            if let Some((ip_hdr, ip_payload)) = ipv4::Ipv4Header::parse(payload) {
+            if let Some((ip_hdr, raw_ip_payload)) = ipv4::Ipv4Header::parse_allow_fragments(payload) {
                 if ip_hdr.dst_ip != my_ip
                     || eth_hdr.dst_mac != my_mac
                     || !unicast(ip_hdr.src_ip)
@@ -394,6 +406,25 @@ pub fn process_packet(data: &[u8]) {
                 {
                     return;
                 }
+                let reassembled_buf: alloc::vec::Vec<u8>;
+                let ip_payload: &[u8] = if (ip_hdr.flags_frag & ipv4::IPV4_FRAGMENT_MASK) != 0 {
+                    match voidgate_builtin::reassemble_ipv4_fragment(
+                        ip_hdr.src_ip,
+                        ip_hdr.dst_ip,
+                        ip_hdr.id,
+                        ip_hdr.protocol,
+                        ip_hdr.flags_frag,
+                        raw_ip_payload,
+                    ) {
+                        Some(full) => {
+                            reassembled_buf = full;
+                            &reassembled_buf
+                        }
+                        None => return,
+                    }
+                } else {
+                    raw_ip_payload
+                };
 
                 let (src_port, dst_port) = if (ip_hdr.protocol == ipv4::IP_PROTO_UDP
                     || ip_hdr.protocol == ipv4::IP_PROTO_TCP)
@@ -406,6 +437,25 @@ pub fn process_packet(data: &[u8]) {
                 } else {
                     (0, 0)
                 };
+
+                let tcp_flags = if ip_hdr.protocol == ipv4::IP_PROTO_TCP && ip_payload.len() >= 14 {
+                    ip_payload[13]
+                } else {
+                    0
+                };
+                if firewall::filter_ipv4(
+                    firewall::Direction::Ingress,
+                    ip_hdr.protocol,
+                    ip_hdr.src_ip,
+                    ip_hdr.dst_ip,
+                    src_port,
+                    dst_port,
+                    tcp_flags,
+                    crate::drivers::pit::get_ticks(),
+                ) != firewall::Verdict::Allow
+                {
+                    return;
+                }
                 {
                     let mut ctx = crate::kernel::sys_services::PacketCtx::new(
                         crate::kernel::sys_services::HOOK_LOCAL_IN,
@@ -926,6 +976,24 @@ pub(crate) fn send_ipv6_ports(
             }
         }
     }
+    let tcp_flags = if next_header == ipv6::NEXT_HEADER_TCP && payload.len() >= 14 {
+        payload[13]
+    } else {
+        0
+    };
+    if voidgate_builtin::evaluate_ipv6(
+        crate::kernel::sys_services::HOOK_LOCAL_OUT,
+        next_header,
+        src,
+        *dst,
+        src_port,
+        dst_port,
+        tcp_flags,
+        payload.len() as u32,
+    ) != crate::kernel::sys_services::VERDICT_ALLOW
+    {
+        return Err("Blocked by VoidGate IPv6 policy");
+    }
     send_ipv6_frame(&src, dst, mac.unwrap(), next_header, payload, service, src_port, dst_port)
 }
 
@@ -1203,7 +1271,18 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
             ctx.src_port = udp_hdr.src_port;
             ctx.dst_port = udp_hdr.dst_port;
             ctx.pkt_len = body.len() as u32;
-            if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+            if voidgate_builtin::evaluate_ipv6(
+                crate::kernel::sys_services::HOOK_LOCAL_IN,
+                next_header,
+                hdr.src_ip,
+                hdr.dst_ip,
+                udp_hdr.src_port,
+                udp_hdr.dst_port,
+                0,
+                body.len() as u32,
+            ) != crate::kernel::sys_services::VERDICT_ALLOW
+                || !crate::kernel::sys_services::dispatch_local_in(&ctx)
+            {
                 return;
             }
             UDP_RX.fetch_add(1, Ordering::Relaxed);
@@ -1234,7 +1313,19 @@ fn handle_ipv6_frame(eth_hdr: &eth::EthHeader, payload: &[u8]) {
             ctx.src_port = src_port;
             ctx.dst_port = dst_port;
             ctx.pkt_len = body.len() as u32;
-            if !crate::kernel::sys_services::dispatch_local_in(&ctx) {
+            let tcp_flags = if body.len() >= 14 { body[13] } else { 0 };
+            if voidgate_builtin::evaluate_ipv6(
+                crate::kernel::sys_services::HOOK_LOCAL_IN,
+                next_header,
+                hdr.src_ip,
+                hdr.dst_ip,
+                src_port,
+                dst_port,
+                tcp_flags,
+                body.len() as u32,
+            ) != crate::kernel::sys_services::VERDICT_ALLOW
+                || !crate::kernel::sys_services::dispatch_local_in(&ctx)
+            {
                 return;
             }
             TCP_RX.fetch_add(1, Ordering::Relaxed);
@@ -1404,6 +1495,12 @@ pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {
     }
     let res = if let Some(ops) = module_net() {
         ops.send(packet)
+    } else if crate::drivers::e1000e::is_ready() {
+        if crate::drivers::e1000e::send(packet) {
+            Ok(())
+        } else {
+            Err("e1000e transmit failed")
+        }
     } else if crate::drivers::rtl8139::is_ready() {
         crate::drivers::rtl8139::send(packet)
     } else {
@@ -1418,4 +1515,35 @@ pub fn send_raw(packet: &[u8]) -> Result<(), &'static str> {
 
 pub fn wifi_tx_frame(slot: usize, frame: &[u8]) -> Result<(), &'static str> {
     crate::drivers::wlan::tx_frame_checked(slot, frame)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WifiAuthState {
+    Disconnected,
+    Scanning,
+    SaeCommit,
+    SaeConfirm,
+    FourWayHandshake,
+    Connected,
+}
+
+static WIFI_STATE: crate::sync::Spinlock<WifiAuthState> =
+    crate::sync::Spinlock::new(WifiAuthState::Disconnected);
+
+pub fn wifi_auth_state() -> WifiAuthState {
+    *WIFI_STATE.lock()
+}
+
+pub fn set_wifi_auth_state(state: WifiAuthState) {
+    *WIFI_STATE.lock() = state;
+}
+
+/// NAPI-style batched RX polling: drains up to `max_frames` packets in one
+/// pass to maximize TCP/QUIC throughput while bounding per-tick latency.
+pub fn poll_batch(max_frames: usize) -> usize {
+    let budget = max_frames.clamp(1, 32);
+    for _ in 0..budget {
+        poll();
+    }
+    budget
 }

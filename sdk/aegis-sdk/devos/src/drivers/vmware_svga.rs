@@ -290,12 +290,12 @@ fn negotiate_id(io_base: u16) -> Option<u32> {
     }
 }
 
-/// Program 1024x768x32, or keep the current mode when it already matches.
-fn program_mode(io_base: u16) -> Option<(u32, u32, u32)> {
+/// Program the preferred (e.g. UEFI GOP) or 1024x768x32 mode.
+fn program_mode(io_base: u16, pref_w: u32, pref_h: u32) -> Option<(u32, u32, u32)> {
     let max_width = svga_read(io_base, SVGA_REG_MAX_WIDTH);
     let max_height = svga_read(io_base, SVGA_REG_MAX_HEIGHT);
-    let mut width = SVGA_DEFAULT_WIDTH;
-    let mut height = SVGA_DEFAULT_HEIGHT;
+    let mut width = if pref_w >= 640 { pref_w } else { SVGA_DEFAULT_WIDTH };
+    let mut height = if pref_h >= 480 { pref_h } else { SVGA_DEFAULT_HEIGHT };
     if max_width != 0 && max_width != u32::MAX {
         width = width.min(max_width);
     }
@@ -370,7 +370,7 @@ fn probe_bar_size(device: &PciDevice, index: usize) -> u64 {
     mem_bar_size(mask)
 }
 
-fn bring_up(device: &PciDevice) -> Option<SvgaState> {
+fn bring_up(device: &PciDevice, pref_w: u32, pref_h: u32) -> Option<SvgaState> {
     pci::enable_bus_mastering(device.bus, device.slot, device.func);
 
     if device.bar0 == 0 || device.bar0 == u32::MAX || (device.bar0 & 1) == 0 {
@@ -413,7 +413,7 @@ fn bring_up(device: &PciDevice) -> Option<SvgaState> {
         svga_write(io_base, SVGA_REG_ENABLE, 0);
     }
 
-    let Some((width, height, bpp)) = program_mode(io_base) else {
+    let Some((width, height, bpp)) = program_mode(io_base, pref_w, pref_h) else {
         serial::println("VMware SVGA: could not program a 32-bit-per-pixel mode");
         return None;
     };
@@ -573,13 +573,19 @@ fn bring_up(device: &PciDevice) -> Option<SvgaState> {
 /// display is left in 1024x768x32, or in the current mode when that mode is
 /// already active and 32 bits per pixel.
 pub fn init() -> bool {
+    init_with_preferred(0, 0)
+}
+
+/// Probe and initialize VMware SVGA II, honoring a preferred boot resolution
+/// (such as UEFI GOP 1280x800) when supported by the adapter.
+pub fn init_with_preferred(pref_w: u32, pref_h: u32) -> bool {
     if SVGA.lock().enabled {
         return true;
     }
     let Some(device) = pci::find_device(SVGA_VENDOR_ID, SVGA_DEVICE_ID) else {
         return false;
     };
-    let Some(state) = bring_up(&device) else {
+    let Some(state) = bring_up(&device, pref_w, pref_h) else {
         return false;
     };
 

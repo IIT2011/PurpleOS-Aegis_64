@@ -3,12 +3,47 @@ use crate::sync::Spinlock;
 use core::fmt;
 
 const COM1: u16 = 0x3F8;
+/// 0 = unprobed, 1 = absent, 2 = present.
+static COM1_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Return whether a physical 16550 UART was detected on COM1 (`0x3F8`).
+pub fn is_com1_present() -> bool {
+    com1_present()
+}
+
+fn com1_present() -> bool {
+    use core::sync::atomic::Ordering;
+    let state = COM1_STATE.load(Ordering::Relaxed);
+    if state != 0 {
+        return state == 2;
+    }
+    // Probe 16550 UART via floating-bus check on LSR and scratch register (COM1 + 7).
+    let present = unsafe {
+        let lsr = inb(COM1 + 5);
+        if lsr == 0xFF {
+            false
+        } else {
+            let saved = inb(COM1 + 7);
+            outb(COM1 + 7, 0xA5);
+            let ok1 = inb(COM1 + 7) == 0xA5;
+            outb(COM1 + 7, 0x5A);
+            let ok2 = inb(COM1 + 7) == 0x5A;
+            outb(COM1 + 7, saved);
+            ok1 && ok2
+        }
+    };
+    COM1_STATE.store(if present { 2 } else { 1 }, Ordering::Relaxed);
+    present
+}
 
 fn current_cpu() -> usize {
     crate::kernel::smp::get_current_cpu()
 }
 
 fn write_byte(byte: u8) {
+    if !com1_present() {
+        return;
+    }
     unsafe {
         let mut timeout = 100_000u32;
         while (inb(COM1 + 5) & 0x20) == 0 && timeout > 0 {

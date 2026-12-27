@@ -69,6 +69,8 @@ pub mod virtio_gpu;
 #[cfg(target_arch = "x86_64")]
 pub mod e1000e;
 #[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
 pub mod hpet;
 #[cfg(target_arch = "x86_64")]
 pub mod ne2k;
@@ -118,5 +120,6 @@ pub mod smbus;
 pub mod tpm;
 #[cfg(target_arch = "x86_64")]
 pub mod vmware_svga;
+pub mod vmware_tools;
 #[cfg(target_arch = "x86_64")]
 pub mod watchdog;

@@ -408,13 +408,15 @@ pub struct VirtioDisplay {
     backing_dma: u64,
     width: u32,
     height: u32,
+    native_width: u32,
+    native_height: u32,
     bytes: u64,
     virgl: Option<VirglState>,
 }
 
 impl VirtioDisplay {
     pub const fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.native_width, self.native_height)
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -672,6 +674,11 @@ static VIRTIO_DISPLAY: Spinlock<Option<VirtioDisplay>> = Spinlock::new(None);
 
 pub fn is_ready() -> bool {
     VIRTIO_DISPLAY.lock().is_some()
+}
+
+/// Active VirtIO-GPU scanout dimensions `(width, height)`, if initialized.
+pub fn dimensions() -> Option<(u32, u32)> {
+    VIRTIO_DISPLAY.lock().as_ref().map(VirtioDisplay::dimensions)
 }
 
 pub fn backend_status() -> Option<BackendStatus> {
@@ -1285,6 +1292,8 @@ fn bring_up_inner(device: &pci::PciDevice) -> Result<VirtioDisplay, &'static str
         backing_dma,
         width,
         height,
+        native_width: width,
+        native_height: height,
         bytes,
         virgl,
     })

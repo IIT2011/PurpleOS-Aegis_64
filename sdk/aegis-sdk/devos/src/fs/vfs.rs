@@ -103,10 +103,18 @@ pub fn is_directory(path: &str) -> bool {
         | "System/Kernel"
         | "System/Applications"
         | "System/Drivers"
+        | "System/Drivers/Unsigned"
         | "System/CLI"
         | "System/CLI/scripts"
         | "System/Frameworks"
         | "System/Services"
+        | "System/Core"
+        | "System/Core/GlassyEngine"
+        | "System/Core/GlassyEngine/Configuration"
+        | "System/Core/GlassyEngine/Subengines"
+        | "System/Core/Isolation"
+        | "System/Core/Aegis3D"
+        | "System/Core/Drivers"
         | "System/Configuration"
         | "System/Resources"
         | "System/Resources/Fonts"
@@ -507,6 +515,15 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
         let group = metadata.gid == crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
         let bits = if owner { (mode >> 6) & 7 } else if group { (mode >> 3) & 7 } else { mode & 7 };
         if bits & needed != needed { return Err("Filesystem permission denied"); }
+        if let Some(ino) = aegisfs_inode_id(clean) {
+            let gid_u16 = crate::kernel::posix::posix_getegid().clamp(0, u16::MAX as i64) as u16;
+            let sec_req = ((needed & 4) >> 2) | (needed & 2) | ((needed & 1) << 2);
+            if crate::fs::aegisfs_security::getxattr(ino, "security.acl").is_some()
+                && !crate::fs::aegisfs_security::check_access(ino, uid, gid_u16, sec_req as u8)
+            {
+                return Err("Filesystem ACL permission denied");
+            }
+        }
         return Ok(());
     } else if clean.starts_with("Users/") {
         0o700
@@ -1934,4 +1951,290 @@ pub fn format_u64(mut n: u64, buf: &mut [u8]) -> usize {
         buf[j] = temp[i - 1 - j];
     }
     len
+}
+
+// ============================================================================
+// AegisFS v4 Security Extensions (Xattrs, POSIX ACLs, Symlinks, AEAD Blocks)
+// ============================================================================
+
+fn aegisfs_inode_id(path: &str) -> Option<u64> {
+    let clean = path.trim_start_matches('/');
+    crate::kernel::storage::with_fs(|fs| fs.lookup(clean))
+        .flatten()
+        .map(|ino| ino as u64)
+}
+
+/// Set an extended attribute (`xattr`) on an AegisFS file/directory by path.
+pub fn setxattr(path: &str, name: &str, value: &[u8]) -> Result<(), &'static str> {
+    let ino = aegisfs_inode_id(path).ok_or("File not found")?;
+    crate::fs::aegisfs_security::setxattr(ino, name, value)
+}
+
+/// Read an extended attribute (`xattr`) from an AegisFS file/directory by path.
+pub fn getxattr(path: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
+    let ino = aegisfs_inode_id(path)?;
+    crate::fs::aegisfs_security::getxattr(ino, name)
+}
+
+/// Attach a POSIX deny-precedence ACL rule to an AegisFS path.
+pub fn set_acl(
+    path: &str,
+    subject: crate::fs::aegisfs_security::AclSubject,
+    allow_mask: u8,
+    deny_mask: u8,
+) -> Result<(), &'static str> {
+    let ino = aegisfs_inode_id(path).ok_or("File not found")?;
+    let md = aegisfs_metadata(path).ok_or("File not found")?;
+    crate::fs::aegisfs_security::set_posix_mode(ino, md.uid, md.gid, md.mode)?;
+    crate::fs::aegisfs_security::set_acl(ino, subject, allow_mask, deny_mask)?;
+    crate::fs::aegisfs_security::setxattr(ino, "security.acl", b"1")
+}
+
+/// Create a symbolic link metadata record on an existing AegisFS node.
+pub fn symlink(link_path: &str, target_path: &str) -> Result<(), &'static str> {
+    let _ = touch(link_path);
+    let ino = aegisfs_inode_id(link_path).ok_or("Failed to create symlink node")?;
+    crate::fs::aegisfs_security::set_symlink(ino, target_path)
+}
+
+/// Read a symbolic link target for `path` if it is a symlink.
+pub fn readlink(path: &str) -> Option<alloc::string::String> {
+    let ino = aegisfs_inode_id(path)?;
+    crate::fs::aegisfs_security::readlink(ino)
+}
+
+/// Resolve a symlink chain with `MAX_SYMLINK_DEPTH` ELOOP protection and root-jail clamping.
+pub fn resolve_path(path: &str, root_jail: &str) -> Result<alloc::string::String, &'static str> {
+    crate::fs::aegisfs_security::resolve_symlink_chain(path, root_jail, |p| readlink(p))
+}
+
+/// Write a file encrypted with ChaCha20-Poly1305 AEAD bound to its inode & block slot.
+#[cfg(target_arch = "x86_64")]
+pub fn write_encrypted(path: &str, key: &[u8; 32], plaintext: &[u8]) -> Result<usize, &'static str> {
+    let _ = touch(path);
+    let ino = aegisfs_inode_id(path).ok_or("Failed to resolve inode for encrypted write")?;
+    let sealed = crate::fs::aegisfs_security::encrypt_block_aead(key, ino, 0, 1, plaintext);
+    write(path, &sealed)
+}
+
+/// Read and authenticate a ChaCha20-Poly1305 AEAD-encrypted file.
+#[cfg(target_arch = "x86_64")]
+pub fn read_encrypted(path: &str, key: &[u8; 32]) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let ino = aegisfs_inode_id(path).ok_or("File not found")?;
+    let md = aegisfs_metadata(path).ok_or("File not found")?;
+    let mut raw = alloc::vec![0u8; (md.size as usize).max(64)];
+    let n = read(path, &mut raw)?;
+    crate::fs::aegisfs_security::decrypt_block_aead(key, ino, 0, 1, &raw[..n])
+        .ok_or("AEAD authentication failed: file corrupted or tampered")
+}
+
+/// Persist all in-memory ACLs, xattrs, symlinks, and POSIX security metadata to disk (`AF4SECM1`).
+pub fn sync_security_metadata() -> Result<u64, &'static str> {
+    crate::kernel::storage::with_fs(|fs| fs.flush_security_metadata_v4())
+        .ok_or("No persistent filesystem mounted")?
+}
+
+/// Persist all tracked per-block data checksums to disk (`AF4CSUM1`).
+pub fn sync_data_checksums() -> Result<u64, &'static str> {
+    crate::kernel::storage::with_fs(|fs| fs.flush_data_checksums_v4())
+        .ok_or("No persistent filesystem mounted")?
+}
+
+/// Unlock the kernel Key Vault using a passphrase stretched with PBKDF2-HMAC-SHA256.
+pub fn unlock_vault_passphrase(
+    passphrase: &[u8],
+    salt: &[u8; 32],
+    iterations: u32,
+) -> Result<(), &'static str> {
+    crate::fs::aegisfs_security::vault_unlock_passphrase(passphrase, salt, iterations)
+}
+
+/// Unlock the kernel Key Vault with a fresh ephemeral 256-bit random master key.
+pub fn unlock_vault_random() -> Result<bool, &'static str> {
+    crate::fs::aegisfs_security::vault_unlock_random()
+}
+
+/// Lock the kernel Key Vault and zeroize all master key material from RAM.
+pub fn lock_vault() {
+    crate::fs::aegisfs_security::vault_lock();
+}
+
+/// Returns `true` if the kernel Key Vault is currently unlocked.
+pub fn vault_is_unlocked() -> bool {
+    crate::fs::aegisfs_security::vault_is_unlocked()
+}
+
+/// Write a file encrypted via the kernel Key Vault (HKDF per-inode subkey + ChaCha20-Poly1305 AEAD).
+#[cfg(target_arch = "x86_64")]
+pub fn write_encrypted_vault(path: &str, plaintext: &[u8]) -> Result<usize, &'static str> {
+    let _ = touch(path);
+    let ino = aegisfs_inode_id(path).ok_or("Failed to resolve inode for vault encrypted write")?;
+    let sealed = crate::fs::aegisfs_security::vault_encrypt_inode(ino, 0, plaintext)?;
+    write(path, &sealed)
+}
+
+/// Read and authenticate a file encrypted via the kernel Key Vault.
+#[cfg(target_arch = "x86_64")]
+pub fn read_encrypted_vault(path: &str) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let ino = aegisfs_inode_id(path).ok_or("File not found")?;
+    let md = aegisfs_metadata(path).ok_or("File not found")?;
+    let mut raw = alloc::vec![0u8; (md.size as usize).max(64)];
+    let n = read(path, &mut raw)?;
+    crate::fs::aegisfs_security::vault_decrypt_inode(ino, 0, &raw[..n])
+}
+
+/// Encrypt a filename using the unlocked Key Vault master key (deterministic AEAD `enc_<hex>`).
+pub fn encrypt_filename_vault(parent_ino: u64, name: &str) -> Result<alloc::string::String, &'static str> {
+    crate::fs::aegisfs_security::vault_encrypt_filename(parent_ino, name)
+}
+
+/// Decrypt an `enc_<hex>` filename using the unlocked Key Vault master key.
+pub fn decrypt_filename_vault(parent_ino: u64, encoded: &str) -> Result<alloc::string::String, &'static str> {
+    crate::fs::aegisfs_security::vault_decrypt_filename(parent_ino, encoded)
+}
+
+
+// ============================================================================
+// Dynamic VFS Mount Table (FAT32 / ext2 removable & secondary volumes)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DynamicMountKind {
+    Fat32,
+    Ext2,
+}
+
+#[derive(Copy, Clone)]
+pub struct DynamicMount {
+    pub in_use: bool,
+    pub kind: DynamicMountKind,
+    pub mountpoint: [u8; 64],
+    pub mp_len: usize,
+    pub dev_name: [u8; 32],
+    pub dev_len: usize,
+    pub start_lba: u64,
+}
+
+impl DynamicMount {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            kind: DynamicMountKind::Fat32,
+            mountpoint: [0; 64],
+            mp_len: 0,
+            dev_name: [0; 32],
+            dev_len: 0,
+            start_lba: 0,
+        }
+    }
+}
+
+const MAX_DYNAMIC_MOUNTS: usize = 8;
+static DYNAMIC_MOUNTS: crate::sync::Spinlock<[DynamicMount; MAX_DYNAMIC_MOUNTS]> =
+    crate::sync::Spinlock::new([const { DynamicMount::empty() }; MAX_DYNAMIC_MOUNTS]);
+
+pub fn mount_dynamic(
+    mountpoint: &str,
+    kind: DynamicMountKind,
+    dev_name: &str,
+    start_lba: u64,
+) -> Result<(), &'static str> {
+    if !mountpoint.starts_with('/') || mountpoint.len() > 63 || dev_name.len() > 31 {
+        return Err("invalid mountpoint or device name");
+    }
+    let mut tbl = DYNAMIC_MOUNTS.lock();
+    let mp_b = mountpoint.as_bytes();
+    if tbl.iter().any(|m| m.in_use && m.mp_len == mp_b.len() && &m.mountpoint[..m.mp_len] == mp_b) {
+        return Err("mountpoint already mounted");
+    }
+    let Some(slot) = tbl.iter_mut().find(|m| !m.in_use) else {
+        return Err("mount table full");
+    };
+    *slot = DynamicMount::empty();
+    slot.in_use = true;
+    slot.kind = kind;
+    slot.mountpoint[..mp_b.len()].copy_from_slice(mp_b);
+    slot.mp_len = mp_b.len();
+    let dev_b = dev_name.as_bytes();
+    slot.dev_name[..dev_b.len()].copy_from_slice(dev_b);
+    slot.dev_len = dev_b.len();
+    slot.start_lba = start_lba;
+    Ok(())
+}
+
+pub fn umount_dynamic(mountpoint: &str) -> Result<(), &'static str> {
+    let mp_b = mountpoint.as_bytes();
+    let mut tbl = DYNAMIC_MOUNTS.lock();
+    for m in tbl.iter_mut() {
+        if m.in_use && m.mp_len == mp_b.len() && &m.mountpoint[..m.mp_len] == mp_b {
+            m.in_use = false;
+            return Ok(());
+        }
+    }
+    Err("mountpoint not found")
+}
+
+pub fn dynamic_mount_count() -> usize {
+    DYNAMIC_MOUNTS.lock().iter().filter(|m| m.in_use).count()
+}
+
+
+/// Resolve a VFS path against `DYNAMIC_MOUNTS`.
+/// If `path` falls under a mounted FAT32/ext2 mountpoint (e.g. `/mnt/usb0/hello.txt`),
+/// returns `Some((kind, dev_name, start_lba, relative_path))`.
+pub fn resolve_dynamic_mount(
+    path: &str,
+) -> Option<(DynamicMountKind, alloc::string::String, u64, alloc::string::String)> {
+    let tbl = DYNAMIC_MOUNTS.lock();
+    for m in tbl.iter() {
+        if !m.in_use {
+            continue;
+        }
+        let Ok(mp) = core::str::from_utf8(&m.mountpoint[..m.mp_len]) else {
+            continue;
+        };
+        if path == mp || (path.starts_with(mp) && path.as_bytes().get(mp.len()) == Some(&b'/')) {
+            let rel = path[mp.len()..].trim_start_matches('/');
+            let dev = core::str::from_utf8(&m.dev_name[..m.dev_len]).unwrap_or("");
+            return Some((
+                m.kind,
+                alloc::string::String::from(dev),
+                m.start_lba,
+                alloc::string::String::from(rel),
+            ));
+        }
+    }
+    None
+}
+
+/// Provision standard writable home directories under `/Users/<user>`.
+pub fn ensure_user_home_dirs(user: &str) {
+    let base = alloc::format!("/Users/{}", user);
+    let _ = mkdir(&base);
+    for sub in ["Documents", "Downloads", "Desktop", "Pictures", ".config"] {
+        let _ = mkdir(&alloc::format!("{}/{}", base, sub));
+    }
+}
+
+/// POSIX DAC permission check (uid=0 root bypasses; checks owner/group/other rwx bits).
+pub fn check_vfs_permission(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    owner_uid: u32,
+    owner_gid: u32,
+    req_rwx: u32,
+) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let shift = if uid == owner_uid {
+        6
+    } else if gid == owner_gid {
+        3
+    } else {
+        0
+    };
+    let granted = (mode >> shift) & 0x7;
+    (granted & (req_rwx & 0x7)) == (req_rwx & 0x7)
 }

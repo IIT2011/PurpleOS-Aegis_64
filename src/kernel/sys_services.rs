@@ -24,7 +24,7 @@ pub const SVC_MAX_FILE: usize = 1024 * 1024;
 pub const MANIFEST_MAX: usize = 16 * 1024;
 /// Engine implementation phase: manifest entries whose `phase` is higher
 /// are understood by a newer engine and are skipped, never loaded.
-const ENGINE_PHASE: u32 = 1;
+const ENGINE_PHASE: u32 = 5;
 pub const MANIFEST_PATH: &str = "/System/Services/Voidgate/manifest.voidgate";
 pub const MANIFEST_DOMAIN: &[u8] = b"PurpleOS/VOIDGATE/v1\0";
 pub const SERVICE_DOMAIN: &[u8] = b"PurpleOS/VOIDGATE-SERVICE/v1\0";
@@ -1391,8 +1391,7 @@ pub fn init() {
         if cfg!(feature = "signed-components") {
             crate::security::aegis_detect::halt_boot("voidgate engine required by signed-components build");
         }
-        crate::drivers::serial::println("Voidgate: engine absent — emergency posture (deny-inbound, DHCP only)");
-        crate::crypto::audit::record(crate::crypto::audit::AuditKind::PolicyCheck, 0, 0, "voidgate:engine-absent");
+        register_builtin_voidgate_core();
         return;
     }
     let manifest_bytes = match read_once(MANIFEST_PATH, MANIFEST_MAX) {
@@ -1547,4 +1546,30 @@ pub fn shell_command(rest: &str) -> String {
         }
     }
     out
+}
+
+/// Register the built-in kernel VoidGate stateful engine as `voidgate.core`
+/// when no external signed `.apsvc` manifest is staged on disk.
+fn register_builtin_voidgate_core() {
+    let ops_ptr = crate::net::voidgate_builtin::ops() as *const VoidgateOps as *const core::ffi::c_void;
+    {
+        let mut reg = REGISTRY.lock();
+        if let Some(slot) = reg.iter_mut().find(|s| !s.in_use) {
+            let name = b"voidgate.core";
+            slot.name[..name.len()].copy_from_slice(name);
+            slot.name_len = name.len() as u8;
+            slot.ops = ops_ptr as usize;
+            slot.abi_major = SVC_ABI_MAJOR;
+            slot.owner_seq = 0;
+            slot.in_use = true;
+        }
+    }
+    let loaded_cfg = crate::net::voidgate_builtin::load_from_vfs();
+    ENGINE_READY.store(true, Ordering::Release);
+    if loaded_cfg {
+        crate::drivers::serial::println("Voidgate: built-in stateful engine READY (loaded /System/Configuration/voidgate.conf)");
+    } else {
+        crate::drivers::serial::println("Voidgate: built-in stateful engine READY (IPv4/IPv6 conntrack + frag + SNI/DoH + prompts)");
+    }
+    crate::crypto::audit::record(crate::crypto::audit::AuditKind::PolicyCheck, 0, 0, "voidgate:builtin-ready");
 }
