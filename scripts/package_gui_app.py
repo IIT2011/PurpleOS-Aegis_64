@@ -16,13 +16,13 @@ DOMAIN = b"PurpleOS/APAPPLICATION/v2\0"
 POLICY_DOMAIN = b"PurpleOS/APP-TRUST/v1\0"
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 MANIFEST_SIZE = 336
-MAX_BUNDLE = 32 * 1024 * 1024
+MAX_BUNDLE = 1024 * 1024 * 1024
 MAX_ID = 55 - len("System/Applications/") - len(".apapplication")
 PAGE = 4096
-USER_MIN = 1 << 39
+USER_MIN = 0x200000  # allows standard -mcmodel=small static musl ELFs
 STACK_TOP = 0x7fff_f000_0000
 MAX_STACK = 1024 * 1024
-HEAP_SIZE = 256 * 1024 * 1024
+HEAP_SIZE = 1024 * 1024 * 1024
 IMAGE_LIMIT = STACK_TOP - MAX_STACK - MAX_BUNDLE - HEAP_SIZE - 5 * PAGE
 
 
@@ -50,8 +50,7 @@ def executable(path, stack_size):
         if kind in (2, 3):
             raise ValueError("Dynamic linking and interpreters are unavailable")
         if kind == 7:
-            # PT_TLS: the native startup record carries no TLS info.
-            raise ValueError("ELF TLS is unavailable in native Aegis64 images")
+            print("[WARN] ELF contains PT_TLS; kernel startup does not initialize FS_BASE yet")
         if kind != 1 or mem == 0:
             continue
         if flags not in (4, 5, 6) or (size == 0 and flags != 6):

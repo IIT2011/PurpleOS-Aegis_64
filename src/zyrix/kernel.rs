@@ -1806,7 +1806,7 @@ fn op_source_test(filter: &str) -> Result<String, String> {
             }
             Ok(_) => {
                 out.push_str("  connectivity: OK (api.github.com reachable, repository exists)\n");
-                match github_api_get(&owner, &repo, "/git/trees/HEAD?recursive=1", 1024 * 1024) {
+                match github_api_get(&owner, &repo, "/git/trees/HEAD?recursive=1", 16 * 1024 * 1024) {
                     Ok(json) => {
                         let bundles = find_applications(&json);
                         if bundles.is_empty() {
@@ -1919,7 +1919,7 @@ fn op_source_apps(filter: &str) -> Result<String, String> {
             out.push_str("  ERROR: not an https://github.com/<owner>/<repo>.git URL\n");
             continue;
         };
-        let tree = match github_api_get(&owner, &repo, "/git/trees/HEAD?recursive=1", 1024 * 1024) {
+        let tree = match github_api_get(&owner, &repo, "/git/trees/HEAD?recursive=1", 16 * 1024 * 1024) {
             Ok(j) => j,
             Err(e) => {
                 out.push_str(&format!("  tree listing: FAIL ({e})\n"));
@@ -2022,7 +2022,7 @@ fn op_source_install(
     let target_id: Option<String> = match PackageId::new(app_query) {
         Ok(pid) => Some(pid.to_string()),
         Err(_) => {
-            let tree = github_api_get(&owner, &repo, "/git/trees/HEAD?recursive=1", 1024 * 1024)
+            let tree = github_api_get(&owner, &repo, "/git/trees/HEAD?recursive=1", 16 * 1024 * 1024)
                 .map_err(|e| format!("tree listing failed: {e}"))?;
             let manifest_path = format!("applications/{app_query}/app.toml");
             if find_quoted_suffix(&tree, "/app.toml").iter().any(|p| p == &manifest_path) {
@@ -2070,6 +2070,7 @@ fn op_source_install(
     let mut chosen: Option<(String, Vec<u8>)> = None;
     for url in &urls {
         let (host, port, path) = parse_https_url(url).map_err(|e| e.to_string())?;
+        crate::kprintln!("[zyrix] downloading from {host}...");
         let bytes = crate::net::tls::https_get_vec(&host, port, &path, MAX_BUNDLE, 60_000)
             .map_err(|e| format!("asset download failed: {e}"))?;
         let Some(bid) = bundle_id_of(&bytes) else {
@@ -2083,7 +2084,9 @@ fn op_source_install(
     let (bundle_id, bytes) =
         chosen.ok_or_else(|| format!("no release asset provides package '{app_query}'"))?;
     let user_placement = scope == ScopeIntent::User;
+    crate::kprintln!("[zyrix] downloaded {} bytes; verifying {bundle_id}...", bytes.len());
     let inspected = inspect_bundle(&bytes, &bundle_id, user_placement)?;
+    crate::kprintln!("[zyrix] verified OK; installing into AegisFS...");
     if inspected.class == PackageClass::UnsignedException {
         return Err(format!(
             "refusing unsigned-exception package '{bundle_id}' from source install"

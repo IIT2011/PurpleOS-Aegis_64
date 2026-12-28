@@ -314,7 +314,7 @@ pub static GLOBAL_ALLOCATOR: LockedHeap = LockedHeap::empty();
 pub fn init() {
     let mut frames = None;
     let mut label = "0 MiB";
-    for (count, name) in [(8192, "32 MiB"), (4096, "16 MiB"), (2048, "8 MiB"), (512, "2 MiB")] {
+    for (count, name) in [(262144, "1024 MiB")] {
         if let Some(phys) = crate::mm::pmm::alloc_frames(count) {
             frames = Some((phys, count));
             label = name;

@@ -228,6 +228,37 @@ def build_gpu_bundle(output, intel_path, amd_path, signing_key=None):
     return pack_bundle("GPU", [intel_path, amd_path], output, signing_key)
 
 
+
+def _stamp_apdrv_variant(template_bytes, out_path, name, desc, vendor, device, signing_key=None):
+    """Clone a built APDRV v3 binary with new name/desc/PCI ID, recompute CRC32, and sign."""
+    # Strip trailing 512-byte ASCII hex RSA-2048 signature if present
+    hdr_end = HEADER_SIZE
+    payload = bytearray(template_bytes[:-512] if signing_key else template_bytes)
+    # Header layout: <8sII8s32s64s32s + 18*I + HHIII (240 bytes)
+    # name: 24..56, desc: 56..120, vendor: 224..226, device: 226..228, crc32: 232..236
+    payload[24:56] = name.encode("utf-8")[:31].ljust(32, b"\0")
+    payload[56:120] = desc.encode("utf-8")[:63].ljust(64, b"\0")
+    struct.pack_into("<HH", payload, 224, int(vendor, 0), int(device, 0))
+    struct.pack_into("<I", payload, CHECKSUM_OFFSET, 0)
+    checksum = zlib.crc32(payload) & 0xFFFFFFFF
+    struct.pack_into("<I", payload, CHECKSUM_OFFSET, checksum)
+    data = bytes(payload)
+    if signing_key:
+        sign_cmd = ["openssl", "dgst", "-sha256", "-sign", signing_key]
+        pass_file = Path(signing_key).parent / "creator_key.txt"
+        if pass_file.is_file():
+            sign_cmd.extend(["-passin", f"file:{pass_file}"])
+        elif os.environ.get("AEGIS_CREATOR_KEY_PASSPHRASE"):
+            sign_cmd.extend(["-passin", "env:AEGIS_CREATOR_KEY_PASSPHRASE"])
+        signed = subprocess.run(sign_cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        sig_hex = signed.stdout.hex().encode("ascii")
+        if len(sig_hex) != 512:
+            raise ValueError("Signing key must produce an RSA-2048 signature")
+        data += sig_hex
+    Path(out_path).write_bytes(data)
+    print(f"[OK] {out_path} ({len(data)} bytes) [cached-variant]")
+
+
 def main():
     global SIGNING_KEY
     if sys.argv[1:2] == ["--gpu-bundle"]:
@@ -643,77 +674,48 @@ def main():
             drv_cmd += ["--signing-key", signing_key]
         subprocess.run(drv_cmd, check=True)
 
-    # Intel & Killer Wi-Fi: 56 individual APDRV ABI v3 modules (39 Intel + 17 Killer)
+    # Cached multi-variant builder: compile each crate ONCE, then stamp out all per-ID .apdrv files
     import json
-    wifi_manifest_path = os.path.join(repo_root, "drivers-modules", "iwlwifi", "modules_56.json")
-    with open(wifi_manifest_path, "r", encoding="utf-8") as wf:
-        wifi_modules = json.load(wf)
-    wifi_apdrv_names = []
-    for mod in wifi_modules:
-        iwl_cmd = [
-            sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
-            "--crate-dir", os.path.join(repo_root, "drivers-modules", "iwlwifi"),
-            "--name", mod["name"],
-            "--desc", mod["desc"],
-            "--vendor", mod["vendor"],
-            "--device", mod["device"],
-            "--caps", "0x4047",
-            "--abi-major", "3",
-            "--exports", "iwlwifi_hw_rev,iwlwifi_family,iwlwifi_is_killer,iwlwifi_fw_loaded,iwlwifi_alive,iwlwifi_dma_ready,iwlwifi_supported_count",
-            "--out", os.path.join(out_dir, mod["apdrv"]),
-        ]
-        if signing_key:
-            iwl_cmd += ["--signing-key", signing_key]
-        subprocess.run(iwl_cmd, check=True)
-        wifi_apdrv_names.append(mod["apdrv"])
+    def _build_family(crate_name, manifest_name, caps, exports_arg=None):
+        manifest_path = os.path.join(repo_root, "drivers-modules", crate_name, manifest_name)
+        with open(manifest_path, "r", encoding="utf-8") as mf:
+            mods = json.load(mf)
+        names = []
+        template_bytes = None
+        for idx, mod in enumerate(mods):
+            out_path = os.path.join(out_dir, mod["apdrv"])
+            if idx == 0:
+                cmd = [
+                    sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
+                    "--crate-dir", os.path.join(repo_root, "drivers-modules", crate_name),
+                    "--name", mod["name"], "--desc", mod["desc"],
+                    "--vendor", mod["vendor"], "--device", mod["device"],
+                    "--caps", caps, "--abi-major", "3",
+                    "--out", out_path,
+                ]
+                cmd += ["--exports", exports_arg or ""]
+                if signing_key:
+                    cmd += ["--signing-key", signing_key]
+                subprocess.run(cmd, check=True)
+                template_bytes = Path(out_path).read_bytes()
+            else:
+                _stamp_apdrv_variant(template_bytes, out_path, mod["name"], mod["desc"], mod["vendor"], mod["device"], signing_key)
+            names.append(mod["apdrv"])
+        return names
 
-    # Realtek Wi-Fi: 34 individual APDRV ABI v3 modules (Wi-Fi 4 through Wi-Fi 7)
-    rtl_manifest_path = os.path.join(repo_root, "drivers-modules", "rtlwifi", "modules_34.json")
-    with open(rtl_manifest_path, "r", encoding="utf-8") as rf:
-        rtl_modules = json.load(rf)
-    for mod in rtl_modules:
-        rtl_cmd = [
-            sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
-            "--crate-dir", os.path.join(repo_root, "drivers-modules", "rtlwifi"),
-            "--name", mod["name"],
-            "--desc", mod["desc"],
-            "--vendor", mod["vendor"],
-            "--device", mod["device"],
-            "--caps", "0x4047",
-            "--abi-major", "3",
-            "--exports", "rtlwifi_sys_cfg,rtlwifi_family,rtlwifi_fw_loaded,rtlwifi_supported_count",
-            "--out", os.path.join(out_dir, mod["apdrv"]),
-        ]
-        if signing_key:
-            rtl_cmd += ["--signing-key", signing_key]
-        subprocess.run(rtl_cmd, check=True)
-        wifi_apdrv_names.append(mod["apdrv"])
-
-    # Intel & Realtek USB Bluetooth: 32 individual APDRV ABI v3 modules (19 Intel + 13 Realtek)
-    bt_apdrv_names = []
-    for bt_crate, bt_manifest in [
-        ("btintel", "modules_19.json"),
-        ("btrtl", "modules_13.json"),
-    ]:
-        bt_manifest_path = os.path.join(repo_root, "drivers-modules", bt_crate, bt_manifest)
-        with open(bt_manifest_path, "r", encoding="utf-8") as bf:
-            bt_modules = json.load(bf)
-        for mod in bt_modules:
-            bt_cmd = [
-                sys.executable, os.path.join(scripts_dir, "build_driver_apdrv.py"),
-                "--crate-dir", os.path.join(repo_root, "drivers-modules", bt_crate),
-                "--name", mod["name"],
-                "--desc", mod["desc"],
-                "--vendor", mod["vendor"],
-                "--device", mod["device"],
-                "--caps", "0x40",
-                "--abi-major", "3",
-                "--out", os.path.join(out_dir, mod["apdrv"]),
-            ]
-            if signing_key:
-                bt_cmd += ["--signing-key", signing_key]
-            subprocess.run(bt_cmd, check=True)
-            bt_apdrv_names.append(mod["apdrv"])
+    # Intel & Killer Wi-Fi (56 modules, 1 cargo build)
+    wifi_apdrv_names = _build_family(
+        "iwlwifi", "modules_56.json", "0x4047",
+        "iwlwifi_hw_rev,iwlwifi_family,iwlwifi_is_killer,iwlwifi_fw_loaded,iwlwifi_alive,iwlwifi_dma_ready,iwlwifi_supported_count",
+    )
+    # Realtek Wi-Fi (34 modules, 1 cargo build)
+    wifi_apdrv_names += _build_family(
+        "rtlwifi", "modules_34.json", "0x4047",
+        "rtlwifi_sys_cfg,rtlwifi_family,rtlwifi_fw_loaded,rtlwifi_supported_count",
+    )
+    # Intel & Realtek USB Bluetooth (32 modules, 2 cargo builds)
+    bt_apdrv_names = _build_family("btintel", "modules_19.json", "0x40")
+    bt_apdrv_names += _build_family("btrtl", "modules_13.json", "0x40")
 
     # TitleCase aliases
     title_cases = {

@@ -381,7 +381,7 @@ def format_aegisfs_v4_sparse(f, base, total_blocks, label, files):
 
 def build_gpt_disk(disk_path, total_disk_sectors=2097152, signing_key=None, applications_dir=None,
                    https_roots=None, account_profile=None, kernel=None, kernel_signature=None, voidgate_services=None,
-                   fs_format="v3", v4_total_blocks=32768): # 1024 MiB
+                   fs_format="v3", v4_total_blocks=262144): # 1024 MiB
     os.makedirs(os.path.dirname(os.path.abspath(disk_path)), exist_ok=True)
     
     # Files to seed into AegisFS

@@ -4,7 +4,7 @@ const HEADER_SIZE: usize = 64;
 const SEGMENT_SIZE: usize = 40;
 const PAGE_SIZE: u64 = 4096;
 // Use a private PML4 slot, separate from the kernel's low identity mappings.
-pub const USER_MIN: u64 = 1 << 39;
+pub const USER_MIN: u64 = 0x200000;
 pub const STACK_TOP: u64 = 0x0000_7fff_f000_0000;
 const MAX_STACK: u64 = 1024 * 1024;
 pub const RESOURCE_BASE: u64 =
