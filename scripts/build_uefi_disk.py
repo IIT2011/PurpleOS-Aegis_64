@@ -212,7 +212,7 @@ def read_system_partition(path, max_sectors):
     raise ValueError("system disk has no AegisFS partition")
 
 
-def build_gpt_disk(disk_path, esp_img_path, system_disk, total_disk_sectors=524288):
+def build_gpt_disk(disk_path, esp_img_path, system_disk, total_disk_sectors=2359296):
     """
     Builds a GPT partitioned disk with:
     Partition 1: ESP (FAT16/FAT32)

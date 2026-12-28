@@ -387,7 +387,7 @@ fn send_tcp_segment(
         seq_num,
         ack_num,
         data_offset_flags: (5u16 << 12) | (flags & 0x0FFF),
-        window_size: 4096,
+        window_size: 32768,
         checksum: 0,
         urgent_ptr: 0,
     }

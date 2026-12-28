@@ -749,9 +749,9 @@ if __name__ == "__main__":
     parser.add_argument("--kernel-signature", help="stage the metadata produced by build_aegis_efi.py")
     parser.add_argument("--format", dest="fs_format", choices=["v2", "v3", "v4"], default="v4",
                         help="AegisFS format version (default v4; ZYRIX storage targets v4, v2/v3 remain mountable)")
-    parser.add_argument("--v4-total-blocks", type=int, default=32768,
+    parser.add_argument("--v4-total-blocks", type=int, default=262144,
                         help="v4 volume size in 4 KiB blocks (max 2^34 = 64 TiB; sparse image)")
-    parser.add_argument("--disk-sectors", type=int, default=2097152,
+    parser.add_argument("--disk-sectors", type=int, default=2359296,
                         help="total GPT disk size in 512-byte sectors")
     args = parser.parse_args()
     build_gpt_disk(args.output_image, total_disk_sectors=args.disk_sectors,

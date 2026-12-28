@@ -1084,29 +1084,43 @@ pub fn https_get_accept(
     let mut cur_host = host.to_owned();
     let mut cur_port = port;
     let mut cur_path = path.to_owned();
-    for _ in 0..=3 {
+    let mut redirects = 0usize;
+    let mut resume_from = 0usize;
+    let mut expected_total: Option<usize> = None;
+    let mut resumes = 0usize;
+    loop {
         if !cur_path.starts_with('/')
             || cur_path.len() > 2048
             || cur_path.bytes().any(|b| b <= 0x20 || b == 0x7F)
         {
             return Err("invalid HTTPS path");
         }
-        let mut client = connect(&cur_host, cur_port, timeout_ms)?;
-        let outcome =
-            https_get_inner(
-                &mut client,
-                &cur_host,
-                cur_port,
-                &cur_path,
-                accept,
-                sink,
-                max_bytes,
-                timeout_ms,
-            );
+        let mut client = connect(&cur_host, cur_port, timeout_ms).map_err(|e| {
+            crate::kprintln!("[tls] connect failed host={cur_host}:{cur_port} err={e}");
+            e
+        })?;
+        let mut got_this_conn = 0usize;
+        let outcome = https_get_inner(
+            &mut client,
+            &cur_host,
+            cur_port,
+            &cur_path,
+            accept,
+            sink,
+            max_bytes,
+            timeout_ms,
+            resume_from,
+            &mut got_this_conn,
+            &mut expected_total,
+        );
         tcp::stream_close(client.stream);
-        match outcome? {
-            GetOutcome::Done(n) => return Ok(n),
-            GetOutcome::Redirect(location) => {
+        match outcome {
+            Ok(GetOutcome::Done(n)) => return Ok(resume_from + n),
+            Ok(GetOutcome::Redirect(location)) => {
+                if redirects >= 3 {
+                    return Err("too many HTTPS redirects");
+                }
+                redirects += 1;
                 if let Some(rest) = location.strip_prefix('/') {
                     let _ = rest;
                     cur_path = location;
@@ -1117,9 +1131,28 @@ pub fn https_get_accept(
                     cur_path = pa;
                 }
             }
+            Err(e)
+                if matches!(
+                    e,
+                    "TLS peer closed connection"
+                        | "TLS I/O timed out"
+                        | "TCP connection reset"
+                        | "HTTPS body truncated"
+                ) && resumes < 16
+                    && expected_total.is_some()
+                    && (resume_from + got_this_conn) > 0
+                    && (resume_from + got_this_conn) < expected_total.unwrap_or(0) =>
+            {
+                resume_from += got_this_conn;
+                resumes += 1;
+                crate::kprintln!(
+                    "[tls] resuming {cur_host} at {resume_from}/{} bytes (attempt {resumes}/16)",
+                    expected_total.unwrap_or(0)
+                );
+            }
+            Err(e) => return Err(e),
         }
     }
-    Err("too many HTTPS redirects")
 }
 
 fn https_get_inner(
@@ -1131,6 +1164,9 @@ fn https_get_inner(
     sink: &mut dyn FnMut(&[u8]) -> bool,
     max_bytes: usize,
     timeout_ms: u64,
+    resume_from: usize,
+    got_out: &mut usize,
+    expected_total: &mut Option<usize>,
 ) -> Result<GetOutcome, &'static str> {
     let _ = timeout_ms;
     let mut request = String::new();
@@ -1144,6 +1180,10 @@ fn https_get_inner(
     }
     request.push_str("\r\nUser-Agent: PurpleOS-Aegis64/0.5 ZYRIX\r\nAccept: ");
     request.push_str(accept);
+    if resume_from > 0 {
+        request.push_str("\r\nRange: bytes=");
+        request.push_str(&alloc::format!("{resume_from}-"));
+    }
     request.push_str("\r\nConnection: close\r\n\r\n");
     client.send_app(request.as_bytes())?;
 
@@ -1155,7 +1195,10 @@ fn https_get_inner(
         if raw.len() > 65536 {
             return Err("HTTPS response headers too large");
         }
-        let n = client.recv_app(&mut byte)?;
+        let n = client.recv_app(&mut byte).map_err(|e| {
+            crate::kprintln!("[tls] header recv err host={host} got={} err={e}", raw.len());
+            e
+        })?;
         if n == 0 {
             return Err("HTTPS peer closed during headers");
         }
@@ -1171,6 +1214,7 @@ fn https_get_inner(
         .and_then(|s| s.parse().ok())
         .ok_or("bad HTTP status code")?;
     let mut content_length: Option<usize> = None;
+    let mut content_range: Option<String> = None;
     let mut chunked = false;
     let mut location: Option<String> = None;
     for line in lines {
@@ -1187,6 +1231,9 @@ fn https_get_inner(
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             chunked = true;
         }
+        if let Some(v) = lower.strip_prefix("content-range:") {
+            content_range = Some(v.trim().to_owned());
+        }
         if let Some(v) = lower.strip_prefix("location:") {
             // Preserve original case of the URL value after the header name.
             let colon = line.find(':').unwrap_or(0);
@@ -1200,12 +1247,27 @@ fn https_get_inner(
             None => Err("HTTPS redirect without Location"),
         };
     }
-    if code != 200 {
+    if resume_from > 0 {
+        if code != 206 {
+            return Err("HTTPS server rejected Range resume");
+        }
+        let expected_prefix = alloc::format!("bytes {resume_from}-");
+        let Some(cr) = content_range.as_deref() else {
+            return Err("HTTPS 206 missing Content-Range");
+        };
+        if !cr.starts_with(&expected_prefix) {
+            return Err("HTTPS 206 Content-Range mismatch");
+        }
+    } else if code != 200 {
         return Err("HTTPS request failed (non-200)");
     }
     if let Some(cl) = content_length {
-        if cl > max_bytes {
+        let full_len = resume_from.checked_add(cl).ok_or("HTTPS body exceeds limit")?;
+        if full_len > max_bytes {
             return Err("HTTPS body exceeds limit");
+        }
+        if resume_from == 0 {
+            *expected_total = Some(cl);
         }
     }
     let _ = header_end;
@@ -1279,12 +1341,16 @@ fn https_get_inner(
             }
             None => buf.len(),
         };
-        let n = client.recv_app(&mut buf[..want])?;
+        let n = client.recv_app(&mut buf[..want]).map_err(|e| {
+            crate::kprintln!("[tls] body recv err host={host} total={total} cl={:?} err={e}", content_length);
+            e
+        })?;
         if n == 0 {
             break;
         }
         total += n;
-        if total > max_bytes {
+        *got_out = total;
+        if resume_from + total > max_bytes {
             return Err("HTTPS body exceeds limit");
         }
         if !sink(&buf[..n]) {

@@ -3779,7 +3779,10 @@ impl<'a> AegisFsV4<'a> {
     fn txn_alloc(&mut self, txn: &mut BitmapTxn) -> Result<u64, &'static str> {
         self.check_fill_headroom_txn(txn, 1)?;
         let blk = self.txn_find_free(txn, false)?;
-        self.txn_set_bit(txn, blk)?;
+        txn.reserved.push(blk);
+        let res = self.txn_set_bit(txn, blk);
+        txn.reserved.retain(|b| *b != blk);
+        res?;
         Ok(blk)
     }
 
@@ -4774,12 +4777,10 @@ impl<'a> AegisFsV4<'a> {
                     let idx_o = others.partition_point(|&(s, l)| s + l <= phys);
                     let owned_by_other =
                         idx_o < others.len() && others[idx_o].0 <= phys;
-                    if meta.contains(&phys)
-                        || owned_by_other
-                        || !self
-                            .v4_live_block_allocated(phys, &mut seg_cache)
-                            .unwrap_or(false)
-                    {
+                    let m_hit = meta.contains(&phys);
+                    let live_ok = self.v4_live_block_allocated(phys, &mut seg_cache).unwrap_or(false);
+                    if m_hit || owned_by_other || !live_ok {
+                        crate::kprintln!("[aegisfs] tree_read fail pos={pos} logical={logical} phys={phys} meta={m_hit} other={owned_by_other} live={live_ok}");
                         break;
                     }
                     if self
@@ -4788,13 +4789,17 @@ impl<'a> AegisFsV4<'a> {
                     {
                         break;
                     }
-                    if crate::fs::aegisfs_csum::verify_block_checksum(phys, &*block_page).is_err() {
+                    if let Err(e) = crate::fs::aegisfs_csum::verify_block_checksum(phys, &*block_page) {
+                        crate::kprintln!("[aegisfs] tree_read csum fail pos={pos} phys={phys} err={e}");
                         break;
                     }
                     buf[done..done + chunk]
                         .copy_from_slice(&block_page[in_blk..in_blk + chunk]);
                 }
-                Err(_) => break,
+                Err(e) => {
+                    crate::kprintln!("[aegisfs] tree_read resolve fail pos={pos} logical={logical} err={e}");
+                    break;
+                }
             }
             done += chunk;
         }
@@ -5066,17 +5071,17 @@ impl<'a> AegisFsV4<'a> {
         let mut bytes_written = 0usize;
         while bytes_written < content.len() {
             let cur_pos = offset + bytes_written;
-            let logical = (cur_pos / AFS2_BLOCK_SIZE) as u64;
-            let block_offset = cur_pos % AFS2_BLOCK_SIZE;
-            let chunk_len =
-                (content.len() - bytes_written).min(AFS2_BLOCK_SIZE - block_offset);
-            // Load or create the pointer path (stages 0=root..3=leaf).
+            let first_logical = (cur_pos / AFS2_BLOCK_SIZE) as u64;
+            let leaf_group = first_logical >> 9;
+            // Load or create the pointer path (stages 0=root..3=leaf) once
+            // per 512-block (2 MiB) leaf group and batch all consecutive writes
+            // in that leaf into a single atomic journal commit.
             let mut stages: alloc::vec::Vec<(u64, crate::mm::pmm::PageBuffer)> =
                 alloc::vec::Vec::new();
             let mut cur_blk = Self::tree_root_of(inode_block, ino_off);
             for stage in 0..4u32 {
                 let shift = 9 * (3 - stage);
-                let idx = ((logical >> shift) & 511) as usize;
+                let idx = ((first_logical >> shift) & 511) as usize;
                 let (blk, buf) = if cur_blk == 0 {
                     let nb = self.txn_alloc(&mut txn)?;
                     (nb, crate::mm::pmm::PageBuffer::new(AFS2_BLOCK_SIZE).ok_or("Out of memory")?)
@@ -5105,7 +5110,7 @@ impl<'a> AegisFsV4<'a> {
                 if stage > 0 {
                     let parent = &mut stages[(stage - 1) as usize].1;
                     let pshift = 9 * (3 - (stage - 1));
-                    let pidx = ((logical >> pshift) & 511) as usize;
+                    let pidx = ((first_logical >> pshift) & 511) as usize;
                     parent[pidx * 8..pidx * 8 + 8].copy_from_slice(&blk.to_le_bytes());
                 }
                 if stage < 3 {
@@ -5116,40 +5121,67 @@ impl<'a> AegisFsV4<'a> {
                 }
                 stages.push((blk, buf));
             }
-            let leaf_idx = (logical & 511) as usize;
-            let old_phys =
-                u64::from_le_bytes(stages[3].1[leaf_idx * 8..leaf_idx * 8 + 8].try_into().unwrap());
-            if old_phys != 0 {
-                if !self.valid_data_block(old_phys) {
-                    return Err("Invalid tree data pointer");
+            let mut batch_new_size = current_size;
+            while bytes_written < content.len() {
+                let p = offset + bytes_written;
+                let logical = (p / AFS2_BLOCK_SIZE) as u64;
+                if (logical >> 9) != leaf_group {
+                    break;
                 }
-                if !self.txn_get_bit(&mut txn, old_phys)? {
-                    return Err("Referenced block not allocated");
+                // Keep well inside PFS4_JRNL_MAX_ENTRIES (63) after adding
+                // 4 radix-tree pages + inode + superblock.
+                if txn.dirty.len() >= 48 {
+                    break;
+                }
+                let block_offset = p % AFS2_BLOCK_SIZE;
+                let chunk_len =
+                    (content.len() - bytes_written).min(AFS2_BLOCK_SIZE - block_offset);
+                let leaf_idx = (logical & 511) as usize;
+                let old_phys = u64::from_le_bytes(
+                    stages[3].1[leaf_idx * 8..leaf_idx * 8 + 8].try_into().unwrap(),
+                );
+                if old_phys != 0 {
+                    if !self.valid_data_block(old_phys) {
+                        return Err("Invalid tree data pointer");
+                    }
+                    if !self.txn_get_bit(&mut txn, old_phys)? {
+                        return Err("Referenced block not allocated");
+                    }
+                }
+                data_page.fill(0);
+                if (block_offset != 0 || chunk_len != AFS2_BLOCK_SIZE) && old_phys != 0 {
+                    self.read_fs_block(old_phys, (&mut *data_page).try_into().unwrap())?;
+                }
+                data_page[block_offset..block_offset + chunk_len]
+                    .copy_from_slice(&content[bytes_written..bytes_written + chunk_len]);
+                let new_phys = self.txn_alloc(&mut txn)?;
+                self.write_fs_block(new_phys, (&*data_page).try_into().unwrap())?;
+                crate::fs::aegisfs_csum::record_block_checksum(new_phys, &*data_page);
+                if old_phys != 0 {
+                    let shared_live = is_reflink && {
+                        let idx = other_live_refs.partition_point(|&(os, ol)| os + ol <= old_phys);
+                        idx < other_live_refs.len()
+                            && other_live_refs[idx].0 <= old_phys
+                            && old_phys < other_live_refs[idx].0 + other_live_refs[idx].1
+                    };
+                    if !shared_live {
+                        self.txn_clear_bit(&mut txn, old_phys)?;
+                    }
+                }
+                stages[3].1[leaf_idx * 8..leaf_idx * 8 + 8]
+                    .copy_from_slice(&new_phys.to_le_bytes());
+                batch_new_size = batch_new_size.max((p + chunk_len) as u64);
+                let prev_mb = bytes_written / (32 * 1024 * 1024);
+                bytes_written += chunk_len;
+                if bytes_written / (32 * 1024 * 1024) > prev_mb && content.len() >= 16 * 1024 * 1024 {
+                    crate::kprintln!(
+                        "[aegisfs] write {}/{} MiB",
+                        bytes_written / (1024 * 1024),
+                        content.len() / (1024 * 1024)
+                    );
                 }
             }
-            data_page.fill(0);
-            if (block_offset != 0 || chunk_len != AFS2_BLOCK_SIZE) && old_phys != 0 {
-                self.read_fs_block(old_phys, (&mut *data_page).try_into().unwrap())?;
-            }
-            data_page[block_offset..block_offset + chunk_len]
-                .copy_from_slice(&content[bytes_written..bytes_written + chunk_len]);
-            let new_phys = self.txn_alloc(&mut txn)?;
-            self.write_fs_block(new_phys, (&*data_page).try_into().unwrap())?;
-            crate::fs::aegisfs_csum::record_block_checksum(new_phys, &*data_page);
-            if old_phys != 0 {
-                let shared_live = is_reflink && {
-                    let idx = other_live_refs.partition_point(|&(os, ol)| os + ol <= old_phys);
-                    idx < other_live_refs.len()
-                        && other_live_refs[idx].0 <= old_phys
-                        && old_phys < other_live_refs[idx].0 + other_live_refs[idx].1
-                };
-                if !shared_live {
-                    self.txn_clear_bit(&mut txn, old_phys)?;
-                }
-            }
-            stages[3].1[leaf_idx * 8..leaf_idx * 8 + 8].copy_from_slice(&new_phys.to_le_bytes());
-            let new_size = current_size.max((cur_pos + chunk_len) as u64);
-            inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&new_size.to_le_bytes());
+            inode_block[ino_off + 8..ino_off + 16].copy_from_slice(&batch_new_size.to_le_bytes());
             inode_block[ino_off + 0x70..ino_off + 0x78]
                 .copy_from_slice(&stages[0].0.to_le_bytes());
             Self::stamp_inode_crc(inode_block, ino_off);
@@ -5168,8 +5200,7 @@ impl<'a> AegisFsV4<'a> {
             txn.dirty.clear();
             txn.base_free = self.free_blocks;
             txn.free_delta = 0;
-            current_size = new_size;
-            bytes_written += chunk_len;
+            current_size = batch_new_size;
         }
         Ok(bytes_written)
     }

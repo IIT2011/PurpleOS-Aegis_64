@@ -829,31 +829,27 @@ fn stage_bytes_to_slot(bytes: &[u8], uid: u16, gid: u16) -> Result<(u32, [u8; 32
             }
             let clean = blob_path(slot);
             let clean = clean.trim_start_matches('/').to_owned();
-            let mut off = 0usize;
-            while off < bytes.len() {
-                let take = (bytes.len() - off).min(4096);
-                let written =
-                    fs.write_file_at_owned(&clean, off, &bytes[off..off + take], uid, gid)?;
-                if written != take {
-                    return Err("incomplete blob write");
-                }
-                off += take;
+            crate::kprintln!("[zyrix] staging {} bytes to {clean}...", bytes.len());
+            let written = fs.write_file_at_owned(&clean, 0, bytes, uid, gid)?;
+            if written != bytes.len() {
+                return Err("incomplete blob write");
             }
-            if bytes.is_empty() {
-                let _ = fs.write_file_at_owned(&clean, 0, &[], uid, gid)?;
-            }
+            crate::kprintln!("[zyrix] staged OK; verifying readback...");
             let _ = fs.set_mode(&clean, 0o644);
             // Read-back hash verification inside the same session.
             let ino = fs.lookup(&clean).ok_or("blob missing after write")?;
             let mut h = KernelSha256::new();
             let mut roff = 0usize;
             let size = fs.get_file_size(ino).unwrap_or(0);
-            let mut chunk = [0u8; 4096];
+            let mut chunk = alloc::vec![0u8; 8 * 1024 * 1024];
             while roff < size {
                 let take = (size - roff).min(chunk.len());
                 let n = fs.read_file_at(ino, roff, &mut chunk[..take]);
                 if n == 0 {
+                    {
+                    crate::kprintln!("[zyrix] readback n=0 at roff={roff} size={size} ino={ino}");
                     return Err("blob readback failed");
+                }
                 }
                 h.update(&chunk[..n]);
                 roff += n;
