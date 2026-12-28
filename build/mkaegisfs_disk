@@ -478,7 +478,7 @@ Library = libcompositor.a
             b"# ZYRIX source repositories (git; https only, grants no trust)\n"
             b"SysApps|https://github.com/IIT2011/PurpleOS-Aegis64-SysApps.git|10\n"
             b"# Category repos (uncomment once made public with .apapplication releases):\n"
-            b"# Office|https://github.com/IIT2011/PurpleOS-Aegis64-Office.git|20\n"
+            b"Office|https://github.com/IIT2011/PurpleOS-Aegis64-Office.git|20\n"
             b"# Browsers|https://github.com/IIT2011/PurpleOS-Aegis64-Browsers.git|30\n"
             b"# Media|https://github.com/IIT2011/PurpleOS-Aegis64-Media.git|40\n"
             b"# Development|https://github.com/IIT2011/PurpleOS-Aegis64-Development.git|50\n"
