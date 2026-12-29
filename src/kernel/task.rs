@@ -731,6 +731,7 @@ fn spawn_user_program_impl(
         0,
         None,
         account_override,
+        0,
     )
 }
 
@@ -743,7 +744,7 @@ pub(crate) fn install_user_task(
     point: (u64, u64),
     native: Option<NativeContext>,
 ) -> Option<u32> {
-    install_user_task_with_parent(name_str, prio, pml4, kernel_stack_phys, point, native, 0, None, None)
+    install_user_task_with_parent(name_str, prio, pml4, kernel_stack_phys, point, native, 0, None, None, 0)
 }
 
 pub(crate) fn install_user_task_with_parent(
@@ -756,6 +757,7 @@ pub(crate) fn install_user_task_with_parent(
     parent_pid: u32,
     stdio: Option<[i32; 3]>,
     account_override: Option<(u16, u16, [u8; 64], usize)>,
+    initial_fs_base: u64,
 ) -> Option<u32> {
     let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
     let mut s = SCHED.lock();
@@ -886,6 +888,7 @@ pub(crate) fn install_user_task_with_parent(
     t.cpu_affinity = !0;
     t.last_cpu = best_cpu as u32;
     t.is_user = true;
+    t.fs_base = initial_fs_base;
     let brk_aslr = 0x0000_0000_1000_0000u64 + aslr_page_offset(4096);
     t.brk_start = brk_aslr;
     t.brk_current = brk_aslr;

@@ -49,8 +49,11 @@ def executable(path, stack_size):
         kind, flags, off, address, _, size, mem, _ = struct.unpack_from("<IIQQQQQQ", elf, offset + stride * index)
         if kind in (2, 3):
             raise ValueError("Dynamic linking and interpreters are unavailable")
-        if kind == 7:
-            print("[WARN] ELF contains PT_TLS; kernel startup does not initialize FS_BASE yet")
+        if kind == 7 and mem > 0:
+            if off + size > len(elf) or size > mem or mem > 1024 * 1024 - PAGE:
+                raise ValueError("Invalid PT_TLS segment bounds")
+            loads.append((5, 3, 0, mem, elf[off:off + size]))
+            continue
         if kind != 1 or mem == 0:
             continue
         if flags not in (4, 5, 6) or (size == 0 and flags != 6):
