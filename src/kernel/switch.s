@@ -224,3 +224,84 @@ enter_user_mode_fork:
     /* rbx, rbp, r12-r15 intentionally preserved */
 
     iretq
+
+/*
+ * user_clone_trampoline
+ * Kernel stack at entry:
+ *   [rsp+0]:  user RIP (post-syscall resume point)
+ *   [rsp+8]:  user RSP (child stack)
+ *   [rsp+16]: user R9  (musl __clone thread start function)
+ */
+.global user_clone_trampoline
+.type user_clone_trampoline, @function
+user_clone_trampoline:
+    popq %rdi           /* user RIP */
+    popq %rsi           /* user RSP */
+    popq %r9            /* user R9 */
+    pushq %r9           /* preserve user R9 across call */
+    pushq %rsi          /* preserve user RSP across call */
+    pushq %rdi          /* preserve user RIP across call */
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    call prepare_user_entry
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %rdi           /* restore user RIP */
+    popq %rsi           /* restore user RSP */
+    popq %r9            /* restore user R9 */
+    jmp enter_user_mode_clone
+5:  hlt
+    jmp 5b
+
+/*
+ * enter_user_mode_clone(entry_rip=rdi, user_rsp=rsi, user_r9=r9) -> !
+ */
+.global enter_user_mode_clone
+.type enter_user_mode_clone, @function
+enter_user_mode_clone:
+    cli
+
+    /* Preserve IA32_FS_BASE across loading %fs selector */
+    movl $0xC0000100, %ecx
+    rdmsr
+    pushq %rdx
+    pushq %rax
+
+    movw $0x1B, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+
+    popq %rax
+    popq %rdx
+    movl $0xC0000100, %ecx
+    wrmsr
+
+    pushq $0x1B          /* SS */
+    pushq %rsi           /* RSP */
+    pushq $0x202         /* RFLAGS */
+    pushq $0x23          /* CS */
+    pushq %rdi           /* RIP */
+
+    xorq %rax, %rax      /* clone() returns 0 in the child */
+    xorq %rcx, %rcx
+    xorq %rdx, %rdx
+    xorq %rsi, %rsi
+    xorq %rdi, %rdi
+    xorq %r8, %r8
+    /* r9 intentionally preserved for musl __clone */
+    xorq %r10, %r10
+    xorq %r11, %r11
+    /* rbx, rbp, r12-r15 intentionally preserved */
+
+    iretq
+

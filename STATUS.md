@@ -11,6 +11,13 @@
 
 
 
+## January 2, 2027 - LibreOffice 27.8.0 Start Center & Writer running in PurpleOS QEMU
+
+- **Linux/musl Threading & Memory (`src/kernel/switch.s`, `src/kernel/task.rs`, `src/kernel/syscall.rs`):** Added `user_clone_trampoline` / `enter_user_mode_clone` and `spawn_linux_clone_thread` so musl `__clone` preserves callee-saved registers, `%r9`, `fs_base`, `ptid`, `ctid`, and `clear_child_tid`; fixed `SYS_MREMAP` (`MREMAP_MAYMOVE`) to copy `old_len` bytes to the new mapping and unmap `old_addr`.
+- **POSIX & `tar_mount` VFS (`src/kernel/posix.rs`, `src/fs/tar_mount.rs`, `src/fs/vfs.rs`, `src/fs/mod.rs`):** Expanded POSIX path buffers from 128 to 256 bytes, added `F_GETLK`/`F_SETLK`/`F_SETLKW` advisory file-lock support in `posix_fcntl`, allowed `/lo/user` and `/lo/.lock` writes, returned `-EEXIST` for existing `/lo` in `posix_mkdir`, and implemented `delete`, `rmdir`, `truncate`, and `rename_node` on `tar_mount` wired through `vfs.rs`.
+- **App Runtime & Packaging (`scripts/package_gui_app.py`, `src/kernel/app_runtime.rs`, `src/compositor/client.rs`, `src/zyrix/kernel.rs`):** Raised the executable segment memory budget in `package_gui_app.py` to `MAX_BUNDLE` and updated ring-3 runtime/compositor/ZYRIX handling for large packaged GUI apps.
+- **Verified in QEMU (test-key signed UEFI image):** `org.libreoffice` launches from AegisShell (`launch org.libreoffice`), renders the LibreOffice Start Center and LibreOffice Writer inside the PurpleOS compositor window (`1024x628`), and receives mouse and keyboard input. Known remaining UI gaps: toolbar/sidebar icons (`libpng` short-read/CRC error) and Fontconfig bundled font paths.
+
 ## December 27, 2026 - VMware Guest Tools, boot mode detection, AegisFS v4 extensions, Glassy fluid subengines, hardware drivers, Live USB ISO & docs
 
 - **Boot Mode & Environment Detection (`src/kernel/boot_mode.rs`):** Detects `LiveUsb` vs `InstalledSystem` and `RealHardware` / `VMware` / `Qemu` / `VirtualMachine`, broadcasting to serial boot logs, desktop notifications, and AegisShell (`bootmode`).

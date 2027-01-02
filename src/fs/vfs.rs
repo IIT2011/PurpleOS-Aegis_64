@@ -97,6 +97,9 @@ pub fn is_directory(path: &str) -> bool {
         "dev" | "proc" | "tmp" => return true,
         _ => {}
     }
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::is_directory(rel);
+    }
     match p {
         "Boot" | "Boot/EFI" | "Boot/EFI/Boot" => return true,
         "System"
@@ -150,6 +153,9 @@ pub fn is_directory(path: &str) -> bool {
 }
 
 pub fn mkdir(path: &str) -> Result<(), &'static str> {
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::mkdir(rel);
+    }
     mkdir_owned(
         path,
         crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16,
@@ -174,6 +180,9 @@ pub fn touch(path: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) fn mkdir_owned(path: &str, uid: u16, gid: u16) -> Result<(), &'static str> {
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::mkdir(rel);
+    }
     let mode = if path.trim_start_matches('/').starts_with("Users/") { 0o700 } else { 0o755 };
     mkdir_owned_mode(path, uid, gid, mode)
 }
@@ -251,6 +260,9 @@ pub(crate) fn mkdir_owned_mode(path: &str, uid: u16, gid: u16, mode: u16) -> Res
 }
 
 pub fn rmdir(path: &str) -> Result<(), &'static str> {
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::rmdir(rel);
+    }
     let p = path.trim_start_matches('/').trim_end_matches('/');
     check_path_access(p, 3)?;
     if p.is_empty() {
@@ -448,6 +460,15 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
     // (Enforced by the user_path_belongs_to_current check above, which is
     // based on the calling task's own home.)
 
+    if clean == "lo" || clean.starts_with("lo/") {
+        if needed & 2 != 0
+            && !(clean == "lo/user" || clean.starts_with("lo/user/") || clean == "lo/.lock")
+        {
+            return Err("Read-only /lo resource tree");
+        }
+        return Ok(());
+    }
+
     if clean == "tmp" || clean.starts_with("tmp/") {
         if needed == 0 {
             return Ok(());
@@ -579,6 +600,9 @@ fn check_path_access_inner(path: &str, needed: u16) -> Result<(), &'static str> 
 /// layer) so no caller can bypass it: non-root callers may chmod
 /// only files they own (AegisFS inode uid / TmpEntry owner_uid).
 pub fn set_mode(path: &str, mode: u16) -> Result<(), &'static str> {
+    if crate::fs::tar_mount::strip_lo_prefix(path).is_some() {
+        return Ok(());
+    }
     let (mount, sub) = classify_path(path);
     let caller_uid =
         crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
@@ -634,6 +658,9 @@ pub fn check_access(path: &str, needed: u16) -> Result<(), &'static str> {
 
 pub fn file_size(path: &str) -> Result<usize, &'static str> {
     check_path_access(path, 4)?;
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::file_size(rel);
+    }
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::DevFs => {
@@ -726,6 +753,9 @@ pub fn read_at(path: &str, offset: usize, buf: &mut [u8]) -> Result<usize, &'sta
     if buf.is_empty() {
         return Ok(0);
     }
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::read_at(rel, offset, buf);
+    }
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::DevFs => {
@@ -795,6 +825,9 @@ pub fn write(path: &str, content: &[u8]) -> Result<usize, &'static str> {
 
 pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'static str> {
     check_path_access(path, 2)?;
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::write_at(rel, offset, content);
+    }
     let (mount, sub) = classify_path(path);
     if content.is_empty() && mount == VfsMountType::RootAegisFs {
         touch(path)?;
@@ -830,6 +863,9 @@ pub fn write_at(path: &str, offset: usize, content: &[u8]) -> Result<usize, &'st
 
 pub fn delete(path: &str) -> Result<(), &'static str> {
     check_path_access(path, 2)?;
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::delete(rel);
+    }
     let caller_uid =
         crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     let (mount, sub) = classify_path(path);
@@ -880,6 +916,9 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
 /// Truncate or zero-extend a regular file on TmpFS or AegisFS.
 pub fn truncate(path: &str, new_len: usize) -> Result<(), &'static str> {
     check_path_access(path, 2)?;
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        return crate::fs::tar_mount::truncate(rel, new_len);
+    }
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::TmpFs => {
@@ -943,6 +982,12 @@ pub fn truncate(path: &str, new_len: usize) -> Result<(), &'static str> {
 pub fn rename_node(src: &str, dst: &str) -> Result<(), &'static str> {
     check_path_access(src, 6)?;
     check_path_access(dst, 2)?;
+    if let (Some(src_rel), Some(dst_rel)) = (
+        crate::fs::tar_mount::strip_lo_prefix(src),
+        crate::fs::tar_mount::strip_lo_prefix(dst),
+    ) {
+        return crate::fs::tar_mount::rename_node(src_rel, dst_rel);
+    }
     let caller_uid =
         crate::kernel::posix::posix_geteuid().clamp(0, u16::MAX as i64) as u16;
     let (src_mount, src_name) = classify_path(src);
@@ -1626,6 +1671,10 @@ pub fn list_directory<F: FnMut(&str, usize, bool)>(
     mut cb: F,
 ) -> Result<(), &'static str> {
     check_path_access(path, 5)?;
+    if let Some(rel) = crate::fs::tar_mount::strip_lo_prefix(path) {
+        crate::fs::tar_mount::list_directory(rel, &mut cb);
+        return Ok(());
+    }
     let (mount, sub) = classify_path(path);
     match mount {
         VfsMountType::DevFs => {

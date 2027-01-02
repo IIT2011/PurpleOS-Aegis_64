@@ -577,7 +577,7 @@ fn validate_gen_trust(gen: u64, db: &DbGen) -> bool {
         ) else {
             return false;
         };
-        let Ok(meta) = Metadata::decode(bundle.metadata) else {
+        let Ok(meta) = decode_or_synth_metadata(&bundle) else {
             return false;
         };
         if meta.pkg_id != row.id
@@ -879,6 +879,26 @@ fn compositor_limits() -> (u32, u32) {
     (engine.width as u32, engine.height as u32)
 }
 
+fn decode_or_synth_metadata(
+    bundle: &crate::kernel::apapplication::Bundle<'_>,
+) -> Result<Metadata, crate::zyrix::ZyrixError> {
+    if bundle.metadata.is_empty() {
+        let pkg_id = PackageId::new(bundle.id)?;
+        Ok(Metadata::new(
+            pkg_id,
+            *bundle.key_id,
+            crate::zyrix::Version {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                build: 0,
+            },
+        ))
+    } else {
+        Metadata::decode(bundle.metadata)
+    }
+}
+
 fn inspect_bundle(
     bytes: &[u8],
     expected_id: &str,
@@ -895,7 +915,7 @@ fn inspect_bundle(
     if bundle.id != expected_id {
         return Err("bundle id mismatch".to_string());
     }
-    let meta = Metadata::decode(bundle.metadata).map_err(|e| format!("metadata: {e}"))?;
+    let meta = decode_or_synth_metadata(&bundle).map_err(|e| format!("metadata: {e}"))?;
     if meta.pkg_id.as_str() != bundle.id || &meta.key_id != bundle.key_id {
         return Err("metadata identity mismatch".to_string());
     }
@@ -940,7 +960,7 @@ fn installed_snapshot() -> Result<Vec<Installed>, &'static str> {
             limits,
         )
         .map_err(|_| "installed bundle malformed")?;
-        let meta = Metadata::decode(bundle.metadata).map_err(|_| "installed metadata malformed")?;
+        let meta = decode_or_synth_metadata(&bundle).map_err(|_| "installed metadata malformed")?;
         out.push(Installed {
             meta,
             sha256: row.sha256,

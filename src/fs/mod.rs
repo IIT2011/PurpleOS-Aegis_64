@@ -10,5 +10,6 @@ pub mod aegisfs_fde;
 pub mod aegisfs_security;
 pub mod aegisfs_v4;
 pub mod ramfs;
+pub mod tar_mount;
 pub mod vfs;
 pub mod aegisfs_scale;

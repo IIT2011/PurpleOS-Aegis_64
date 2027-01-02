@@ -70,7 +70,7 @@ def executable(path, stack_size):
         loads.append((ape_kind, ape_flags, address, mem, elf[off:off + size]))
     if not executable_entry or not 1 <= len(loads) <= 16:
         raise ValueError("ELF must contain up to 16 load segments and a file-backed entry point")
-    if sum(end - begin for begin, end in ranges) > 64 * 1024 * 1024:
+    if sum(end - begin for begin, end in ranges) > MAX_BUNDLE:
         raise ValueError("Executable exceeds the image memory budget")
 
     descriptors = bytearray()

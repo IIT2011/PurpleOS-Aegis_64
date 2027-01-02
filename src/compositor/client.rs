@@ -101,15 +101,22 @@ impl CompositorEngine {
         };
         let top = super::desktop::BAR_HEIGHT + 16;
         let bottom = super::desktop::DOCK_HEIGHT + 24;
-        let available_h = self.height.saturating_sub(top + bottom + titlebar + FRAME);
+        let (_, _, aw, ah) = self.work_area();
+        let max_w = self.width.saturating_sub(FRAME).min(aw.saturating_sub(2));
+        let available_h = self
+            .height
+            .saturating_sub(top + bottom + titlebar + FRAME)
+            .min(ah.saturating_sub(titlebar + 2));
         if !self.running
             || width < 80
             || height == 0
-            || width > self.width.saturating_sub(FRAME)
-            || height > available_h
+            || max_w < 80
+            || available_h == 0
         {
             return None;
         }
+        let width = width.min(max_w);
+        let height = height.min(available_h);
         if let Some(id) = owner {
             if self
                 .windows

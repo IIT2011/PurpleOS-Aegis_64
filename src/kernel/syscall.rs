@@ -112,7 +112,9 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_FSTAT: u64 = 5;
+pub const SYS_LSTAT: u64 = 6;
 pub const SYS_POLL: u64 = 7;
+pub const SYS_READLINK: u64 = 89;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
@@ -544,8 +546,8 @@ fn syscall_dispatch_inner(
             Err(e) => e,
         },
 
-        // POSIX 4: sys_stat(path, statbuf)
-        SYS_STAT => {
+        // POSIX 4/6: sys_stat / sys_lstat(path, statbuf)
+        SYS_STAT | SYS_LSTAT => {
             let path_ptr = a1;
             let stat_ptr = a2;
             let mut path_buf = [0u8; 256];
@@ -1220,15 +1222,33 @@ fn syscall_dispatch_inner(
             0
         }
         SYS_MREMAP => {
-            // If shrinking or same size, return old address; otherwise allocate new region via mmap
+            const MREMAP_MAYMOVE: u64 = 1;
             let old_addr = a1;
             let old_len = a2 as usize;
             let new_len = a3 as usize;
+            let flags = a4;
             if new_len <= old_len {
                 old_addr as i64
+            } else if (flags & MREMAP_MAYMOVE) == 0 {
+                -posix::ENOMEM
             } else {
                 match posix::posix_mmap(0, new_len, 3, 0x22, -1, 0) {
-                    Ok(new_addr) => new_addr as i64,
+                    Ok(new_addr) => {
+                        let mut off = 0usize;
+                        let mut tmp = [0u8; 4096];
+                        while off < old_len {
+                            let chunk = (old_len - off).min(tmp.len());
+                            if uaccess::copy_from_user(old_addr + off as u64, &mut tmp[..chunk]).is_err()
+                                || uaccess::copy_to_user(&tmp[..chunk], new_addr + off as u64).is_err()
+                            {
+                                let _ = posix::posix_munmap(new_addr, new_len);
+                                return -posix::EFAULT;
+                            }
+                            off += chunk;
+                        }
+                        let _ = posix::posix_munmap(old_addr, old_len);
+                        new_addr as i64
+                    }
                     Err(e) => e,
                 }
             }
@@ -1701,21 +1721,69 @@ fn syscall_dispatch_inner(
             0
         }
 
-        // Aegis64/Linux 56: sys_clone(flags, child_rsp, entry_rip, clear_child_tid, fs_base)
+        // Linux 56: sys_clone(flags, child_stack, ptid, ctid, tls)
+        // Legacy Aegis64 shape: sys_clone(CLONE_VM|CLONE_THREAD, child_rsp, entry_rip, clear_child_tid, fs_base)
         SYS_CLONE => {
             const CLONE_VM: u64 = 0x0000_0100;
+            const CLONE_FS: u64 = 0x0000_0200;
+            const CLONE_FILES: u64 = 0x0000_0400;
+            const CLONE_SIGHAND: u64 = 0x0000_0800;
             const CLONE_THREAD: u64 = 0x0001_0000;
-            // Only the shared-VM thread shape is implemented (child_rsp,
-            // entry, clear_child_tid, fs_base). Reject every other flag rather
-            // than silently dropping semantics the caller asked for.
-            const CLONE_SUPPORTED: u64 = CLONE_VM | CLONE_THREAD;
-            if (a1 & CLONE_SUPPORTED) != CLONE_SUPPORTED || (a1 & !CLONE_SUPPORTED) != 0 {
-                -posix::EINVAL
-            } else {
+            const CLONE_SYSVSEM: u64 = 0x0004_0000;
+            const CLONE_SETTLS: u64 = 0x0008_0000;
+            const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+            const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+            const CLONE_DETACHED: u64 = 0x0040_0000;
+            const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+            const CLONE_LEGACY_SUPPORTED: u64 = CLONE_VM | CLONE_THREAD;
+            const CLONE_LINUX_REQUIRED: u64 = CLONE_VM | CLONE_THREAD;
+            const CLONE_LINUX_SUPPORTED: u64 = CLONE_VM
+                | CLONE_FS
+                | CLONE_FILES
+                | CLONE_SIGHAND
+                | CLONE_THREAD
+                | CLONE_SYSVSEM
+                | CLONE_SETTLS
+                | CLONE_PARENT_SETTID
+                | CLONE_CHILD_CLEARTID
+                | CLONE_DETACHED
+                | CLONE_CHILD_SETTID;
+
+            if a1 == CLONE_LEGACY_SUPPORTED {
                 match crate::kernel::task::spawn_user_thread(a3, a2, a5, a4) {
                     Ok(tid) => tid as i64,
                     Err(e) => e,
                 }
+            } else if (a1 & CLONE_LINUX_REQUIRED) == CLONE_LINUX_REQUIRED
+                && (a1 & !CLONE_LINUX_SUPPORTED) == 0
+            {
+                let frame = current_fork_frame();
+                if frame.rip == 0 {
+                    -posix::ENOSYS
+                } else if frame.cr3 != crate::arch::x86_64::cpu::read_cr3() {
+                    -posix::EAGAIN
+                } else {
+                    let fs_base_override = if (a1 & CLONE_SETTLS) != 0 { Some(a5) } else { None };
+                    let ptid = if (a1 & CLONE_PARENT_SETTID) != 0 { a3 } else { 0 };
+                    let ctid = if (a1 & CLONE_CHILD_SETTID) != 0 { a4 } else { 0 };
+                    let clear_tid = if (a1 & CLONE_CHILD_CLEARTID) != 0 { a4 } else { 0 };
+                    match crate::kernel::task::spawn_linux_clone_thread(
+                        frame.rip,
+                        a2,
+                        &frame.callee_saved,
+                        a6,
+                        fs_base_override,
+                        ptid,
+                        ctid,
+                        clear_tid,
+                    ) {
+                        Ok(tid) => tid as i64,
+                        Err(e) => e,
+                    }
+                }
+            } else {
+                -posix::EINVAL
             }
         }
 
@@ -2634,6 +2702,41 @@ fn syscall_dispatch_inner(
                     Ok(()) => n as i64,
                     Err(e) => e,
                 },
+                Err(e) => e,
+            }
+        }
+
+        SYS_READLINK => {
+            let mut path_buf = [0u8; 256];
+            match uaccess::copy_str_from_user(a1, &mut path_buf) {
+                Ok(len) => {
+                    let path = core::str::from_utf8(&path_buf[..len]).unwrap_or("");
+                    let buf_ptr = a2;
+                    let buf_sz = a3 as usize;
+                    if buf_sz == 0 {
+                        -posix::EINVAL
+                    } else if path == "/proc/self/exe" && crate::fs::tar_mount::is_mounted() {
+                        let target = b"/lo/program/soffice.bin";
+                        let n = target.len().min(buf_sz);
+                        match uaccess::copy_to_user(&target[..n], buf_ptr) {
+                            Ok(()) => n as i64,
+                            Err(e) => e,
+                        }
+                    } else if let Some(target) = crate::fs::vfs::readlink(path) {
+                        let bytes = target.as_bytes();
+                        let n = bytes.len().min(buf_sz);
+                        match uaccess::copy_to_user(&bytes[..n], buf_ptr) {
+                            Ok(()) => n as i64,
+                            Err(e) => e,
+                        }
+                    } else if crate::fs::vfs::file_size(path).is_ok()
+                        || crate::fs::vfs::is_directory(path)
+                    {
+                        -posix::EINVAL
+                    } else {
+                        -posix::ENOENT
+                    }
+                }
                 Err(e) => e,
             }
         }

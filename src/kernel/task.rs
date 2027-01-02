@@ -15,7 +15,7 @@ pub const MAX_TASKS_PER_UID: usize = 16;
 
 /// U-02 per-user charged user-memory quota (mmap + brk + native heap
 /// + fork copies, summed over the uid's live tasks).
-pub const PER_UID_MEM_LIMIT: u64 = 1024 * 1024 * 1024;
+pub const PER_UID_MEM_LIMIT: u64 = 2048 * 1024 * 1024;
 
 fn uid_live_count_locked(s: &SchedState, uid: u16) -> usize {
     if uid == 0 {
@@ -328,6 +328,7 @@ extern "C" {
     fn task_trampoline();
     fn user_task_trampoline();
     fn user_fork_trampoline();
+    fn user_clone_trampoline();
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64) -> !;
 }
 
@@ -1299,6 +1300,206 @@ pub fn spawn_user_thread(
 
     if clear_child_tid != 0 {
         let _ = crate::kernel::uaccess::copy_to_user(&tid.to_ne_bytes(), clear_child_tid);
+    }
+
+    {
+        let mut s = SCHED.lock();
+        if s.tasks[idx].id == tid {
+            s.tasks[idx].state = TaskState::Ready;
+        }
+    }
+    crate::kernel::smp::broadcast_resched();
+    Ok(tid)
+}
+
+pub fn spawn_linux_clone_thread(
+    entry_rip: u64,
+    child_rsp: u64,
+    callee_saved: &[u64; 6],
+    r9_val: u64,
+    fs_base_override: Option<u64>,
+    parent_tid_ptr: u64,
+    child_tid_ptr: u64,
+    clear_child_tid: u64,
+) -> Result<u32, i64> {
+    use crate::kernel::posix::{EAGAIN, EFAULT, EINVAL, ENOMEM, ESRCH};
+    use crate::kernel::uaccess::{USER_SPACE_MAX, USER_SPACE_MIN, validate_user_range};
+
+    validate_user_range(entry_rip, 1, false)?;
+    if child_rsp < USER_SPACE_MIN.saturating_add(8) || child_rsp >= USER_SPACE_MAX {
+        return Err(-EINVAL);
+    }
+    validate_user_range(child_rsp - 8, 8, true)?;
+    if let Some(fs_base) = fs_base_override {
+        if fs_base != 0 && (fs_base < USER_SPACE_MIN || fs_base >= USER_SPACE_MAX) {
+            return Err(-EFAULT);
+        }
+    }
+    if parent_tid_ptr != 0 {
+        validate_user_range(parent_tid_ptr, 4, true)?;
+    }
+    if child_tid_ptr != 0 {
+        validate_user_range(child_tid_ptr, 4, true)?;
+    }
+    if clear_child_tid != 0 {
+        validate_user_range(clear_child_tid, 4, true)?;
+    }
+
+    let mut parent_simd = SimdState::initial();
+    unsafe {
+        core::arch::asm!("fxsave64 [{}]", in(reg) parent_simd.0.as_mut_ptr(), options(nostack));
+    }
+
+    let kernel_stack_phys = alloc_frames(TASK_STACK_PAGES).ok_or(-ENOMEM)?;
+    let kernel_stack_top = kernel_stack_phys + TASK_STACK_SIZE;
+
+    let cpu_id = get_current_cpu();
+    let (tid, idx) = {
+        let mut s = SCHED.lock();
+        let cur_idx = match s.current[cpu_id] {
+            Some(i) => i,
+            None => {
+                drop(s);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+                return Err(-ESRCH);
+            }
+        };
+        let parent_id = s.tasks[cur_idx].id;
+        let parent_cr3 = s.tasks[cur_idx].cr3;
+        let parent_pgid = s.tasks[cur_idx].pgid;
+        let parent_sid = s.tasks[cur_idx].sid;
+        let parent_uid = s.tasks[cur_idx].uid;
+        let parent_gid = s.tasks[cur_idx].gid;
+        let parent_cwd = s.tasks[cur_idx].cwd;
+        let parent_cwd_len = s.tasks[cur_idx].cwd_len;
+        let parent_home = s.tasks[cur_idx].home;
+        let parent_home_len = s.tasks[cur_idx].home_len;
+        let parent_umask = s.tasks[cur_idx].umask;
+        let parent_brk_start = s.tasks[cur_idx].brk_start;
+        let parent_brk_current = s.tasks[cur_idx].brk_current;
+        let parent_cap_mask = s.tasks[cur_idx].cap_mask;
+        let parent_cgroup = s.tasks[cur_idx].cgroup_id;
+        let parent_native = s.tasks[cur_idx].native;
+        let parent_prio = s.tasks[cur_idx].priority;
+        let parent_name = s.tasks[cur_idx].name;
+        let parent_fds = s.tasks[cur_idx].fd_table;
+        let parent_vmas = s.tasks[cur_idx].vmas;
+        let parent_fs_base = s.tasks[cur_idx].fs_base;
+        let parent_sig_handlers = s.tasks[cur_idx].sig_handlers;
+        let parent_sig_restorers = s.tasks[cur_idx].sig_restorers;
+        let parent_sig_action_masks = s.tasks[cur_idx].sig_action_masks;
+        let parent_sig_action_flags = s.tasks[cur_idx].sig_action_flags;
+        let parent_sig_mask = s.tasks[cur_idx].sig_mask;
+
+        if parent_cr3 == 0 {
+            drop(s);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+            return Err(-EINVAL);
+        }
+        if parent_uid != 0 && uid_live_count_locked(&s, parent_uid) >= MAX_TASKS_PER_UID {
+            drop(s);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+            return Err(-EAGAIN);
+        }
+
+        let idx = match alloc_task_slot(&mut s) {
+            Some(i) => i,
+            None => {
+                drop(s);
+                let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+                return Err(-EAGAIN);
+            }
+        };
+        let tid = s.next_id;
+        let Some(next_id) = tid.checked_add(1) else {
+            drop(s);
+            let _ = free_frames(kernel_stack_phys, TASK_STACK_PAGES);
+            return Err(-EAGAIN);
+        };
+        s.next_id = next_id;
+
+        s.tasks[idx] = Task::empty();
+        let t = &mut s.tasks[idx];
+        t.id = tid;
+        t.name = parent_name;
+        t.stack_base = kernel_stack_phys as u64;
+        t.stack_pages = TASK_STACK_PAGES;
+        t.state = TaskState::Blocked;
+        t.priority = parent_prio;
+        t.time_slice_ticks = match parent_prio {
+            TaskPriority::High => 20,
+            TaskPriority::Normal => 10,
+            TaskPriority::Low => 5,
+            TaskPriority::Idle => 1,
+        };
+        t.ticks_remaining = t.time_slice_ticks;
+        t.cpu_affinity = !0;
+        t.last_cpu = cpu_id as u32;
+        t.is_user = true;
+        t.cr3 = parent_cr3;
+        t.owns_cr3 = false;
+        t.fs_base = fs_base_override.unwrap_or(parent_fs_base);
+        t.clear_child_tid = clear_child_tid;
+        t.ppid = parent_id;
+        t.pgid = parent_pgid;
+        t.sid = parent_sid;
+        t.uid = parent_uid;
+        t.gid = parent_gid;
+        t.cwd = parent_cwd;
+        t.cwd_len = parent_cwd_len;
+        t.home = parent_home;
+        t.home_len = parent_home_len;
+        t.umask = parent_umask;
+        t.brk_start = parent_brk_start;
+        t.brk_current = parent_brk_current;
+        t.cap_mask = parent_cap_mask;
+        t.cgroup_id = parent_cgroup;
+        t.native = parent_native;
+        t.fd_table = parent_fds;
+        t.vmas = parent_vmas;
+        t.simd = parent_simd;
+        t.sig_handlers = parent_sig_handlers;
+        t.sig_restorers = parent_sig_restorers;
+        t.sig_action_masks = parent_sig_action_masks;
+        t.sig_action_flags = parent_sig_action_flags;
+        t.sig_mask = parent_sig_mask;
+
+        unsafe {
+            let mut sp = kernel_stack_top as *mut u64;
+            sp = sp.sub(1);
+            *sp = r9_val;
+            sp = sp.sub(1);
+            *sp = child_rsp;
+            sp = sp.sub(1);
+            *sp = entry_rip;
+            sp = sp.sub(1);
+            *sp = user_clone_trampoline as *const () as usize as u64;
+            sp = sp.sub(1);
+            *sp = 0x202; // RFLAGS with IF enabled
+            sp = sp.sub(1);
+            *sp = callee_saved[0]; // RBX
+            sp = sp.sub(1);
+            *sp = callee_saved[1]; // RBP
+            sp = sp.sub(1);
+            *sp = callee_saved[2]; // R12
+            sp = sp.sub(1);
+            *sp = callee_saved[3]; // R13
+            sp = sp.sub(1);
+            *sp = callee_saved[4]; // R14
+            sp = sp.sub(1);
+            *sp = callee_saved[5]; // R15
+            t.rsp = sp as u64;
+        }
+        (tid, idx)
+    };
+
+    crate::kernel::posix::retain_fd_table_refs(&mut SCHED.lock().tasks[idx].fd_table);
+
+    if parent_tid_ptr != 0 {
+        let _ = crate::kernel::uaccess::copy_to_user(&tid.to_ne_bytes(), parent_tid_ptr);
+    }
+    if child_tid_ptr != 0 && child_tid_ptr != parent_tid_ptr {
+        let _ = crate::kernel::uaccess::copy_to_user(&tid.to_ne_bytes(), child_tid_ptr);
     }
 
     {

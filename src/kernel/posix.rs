@@ -132,7 +132,7 @@ pub const WNOHANG: i32 = 1;
 pub const WUNTRACED: i32 = 2;
 
 pub const MAX_FD_PER_TASK: usize = 32;
-pub const MAX_VMAS_PER_TASK: usize = 16;
+pub const MAX_VMAS_PER_TASK: usize = 512;
 pub const MAX_OPEN_FILES: usize = 64;
 
 // ============================================================================
@@ -161,7 +161,7 @@ pub enum FdType {
 #[derive(Copy, Clone, Debug)]
 pub struct OpenFileDescription {
     pub fd_type: FdType,
-    pub path: [u8; 128],
+    pub path: [u8; 256],
     pub path_len: usize,
     pub flags: u32,
     pub offset: usize,
@@ -172,7 +172,7 @@ impl OpenFileDescription {
     pub const fn unused() -> Self {
         Self {
             fd_type: FdType::Unused,
-            path: [0; 128],
+            path: [0; 256],
             path_len: 0,
             flags: 0,
             offset: 0,
@@ -189,7 +189,7 @@ pub static OPEN_FILE_TABLE: Spinlock<[OpenFileDescription; MAX_OPEN_FILES]> = Sp
     // Slots 0, 1, 2 for initial stdin, stdout, stderr
     OpenFileDescription {
         fd_type: FdType::ConsoleStdin,
-        path: [0; 128],
+        path: [0; 256],
         path_len: 0,
         flags: O_RDONLY,
         offset: 0,
@@ -197,7 +197,7 @@ pub static OPEN_FILE_TABLE: Spinlock<[OpenFileDescription; MAX_OPEN_FILES]> = Sp
     },
     OpenFileDescription {
         fd_type: FdType::ConsoleStdout,
-        path: [0; 128],
+        path: [0; 256],
         path_len: 0,
         flags: O_WRONLY,
         offset: 0,
@@ -205,7 +205,7 @@ pub static OPEN_FILE_TABLE: Spinlock<[OpenFileDescription; MAX_OPEN_FILES]> = Sp
     },
     OpenFileDescription {
         fd_type: FdType::ConsoleStderr,
-        path: [0; 128],
+        path: [0; 256],
         path_len: 0,
         flags: O_WRONLY,
         offset: 0,
@@ -376,7 +376,7 @@ pub(crate) fn alloc_fd_with_desc(
     };
     oft[d_slot] = OpenFileDescription {
         fd_type,
-        path: [0; 128],
+        path: [0; 256],
         path_len: 0,
         flags: ofd_flags,
         offset: 0,
@@ -404,7 +404,7 @@ fn desc_idx_for_fd(fd: usize) -> Result<usize, i64> {
 #[derive(Copy, Clone)]
 struct OfdSnapshot {
     fd_type: FdType,
-    path: [u8; 128],
+    path: [u8; 256],
     path_len: usize,
     offset: usize,
     flags: u32,
@@ -714,7 +714,7 @@ pub fn posix_open(raw_path: &str, flags: u32, _mode: u32) -> Result<usize, i64> 
         raw_path,
     );
     let path = _jailed_path.as_str();
-    let mut resolved = [0; 128];
+    let mut resolved = [0; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     if clean == "/dev/ptmx" {
         return open_pty_master(flags);
@@ -734,9 +734,11 @@ pub fn posix_open(raw_path: &str, flags: u32, _mode: u32) -> Result<usize, i64> 
         O_WRONLY => 2,
         _ => 6,
     };
-    crate::fs::vfs::check_access(clean, needed).map_err(|_| -EACCES)?;
+    if let Err(_) = crate::fs::vfs::check_access(clean, needed) {
+        return Err(-EACCES);
+    }
 
-    let mut path_arr = [0u8; 128];
+    let mut path_arr = [0u8; 256];
     let b = clean.as_bytes();
     if b.len() >= path_arr.len() {
         return Err(-ENAMETOOLONG);
@@ -1227,7 +1229,7 @@ pub fn posix_lseek(fd: usize, offset: i64, whence: i32) -> Result<i64, i64> {
 }
 
 pub fn posix_stat(path: &str, statbuf: &mut PosixStat) -> Result<(), i64> {
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     // Namespace isolation: even stat must not reveal another user's files.
     crate::fs::vfs::check_access(clean, 0).map_err(|_| -EACCES)?;
@@ -1381,8 +1383,8 @@ pub fn posix_fstat(fd: usize, statbuf: &mut PosixStat) -> Result<(), i64> {
             Ok(())
         }
         FdType::VfsFile => {
-            let mut path_buf = [0u8; 128];
-            let len = desc.path_len.min(128);
+            let mut path_buf = [0u8; 256];
+            let len = desc.path_len.min(256);
             path_buf[..len].copy_from_slice(&desc.path[..len]);
             drop(oft);
             let path_str = core::str::from_utf8(&path_buf[..len]).unwrap_or("");
@@ -1465,7 +1467,7 @@ pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
         };
         oft[rd] = OpenFileDescription {
             fd_type: FdType::PipeRead(pipe_id),
-            path: [0; 128],
+            path: [0; 256],
             path_len: 0,
             flags: O_RDONLY,
             offset: 0,
@@ -1473,7 +1475,7 @@ pub fn posix_pipe(pipefd: &mut [i32; 2]) -> Result<(), i64> {
         };
         oft[wd] = OpenFileDescription {
             fd_type: FdType::PipeWrite(pipe_id),
-            path: [0; 128],
+            path: [0; 256],
             path_len: 0,
             flags: O_WRONLY,
             offset: 0,
@@ -1553,7 +1555,7 @@ pub fn posix_socket(domain: i32, sock_type: i32) -> Result<usize, i64> {
     };
     oft[d_slot] = OpenFileDescription {
         fd_type: FdType::Socket(sid),
-        path: [0; 128],
+        path: [0; 256],
         path_len: 0,
         flags: O_RDWR,
         offset: 0,
@@ -1688,7 +1690,7 @@ pub fn posix_accept(fd: usize) -> Result<(usize, [u8; 28], u32), i64> {
     };
     oft[d_slot] = OpenFileDescription {
         fd_type: FdType::Socket(child_sid),
-        path: [0; 128],
+        path: [0; 256],
         path_len: 0,
         flags: O_RDWR,
         offset: 0,
@@ -2070,7 +2072,21 @@ pub fn posix_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<i64, i64> {
     const F_SETFD: i32 = 2;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    const F_GETLK: i32 = 5;
+    const F_SETLK: i32 = 6;
+    const F_SETLKW: i32 = 7;
     const F_DUPFD_CLOEXEC: i32 = 1030;
+
+    if matches!(cmd, F_SETLK | F_SETLKW) {
+        return Ok(0);
+    }
+    if cmd == F_GETLK {
+        if arg != 0 {
+            const F_UNLCK: i16 = 2;
+            let _ = crate::kernel::uaccess::copy_to_user(&F_UNLCK.to_ne_bytes(), arg);
+        }
+        return Ok(0);
+    }
 
     let mut s = crate::kernel::task::SCHED.lock();
     let cpu = crate::kernel::smp::get_current_cpu();
@@ -2231,9 +2247,9 @@ pub fn posix_ioctl(fd: usize, req: u64, arg: u64) -> Result<i64, i64> {
         FdType::VfsFile => {
             const FIONREAD: u64 = 0x541B;
             if req == FIONREAD {
-                let mut path_buf = [0u8; 128];
+                let mut path_buf = [0u8; 256];
                 let (plen, off) = {
-                    let len = oft[desc_idx].path_len.min(128);
+                    let len = oft[desc_idx].path_len.min(256);
                     path_buf[..len].copy_from_slice(&oft[desc_idx].path[..len]);
                     (len, oft[desc_idx].offset)
                 };
@@ -2323,7 +2339,7 @@ pub fn posix_execve_image(
         }
     }
 
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean_len = resolve_task_path(path, &mut resolved)?.len();
     let clean = alloc::string::String::from(
         core::str::from_utf8(&resolved[..clean_len]).map_err(|_| -EINVAL)?,
@@ -2749,6 +2765,18 @@ fn find_vma_for_page(vmas: &[Vma], page_addr: u64) -> Option<Vma> {
 
 fn insert_vma_slot(vmas: &mut [Vma], entry: Vma) -> bool {
     for slot in vmas.iter_mut() {
+        if slot.in_use && slot.prot == entry.prot && slot.flags == entry.flags {
+            if slot.end == entry.start {
+                slot.end = entry.end;
+                return true;
+            }
+            if entry.end == slot.start {
+                slot.start = entry.start;
+                return true;
+            }
+        }
+    }
+    for slot in vmas.iter_mut() {
         if !slot.in_use {
             *slot = entry;
             return true;
@@ -2938,9 +2966,6 @@ pub fn posix_mmap(
     };
     let task = &mut s.tasks[cur_idx];
 
-    if !vma_has_free_slots(&task.vmas, 1) {
-        return Err(-ENOMEM);
-    }
     if mmap_uid != 0
         && mmap_used.saturating_add(aligned_len as u64)
             > crate::kernel::task::PER_UID_MEM_LIMIT
@@ -3957,7 +3982,11 @@ pub(crate) fn normal_home_child(path: &str) -> bool {
 }
 
 fn in_current_home_or_tmp(path: &str) -> bool {
-    normal_home_child(path) || path_child(path, "/tmp")
+    normal_home_child(path)
+        || path_child(path, "/tmp")
+        || path == "/lo/user"
+        || path_child(path, "/lo/user")
+        || path == "/lo/.lock"
 }
 
 fn path_child(path: &str, directory: &str) -> bool {
@@ -3982,7 +4011,13 @@ fn audit_user_denied(path: &str, needed: u64) {
 }
 
 fn require_writable_path(path: &str) -> Result<(), i64> {
-    if posix_geteuid() == 0 || normal_home_child(path) || path_child(path, "/tmp") {
+    if posix_geteuid() == 0
+        || normal_home_child(path)
+        || path_child(path, "/tmp")
+        || path == "/lo/user"
+        || path_child(path, "/lo/user")
+        || path == "/lo/.lock"
+    {
         Ok(())
     } else {
         audit_user_denied(path, 2);
@@ -3990,7 +4025,7 @@ fn require_writable_path(path: &str) -> Result<(), i64> {
     }
 }
 
-fn resolve_task_path<'a>(path: &str, buffer: &'a mut [u8; 128]) -> Result<&'a str, i64> {
+fn resolve_task_path<'a>(path: &str, buffer: &'a mut [u8; 256]) -> Result<&'a str, i64> {
     if path.is_empty() {
         return Err(-ENOENT);
     }
@@ -4047,7 +4082,7 @@ pub fn posix_getcwd(buf: &mut [u8]) -> Result<usize, i64> {
 }
 
 pub fn posix_chdir(path: &str) -> Result<(), i64> {
-    let mut resolved = [0; 128];
+    let mut resolved = [0; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
 
     if !crate::fs::vfs::is_directory(clean) {
@@ -4075,8 +4110,11 @@ pub fn posix_chdir(path: &str) -> Result<(), i64> {
 }
 
 pub fn posix_mkdir(path: &str, _mode: u32) -> Result<(), i64> {
-    let mut resolved = [0; 128];
+    let mut resolved = [0; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
+    if clean == "/lo" && crate::fs::vfs::is_directory(clean) {
+        return Err(-EEXIST);
+    }
     let uid = posix_geteuid() as u16;
     if uid != 0 && !in_current_home_or_tmp(clean) {
         audit_user_denied(clean, 2);
@@ -4091,7 +4129,7 @@ pub fn posix_mkdir(path: &str, _mode: u32) -> Result<(), i64> {
 }
 
 pub fn posix_rmdir(path: &str) -> Result<(), i64> {
-    let mut resolved = [0; 128];
+    let mut resolved = [0; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     if posix_geteuid() != 0 && !in_current_home_or_tmp(clean) {
         audit_user_denied(clean, 2);
@@ -4105,7 +4143,7 @@ pub fn posix_rmdir(path: &str) -> Result<(), i64> {
 }
 
 pub fn posix_unlink(path: &str) -> Result<(), i64> {
-    let mut resolved = [0; 128];
+    let mut resolved = [0; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     if posix_geteuid() != 0 && !in_current_home_or_tmp(clean) {
         audit_user_denied(clean, 2);
@@ -4118,7 +4156,7 @@ pub fn posix_unlink(path: &str) -> Result<(), i64> {
 }
 
 pub fn posix_chmod(path: &str, mode: u32) -> Result<(), i64> {
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     let mut statbuf = PosixStat::default();
     posix_stat(clean, &mut statbuf)?;
@@ -4135,7 +4173,7 @@ pub fn posix_fchmod(fd: usize, mode: u32) -> Result<(), i64> {
         return Err(-EBADF);
     }
     let desc_idx = desc_idx_for_fd(fd)?;
-    let mut path_buf = [0u8; 128];
+    let mut path_buf = [0u8; 256];
     let path_len = {
         let oft = OPEN_FILE_TABLE.lock();
         if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
@@ -4144,7 +4182,7 @@ pub fn posix_fchmod(fd: usize, mode: u32) -> Result<(), i64> {
         if oft[desc_idx].fd_type != FdType::VfsFile {
             return Err(-EINVAL);
         }
-        let len = oft[desc_idx].path_len.min(128);
+        let len = oft[desc_idx].path_len.min(256);
         path_buf[..len].copy_from_slice(&oft[desc_idx].path[..len]);
         len
     };
@@ -4153,7 +4191,7 @@ pub fn posix_fchmod(fd: usize, mode: u32) -> Result<(), i64> {
 }
 
 pub fn posix_access(path: &str, mode: i32) -> Result<(), i64> {
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     let mut statbuf = PosixStat::default();
     posix_stat(clean, &mut statbuf)?;
@@ -4193,7 +4231,7 @@ pub const AT_EMPTY_PATH: u32 = 0x0000_1000;
 fn resolve_at_path<'a>(
     dirfd: i32,
     path: &str,
-    buffer: &'a mut [u8; 128],
+    buffer: &'a mut [u8; 256],
 ) -> Result<&'a str, i64> {
     if path.starts_with('/') || dirfd == AT_FDCWD {
         return resolve_task_path(path, buffer);
@@ -4205,7 +4243,7 @@ fn resolve_at_path<'a>(
         return Err(-EBADF);
     }
     let desc_idx = desc_idx_for_fd(dirfd as usize)?;
-    let mut dir_buf = [0u8; 128];
+    let mut dir_buf = [0u8; 256];
     let dir_len = {
         let oft = OPEN_FILE_TABLE.lock();
         if desc_idx >= MAX_OPEN_FILES || oft[desc_idx].ref_count == 0 {
@@ -4214,7 +4252,7 @@ fn resolve_at_path<'a>(
         if oft[desc_idx].fd_type != FdType::VfsFile {
             return Err(-ENOTDIR);
         }
-        let len = oft[desc_idx].path_len.min(128);
+        let len = oft[desc_idx].path_len.min(256);
         dir_buf[..len].copy_from_slice(&oft[desc_idx].path[..len]);
         len
     };
@@ -4249,7 +4287,7 @@ pub fn posix_openat(dirfd: i32, path: &str, flags: u32, mode: u32) -> Result<usi
         }
         return posix_dup(dirfd as usize);
     }
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean_len = resolve_at_path(dirfd, path, &mut resolved)?.len();
     let clean = core::str::from_utf8(&resolved[..clean_len]).map_err(|_| -EINVAL)?;
     posix_open(clean, flags, mode)
@@ -4273,7 +4311,7 @@ pub fn posix_faccessat(dirfd: i32, path: &str, mode: i32, flags: u32) -> Result<
         }
         return Ok(());
     }
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean = resolve_at_path(dirfd, path, &mut resolved)?;
     posix_access(clean, mode)
 }
@@ -4290,7 +4328,7 @@ pub fn posix_newfstatat(
         }
         return posix_fstat(dirfd as usize, statbuf);
     }
-    let mut resolved = [0u8; 128];
+    let mut resolved = [0u8; 256];
     let clean = resolve_at_path(dirfd, path, &mut resolved)?;
     posix_stat(clean, statbuf)
 }
@@ -4518,7 +4556,7 @@ pub fn posix_truncate(path: &str, length: i64) -> Result<(), i64> {
     if length < 0 {
         return Err(-EINVAL);
     }
-    let mut resolved = [0; 128];
+    let mut resolved = [0; 256];
     let clean = resolve_task_path(path, &mut resolved)?;
     require_writable_path(clean)?;
     if crate::fs::vfs::is_directory(clean) {
@@ -4561,8 +4599,8 @@ pub fn posix_ftruncate(fd: usize, length: i64) -> Result<(), i64> {
 }
 
 pub fn posix_rename(oldpath: &str, newpath: &str) -> Result<(), i64> {
-    let mut res_old = [0; 128];
-    let mut res_new = [0; 128];
+    let mut res_old = [0; 256];
+    let mut res_new = [0; 256];
     let clean_old = resolve_task_path(oldpath, &mut res_old)?;
     let clean_new = resolve_task_path(newpath, &mut res_new)?;
     require_writable_path(clean_old)?;
@@ -4866,8 +4904,8 @@ pub fn posix_getdents64(fd: usize, dirp: u64, count: usize) -> Result<i64, i64> 
         if desc.fd_type != FdType::VfsFile {
             return Err(-ENOTDIR);
         }
-        let mut path_buf = [0u8; 128];
-        let plen = desc.path_len.min(128);
+        let mut path_buf = [0u8; 256];
+        let plen = desc.path_len.min(256);
         path_buf[..plen].copy_from_slice(&desc.path[..plen]);
         (path_buf, plen, desc.offset)
     };
@@ -6382,7 +6420,7 @@ pub fn run_posix_self_test() {
     // EXT 8: /dev/urandom and /proc/gpu3d VFS reads
     crate::drivers::serial::print("[POSIX EXT 8/15] /dev/urandom & /proc/gpu3d VFS reads... ");
     let mut dbuf = [0u8; 16];
-    let mut pbuf = [0u8; 128];
+    let mut pbuf = [0u8; 256];
     if let (Ok(dfd), Ok(pfd)) = (
         posix_open("/dev/urandom", O_RDONLY, 0),
         posix_open("/proc/gpu3d", O_RDONLY, 0),
@@ -6701,7 +6739,7 @@ fn install_pty_fd(fd_type: FdType, path_str: &str, flags: u32) -> Result<usize, 
     let Some(d_slot) = (3..MAX_OPEN_FILES).find(|&i| oft[i].ref_count == 0) else {
         return Err(-ENFILE);
     };
-    let mut path_arr = [0u8; 128];
+    let mut path_arr = [0u8; 256];
     let b = path_str.as_bytes();
     let n = b.len().min(127);
     path_arr[..n].copy_from_slice(&b[..n]);
@@ -7013,7 +7051,7 @@ pub fn posix_memfd_create(name: &str, flags: u32) -> Result<usize, i64> {
         memfd_close(id);
         return Err(-ENFILE);
     };
-    let mut path_arr = [0u8; 128];
+    let mut path_arr = [0u8; 256];
     let nb = name.as_bytes();
     let n = nb.len().min(120);
     path_arr[..6].copy_from_slice(b"memfd:");

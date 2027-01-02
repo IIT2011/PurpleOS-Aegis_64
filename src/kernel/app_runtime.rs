@@ -867,11 +867,60 @@ pub fn launch_with_parent(
 
     let space = apexec::AddressSpace::new(&image).ok_or("Unable to map executable")?;
     let stack_base = apexec::STACK_TOP - image.stack_size;
+    if image.stack_size > PAGE {
+        space
+            .map_data(
+                stack_base,
+                image.stack_size - PAGE,
+                &[],
+                PAGE_WRITABLE | PAGE_NO_EXECUTE,
+            )
+            .ok_or("Unable to map user stack")?;
+    }
+    let mut top_stack_page = [0u8; PAGE as usize];
+    let id_bytes = if bundle.id == "org.libreoffice" {
+        b"/lo/program/soffice.bin".as_slice()
+    } else {
+        bundle.id.as_bytes()
+    };
+    let id_copy_len = id_bytes.len().min(63);
+    let str_off = PAGE as usize - 64;
+    top_stack_page[str_off..str_off + id_copy_len].copy_from_slice(&id_bytes[..id_copy_len]);
+    let argv0_addr = apexec::STACK_TOP - 64;
+    let frame_off = PAGE as usize - 192;
+    let mut stack_words = [0u64; 14];
+    stack_words[0] = 1; // argc
+    stack_words[1] = argv0_addr; // argv[0]
+    stack_words[2] = 0; // argv[1] = NULL
+    stack_words[3] = 0; // envp[0] = NULL
+    let mut w = 4usize;
+    if let Some(seg0) = image.segments[0].as_ref() {
+        if seg0.data.len() >= 64 && &seg0.data[..4] == b"\x7fELF" {
+            let e_phoff = u64::from_le_bytes(seg0.data[32..40].try_into().unwrap());
+            let e_phentsize = u16::from_le_bytes(seg0.data[54..56].try_into().unwrap()) as u64;
+            let e_phnum = u16::from_le_bytes(seg0.data[56..58].try_into().unwrap()) as u64;
+            stack_words[w] = 3; // AT_PHDR
+            stack_words[w + 1] = seg0.address.saturating_add(e_phoff);
+            stack_words[w + 2] = 4; // AT_PHENT
+            stack_words[w + 3] = e_phentsize;
+            stack_words[w + 4] = 5; // AT_PHNUM
+            stack_words[w + 5] = e_phnum;
+            w += 6;
+        }
+    }
+    stack_words[w] = 6; // AT_PAGESZ
+    stack_words[w + 1] = PAGE;
+    stack_words[w + 2] = 0; // AT_NULL
+    stack_words[w + 3] = 0;
+    for (idx, word) in stack_words.iter().enumerate() {
+        let pos = frame_off + idx * 8;
+        top_stack_page[pos..pos + 8].copy_from_slice(&word.to_le_bytes());
+    }
     space
         .map_data(
-            stack_base,
-            image.stack_size,
-            &[],
+            apexec::STACK_TOP - PAGE,
+            PAGE,
+            &top_stack_page,
             PAGE_WRITABLE | PAGE_NO_EXECUTE,
         )
         .ok_or("Unable to map user stack")?;
@@ -893,6 +942,11 @@ pub fn launch_with_parent(
             .ok_or("Unable to map application section")?;
         Ok((address, size))
     };
+    if bundle.id == "org.libreoffice" && bundle.resources.starts_with(&[0x1f, 0x8b, 0x08]) {
+        if let Err(err) = crate::fs::tar_mount::mount_lo_targz(bundle.resources) {
+            crate::kprintln!("[app_runtime] warning: failed to mount /lo resources: {}", err);
+        }
+    }
     let (resources, resources_len) = map_section(bundle.resources)?;
     let (metadata, metadata_len) = map_section(bundle.metadata)?;
 
@@ -907,7 +961,7 @@ pub fn launch_with_parent(
             is_csd,
         )
         .ok_or("Unable to allocate initial window")?;
-    let rsp = apexec::STACK_TOP - 16;
+    let rsp = apexec::STACK_TOP - 192;
     let committed = (|| {
         let fields = [
             ABI_VERSION,
