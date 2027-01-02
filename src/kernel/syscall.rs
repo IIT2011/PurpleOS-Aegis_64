@@ -482,22 +482,7 @@ fn syscall_dispatch_inner(
             if count == 0 {
                 return 0;
             }
-            let mut kbuf = [0u8; 4096];
-            let to_read = count.min(kbuf.len());
-            if let Err(e) = uaccess::validate_user_range(user_buf, to_read, true) {
-                return e;
-            }
-            match posix::posix_read(fd, &mut kbuf[..to_read]) {
-                Ok(n) => {
-                    if n > 0 {
-                        if let Err(e) = uaccess::copy_to_user(&kbuf[..n], user_buf) {
-                            return e;
-                        }
-                    }
-                    n as i64
-                }
-                Err(e) => e,
-            }
+            copy_to_user_chunks(user_buf, count, |buf| posix::posix_read(fd, buf))
         }
 
         // POSIX 1: sys_write(fd, buf, count)
@@ -863,22 +848,15 @@ fn syscall_dispatch_inner(
             if count == 0 {
                 return 0;
             }
-            let mut kbuf = [0u8; 4096];
-            let to_read = count.min(kbuf.len());
-            if let Err(e) = uaccess::validate_user_range(user_buf, to_read, true) {
-                return e;
+            if offset < 0 {
+                return -posix::EINVAL;
             }
-            match posix::posix_pread64(fd, &mut kbuf[..to_read], offset) {
-                Ok(n) => {
-                    if n > 0 {
-                        if let Err(e) = uaccess::copy_to_user(&kbuf[..n], user_buf) {
-                            return e;
-                        }
-                    }
-                    n as i64
-                }
-                Err(e) => e,
-            }
+            let mut cur_off = offset;
+            copy_to_user_chunks(user_buf, count, |buf| {
+                let n = posix::posix_pread64(fd, buf, cur_off)?;
+                cur_off = cur_off.checked_add(n as i64).ok_or(-posix::EINVAL)?;
+                Ok(n)
+            })
         }
 
         // POSIX 18: sys_pwrite64(fd, buf, count, offset)
