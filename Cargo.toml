@@ -44,3 +44,4 @@ ttf-parser = { version = "0.25.1", default-features = false, features = ["no-std
 # Kernel desktop UI toolkit (vendored, no_std build) and its Aegis64 adapter.
 rust-glass = { path = "third_party/rust-glass/crates/rust-glass", default-features = false, features = ["kernel"] }
 purple-glass = { path = "third_party/rust-glass/crates/rust-glass-purple" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
